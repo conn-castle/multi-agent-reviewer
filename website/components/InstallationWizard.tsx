@@ -625,13 +625,16 @@ function LaunchedJourney({
     !ready &&
     !invalid &&
     !lapsed;
-  if (waiting && waitingSince === null && checkedAt) setWaitingSince(checkedAt);
   // A failed or stale refresh keeps the wait; a fresh other stage ends it.
-  if (
-    waitingSince !== null &&
-    (ready || invalid || (stage && !handoffStages.includes(stage)))
-  )
-    setWaitingSince(null);
+  const stopWaiting =
+    ready || invalid || Boolean(stage && !handoffStages.includes(stage));
+  useEffect(() => {
+    if (waiting && waitingSince === null && checkedAt) {
+      setWaitingSince(checkedAt);
+    } else if (waitingSince !== null && stopWaiting) {
+      setWaitingSince(null);
+    }
+  }, [waiting, waitingSince, checkedAt, stopWaiting]);
   const late = waitingSince !== null && checkedAt - waitingSince >= 90000;
   const open = useCallback(() => {
     if (opening) return;

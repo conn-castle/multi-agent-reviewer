@@ -18,34 +18,43 @@
 - [Account and installation implementation plan](docs/account-and-installation-plan.md)
 - [Customer-installation licensing API specification](docs/licensing-api.md)
 - [Data design](docs/data-design.md)
+- [Security policy](SECURITY.md)
+- [License](LICENSE)
 - [Historical reports](docs/history/README.md)
 - [North Star](NORTH_STAR.md) — user-owned product direction
 
 ## Application
 
-| Location                                      | Responsibility                                                              |
-| --------------------------------------------- | --------------------------------------------------------------------------- |
-| [cmd/reviewer](cmd/reviewer/)                 | Local orchestration, container stages, native diagnostics, hosted commands  |
-| [cmd/management](cmd/management/)             | Hosted dashboard entrypoint                                                 |
-| [internal/management](internal/management/)   | GitHub sign-in, account connections, reviewer settings, access management   |
-| [internal/install](internal/install/)         | Release validation, AWS checks, image copying, guarded installation/update  |
-| [internal/prepare](internal/prepare/)         | Trusted PR snapshot, checkout sanitization, diff and manifest               |
-| [internal/reviewer](internal/reviewer/)       | Five native provider adapters and process/evidence handling                 |
-| [internal/findings](internal/findings/)     | Normalize and Consolidate, source validation, and deterministic rendering  |
-| [internal/stage](internal/stage/)             | Shared immutable handoffs for local and hosted execution                    |
-| [internal/cloudstage](internal/cloudstage/)   | Production stage entrypoints and native login tasks                         |
-| [internal/reviewpr](internal/reviewpr/)       | Local review orchestration and publication                                 |
-| [internal/hosted](internal/hosted/)           | Hosted starters, fixture verification, login and deployment outputs         |
-| [internal/authhandoff](internal/authhandoff/) | Attempt-bound encrypted browser login handoff                               |
-| [internal/githubapp](internal/githubapp/)     | GitHub App JWT and installation tokens                                      |
-| [internal/githubcli](internal/githubcli/)     | Credential-safe GitHub CLI calls                                            |
-| [internal/publish](internal/publish/)       | Artifact revalidation, history, publication and reconciliation              |
-| [internal/postgres](internal/postgres/)       | Embedded SQL schema and transactional history                               |
-| [internal/artifacts](internal/artifacts/)     | Immutable S3 upload and verified download                                   |
-| [infrastructure](infrastructure/)             | CDK resources, workflow and infrastructure tests                            |
-| [schemas](schemas/)                           | Versioned artifact and output contracts                                     |
-| [docker/Dockerfile](docker/Dockerfile)        | Explicit native/runtime pins and image targets                              |
-| [scripts](scripts/)                           | Qualification, diagnostics, packaging and upgrade tooling                   |
+| Location                                                    | Responsibility                                                                                   |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| [cmd/reviewer](cmd/reviewer/)                               | Container stages (`review`, `normalize`, `cloud-stage`), submission tools (`findings`, `groups`), and `lifecycle-sql` |
+| [cmd/review-index](cmd/review-index/)                       | Offline review-evidence indexer into `mar_index`                                                 |
+| [cmd/management](cmd/management/)                           | Hosted dashboard entrypoint                                                                      |
+| [cmd/webhook](cmd/webhook/)                                 | GitHub App webhook handler                                                                       |
+| [cmd/review-status](cmd/review-status/)                     | Review status, Check reporting, and admission handlers                                           |
+| [cmd/review-recorder](cmd/review-recorder/)                 | Event-driven ECS stop-report and execution-end recorder                                          |
+| [cmd/trusted-stage](cmd/trusted-stage/)                     | Non-VPC Lambda PR snapshot preparation wrapper                                                   |
+| [cmd/browser-install](cmd/browser-install/)                 | Customer-AWS browser installation worker                                                         |
+| [cmd/package-browser-release](cmd/package-browser-release/) | Browser release artifact and manifest packager                                                   |
+| [internal/management](internal/management/)                 | GitHub sign-in, account connections, reviewer settings, access management                        |
+| [internal/install](internal/install/)                       | Release validation, AWS checks, image copying, guarded installation/update                       |
+| [internal/prepare](internal/prepare/)                       | Trusted PR snapshot, checkout sanitization, diff and manifest                                    |
+| [internal/reviewer](internal/reviewer/)                     | Five native provider adapters and process/evidence handling                                      |
+| [internal/findings](internal/findings/)                     | Normalize and Consolidate, source validation, and deterministic rendering                        |
+| [internal/stage](internal/stage/)                           | Shared immutable handoffs for container stage execution                                          |
+| [internal/cloudstage](internal/cloudstage/)                 | Production stage entrypoints and native login tasks                                              |
+| [internal/hosted](internal/hosted/)                         | Execution input construction and hosted workflow start helpers                                   |
+| [internal/authhandoff](internal/authhandoff/)               | Attempt-bound encrypted browser login handoff                                                    |
+| [internal/githubapp](internal/githubapp/)                   | GitHub App JWT and installation tokens                                                           |
+| [internal/githubcli](internal/githubcli/)                   | Credential-safe GitHub CLI calls                                                                 |
+| [internal/publish](internal/publish/)                       | Artifact revalidation, history, publication and reconciliation                                   |
+| [internal/postgres](internal/postgres/)                     | Embedded SQL schema, forward-only migrations, and transactional history                          |
+| [internal/artifacts](internal/artifacts/)                   | Immutable S3 upload and verified download                                                        |
+| [infrastructure](infrastructure/)                           | CDK stacks (`stack.ts` with `network`, `storage`, `tasks`, `workflow`, `management`, plus `lifecycle.ts` and `release.ts`), publisher template, and tests |
+| [website](website/)                                         | Public site, `/docs`, account workspace, licensing API, Stripe billing, and dashboard bundle     |
+| [schemas](schemas/)                                         | Versioned artifact and output contracts                                                          |
+| [docker/Dockerfile](docker/Dockerfile)                      | Pinned `runtime-base` and `trusted` image targets                                                |
+| [scripts](scripts/)                                         | Qualification, diagnostics, packaging, upgrade, and uninstall (`uninstall.mjs`) tooling          |
 
 ## Development-agent configuration
 

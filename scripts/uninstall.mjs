@@ -1,0 +1,961 @@
+#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import { parseArgs } from "node:util";
+import { pathToFileURL } from "node:url";
+
+const STACKS = {
+  setup: "MultiAgentReviewerSetup",
+  app: "MultiAgentReviewer",
+  lifecycle: "MultiAgentReviewerLifecycle",
+  assets: "MarAssets",
+};
+
+const SETUP_FIXED_ROLES = [
+  "MultiAgentReviewerInstallation",
+  "MultiAgentReviewerInstallerControl",
+];
+const SETUP_RULE = "MultiAgentReviewerInstallationStatus";
+const SETUP_PROJECT = "MultiAgentReviewerInstaller";
+const SETUP_WORKFLOW = "MultiAgentReviewerInstaller";
+const LIFECYCLE_PROJECT = "MultiAgentReviewerLifecycle";
+const LIFECYCLE_WORKFLOW = "MultiAgentReviewerLifecycle";
+const LIFECYCLE_TABLE = "MultiAgentReviewerLifecycle";
+const SSM_PREFIX = "/multi-agent-reviewer";
+
+const NOT_FOUND_CODES = new Set([
+  "ResourceNotFoundException",
+  "ResourceNotFound",
+  "NoSuchEntity",
+  "NoSuchBucket",
+  "QueueDoesNotExist",
+  "AWS.SimpleQueueService.NonExistentQueue",
+  "RepositoryNotFoundException",
+  "DBClusterNotFound",
+  "DBClusterNotFoundFault",
+  "DBClusterSnapshotNotFound",
+  "DBClusterSnapshotNotFoundFault",
+  "DBInstanceNotFound",
+  "DBInstanceNotFoundFault",
+  "FileSystemNotFound",
+  "MountTargetNotFound",
+  "StateMachineDoesNotExist",
+  "ParameterNotFound",
+]);
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function awsCLI(args, { region, profile } = {}) {
+  try {
+    const cliArgs = [
+      "-k",
+      "5s",
+      "60s",
+      "aws",
+      ...args,
+      "--output",
+      "json",
+      "--no-cli-pager",
+    ];
+    if (region) cliArgs.push("--region", region);
+    if (profile) cliArgs.push("--profile", profile);
+    const raw = execFileSync("timeout", cliArgs, {
+      encoding: "utf8",
+      timeout: 65000,
+      maxBuffer: 16 << 20,
+      env: {
+        ...process.env,
+        AWS_MAX_ATTEMPTS: "2",
+        AWS_CLI_AUTO_PROMPT: "off",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const trimmed = String(raw ?? "").trim();
+    return trimmed ? JSON.parse(trimmed) : {};
+  } catch (error) {
+    const stderr = String(error?.stderr ?? "");
+    const code = stderr.match(/An error occurred \(([A-Za-z0-9._-]+)\)/)?.[1];
+    const message = stderr.split("\n").find((line) => line.trim()) || error.message;
+    const err = new Error(
+      `AWS ${args[0]} ${args[1]} failed${code ? ` (${code})` : ""}: ${message}`,
+    );
+    err.awsCode = code;
+    err.stderr = stderr;
+    throw err;
+  }
+}
+
+function isNotFound(error, ...extraPatterns) {
+  if (!error) return false;
+  if (error.awsCode && NOT_FOUND_CODES.has(error.awsCode)) return true;
+  const text = `${error.message ?? ""} ${error.stderr ?? ""}`;
+  if (error.awsCode === "ValidationError" && /does not exist/i.test(text)) return true;
+  return extraPatterns.some((pattern) => pattern.test(text));
+}
+
+async function ignoreMissing(fn, ...extraPatterns) {
+  try {
+    return await fn();
+  } catch (error) {
+    if (isNotFound(error, ...extraPatterns)) return null;
+    throw error;
+  }
+}
+
+export function parseCliArgs(argv = process.argv.slice(2)) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      plan: { type: "boolean", default: false },
+      execute: { type: "boolean", default: false },
+      "cleanup-setup-only": { type: "boolean", default: false },
+      region: { type: "string" },
+      account: { type: "string" },
+      profile: { type: "string" },
+      "final-snapshot-id": { type: "string" },
+      "skip-final-snapshot": { type: "boolean", default: false },
+    },
+    strict: true,
+  });
+
+  if (values.plan && values.execute) {
+    throw new Error("Specify either --plan or --execute, not both");
+  }
+  if (values["final-snapshot-id"] && values["skip-final-snapshot"]) {
+    throw new Error("Specify either --final-snapshot-id or --skip-final-snapshot, not both");
+  }
+  if (!values.region || !/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(values.region)) {
+    throw new Error("--region is required and must be a valid AWS region");
+  }
+  if (values.account !== undefined && !/^\d{12}$/.test(values.account)) {
+    throw new Error("--account must be a 12-digit AWS account ID");
+  }
+  if (
+    values["final-snapshot-id"] !== undefined &&
+    !/^[a-zA-Z][a-zA-Z0-9-]{0,254}$/.test(values["final-snapshot-id"])
+  ) {
+    throw new Error("--final-snapshot-id must be a valid RDS snapshot identifier");
+  }
+
+  return {
+    mode: values.execute ? "execute" : "plan",
+    cleanupSetupOnly: values["cleanup-setup-only"],
+    region: values.region,
+    account: values.account,
+    profile: values.profile,
+    finalSnapshotId: values["final-snapshot-id"],
+    skipFinalSnapshot: values["skip-final-snapshot"],
+  };
+}
+
+function describeStackSafe(call, stackName) {
+  const out = call(["cloudformation", "describe-stacks", "--stack-name", stackName]);
+  return out?.Stacks?.[0] ?? null;
+}
+
+function listStackResourcesSafe(call, stackName) {
+  const resources = [];
+  let nextToken;
+  do {
+    const args = ["cloudformation", "list-stack-resources", "--stack-name", stackName];
+    if (nextToken) args.push("--next-token", nextToken);
+    const out = call(args);
+    resources.push(...(out?.StackResourceSummaries ?? []));
+    nextToken = out?.NextToken;
+  } while (nextToken);
+  return resources;
+}
+
+function snapshotStack(call, stackName) {
+  try {
+    const stack = describeStackSafe(call, stackName);
+    if (!stack) return { exists: false, stack: null, resources: [] };
+    const resources = listStackResourcesSafe(call, stackName);
+    return { exists: true, stack, resources };
+  } catch (error) {
+    if (isNotFound(error)) return { exists: false, stack: null, resources: [] };
+    throw error;
+  }
+}
+
+function byType(resources, resourceType) {
+  return resources
+    .filter((r) => r.ResourceType === resourceType && r.PhysicalResourceId)
+    .map((r) => ({
+      logicalId: r.LogicalResourceId,
+      physicalId: r.PhysicalResourceId,
+    }));
+}
+
+function listSsmParameters(call, path) {
+  const names = [];
+  let nextToken;
+  do {
+    const args = ["ssm", "get-parameters-by-path", "--path", path, "--recursive"];
+    if (nextToken) args.push("--next-token", nextToken);
+    const out = call(args);
+    for (const param of out?.Parameters ?? []) {
+      if (param.Name) names.push(param.Name);
+    }
+    nextToken = out?.NextToken;
+  } while (nextToken);
+  return names.sort();
+}
+
+async function waitUntilAbsent(checkFn, description, { sleep, maxAttempts = 60, intervalMs = 5000 }) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const stillPresent = await checkFn();
+    if (!stillPresent) return;
+    if (attempt + 1 < maxAttempts) await sleep(intervalMs);
+  }
+  throw new Error(`Timed out waiting for ${description} deletion`);
+}
+
+async function waitStackDeleted(call, stackName, deps) {
+  await waitUntilAbsent(
+    async () => {
+      try {
+        const stack = describeStackSafe(call, stackName);
+        if (!stack) return false;
+        if (/DELETE_FAILED|ROLLBACK_FAILED/.test(stack.StackStatus ?? "")) {
+          throw new Error(`Stack ${stackName} entered ${stack.StackStatus}`);
+        }
+        return true;
+      } catch (error) {
+        if (isNotFound(error)) return false;
+        throw error;
+      }
+    },
+    `CloudFormation stack ${stackName}`,
+    deps,
+  );
+}
+
+function stopStateMachineExecutions(call, arn) {
+  if (!arn) return 0;
+  let stopped = 0;
+  let nextToken;
+  do {
+    const args = [
+      "stepfunctions",
+      "list-executions",
+      "--state-machine-arn",
+      arn,
+      "--status-filter",
+      "RUNNING",
+    ];
+    if (nextToken) args.push("--next-token", nextToken);
+    const out = ignoreSyncNotFound(() => call(args));
+    if (!out) break;
+    for (const exec of out.executions ?? []) {
+      if (exec.executionArn) {
+        ignoreSyncNotFound(() =>
+          call(["stepfunctions", "stop-execution", "--execution-arn", exec.executionArn]),
+        );
+        stopped++;
+      }
+    }
+    nextToken = out.nextToken;
+  } while (nextToken);
+  return stopped;
+}
+
+function ignoreSyncNotFound(fn, ...extraPatterns) {
+  try {
+    return fn();
+  } catch (error) {
+    if (isNotFound(error, ...extraPatterns)) return null;
+    throw error;
+  }
+}
+
+function stopCodeBuildBuilds(call, projectName) {
+  if (!projectName) return 0;
+  let stopped = 0;
+  let nextToken;
+  const ids = [];
+  do {
+    const args = ["codebuild", "list-builds-for-project", "--project-name", projectName];
+    if (nextToken) args.push("--next-token", nextToken);
+    const out = ignoreSyncNotFound(() => call(args));
+    if (!out) break;
+    ids.push(...(out.ids ?? []));
+    nextToken = out.nextToken;
+  } while (nextToken);
+  for (let i = 0; i < ids.length; i += 100) {
+    const batch = ids.slice(i, i + 100);
+    if (!batch.length) continue;
+    const details = ignoreSyncNotFound(() =>
+      call(["codebuild", "batch-get-builds", "--ids", ...batch]),
+    );
+    for (const build of details?.builds ?? []) {
+      if (build.buildStatus === "IN_PROGRESS" && build.id) {
+        ignoreSyncNotFound(() => call(["codebuild", "stop-build", "--id", build.id]));
+        stopped++;
+      }
+    }
+  }
+  return stopped;
+}
+
+function stopEcsTasks(call, cluster) {
+  if (!cluster) return 0;
+  let stopped = 0;
+  let nextToken;
+  do {
+    const args = ["ecs", "list-tasks", "--cluster", cluster, "--desired-status", "RUNNING"];
+    if (nextToken) args.push("--next-token", nextToken);
+    const out = ignoreSyncNotFound(() => call(args), /ClusterNotFoundException/);
+    if (!out) break;
+    for (const task of out.taskArns ?? []) {
+      ignoreSyncNotFound(() =>
+        call(["ecs", "stop-task", "--cluster", cluster, "--task", task, "--reason", "MAR uninstall"]),
+      );
+      stopped++;
+    }
+    nextToken = out.nextToken;
+  } while (nextToken);
+  return stopped;
+}
+
+function deleteRole(call, roleName) {
+  if (!roleName) return;
+  const role = ignoreSyncNotFound(() => call(["iam", "get-role", "--role-name", roleName]));
+  if (!role) return;
+  let marker;
+  do {
+    const args = ["iam", "list-role-policies", "--role-name", roleName];
+    if (marker) args.push("--marker", marker);
+    const out = call(args);
+    for (const policyName of out?.PolicyNames ?? []) {
+      ignoreSyncNotFound(() =>
+        call(["iam", "delete-role-policy", "--role-name", roleName, "--policy-name", policyName]),
+      );
+    }
+    marker = out?.IsTruncated ? out.Marker : undefined;
+  } while (marker);
+  marker = undefined;
+  do {
+    const args = ["iam", "list-attached-role-policies", "--role-name", roleName];
+    if (marker) args.push("--marker", marker);
+    const out = call(args);
+    for (const policy of out?.AttachedPolicies ?? []) {
+      if (policy.PolicyArn) {
+        ignoreSyncNotFound(() =>
+          call(["iam", "detach-role-policy", "--role-name", roleName, "--policy-arn", policy.PolicyArn]),
+        );
+      }
+    }
+    marker = out?.IsTruncated ? out.Marker : undefined;
+  } while (marker);
+  ignoreSyncNotFound(() => call(["iam", "delete-role", "--role-name", roleName]));
+}
+
+function emptyAndDeleteBucket(call, bucket) {
+  if (!bucket) return;
+  const exists = ignoreSyncNotFound(() => call(["s3api", "head-bucket", "--bucket", bucket]), /404|Not Found/);
+  if (!exists) return;
+  let keyMarker;
+  let versionIdMarker;
+  for (;;) {
+    const args = ["s3api", "list-object-versions", "--bucket", bucket];
+    if (keyMarker) args.push("--key-marker", keyMarker);
+    if (versionIdMarker) args.push("--version-id-marker", versionIdMarker);
+    const out = call(args);
+    const objects = [
+      ...(out?.Versions ?? []).map((v) => ({ Key: v.Key, VersionId: v.VersionId })),
+      ...(out?.DeleteMarkers ?? []).map((d) => ({ Key: d.Key, VersionId: d.VersionId })),
+    ];
+    for (let i = 0; i < objects.length; i += 1000) {
+      const chunk = objects.slice(i, i + 1000);
+      const res = call([
+        "s3api",
+        "delete-objects",
+        "--bucket",
+        bucket,
+        "--delete",
+        JSON.stringify({ Objects: chunk, Quiet: true }),
+      ]);
+      const errors = res?.Errors ?? [];
+      if (errors.length > 0) {
+        const sample = errors
+          .slice(0, 5)
+          .map((e) => `${e.Key}@${e.VersionId ?? "null"}:${e.Code ?? "Error"}`)
+          .join(", ");
+        throw new Error(
+          `Bucket ${bucket} could not be emptied (${errors.length} object deletion errors, e.g. ${sample}; active COMPLIANCE Object Lock prevents deletion until retention expires)`,
+        );
+      }
+    }
+    if (!out?.IsTruncated) break;
+    keyMarker = out.NextKeyMarker;
+    versionIdMarker = out.NextVersionIdMarker;
+  }
+  ignoreSyncNotFound(() => call(["s3api", "delete-bucket", "--bucket", bucket]));
+}
+
+function deleteBackupVault(call, vaultName) {
+  if (!vaultName) return;
+  const vault = ignoreSyncNotFound(
+    () => call(["backup", "describe-backup-vault", "--backup-vault-name", vaultName]),
+    /not found/i,
+  );
+  if (!vault) return;
+  let nextToken;
+  do {
+    const args = ["backup", "list-recovery-points-by-backup-vault", "--backup-vault-name", vaultName];
+    if (nextToken) args.push("--next-token", nextToken);
+    const out = call(args);
+    for (const point of out?.RecoveryPoints ?? []) {
+      if (point.RecoveryPointArn) {
+        ignoreSyncNotFound(() =>
+          call([
+            "backup",
+            "delete-recovery-point",
+            "--backup-vault-name",
+            vaultName,
+            "--recovery-point-arn",
+            point.RecoveryPointArn,
+          ]),
+        );
+      }
+    }
+    nextToken = out?.NextToken;
+  } while (nextToken);
+  ignoreSyncNotFound(() => call(["backup", "delete-backup-vault", "--backup-vault-name", vaultName]));
+}
+
+function deleteEventRule(call, ruleName) {
+  if (!ruleName) return;
+  const rule = ignoreSyncNotFound(() => call(["events", "describe-rule", "--name", ruleName]));
+  if (!rule) return;
+  const targetsOut = ignoreSyncNotFound(() => call(["events", "list-targets-by-rule", "--rule", ruleName]));
+  const ids = (targetsOut?.Targets ?? []).map((t) => t.Id).filter(Boolean);
+  if (ids.length > 0) {
+    ignoreSyncNotFound(() => call(["events", "remove-targets", "--rule", ruleName, "--ids", ...ids]));
+  }
+  ignoreSyncNotFound(() => call(["events", "delete-rule", "--name", ruleName]));
+}
+
+const INVALID_DB_CLUSTER_STATE_CODES = new Set([
+  "InvalidDBClusterStateFault",
+  "InvalidDBClusterState",
+]);
+const INVALID_DB_INSTANCE_STATE_CODES = new Set([
+  "InvalidDBInstanceStateFault",
+  "InvalidDBInstanceState",
+]);
+
+function isAlreadyDeletingFault(error, codeSet, isDeletingNow) {
+  if (!error) return false;
+  if (isNotFound(error)) return true;
+  if (!error.awsCode || !codeSet.has(error.awsCode)) return false;
+  const text = `${error.message ?? ""} ${error.stderr ?? ""}`;
+  if (/already (?:being )?delet(?:ed|ing)/i.test(text)) return true;
+  if (isDeletingNow) {
+    try {
+      return isDeletingNow();
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function clusterSnapshotExists(call, clusterId, snapshotId) {
+  if (!snapshotId) return false;
+  const out = ignoreSyncNotFound(() =>
+    call(["rds", "describe-db-cluster-snapshots", "--db-cluster-snapshot-identifier", snapshotId]),
+  );
+  return (out?.DBClusterSnapshots ?? []).some(
+    (snap) =>
+      snap.DBClusterSnapshotIdentifier === snapshotId &&
+      (!snap.DBClusterIdentifier || snap.DBClusterIdentifier === clusterId) &&
+      !["deleted", "deleting", "failed"].includes(String(snap.Status ?? "").toLowerCase()),
+  );
+}
+
+async function deleteAuroraClusters(call, clusters, { finalSnapshotId, skipFinalSnapshot }, deps) {
+  const isClusterDeletingNow = (clusterId) => {
+    const out = ignoreSyncNotFound(() =>
+      call(["rds", "describe-db-clusters", "--db-cluster-identifier", clusterId]),
+    );
+    const current = out?.DBClusters?.[0];
+    return !current || String(current.Status ?? "").toLowerCase() === "deleting";
+  };
+
+  const isInstanceDeletingNow = (instanceId) => {
+    const out = ignoreSyncNotFound(() =>
+      call(["rds", "describe-db-instances", "--db-instance-identifier", instanceId]),
+    );
+    const current = out?.DBInstances?.[0];
+    return !current || String(current.DBInstanceStatus ?? "").toLowerCase() === "deleting";
+  };
+
+  const ensureFinalSnapshotForDeletingCluster = (clusterId) => {
+    if (!finalSnapshotId) return;
+    if (clusterSnapshotExists(call, clusterId, finalSnapshotId)) return;
+    throw new Error(
+      `Aurora cluster ${clusterId} is already in "deleting" state; cannot initiate final snapshot ${finalSnapshotId} because the snapshot does not exist`,
+    );
+  };
+
+  for (const clusterId of clusters) {
+    const desc = ignoreSyncNotFound(() =>
+      call(["rds", "describe-db-clusters", "--db-cluster-identifier", clusterId]),
+    );
+    const cluster = desc?.DBClusters?.[0];
+    if (!cluster) continue;
+
+    let clusterDeleting = String(cluster.Status ?? "").toLowerCase() === "deleting";
+    if (clusterDeleting) {
+      ensureFinalSnapshotForDeletingCluster(clusterId);
+    }
+
+    if (!clusterDeleting && cluster.DeletionProtection) {
+      try {
+        call([
+          "rds",
+          "modify-db-cluster",
+          "--db-cluster-identifier",
+          clusterId,
+          "--no-deletion-protection",
+          "--apply-immediately",
+        ]);
+      } catch (error) {
+        if (!isAlreadyDeletingFault(error, INVALID_DB_CLUSTER_STATE_CODES, () => isClusterDeletingNow(clusterId))) {
+          throw error;
+        }
+        clusterDeleting = true;
+        ensureFinalSnapshotForDeletingCluster(clusterId);
+      }
+    }
+
+    const members = (cluster.DBClusterMembers ?? []).map((m) => m.DBInstanceIdentifier).filter(Boolean);
+    for (const instanceId of members) {
+      const instDesc = ignoreSyncNotFound(() =>
+        call(["rds", "describe-db-instances", "--db-instance-identifier", instanceId]),
+      );
+      const instance = instDesc?.DBInstances?.[0];
+      if (!instance) continue;
+      if (String(instance.DBInstanceStatus ?? "").toLowerCase() === "deleting") continue;
+      try {
+        call([
+          "rds",
+          "delete-db-instance",
+          "--db-instance-identifier",
+          instanceId,
+          "--skip-final-snapshot",
+        ]);
+      } catch (error) {
+        if (!isAlreadyDeletingFault(error, INVALID_DB_INSTANCE_STATE_CODES, () => isInstanceDeletingNow(instanceId))) {
+          throw error;
+        }
+      }
+    }
+
+    for (const instanceId of members) {
+      await waitUntilAbsent(
+        async () => {
+          try {
+            const out = call(["rds", "describe-db-instances", "--db-instance-identifier", instanceId]);
+            return (out?.DBInstances?.length ?? 0) > 0;
+          } catch (error) {
+            if (isNotFound(error)) return false;
+            throw error;
+          }
+        },
+        `RDS DB instance ${instanceId}`,
+        deps,
+      );
+    }
+
+    if (!clusterDeleting) {
+      const deleteArgs = ["rds", "delete-db-cluster", "--db-cluster-identifier", clusterId];
+      if (finalSnapshotId) {
+        deleteArgs.push("--final-snapshot-identifier", finalSnapshotId);
+      } else if (skipFinalSnapshot) {
+        deleteArgs.push("--skip-final-snapshot");
+      }
+      try {
+        call(deleteArgs);
+      } catch (error) {
+        if (!isAlreadyDeletingFault(error, INVALID_DB_CLUSTER_STATE_CODES, () => isClusterDeletingNow(clusterId))) {
+          throw error;
+        }
+        ensureFinalSnapshotForDeletingCluster(clusterId);
+      }
+    }
+
+    await waitUntilAbsent(
+      async () => {
+        try {
+          const out = call(["rds", "describe-db-clusters", "--db-cluster-identifier", clusterId]);
+          return (out?.DBClusters?.length ?? 0) > 0;
+        } catch (error) {
+          if (isNotFound(error)) return false;
+          throw error;
+        }
+      },
+      `RDS DB cluster ${clusterId}`,
+      deps,
+    );
+  }
+}
+
+async function waitEnisReleased(call, vpcIds, deps) {
+  for (const vpcId of vpcIds) {
+    await waitUntilAbsent(
+      async () => {
+        const out = ignoreSyncNotFound(() =>
+          call([
+            "ec2",
+            "describe-network-interfaces",
+            "--filters",
+            `Name=vpc-id,Values=${vpcId}`,
+          ]),
+        );
+        const enis = (out?.NetworkInterfaces ?? []).filter((eni) =>
+          ["RDSNetworkInterface", "EFSMountTarget", "Lambda"].some(
+            (marker) =>
+              String(eni.Description ?? "").includes(marker) ||
+              String(eni.InterfaceType ?? "") === "efs",
+          ),
+        );
+        return enis.length > 0;
+      },
+      `VPC ${vpcId} network interfaces`,
+      deps,
+    );
+  }
+}
+
+function buildPlan({
+  account,
+  region,
+  cleanupSetupOnly,
+  snapshots,
+  ssmParams,
+  finalSnapshotId,
+  skipFinalSnapshot,
+}) {
+  const setupResources = snapshots.setup.resources;
+  const setupBuckets = byType(setupResources, "AWS::S3::Bucket").map((r) => r.physicalId);
+  const setupRoles = Array.from(
+    new Set([
+      ...byType(setupResources, "AWS::IAM::Role").map((r) => r.physicalId),
+      ...SETUP_FIXED_ROLES,
+    ]),
+  );
+  const setupLambdas = byType(setupResources, "AWS::Lambda::Function").map((r) => r.physicalId);
+  const setupMachines = Array.from(
+    new Set([
+      ...byType(setupResources, "AWS::StepFunctions::StateMachine").map((r) => r.physicalId),
+    ]),
+  );
+
+  const preservedSsm = ssmParams.filter(
+    (name) =>
+      name.startsWith(`${SSM_PREFIX}/setup/`) ||
+      name.startsWith(`${SSM_PREFIX}/license/`),
+  );
+  const deletedSsm = cleanupSetupOnly ? [] : ssmParams;
+
+  const plan = {
+    mode: cleanupSetupOnly ? "cleanup-setup-only" : "full",
+    account,
+    region,
+    stacks: cleanupSetupOnly ? [STACKS.setup] : [STACKS.setup, STACKS.app, STACKS.lifecycle, STACKS.assets],
+    setup: {
+      stackExists: snapshots.setup.exists,
+      rule: SETUP_RULE,
+      project: SETUP_PROJECT,
+      workflow: SETUP_WORKFLOW,
+      buckets: setupBuckets,
+      roles: setupRoles,
+      lambdas: setupLambdas,
+      machines: setupMachines,
+    },
+    ssm: {
+      preserved: cleanupSetupOnly ? preservedSsm : [],
+      deleted: deletedSsm,
+    },
+  };
+
+  if (!cleanupSetupOnly) {
+    const appResources = snapshots.app.resources;
+    const lifecycleResources = snapshots.lifecycle.resources;
+    const assetsResources = snapshots.assets.resources;
+    plan.application = {
+      stackExists: snapshots.app.exists,
+      clusters: byType(appResources, "AWS::RDS::DBCluster").map((r) => r.physicalId),
+      vpcs: byType(appResources, "AWS::EC2::VPC").map((r) => r.physicalId),
+      efs: byType(appResources, "AWS::EFS::FileSystem").map((r) => r.physicalId),
+      backupVaults: byType(appResources, "AWS::Backup::BackupVault").map((r) => r.physicalId),
+      secrets: byType(appResources, "AWS::SecretsManager::Secret").map((r) => r.physicalId),
+      queues: byType(appResources, "AWS::SQS::Queue").map((r) => r.physicalId),
+      tables: byType(appResources, "AWS::DynamoDB::Table").map((r) => r.physicalId),
+      machines: byType(appResources, "AWS::StepFunctions::StateMachine").map((r) => r.physicalId),
+      ecsClusters: byType(appResources, "AWS::ECS::Cluster").map((r) => r.physicalId),
+      logGroups: byType(appResources, "AWS::Logs::LogGroup").map((r) => r.physicalId),
+      auroraFinalSnapshot: finalSnapshotId ? `final-snapshot:${finalSnapshotId}` : skipFinalSnapshot ? "skip-final-snapshot" : "unspecified",
+    };
+    plan.lifecycle = {
+      stackExists: snapshots.lifecycle.exists,
+      project: LIFECYCLE_PROJECT,
+      workflow: LIFECYCLE_WORKFLOW,
+      tables: Array.from(
+        new Set([
+          ...byType(lifecycleResources, "AWS::DynamoDB::Table").map((r) => r.physicalId),
+          LIFECYCLE_TABLE,
+        ]),
+      ),
+      buckets: byType(lifecycleResources, "AWS::S3::Bucket").map((r) => r.physicalId),
+      backupVaults: byType(lifecycleResources, "AWS::Backup::BackupVault").map((r) => r.physicalId),
+      kmsKeys: byType(lifecycleResources, "AWS::KMS::Key").map((r) => r.physicalId),
+      lambdas: byType(lifecycleResources, "AWS::Lambda::Function").map((r) => r.physicalId),
+      logGroups: Array.from(
+        new Set([
+          ...byType(lifecycleResources, "AWS::Logs::LogGroup").map((r) => r.physicalId),
+          `/aws/codebuild/${LIFECYCLE_PROJECT}`,
+        ]),
+      ),
+    };
+    plan.assets = {
+      stackExists: snapshots.assets.exists,
+      buckets: byType(assetsResources, "AWS::S3::Bucket").map((r) => r.physicalId),
+      backupVaults: byType(assetsResources, "AWS::Backup::BackupVault").map((r) => r.physicalId),
+      repositories: byType(assetsResources, "AWS::ECR::Repository").map((r) => r.physicalId),
+    };
+  }
+
+  return plan;
+}
+
+export async function uninstall(options, deps = {}) {
+  const aws = deps.aws ?? awsCLI;
+  const sleep = deps.sleep ?? defaultSleep;
+  const log = deps.log ?? ((msg) => console.log(msg));
+  const call = (args) => aws(args, { region: options.region, profile: options.profile });
+  const waitOpts = {
+    sleep,
+    maxAttempts: deps.maxWaitAttempts ?? 60,
+    intervalMs: deps.waitIntervalMs ?? 5000,
+  };
+
+  const identity = call(["sts", "get-caller-identity"]);
+  const account = identity?.Account;
+  if (!account) throw new Error("Could not determine AWS account ID from sts get-caller-identity");
+  if (options.account && account !== options.account) {
+    throw new Error(`Connected AWS account ${account} does not match expected --account ${options.account}`);
+  }
+
+  const snapshots = {
+    setup: snapshotStack(call, STACKS.setup),
+    app: options.cleanupSetupOnly ? { exists: false, stack: null, resources: [] } : snapshotStack(call, STACKS.app),
+    lifecycle: options.cleanupSetupOnly ? { exists: false, stack: null, resources: [] } : snapshotStack(call, STACKS.lifecycle),
+    assets: options.cleanupSetupOnly ? { exists: false, stack: null, resources: [] } : snapshotStack(call, STACKS.assets),
+  };
+  const ssmParams = listSsmParameters(call, SSM_PREFIX);
+  const plan = buildPlan({
+    account,
+    region: options.region,
+    cleanupSetupOnly: options.cleanupSetupOnly,
+    snapshots,
+    ssmParams,
+    finalSnapshotId: options.finalSnapshotId,
+    skipFinalSnapshot: options.skipFinalSnapshot,
+  });
+
+  if (options.mode === "plan") {
+    log(JSON.stringify({ action: "plan", plan }, null, 2));
+    return plan;
+  }
+
+  if (
+    !options.cleanupSetupOnly &&
+    plan.application.clusters.length > 0 &&
+    !options.finalSnapshotId &&
+    !options.skipFinalSnapshot
+  ) {
+    throw new Error(
+      "Aurora DB clusters exist; specify either --final-snapshot-id <id> or --skip-final-snapshot with --execute",
+    );
+  }
+
+  // 1. Stop running work.
+  ignoreSyncNotFound(() => call(["events", "disable-rule", "--name", SETUP_RULE]));
+  for (const r of byType(snapshots.setup.resources, "AWS::Lambda::Function")) {
+    if (r.logicalId === "StatusReporter") {
+      ignoreSyncNotFound(() =>
+        call([
+          "lambda",
+          "put-function-concurrency",
+          "--function-name",
+          r.physicalId,
+          "--reserved-concurrent-executions",
+          "0",
+        ]),
+      );
+    }
+  }
+  const setupMachineArns = plan.setup.machines.length
+    ? plan.setup.machines
+    : [`arn:aws:states:${options.region}:${account}:stateMachine:${SETUP_WORKFLOW}`];
+  for (const arn of setupMachineArns) stopStateMachineExecutions(call, arn);
+  stopCodeBuildBuilds(call, SETUP_PROJECT);
+
+  if (!options.cleanupSetupOnly) {
+    stopCodeBuildBuilds(call, LIFECYCLE_PROJECT);
+    for (const arn of [
+      ...byType(snapshots.lifecycle.resources, "AWS::StepFunctions::StateMachine").map((r) => r.physicalId),
+      `arn:aws:states:${options.region}:${account}:stateMachine:${LIFECYCLE_WORKFLOW}`,
+    ]) {
+      stopStateMachineExecutions(call, arn);
+    }
+    for (const arn of plan.application.machines) stopStateMachineExecutions(call, arn);
+    for (const cluster of plan.application.ecsClusters) stopEcsTasks(call, cluster);
+  }
+
+  // 2. Delete MultiAgentReviewerSetup stack + retained setup resources (preserving setup/* & license/* SSM).
+  if (snapshots.setup.exists) {
+    call(["cloudformation", "delete-stack", "--stack-name", STACKS.setup]);
+    await waitStackDeleted(call, STACKS.setup, waitOpts);
+  }
+  for (const bucket of plan.setup.buckets) emptyAndDeleteBucket(call, bucket);
+  for (const role of plan.setup.roles) deleteRole(call, role);
+  for (const arn of setupMachineArns) {
+    ignoreSyncNotFound(() => call(["stepfunctions", "delete-state-machine", "--state-machine-arn", arn]));
+  }
+  ignoreSyncNotFound(() => call(["codebuild", "delete-project", "--name", SETUP_PROJECT]));
+  deleteEventRule(call, SETUP_RULE);
+  for (const fn of plan.setup.lambdas) {
+    ignoreSyncNotFound(() => call(["lambda", "delete-function-url-config", "--function-name", fn]));
+    ignoreSyncNotFound(() => call(["lambda", "delete-function", "--function-name", fn]));
+    ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", `/aws/lambda/${fn}`]));
+  }
+  ignoreSyncNotFound(() =>
+    call(["logs", "delete-log-group", "--log-group-name", `/aws/codebuild/${SETUP_PROJECT}`]),
+  );
+
+  if (options.cleanupSetupOnly) {
+    log(JSON.stringify({ action: "executed", mode: "cleanup-setup-only", preservedSsm: plan.ssm.preserved }, null, 2));
+    return plan;
+  }
+
+  // 3. Aurora DeletionProtection removal, instance/cluster deletion & ENI release before app stack deletion.
+  if (plan.application.clusters.length > 0) {
+    await deleteAuroraClusters(call, plan.application.clusters, options, waitOpts);
+    await waitEnisReleased(call, plan.application.vpcs, waitOpts);
+  }
+
+  // 4. MultiAgentReviewer stack + retained application resources.
+  if (snapshots.app.exists) {
+    call(["cloudformation", "delete-stack", "--stack-name", STACKS.app]);
+    await waitStackDeleted(call, STACKS.app, waitOpts);
+  }
+  for (const fsId of plan.application.efs) {
+    const mtOut = ignoreSyncNotFound(() =>
+      call(["efs", "describe-mount-targets", "--file-system-id", fsId]),
+    );
+    const mtIds = (mtOut?.MountTargets ?? []).map((mt) => mt.MountTargetId).filter(Boolean);
+    for (const mtId of mtIds) {
+      ignoreSyncNotFound(() => call(["efs", "delete-mount-target", "--mount-target-id", mtId]));
+    }
+    if (mtIds.length > 0) {
+      await waitUntilAbsent(
+        async () => {
+          const remaining = ignoreSyncNotFound(() =>
+            call(["efs", "describe-mount-targets", "--file-system-id", fsId]),
+          );
+          return (remaining?.MountTargets?.length ?? 0) > 0;
+        },
+        `EFS mount targets for ${fsId}`,
+        waitOpts,
+      );
+    }
+    ignoreSyncNotFound(() => call(["efs", "delete-file-system", "--file-system-id", fsId]));
+  }
+  for (const vault of plan.application.backupVaults) deleteBackupVault(call, vault);
+  for (const secretId of plan.application.secrets) {
+    ignoreSyncNotFound(() =>
+      call([
+        "secretsmanager",
+        "delete-secret",
+        "--secret-id",
+        secretId,
+        "--force-delete-without-recovery",
+      ]),
+    );
+  }
+  for (const queueUrl of plan.application.queues) {
+    ignoreSyncNotFound(() => call(["sqs", "delete-queue", "--queue-url", queueUrl]));
+  }
+  for (const table of plan.application.tables) {
+    ignoreSyncNotFound(() => call(["dynamodb", "delete-table", "--table-name", table]));
+  }
+  for (const group of plan.application.logGroups) {
+    ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", group]));
+  }
+
+  // 5. MultiAgentReviewerLifecycle stack + retained lifecycle resources.
+  if (snapshots.lifecycle.exists) {
+    call(["cloudformation", "delete-stack", "--stack-name", STACKS.lifecycle]);
+    await waitStackDeleted(call, STACKS.lifecycle, waitOpts);
+  }
+  for (const table of plan.lifecycle.tables) {
+    ignoreSyncNotFound(() => call(["dynamodb", "delete-table", "--table-name", table]));
+  }
+  for (const bucket of plan.lifecycle.buckets) emptyAndDeleteBucket(call, bucket);
+  for (const vault of plan.lifecycle.backupVaults) deleteBackupVault(call, vault);
+  for (const keyId of plan.lifecycle.kmsKeys) {
+    ignoreSyncNotFound(
+      () =>
+        call([
+          "kms",
+          "schedule-key-deletion",
+          "--key-id",
+          keyId,
+          "--pending-window-in-days",
+          "7",
+        ]),
+      /pending deletion|KMSInvalidStateException/i,
+    );
+  }
+  for (const fn of plan.lifecycle.lambdas) {
+    ignoreSyncNotFound(() => call(["lambda", "delete-function", "--function-name", fn]));
+  }
+  for (const group of plan.lifecycle.logGroups) {
+    ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", group]));
+  }
+
+  // 6. MarAssets stack + retained asset resources (fails loudly on COMPLIANCE Object Lock).
+  if (snapshots.assets.exists) {
+    call(["cloudformation", "delete-stack", "--stack-name", STACKS.assets]);
+    await waitStackDeleted(call, STACKS.assets, waitOpts);
+  }
+  for (const bucket of plan.assets.buckets) emptyAndDeleteBucket(call, bucket);
+  for (const vault of plan.assets.backupVaults) deleteBackupVault(call, vault);
+  for (const repo of plan.assets.repositories) {
+    ignoreSyncNotFound(() =>
+      call(["ecr", "delete-repository", "--repository-name", repo, "--force"]),
+    );
+  }
+
+  // 7. Delete /multi-agent-reviewer/* SSM parameters.
+  for (let i = 0; i < plan.ssm.deleted.length; i += 10) {
+    const batch = plan.ssm.deleted.slice(i, i + 10);
+    if (batch.length > 0) {
+      call(["ssm", "delete-parameters", "--names", ...batch]);
+    }
+  }
+
+  log(JSON.stringify({ action: "executed", mode: "full", deletedSsmCount: plan.ssm.deleted.length }, null, 2));
+  return plan;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const options = parseCliArgs(process.argv.slice(2));
+  await uninstall(options);
+}

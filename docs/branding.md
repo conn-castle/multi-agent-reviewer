@@ -8,9 +8,11 @@ viewBox preserves roughly 1% padding at the widest edges without clipping the
 strokes. Do not reconstruct the mark or add internal padding to favicon exports.
 
 The management UI and GitHub onboarding pages use the embedded assets through
-`internal/branding`. The SVG favicon adapts to the browser's color scheme; the
-dark-header version is derived from the same SVG. The ICO supplies 16, 32, and
-48px images, and the Apple touch icon is 180px on white.
+`internal/branding`, and `website/public/{logo.svg,favicon.ico,apple-touch-icon.png}`
+share those canonical SVG, ICO, and Apple touch icon assets. The SVG favicon
+adapts to the browser's color scheme; the dark-header version is derived from
+the same SVG. The ICO supplies 16, 32, and 48px images, and the Apple touch icon
+is 180px on white.
 
 ## GitHub App avatar
 
@@ -29,8 +31,9 @@ selection. It provides the image and the exact App settings link, using GitHubâ€
 returned App slug. Settings open in another tab; Continue and Skip both lead
 directly to repository selection in the installation tab. MAR does not claim to
 verify the upload. Resuming from the installation status (`/setup`) reaches the
-same page through its setup-authorized `/setup/icon` route. CLI onboarding shows
-the same instructions, image and settings link.
+same page through its setup-authorized `/setup/icon` route; both `/setup/icon`
+and the `/github/setup` callback continuation route share the
+`internal/githubonboarding/icon.html` instructions, image, and settings link.
 Updating this repository does not itself
 change an existing GitHub App avatar; an owner or App manager must upload it.
 
@@ -43,5 +46,6 @@ node scripts/render-branding.mjs
 ```
 
 This reads the canonical SVG and regenerates the checked-in ICO, Apple touch
-icon, and GitHub App PNG. It runs locally, makes no network requests, and keeps
-browser artifacts in `.agent-layer/tmp/branding-render`.
+icon, and GitHub App PNG in `internal/branding/assets/`. It runs locally, makes
+no network requests, and uses a temporary directory under `os.tmpdir()`
+(`mar-branding-render-*`), removing those browser artifacts when finished.

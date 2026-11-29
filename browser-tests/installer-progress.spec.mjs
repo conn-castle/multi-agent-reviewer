@@ -193,3 +193,47 @@ test('renewal reads recover with bounded retries and sign-in; uncertain approval
   expect(signInURL.searchParams.get('redirect_url')).toBe('/account/download-renewal?id='+id);
   await expect(page.getByRole('button')).toHaveCount(0);
 });
+
+test('download renewal Decline sends confirmed deny=true, handles 503 retry, and clears actions once declined', async ({ page }) => {
+  const { createRequire } = await import('node:module');
+  const { build } = createRequire(new URL('../website/package.json', import.meta.url))('esbuild');
+  const id = 'c39b4041-1eb8-4811-9654-23ebd3e24a43';
+  const bundle = await build({ stdin: { contents: `import React from 'react';import{createRoot}from'react-dom/client';import Approval from './components/DownloadRenewalApproval';createRoot(document.getElementById('app')).render(<Approval id="${id}"/>);`, resolveDir: resolve(root, 'website'), loader: 'tsx' }, write: false, bundle: true, platform: 'browser', jsx: 'automatic' });
+  const origin = 'https://multiagentreviewer.test';
+  let status = 'pending';
+  const posts = [];
+  let failPost = true;
+  await page.route(origin + '/**', async (route) => {
+    const request = route.request(), path = new URL(request.url()).pathname;
+    if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: bundle.outputFiles[0].text });
+    if (path === '/api/account/download-renewal') {
+      if (request.method() === 'GET') {
+        return route.fulfill({ json: { request_id: id, revision: 0, installation_revision: 2, installation_id: id, release_id: 'a'.repeat(64), version: 'v1.2.3', status } });
+      }
+      posts.push(request.postDataJSON());
+      if (failPost) {
+        failPost = false;
+        return route.fulfill({ status: 503, json: { message: 'Temporary outage.' } });
+      }
+      status = 'denied';
+      return route.fulfill({ json: { status: 'denied' } });
+    }
+    return route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="app"></div><script src="/app.js"></script>' });
+  });
+  await page.goto(origin + '/account/download-renewal?id=' + id);
+  await expect(page.getByRole('button', { name: 'Renew download access', exact: true })).toBeVisible();
+  const decline = page.getByRole('button', { name: 'Decline', exact: true });
+  await expect(decline).toBeVisible();
+  await decline.click();
+  await expect(page.getByRole('status')).toContainText('Check saved status');
+  await expect(page.getByRole('button', { name: 'Decline', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Retry / check saved status', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Decline', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Decline', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('declined');
+  await expect(page.getByRole('button')).toHaveCount(0);
+  expect(posts).toEqual([
+    { request_id: id, revision: 0, installation_revision: 2, confirmed: true, deny: true },
+    { request_id: id, revision: 0, installation_revision: 2, confirmed: true, deny: true },
+  ]);
+});

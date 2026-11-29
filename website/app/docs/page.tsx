@@ -27,8 +27,8 @@ export default function Documentation() {
         <dd>
           In your MAR dashboard, choose <strong>Reviews</strong> →{" "}
           <strong>Review a pull request</strong> → <strong>Start review</strong>
-          . In GitHub, <strong>Resume review</strong> is available only on
-          eligible failed MAR checks.{" "}
+          . In GitHub, <strong>Resume review</strong> is available on eligible
+          failed or licensing-paused MAR checks.{" "}
           <a href="/docs/reviews#start-a-fresh-review">
             Fresh starts and recovery
           </a>
@@ -75,11 +75,17 @@ export default function Documentation() {
         </li>
         <li>
           <a href="/docs/manage">
-            Manage access, updates, billing, and retained data
+            Manage access, updates, billing, account removal, and uninstalling
           </a>
           .
         </li>
       </ul>
+      <p>
+        See <a href="/#pricing">pricing and licensing</a>,{" "}
+        <a href="/terms">Terms of Service</a>, and{" "}
+        <a href="/privacy">Privacy Policy</a> for commercial terms and data
+        custody.
+      </p>
     </Guide>
   );
 }

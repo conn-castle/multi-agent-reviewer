@@ -66,8 +66,8 @@ func TestFourCallBoundaryAndInvalidResponses(t *testing.T) {
 			if json.NewDecoder(r.Body).Decode(&value) != nil || len(value) != 1 || value["started_at"] == "" {
 				t.Error("trial sent unsupported metadata")
 			}
-			start, _ := time.Parse(time.RFC3339, value["started_at"])
-			json.NewEncoder(w).Encode(License{AccountID: account, Use: "commercial", Status: "trial_active", TrialStartedAt: value["started_at"], TrialEndsAt: start.Add(14 * 24 * time.Hour).Format(time.RFC3339)})
+			start, _ := time.Parse(time.RFC3339Nano, value["started_at"])
+			json.NewEncoder(w).Encode(License{AccountID: account, Use: "commercial", Status: "trial_active", TrialStartedAt: value["started_at"], TrialEndsAt: start.Add(14 * 24 * time.Hour).Format(time.RFC3339Nano)})
 		default:
 			t.Errorf("unexpected boundary %s", r.URL.Path)
 		}
@@ -201,5 +201,219 @@ func TestInstallationDetailsBoundaryExcludesSetupSecretsAndRepositories(t *testi
 	}
 	if err := client.ReportInstallation(context.Background(), "synthetic-installation-key-for-test", details); err != nil || calls != 1 {
 		t.Fatal("valid metadata was not reported", err)
+	}
+}
+
+func TestLicenseValidEnforcesSafeIntegerGitHubIDs(t *testing.T) {
+	account := "6a1fc394-df15-448f-b9d6-b78cdb0913ba"
+	paidThrough := "2026-11-09T12:00:00Z"
+	base := License{AccountID: account, Use: "commercial", Status: "paid", PaidThrough: paidThrough}
+
+	valid := base
+	valid.GitHubIDs = []int64{1, 49699333, 9007199254740991}
+	if !valid.Valid() {
+		t.Fatal("max safe integer GitHub ID rejected")
+	}
+
+	for _, ids := range [][]int64{
+		{0},
+		{-1},
+		{9007199254740992},
+		{42, 42},
+	} {
+		invalid := base
+		invalid.GitHubIDs = ids
+		if invalid.Valid() {
+			t.Fatalf("invalid GitHubIDs %v accepted", ids)
+		}
+	}
+}
+
+func TestErrorResponsesRequireCacheControlNoStore(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{401, "invalid_installation_key"},
+		{401, "invalid_credentials"},
+		{403, "installation_disconnected"},
+		{403, "installation_scope_required"},
+		{409, "use_required"},
+		{503, "licensing_unavailable"},
+	} {
+		t.Run(fmt.Sprintf("%d_%s", tc.status, tc.code), func(t *testing.T) {
+			client := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				json.NewEncoder(w).Encode(map[string]string{"error": tc.code, "message": "denied", "request_id": "req_1"})
+			})
+			_, err := client.License(context.Background(), "synthetic-installation-key-for-test")
+			var failure *ClientError
+			if !errors.As(err, &failure) || failure.Category != "cache_policy" || failure.Status != tc.status {
+				t.Fatalf("expected cache_policy ClientError, got %#v (%v)", failure, err)
+			}
+			if !IsTransient(err) || IsPermanentRevocation(err) || IsUseRequired(err) {
+				t.Fatalf("cacheable error response misclassified: transient=%v revocation=%v use_required=%v",
+					IsTransient(err), IsPermanentRevocation(err), IsUseRequired(err))
+			}
+		})
+	}
+}
+
+func TestStartTrialValidationPrecisionAndClockSkew(t *testing.T) {
+	account := "6a1fc394-df15-448f-b9d6-b78cdb0913ba"
+	op := "6df485c2-92b6-4e14-8964-bb1b0d3c7c11"
+	key := "synthetic-installation-key-for-test"
+	var sentStarted string
+	calls := 0
+	client := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body struct {
+			StartedAt string `json:"started_at"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		sentStarted = body.StartedAt
+		start, err := time.Parse(time.RFC3339Nano, sentStarted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "private, no-store")
+		json.NewEncoder(w).Encode(License{
+			AccountID:      account,
+			Use:            "commercial",
+			Status:         "trial_active",
+			TrialStartedAt: sentStarted,
+			TrialEndsAt:    start.Add(14 * 24 * time.Hour).UTC().Format(time.RFC3339Nano),
+		})
+	})
+
+	// Missing or invalid UUID operation rejected before network.
+	for _, badOp := range []string{"", "not-a-uuid"} {
+		if _, err := client.StartTrial(context.Background(), key, badOp, time.Now().UTC()); err == nil {
+			t.Fatalf("accepted invalid operation %q", badOp)
+		}
+	}
+	// > 5 minutes forward skew rejected before network.
+	if _, err := client.StartTrial(context.Background(), key, op, time.Now().Add(6*time.Minute)); err == nil {
+		t.Fatal("accepted started_at > 5 minutes ahead")
+	}
+	if calls != 0 {
+		t.Fatalf("invalid StartTrial requests hit network: %d", calls)
+	}
+
+	// Within 5 minutes skew (and non-UTC input with sub-ms nanos) sends UTC RFC3339Nano with ms precision.
+	loc := time.FixedZone("EST", -5*3600)
+	skewed := time.Now().Add(2 * time.Minute).In(loc).Truncate(time.Second).Add(123456789 * time.Nanosecond)
+	lic, err := client.StartTrial(context.Background(), key, op, skewed)
+	if err != nil {
+		t.Fatalf("StartTrial with valid skew failed: %v", err)
+	}
+	want := skewed.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
+	if sentStarted != want || lic.TrialStartedAt != want {
+		t.Fatalf("started_at = %q, want %q", sentStarted, want)
+	}
+}
+
+func TestErrorClassificationHelpers(t *testing.T) {
+	for _, tc := range []struct {
+		err        error
+		revocation bool
+		useReq     bool
+		commUseReq bool
+		idemp      bool
+		transient  bool
+	}{
+		{&Error{Status: 401, Code: "invalid_installation_key"}, true, false, false, false, false},
+		{&Error{Status: 401, Code: "invalid_credentials"}, true, false, false, false, false},
+		{&Error{Status: 403, Code: "installation_disconnected"}, true, false, false, false, false},
+		{&Error{Status: 403, Code: "installation_scope_required"}, true, false, false, false, false},
+		{&Error{Status: 409, Code: "use_required"}, false, true, false, false, false},
+		{&Error{Status: 409, Code: "commercial_use_required"}, false, false, true, false, false},
+		{&Error{Status: 409, Code: "idempotency_conflict"}, false, false, false, true, false},
+		{&Error{Status: 429, Code: "request_limit"}, false, false, false, false, true},
+		{&Error{Status: 503, Code: "licensing_unavailable"}, false, false, false, false, true},
+		{&ClientError{Category: "transport"}, false, false, false, false, true},
+		{&ClientError{Category: "cache_policy"}, false, false, false, false, true},
+		{&ClientError{Category: "response_json"}, false, false, false, false, true},
+		{&ClientError{Category: "response_schema"}, false, false, false, false, true},
+		{&ClientError{Category: "invalid_request"}, false, false, false, false, false},
+	} {
+		if IsPermanentRevocation(tc.err) != tc.revocation ||
+			IsUseRequired(tc.err) != tc.useReq ||
+			IsCommercialUseRequired(tc.err) != tc.commUseReq ||
+			IsIdempotencyConflict(tc.err) != tc.idemp ||
+			IsTransient(tc.err) != tc.transient {
+			t.Fatalf("classification mismatch for %#v: got (%v,%v,%v,%v,%v)",
+				tc.err, IsPermanentRevocation(tc.err), IsUseRequired(tc.err), IsCommercialUseRequired(tc.err), IsIdempotencyConflict(tc.err), IsTransient(tc.err))
+		}
+	}
+}
+
+func TestIsGenuineDependabotAndEvaluate(t *testing.T) {
+	if !IsGenuineDependabot(49699333, "Bot", "dependabot[bot]") {
+		t.Fatal("genuine dependabot rejected")
+	}
+	if !IsGenuineDependabot(49699333, "Bot", "Dependabot[bot]") {
+		t.Fatal("case-insensitive dependabot login rejected")
+	}
+	for _, spoof := range []struct {
+		id         int64
+		typ, login string
+	}{
+		{49699334, "Bot", "dependabot[bot]"},
+		{49699333, "User", "dependabot[bot]"},
+		{49699333, "Bot", "dependabot"},
+		{49699333, "Bot", "other[bot]"},
+		{0, "Bot", "dependabot[bot]"},
+	} {
+		if IsGenuineDependabot(spoof.id, spoof.typ, spoof.login) {
+			t.Fatalf("spoofed dependabot accepted: %+v", spoof)
+		}
+	}
+
+	acct := "6a1fc394-df15-448f-b9d6-b78cdb0913ba"
+	ts := "2026-10-09T17:03:00Z"
+	end := "2026-10-23T17:03:00Z"
+	licensed := EvaluationInput{AuthorID: 583231, AuthorType: "User", AuthorLogin: "alice"}
+	unlicensed := EvaluationInput{AuthorID: 999999, AuthorType: "User", AuthorLogin: "bob"}
+	dependabot := EvaluationInput{AuthorID: DependabotID, AuthorType: DependabotType, AuthorLogin: DependabotLogin}
+
+	for _, tc := range []struct {
+		name           string
+		lic            License
+		in             EvaluationInput
+		wantAllowed    bool
+		wantTrialStart bool
+		wantPayWarning bool
+		wantDependabot bool
+		wantReason     string
+	}{
+		{"noncommercial", License{AccountID: acct, Use: "noncommercial", Status: "noncommercial"}, unlicensed, true, false, false, false, "allowed"},
+		{"trial_not_started", License{AccountID: acct, Use: "commercial", Status: "trial_not_started"}, unlicensed, false, true, false, false, "trial_not_started"},
+		{"trial_active", License{AccountID: acct, Use: "commercial", Status: "trial_active", TrialStartedAt: ts, TrialEndsAt: end}, unlicensed, true, false, false, false, "allowed"},
+		{"trial_expired_human", License{AccountID: acct, Use: "commercial", Status: "trial_expired", TrialStartedAt: ts, TrialEndsAt: end}, licensed, false, false, false, false, "trial_expired"},
+		{"trial_expired_dependabot", License{AccountID: acct, Use: "commercial", Status: "trial_expired", TrialStartedAt: ts, TrialEndsAt: end}, dependabot, false, false, false, true, "trial_expired"},
+		{"paid_licensed", License{AccountID: acct, Use: "commercial", Status: "paid", PaidThrough: end, GitHubIDs: []int64{583231}}, licensed, true, false, false, false, "allowed"},
+		{"paid_unlicensed", License{AccountID: acct, Use: "commercial", Status: "paid", PaidThrough: end, GitHubIDs: []int64{583231}}, unlicensed, false, false, false, false, "author_not_licensed"},
+		{"paid_dependabot", License{AccountID: acct, Use: "commercial", Status: "paid", PaidThrough: end, GitHubIDs: []int64{583231}}, dependabot, true, false, false, true, "allowed"},
+		{"payment_recovery_licensed", License{AccountID: acct, Use: "commercial", Status: "payment_recovery", RecoveryEndsAt: end, GitHubIDs: []int64{583231}}, licensed, true, false, true, false, "allowed"},
+		{"payment_recovery_unlicensed", License{AccountID: acct, Use: "commercial", Status: "payment_recovery", RecoveryEndsAt: end, GitHubIDs: []int64{583231}}, unlicensed, false, false, true, false, "author_not_licensed"},
+		{"payment_recovery_dependabot", License{AccountID: acct, Use: "commercial", Status: "payment_recovery", RecoveryEndsAt: end, GitHubIDs: []int64{583231}}, dependabot, true, false, true, true, "allowed"},
+		{"payment_paused_dependabot", License{AccountID: acct, Use: "commercial", Status: "payment_paused", RecoveryEndsAt: end}, dependabot, false, false, false, true, "payment_paused"},
+		{"subscription_expired_dependabot", License{AccountID: acct, Use: "commercial", Status: "subscription_expired", PaidThrough: end}, dependabot, false, false, false, true, "subscription_expired"},
+		{"invalid_license", License{AccountID: acct, Use: "commercial", Status: "paid"}, licensed, false, false, false, false, "license_invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.lic.Evaluate(tc.in)
+			if got.Allowed != tc.wantAllowed || got.NeedsTrialStart != tc.wantTrialStart ||
+				got.PaymentWarning != tc.wantPayWarning || got.GenuineDependabot != tc.wantDependabot ||
+				got.Reason != tc.wantReason {
+				t.Fatalf("got %+v, want allowed=%v trial=%v warn=%v dep=%v reason=%q",
+					got, tc.wantAllowed, tc.wantTrialStart, tc.wantPayWarning, tc.wantDependabot, tc.wantReason)
+			}
+		})
 	}
 }

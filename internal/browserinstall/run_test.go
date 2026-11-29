@@ -3,12 +3,17 @@ package browserinstall
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"net"
@@ -17,12 +22,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
@@ -762,6 +771,392 @@ func TestDownloadAuthorizationFailuresClassifyHTTPStatus(t *testing.T) {
 			}
 			if calls != 1 || strings.Contains(message, token) || strings.Contains(message, "secret-bearing") || strings.Contains(message, "attacker.invalid") {
 				t.Fatal("failure followed a redirect or leaked an upstream body")
+			}
+		})
+	}
+}
+
+func TestCleanupInstallerRoleUsesSignedDeleteRolePolicyAndHandlesErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		useIAM   bool
+		wantWarn bool
+	}{
+		{"deleted", http.StatusOK, `<DeleteRolePolicyResponse/>`, true, false},
+		{"already absent", http.StatusNotFound, `<ErrorResponse><Error><Code>NoSuchEntity</Code><Message>Policy not found</Message></Error></ErrorResponse>`, false, false},
+		{"access denied", http.StatusForbidden, `<ErrorResponse><Error><Code>AccessDenied</Code><Message>SECRET_CREDENTIAL_DETAIL</Message></Error></ErrorResponse>`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var authHeader, roleName, policyName, action, version string
+			var calls int
+			iamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				authHeader = r.Header.Get("Authorization")
+				_ = r.ParseForm()
+				action = r.Form.Get("Action")
+				roleName = r.Form.Get("RoleName")
+				policyName = r.Form.Get("PolicyName")
+				version = r.Form.Get("Version")
+				w.Header().Set("Content-Type", "text/xml")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer iamServer.Close()
+
+			if tc.useIAM {
+				t.Setenv("AWS_ENDPOINT_URL_IAM", iamServer.URL)
+				t.Setenv("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
+			} else {
+				t.Setenv("AWS_ENDPOINT_URL_IAM", "")
+				t.Setenv("AWS_ENDPOINT_URL", iamServer.URL)
+			}
+			var logs bytes.Buffer
+			origLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+			cfg := aws.Config{
+				Region:      "us-west-2",
+				Credentials: credentials.NewStaticCredentialsProvider("synthetic", "synthetic", ""),
+				HTTPClient:  iamServer.Client(),
+			}
+			cleanupInstallerRole(context.Background(), cfg)
+			if calls != 1 {
+				t.Fatalf("calls = %d, want 1", calls)
+			}
+			if action != "DeleteRolePolicy" || roleName != "MultiAgentReviewerInstallation" || policyName != "CustomerInstallation" || version != "2010-05-08" {
+				t.Fatalf("unexpected IAM params: action=%q role=%q policy=%q version=%q", action, roleName, policyName, version)
+			}
+			if !strings.Contains(authHeader, "/us-east-1/iam/aws4_request") {
+				t.Fatalf("IAM request not SigV4 signed for us-east-1/iam: %q", authHeader)
+			}
+			if tc.wantWarn {
+				if !strings.Contains(logs.String(), `"level":"WARN"`) || !strings.Contains(logs.String(), `"error_code":"AccessDenied"`) {
+					t.Fatalf("expected sanitized WARN log, got %s", logs.String())
+				}
+				if strings.Contains(logs.String(), "SECRET_CREDENTIAL_DETAIL") {
+					t.Fatalf("raw XML error leaked into log: %s", logs.String())
+				}
+			} else if strings.Contains(logs.String(), `"level":"WARN"`) || strings.Contains(logs.String(), `"level":"ERROR"`) {
+				t.Fatalf("unexpected warning/error log: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnCleanupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		deleteStatus   int
+		deleteBody     string
+		progressFail   bool
+		wantRunErr     bool
+		wantDeleteCall bool
+		wantPhase      string
+	}{
+		{"deletes policy after complete", http.StatusOK, `<DeleteRolePolicyResponse/>`, false, false, true, "complete"},
+		{"keeps complete on delete failure", http.StatusForbidden, `<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>`, false, false, true, "complete"},
+		{"skips delete when complete progress write fails", http.StatusOK, `<DeleteRolePolicyResponse/>`, true, true, false, "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parameters := map[string]any{"ReleaseID": map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}}
+			for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId", "CatalogURL"} {
+				parameters[key] = map[string]string{"Type": "String"}
+			}
+			bundle := install.Bundle{Schema: strings.Repeat("a", 64), Version: "v1.2.3", Images: map[string]string{}, PreparedImages: map[string]string{}, NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID()}
+			for _, target := range install.Targets {
+				bundle.Images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
+				parts := strings.Split(target, "-")
+				for i, p := range parts {
+					parts[i] = strings.ToUpper(p[:1]) + p[1:]
+				}
+				parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
+			}
+			for _, target := range install.NativeTargets {
+				bundle.PreparedImages[target] = "sha256:" + strings.Repeat("a", 64)
+			}
+			tmpl, _ := json.Marshal(map[string]any{"Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}})
+			bundle.AssetsTemplate, bundle.ApplicationTemplate, bundle.BootstrapTemplate, bundle.LifecycleTemplate = tmpl, tmpl, tmpl, tmpl
+			rawBundle, _ := json.Marshal(bundle)
+			release := bundle.ID()
+			sum := sha256.Sum256(rawBundle)
+			checksum := hex.EncodeToString(sum[:])
+			installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
+			cacheJSON, _ := json.Marshal(Cache{InstallerInterface: 5, Bucket: "control-cache", Release: release, WorkerKey: "worker", ManifestKey: "release.json", WorkerSHA: bundle.NativeWorkerSHA, ReleaseSHA: checksum})
+			lifecycleJSON, _ := json.Marshal(lifecycleOutput{URL: "https://lifecycle123.lambda-url.us-east-1.on.aws/", Table: "MultiAgentReviewerLifecycle", Cache: "cache", Key: "key", ControllerDigest: strings.Repeat("c", 64), Replay: "replay"})
+			rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+			if err != nil {
+				t.Fatal(err)
+			}
+			privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}))
+			values := map[string]string{
+				"/multi-agent-reviewer/setup/identity":                     `{"account":"123456789012","region":"us-east-1","admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + release + `"}`,
+				"/multi-agent-reviewer/setup/cache":                        string(cacheJSON),
+				"/multi-agent-reviewer/setup/selection":                    `{"id":9,"login":"approved-org","type":"Organization"}`,
+				"/multi-agent-reviewer/setup/github-connected":             `"` + release + `"`,
+				"/multi-agent-reviewer/setup/complete":                     `"` + release + `"`,
+				"/multi-agent-reviewer/lifecycle/outputs":                  string(lifecycleJSON),
+				"/multi-agent-reviewer/management/oauth":                   `{"client_id":"client","client_secret":"synthetic","owner":{"id":77,"login":"approved-admin","type":"User"},"generation":"` + strings.Repeat("g", 43) + `"}`,
+				"/multi-agent-reviewer/management/outputs":                 `{"url":"https://dashboard123.lambda-url.us-east-1.on.aws"}`,
+				"/multi-agent-reviewer/license/installation":               installation,
+				"/multi-agent-reviewer/license/setup-link/" + installation: strings.Repeat("p", 43),
+				"/multi-agent-reviewer/license/key/attempt-1":              strings.Repeat("k", 43),
+				"/multi-agent-reviewer/github-app/private-key":             privateKey,
+				"/multi-agent-reviewer/github-app/webhook-secret":          "synthetic",
+			}
+			stateBytes, _ := json.Marshal(lifecycle.State{
+				AdmissionEpoch: 1,
+				Revision:       1,
+				AdmissionOpen:  true,
+				WritersOpen:    true,
+				Binding: lifecycle.Binding{
+					OwnerLogin:       "approved-admin",
+					ControllerDigest: strings.Repeat("c", 64),
+					AppTable:         "auth-table",
+					ReplayFunction:   "replay",
+					Account:          "123456789012",
+					Region:           "us-east-1",
+					OwnerID:          77,
+					AppID:            123,
+					InstallationID:   456,
+					AppStack:         "arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture",
+					AssetsStack:      "arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/fixture",
+					AppRevision:      "2026-11-11T00:00:00Z",
+					AssetsRevision:   "2026-11-11T00:00:00Z",
+					Origin:           "https://lifecycle123.lambda-url.us-east-1.on.aws",
+					ManagementOrigin: "https://dashboard123.lambda-url.us-east-1.on.aws",
+					WebhookOrigin:    "https://webhook.example",
+					Installed:        release,
+					Version:          "v1.2.3",
+					Schema:           "verified-schema",
+				},
+			})
+			dynamoItems := map[string]map[string]map[string]any{
+				"MultiAgentReviewerLifecycle": {
+					"control": {
+						"pk":   map[string]any{"S": "control"},
+						"sk":   map[string]any{"S": "control"},
+						"data": map[string]any{"S": string(stateBytes)},
+					},
+				},
+				"auth-table": {
+					"licensing|state": {
+						"pk":   map[string]any{"S": "licensing"},
+						"sk":   map[string]any{"S": "state"},
+						"data": map[string]any{"S": fmt.Sprintf(`{"license":{"Installation":%q,"Connection":"connected","AccountID":"00000000-0000-4000-8000-000000000001","KeyAttempt":"attempt-1","Use":"commercial","Status":"trial_not_started"}}`, installation)},
+					},
+				},
+			}
+			writeDynamo := func(w http.ResponseWriter, payload any) {
+				b, _ := json.Marshal(payload)
+				w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+				w.Header().Set("X-Amz-Crc32", strconv.FormatUint(uint64(crc32.ChecksumIEEE(b)), 10))
+				_, _ = w.Write(b)
+			}
+			var mu sync.Mutex
+			events := []string{}
+			failCompleteWrite := tc.progressFail
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				target := r.Header.Get("X-Amz-Target")
+				if strings.HasPrefix(target, "AmazonSSM.") {
+					w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+					var req struct {
+						Name, Value string
+						Names       []string
+						Overwrite   bool
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					switch {
+					case strings.HasSuffix(target, ".GetParameter"):
+						v, ok := values[req.Name]
+						if !ok {
+							w.WriteHeader(400)
+							fmt.Fprint(w, `{"__type":"ParameterNotFound"}`)
+							return
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]any{"Name": req.Name, "Value": v, "Type": "SecureString"}})
+					case strings.HasSuffix(target, ".GetParameters"):
+						params := []map[string]string{}
+						for _, name := range req.Names {
+							if v, ok := values[name]; ok {
+								params = append(params, map[string]string{"Name": name, "Value": v})
+							}
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"Parameters": params})
+					case strings.HasSuffix(target, ".GetParametersByPath"):
+						fmt.Fprint(w, `{"Parameters":[]}`)
+					case strings.HasSuffix(target, ".PutParameter"):
+						if req.Name == "/multi-agent-reviewer/setup/progress" {
+							var p struct{ Phase string }
+							_ = json.Unmarshal([]byte(req.Value), &p)
+							events = append(events, "progress:"+p.Phase)
+							if p.Phase == "complete" && failCompleteWrite {
+								failCompleteWrite = false
+								w.WriteHeader(400)
+								fmt.Fprint(w, `{"__type":"AccessDeniedException"}`)
+								return
+							}
+						}
+						values[req.Name] = req.Value
+						fmt.Fprint(w, `{"Version":1}`)
+					}
+					return
+				}
+				if strings.HasPrefix(target, "DynamoDB_") {
+					switch {
+					case strings.HasSuffix(target, ".GetItem"):
+						var req struct {
+							TableName string
+							Key       map[string]map[string]string
+						}
+						_ = json.NewDecoder(r.Body).Decode(&req)
+						table := dynamoItems[req.TableName]
+						key := req.Key["pk"]["S"] + "|" + req.Key["sk"]["S"]
+						if req.TableName == "MultiAgentReviewerLifecycle" && req.Key["sk"]["S"] == "control" {
+							key = "control"
+						}
+						if item, ok := table[key]; ok {
+							writeDynamo(w, map[string]any{"Item": item})
+							return
+						}
+						writeDynamo(w, map[string]any{})
+					case strings.HasSuffix(target, ".PutItem"):
+						var req struct {
+							TableName string
+							Item      map[string]map[string]any
+						}
+						_ = json.NewDecoder(r.Body).Decode(&req)
+						if dynamoItems[req.TableName] == nil {
+							dynamoItems[req.TableName] = map[string]map[string]any{}
+						}
+						pk, _ := req.Item["pk"]["S"].(string)
+						sk, _ := req.Item["sk"]["S"].(string)
+						stored := make(map[string]any, len(req.Item))
+						for k, v := range req.Item {
+							stored[k] = v
+						}
+						dynamoItems[req.TableName][pk+"|"+sk] = stored
+						writeDynamo(w, map[string]any{})
+					case strings.HasSuffix(target, ".DeleteItem"):
+						var req struct {
+							TableName string
+							Key       map[string]map[string]string
+						}
+						_ = json.NewDecoder(r.Body).Decode(&req)
+						if table := dynamoItems[req.TableName]; table != nil {
+							key := req.Key["pk"]["S"] + "|" + req.Key["sk"]["S"]
+							if old, ok := table[key]; ok {
+								delete(table, key)
+								writeDynamo(w, map[string]any{"Attributes": old})
+								return
+							}
+						}
+						writeDynamo(w, map[string]any{})
+					default:
+						writeDynamo(w, map[string]any{})
+					}
+					return
+				}
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/release.json") {
+					_, _ = w.Write(rawBundle)
+					return
+				}
+				_ = r.ParseForm()
+				w.Header().Set("Content-Type", "text/xml")
+				switch r.Form.Get("Action") {
+				case "GetCallerIdentity":
+					fmt.Fprint(w, `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:role/MultiAgentReviewerInstallation</Arn><UserId>fixture</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
+				case "GetTemplate":
+					fmt.Fprint(w, `<GetTemplateResponse><GetTemplateResult><TemplateBody>{"Resources":{"Endpoint":{"Type":"AWS::Lambda::Function"}}}</TemplateBody></GetTemplateResult></GetTemplateResponse>`)
+				case "ListStackResources":
+					fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries><member><LogicalResourceId>Endpoint</LogicalResourceId><ResourceType>AWS::Lambda::Function</ResourceType><PhysicalResourceId>retained-function</PhysicalResourceId></member></StackResourceSummaries></ListStackResourcesResult></ListStackResourcesResponse>`)
+				case "DescribeStacks":
+					name := r.Form.Get("StackName")
+					if name == "MarAssets" || strings.Contains(name, "/MarAssets/") {
+						fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MarAssets</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>bucket</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release)
+						return
+					}
+					if name == "MultiAgentReviewerLifecycle" || strings.Contains(name, "/MultiAgentReviewerLifecycle/") {
+						fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewerLifecycle</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewerLifecycle/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>ControllerDigest</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>https://multiagentreviewer.com/api/releases</ParameterValue></member></Parameters><Outputs><member><OutputKey>ReleaseID</OutputKey><OutputValue>%s</OutputValue></member><member><OutputKey>LifecycleTable</OutputKey><OutputValue>MultiAgentReviewerLifecycle</OutputValue></member><member><OutputKey>LifecycleCache</OutputKey><OutputValue>cache</OutputValue></member><member><OutputKey>LifecycleKey</OutputKey><OutputValue>key</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, strings.Repeat("c", 64), release)
+						return
+					}
+					fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>GitHubAppId</ParameterKey><ParameterValue>123</ParameterValue></member><member><ParameterKey>GitHubInstallationId</ParameterKey><ParameterValue>456</ParameterValue></member></Parameters><Outputs><member><OutputKey>ManagementAuthTable</OutputKey><OutputValue>auth-table</OutputValue></member><member><OutputKey>InstallPhase</OutputKey><OutputValue>complete</OutputValue></member><member><OutputKey>ManagementUrl</OutputKey><OutputValue>https://dashboard123.lambda-url.us-east-1.on.aws/</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release)
+				case "DeleteRolePolicy":
+					events = append(events, "DeleteRolePolicy")
+					w.WriteHeader(tc.deleteStatus)
+					_, _ = io.WriteString(w, tc.deleteBody)
+				default:
+					t.Errorf("unexpected AWS action: %s", r.Form.Get("Action"))
+					w.WriteHeader(400)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+			t.Setenv("AWS_ENDPOINT_URL", server.URL)
+			t.Setenv("AWS_ENDPOINT_URL_IAM", server.URL)
+			t.Setenv("AWS_MAX_ATTEMPTS", "1")
+			t.Setenv("MAR_INSTALL_EXECUTION", "")
+			original := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = original })
+			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "multiagentreviewer.com" {
+					hdr := http.Header{"Cache-Control": {"no-store"}}
+					if strings.HasSuffix(r.URL.Path, "/api/license") {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"account_id":"00000000-0000-4000-8000-000000000001","use":"commercial","status":"trial_not_started"}`)), Header: hdr}, nil
+					}
+					if strings.HasSuffix(r.URL.Path, "/api/license/connect/setup") {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"account_id":"00000000-0000-4000-8000-000000000001","api_token":"` + strings.Repeat("t", 43) + `"}`)), Header: hdr}, nil
+					}
+					if strings.HasSuffix(r.URL.Path, "/api/license/installation") {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"accepted":true}`)), Header: hdr}, nil
+					}
+					if strings.HasSuffix(r.URL.Path, "/api/releases") {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"protocol":"mar-lifecycle/1","releases":[]}`)), Header: hdr}, nil
+					}
+				}
+				if r.URL.Host == "api.github.com" {
+					switch {
+					case r.URL.Path == "/app/installations/456":
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":456,"app_id":123,"account":{"id":9,"login":"approved-org","type":"Organization"},"repository_selection":"selected","permissions":{"checks":"write","contents":"read","metadata":"read","pull_requests":"write"}}`)), Header: make(http.Header)}, nil
+					case r.URL.Path == "/app/installations/456/access_tokens":
+						return &http.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(`{"token":"ghs_synthetic"}`)), Header: make(http.Header)}, nil
+					case r.URL.Path == "/installation/repositories":
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"total_count":1,"repositories":[{"id":1,"full_name":"approved-org/repo"}]}`)), Header: make(http.Header)}, nil
+					}
+				}
+				return original.RoundTrip(r)
+			})
+			err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "complete", CacheBucket: "control-cache"})
+			if (err != nil) != tc.wantRunErr {
+				t.Fatalf("Run err = %v, wantErr = %v", err, tc.wantRunErr)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			var progress struct{ Phase string }
+			_ = json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress)
+			if progress.Phase != tc.wantPhase {
+				t.Fatalf("saved phase = %q, want %q", progress.Phase, tc.wantPhase)
+			}
+			deleteIdx, completeIdx := -1, -1
+			for i, ev := range events {
+				if ev == "progress:complete" {
+					completeIdx = i
+				}
+				if ev == "DeleteRolePolicy" {
+					deleteIdx = i
+				}
+			}
+			if (deleteIdx != -1) != tc.wantDeleteCall {
+				t.Fatalf("DeleteRolePolicy called = %v, want %v (events=%v)", deleteIdx != -1, tc.wantDeleteCall, events)
+			}
+			if tc.wantDeleteCall && (completeIdx == -1 || deleteIdx <= completeIdx) {
+				t.Fatalf("DeleteRolePolicy must run strictly after progress:complete, events=%v", events)
 			}
 		})
 	}

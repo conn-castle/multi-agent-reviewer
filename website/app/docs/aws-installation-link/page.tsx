@@ -72,10 +72,10 @@ export default function AWSInstallationLink() {
       <h2 id="keep-the-link-private">Keep the link private</h2>
       <p>
         The long URL contains temporary credentials. Do not forward it, paste it
-        into chat or a support ticket, or include its full address or parameter
-        values in screenshots. Treat the <strong>ContinueSetup</strong> link
-        from stack Outputs the same way. Browser history and network logs may
-        retain these values after an AWS redirect.
+        into chat or a message, or include its full address or parameter values
+        in screenshots. Treat the <strong>ContinueSetup</strong> link from stack
+        Outputs the same way. Browser history and network logs may retain these
+        values after an AWS redirect.
       </p>
       <p>
         To ask for help, share the stage, the error with sensitive values
@@ -89,9 +89,13 @@ export default function AWSInstallationLink() {
         Download authorization lasts eight hours. For an existing setup stack,
         use <strong>Outputs → ContinueSetup → Renew download access</strong> and
         approve the renewal for that saved installation. Setup access has a
-        separate 24-hour window. If setup access expires, follow the renewal
-        steps shown in your existing installation progress page or seek help
-        with that saved setup.
+        separate 24-hour window. If setup access expires, confirm no setup
+        execution is active via <code>MultiAgentReviewerSetup</code>{" "}
+        <strong>Outputs → Workflow</strong>, follow the renewal steps to extend
+        setup access, and reopen <strong>ContinueSetup</strong>—or use{" "}
+        <strong>Clean up setup</strong> in{" "}
+        <a href="/account#installations">Installations</a> if abandoning the
+        unfinished setup.
       </p>
       <p>
         <a href="/docs/troubleshooting#expired-access">

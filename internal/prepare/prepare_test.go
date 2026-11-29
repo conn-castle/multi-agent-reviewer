@@ -38,6 +38,16 @@ func TestParseRepository(t *testing.T) {
 	if err != nil || owner != "acme" || name != ".github" {
 		t.Fatalf(".github parse %s/%s err=%v", owner, name, err)
 	}
+	for _, valid := range []string{"acme/_tools", "acme/.dotfiles", "acme/my.repo_1-2", strings.Repeat("o", 39) + "/" + strings.Repeat("r", 100)} {
+		if _, _, err := ParseRepository(valid); err != nil {
+			t.Fatalf("ParseRepository(%q) rejected valid repository: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"acme/.", "acme/..", "acme/..git", "acme/...git", "acme/-repo", "-acme/repo", "my_org/repo", "my.org/repo", ".github/repo", strings.Repeat("o", 40) + "/repo", "acme/" + strings.Repeat("r", 101)} {
+		if _, _, err := ParseRepository(invalid); err == nil {
+			t.Fatalf("ParseRepository(%q) accepted invalid repository", invalid)
+		}
+	}
 }
 
 func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
@@ -666,5 +676,71 @@ func TestPrepareGitHubRejectionsNameTheResource(t *testing.T) {
 				t.Fatalf("err=%v", err)
 			}
 		})
+	}
+}
+
+func TestPrepareCapturesAuthorInResultWithoutChangingManifest(t *testing.T) {
+	origin, base, head := localRepo(t)
+	if err := gitAt(origin, "update-ref", "refs/pull/7/head", head); err != nil {
+		t.Fatal(err)
+	}
+	repoJSON, _ := json.Marshal(map[string]any{"id": 1, "full_name": "acme/widget", "default_branch": "main"})
+	pullJSON, _ := json.Marshal(map[string]any{
+		"number": 7,
+		"title":  "bump deps",
+		"base":   map[string]any{"sha": base, "ref": "main"},
+		"head":   map[string]any{"sha": head, "ref": "dependabot/go"},
+		"user":   map[string]any{"id": 49699333, "login": "dependabot[bot]", "type": "Bot"},
+	})
+	run := func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
+		if name == "git" {
+			return hostRunner(ctx, name, args, opts)
+		}
+		path, _, _ := strings.Cut(args[len(args)-1], "?")
+		if path == "repos/acme/widget" {
+			return repoJSON, nil
+		}
+		return pullJSON, nil
+	}
+	result, err := Prepare(context.Background(), Request{
+		Owner: "acme", Name: "widget", PullNumber: 7, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: t.TempDir(),
+	}, Deps{
+		Run:       run,
+		Now:       func() time.Time { return time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC) },
+		RemoteURL: func(string, string) string { return origin },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := PullAuthor{ID: 49699333, Login: "dependabot[bot]", Type: "Bot"}
+	if result.Author == nil || *result.Author != want {
+		t.Fatalf("result.Author = %+v, want %+v", result.Author, want)
+	}
+	if strings.Contains(string(result.ManifestBytes), "dependabot") || strings.Contains(string(result.ManifestBytes), `"author"`) {
+		t.Fatalf("run-manifest.json must not include PR author identity: %s", string(result.ManifestBytes))
+	}
+
+	// Out-of-bounds author ID in pull JSON must fail resolvePullRequest.
+	badPull, _ := json.Marshal(map[string]any{
+		"number": 7,
+		"base":   map[string]any{"sha": base},
+		"head":   map[string]any{"sha": head},
+		"user":   map[string]any{"id": 9007199254740992, "login": "bad", "type": "User"},
+	})
+	if _, err := Prepare(context.Background(), Request{
+		Owner: "acme", Name: "widget", PullNumber: 7, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: t.TempDir(),
+	}, Deps{
+		Run: func(ctx context.Context, name string, args []string, opts RunOpts) ([]byte, error) {
+			if name == "git" {
+				return hostRunner(ctx, name, args, opts)
+			}
+			if path, _, _ := strings.Cut(args[len(args)-1], "?"); path == "repos/acme/widget" {
+				return repoJSON, nil
+			}
+			return badPull, nil
+		},
+		RemoteURL: func(string, string) string { return origin },
+	}); err == nil {
+		t.Fatal("accepted out-of-range author ID")
 	}
 }

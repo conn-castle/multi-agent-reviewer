@@ -5,6 +5,7 @@
 // incomplete_coverage, or internal_error for an unexpected script fault.
 import { spawnSync } from 'node:child_process';
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -117,8 +118,8 @@ const mode=process.argv[2];
 const part=mode==='local' && process.argv[3]==='--part' ? process.argv[4] : undefined;
 const baseArg=['plan','combine'].includes(mode) && process.argv[3]==='--base';
 const base=baseArg ? process.argv[4] : undefined;
-if(!['candidate','local','plan','combine','native-corpus','native-containers','native-e2e'].includes(mode) || process.argv[3]==='--part' && mode!=='combine' && !Object.hasOwn(parts,part ?? '') || baseArg && !base || mode==='plan' && process.argv.length!==(baseArg ? 5 : 3) || !['plan','combine'].includes(mode) && process.argv.length!==(part ? 5 : 3) || mode==='combine' && process.argv.length<4) {
-  console.error('Usage: node scripts/qualify.mjs candidate|local [--part '+Object.keys(parts).join('|')+']|plan [--base REV]|combine [--base REV] REPORT...|native-corpus|native-containers|native-e2e');
+if(!['candidate','local','plan','combine','native-corpus'].includes(mode) || process.argv[3]==='--part' && mode!=='combine' && !Object.hasOwn(parts,part ?? '') || baseArg && !base || mode==='plan' && process.argv.length!==(baseArg ? 5 : 3) || !['plan','combine'].includes(mode) && process.argv.length!==(part ? 5 : 3) || mode==='combine' && process.argv.length<4) {
+  console.error('Usage: node scripts/qualify.mjs candidate|local [--part '+Object.keys(parts).join('|')+']|plan [--base REV]|combine [--base REV] REPORT...|native-corpus');
   process.exit(2);
 }
 if(mode==='candidate') {
@@ -142,8 +143,9 @@ if(mode==='plan') {
   }
   process.exit(0);
 }
-mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
-const directory=mkdtempSync(join(root,'.agent-layer/tmp/qualification-'));
+const artifactRoot=resolve(process.env.MAR_QUALIFICATION_ARTIFACT_ROOT || process.env.RUNNER_TEMP || tmpdir());
+mkdirSync(artifactRoot,{recursive:true});
+const directory=mkdtempSync(join(artifactRoot,'qualification-'));
 const temporary=join(directory,'tmp');
 mkdirSync(temporary,{mode:0o700});
 const report={version:1,mode,started:new Date().toISOString(),status:'running',steps:[]};
@@ -282,7 +284,7 @@ try {
         MAR_QUALIFICATION_DYNAMODB_ENDPOINT:'http://127.0.0.1:14566',
         MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT:'http://127.0.0.1:14566',
         MAR_DATABASE_URL:'postgres://mar:mar@127.0.0.1:15433/mar_qualification?sslmode=disable',
-        MAR_NATIVE_QUALIFICATION:'0',MAR_NATIVE_E2E:'0',MAR_NATIVE_CONTAINERS:'0',
+        MAR_NATIVE_QUALIFICATION:'0',
       },(step,log)=>{
         goCoverage(packages)(step,log);
         if(selected.go==='remaining') step.all_packages=all;
@@ -295,20 +297,11 @@ try {
       MAR_TEST_DYNAMODB_ENDPOINT:'http://127.0.0.1:14566',
     });
     if(steps.has('vet')) run('vet','go',['vet','./...']);
-    if(steps.has('diagnostics')) run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/qualify-images.test.mjs','scripts/check-rds-ca.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/package-release.test.mjs','scripts/public-release.test.mjs','scripts/public-artifacts.test.mjs']);
+    if(steps.has('diagnostics')) run('diagnostics','node',['--test','scripts/review-diagnostics.test.mjs','scripts/qualify.test.mjs','scripts/qualify-images.test.mjs','scripts/check-rds-ca.test.mjs','scripts/check-cli-upgrades.test.mjs','scripts/find-release-qualification.test.mjs','scripts/package-release.test.mjs','scripts/public-release.test.mjs','scripts/public-artifacts.test.mjs','scripts/uninstall.test.mjs']);
     if(steps.has('management-browser')) run('management-browser','npm',['test','--prefix','browser-tests']);
   } else if(mode==='native-corpus') {
     requireEnv('MAR_QUALIFICATION_MODEL','MAR_QUALIFICATION_REASONING','MAR_QUALIFICATION_AUTH');
     run('native-corpus','go',['test','./internal/findings','-run','^TestNativePR24Qualification$','-count=1','-v','-timeout=12m'],{MAR_NATIVE_QUALIFICATION:'1'});
-  } else if(mode==='native-containers') {
-    requireEnv('MAR_QUALIFICATION_SETTINGS','MAR_CLAUDE_SETUP_TOKEN_FILE');
-    run('native-containers','go',['test','./internal/demo','-run','^TestNativeContainerQualification$','-count=1','-v','-timeout=45m'],{MAR_NATIVE_CONTAINERS:'1'});
-  } else {
-    requireEnv('MAR_QUALIFICATION_REPOSITORY','MAR_QUALIFICATION_PR','MAR_QUALIFICATION_SETTINGS','MAR_CLAUDE_SETUP_TOKEN_FILE');
-    run('services','docker',['compose','-p','mar-qualification','-f','compose.qualification.yaml','up','-d','--wait']);
-    run('native-e2e','go',['test','./internal/reviewpr','-run','^TestNativeEndToEndQualification$','-count=1','-v','-timeout=45m'],{
-      MAR_NATIVE_E2E:'1',MAR_DATABASE_URL:'postgres://mar:mar@127.0.0.1:15433/mar_qualification?sslmode=disable',
-    });
   }
   if(candidateHash()!==report.candidate) fail('candidate_changed','Candidate changed during qualification; this is not final-candidate evidence');
   report.status='passed';

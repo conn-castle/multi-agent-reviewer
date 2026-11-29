@@ -153,7 +153,7 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 			return onFailureEvent(ctx, machine, failureTarget{Interrupted: u.Interrupted, Native: a.NativeEvent, Wake: u.WakeWithConfirmation}, event)
 		}, nil
 	case "lifecycle-replay":
-		return a.Replay, nil
+		return a.ReplayEvent, nil
 	case "lifecycle-schema-provision":
 		return logctx.CloudFormation(a.SchemaProvision), nil
 	case "lifecycle-http":

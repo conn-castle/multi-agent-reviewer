@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 // Exercise the real website component/React with its account HTTP boundaries.
@@ -10,11 +11,9 @@ const { build } = createRequire(
 )("esbuild");
 
 const root = resolve(import.meta.dirname, "..");
-let server, origin;
+let server, origin, directory;
 test.beforeAll(async () => {
-  const directory = mkdtempSync(
-    join(root, ".agent-layer/tmp/account-browser-"),
-  );
+  directory = mkdtempSync(join(tmpdir(), "account-browser-"));
   const outfile = join(directory, "account.js");
   await build({
     stdin: {
@@ -60,8 +59,8 @@ test.beforeAll(async () => {
     } else if (path === "/styles.css") {
       response.writeHead(200, { "Content-Type": "text/css" });
       response.end(styles);
-    } else if (/^\/fonts\/(inter-variable\.ttf|sora-variable\.ttf|STIXTwoText-Regular\.otf)$/.test(path)) {
-      response.writeHead(200, { "Content-Type": path.endsWith(".otf") ? "font/otf" : "font/ttf" });
+    } else if (/^\/fonts\/(inter-variable\.woff2|sora-variable\.woff2|STIXTwoText-Regular\.woff2)$/.test(path)) {
+      response.writeHead(200, { "Content-Type": "font/woff2" });
       response.end(readFileSync(join(root, "website/public", path.slice(1))));
     } else if (path === "/account") {
       response.writeHead(200, { "Content-Type": "text/html" });
@@ -81,6 +80,7 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => {
   if (server) await new Promise((done) => server.close(done));
+  if (directory) rmSync(directory, { recursive: true, force: true });
 });
 
 const workspace = {
@@ -110,6 +110,29 @@ async function responses(page, mode) {
     route.fulfill({
       json:
         mode === "malformed" ? {} : { trial: { status: "trial_not_started" } },
+    }),
+  );
+  await page.route("**/api/account/billing", (route) =>
+    route.fulfill({
+      json: {
+        accountId: workspace.account.id,
+        accountRevision: workspace.account.revision,
+        licenseStatus: "trial_not_started",
+        billingLicense: null,
+        trial: { status: "trial_not_started" },
+        selectedAccounts: [],
+        paidCapacity: 0,
+        reusableSeats: 0,
+        scheduledQuantity: null,
+        cancelAtPeriodEnd: false,
+        currentPeriodStart: null,
+        currentPeriodEnd: null,
+        recoveryEndsAt: null,
+        currency: "usd",
+        unitAmountCents: 500,
+        pendingSeats: [],
+        staleReason: null,
+      },
     }),
   );
   await page.route("**/api/account", (route) => {
@@ -360,12 +383,6 @@ for (const width of [1280, 390]) {
         () => document.documentElement.scrollWidth <= innerWidth,
       ),
     ).toBe(true);
-    const screenshots = join(root, ".agent-layer/tmp/account-profile-20261016");
-    mkdirSync(screenshots, { recursive: true });
-    await page.screenshot({
-      path: join(screenshots, `profile-${width}.png`),
-      fullPage: true,
-    });
   });
 }
 
@@ -621,11 +638,6 @@ for (const width of [1280, 390]) {
         () => document.documentElement.scrollWidth <= innerWidth,
       ),
     ).toBe(true);
-    const screenshots = join(root, ".agent-layer/tmp/account-home-20261017");
-    await page.screenshot({
-      path: join(screenshots, `home-${width}.png`),
-      fullPage: true,
-    });
     await page.evaluate(() => {
       location.hash = "unknown-view";
     });
@@ -1085,7 +1097,6 @@ for (const width of [1280, 390]) test("attention preserves completed steps and r
   await expect(dialog.getByRole("link", { name: "View recovery steps →", exact: true })).toBeInViewport();
   await expect(dialog.locator(".installation-recovery-next")).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await page.screenshot({ path: join(root, ".agent-layer/tmp/installation-progress-preview", "attention-"+width+".png"), fullPage: true });
   // An old report keeps its confirmed steps but gives no stale retry advice.
   progress = { ...progress, received_at: new Date(Date.now() - 240000).toISOString() };
   await page.clock.runFor(15001);
@@ -1107,7 +1118,6 @@ for (const width of [1280, 390]) test("attention preserves completed steps and r
   await expect(dialog.locator(".installation-progress-steps .complete")).toHaveCount(3);
   // The account page has no verified dashboard link; it opens the guide.
   await expect(dialog.getByRole("link", { name: "Open installation →", exact: true })).toBeInViewport();
-  await page.screenshot({ path: join(root, ".agent-layer/tmp/installation-progress-preview", "complete-"+width+".png"), fullPage: true });
   // The row agrees: no unfinished-setup cleanup or Continue setup after completion.
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.getByRole("link", { name: "Open installation →", exact: true })).toHaveAttribute("href", "/install?installation=" + saved.id + "&step=continue");
@@ -1136,13 +1146,13 @@ test("a disconnected installation shows its current connection, not its earlier 
 test("installation list distinguishes installed accounts from the shared installer and opens each dashboard directly", async ({ page }) => {
   const personal = {
     ...installation,
-    selection: { administrator: { id: 77, login: "nicholasjconn" }, awsAccountId: "012345678901", region: "us-east-1" },
-    details: { github_account: { id: 101, login: "nicholasjconn", type: "User" }, dashboard_url: "https://personal123.lambda-url.us-east-1.on.aws/" },
+    selection: { administrator: { id: 77, login: "setup-admin" }, awsAccountId: "012345678901", region: "us-east-1" },
+    details: { github_account: { id: 101, login: "personal-user", type: "User" }, dashboard_url: "https://personal123.lambda-url.us-east-1.on.aws/" },
   };
   const organization = {
     ...personal, id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
     selection: { ...personal.selection, awsAccountId: "012345678902" },
-    details: { github_account: { id: 102, login: "conn-castle", type: "Organization" }, dashboard_url: "https://org123.lambda-url.us-east-1.on.aws/" },
+    details: { github_account: { id: 102, login: "example-org", type: "Organization" }, dashboard_url: "https://org123.lambda-url.us-east-1.on.aws/" },
   };
   await savedInstallations(page, [personal, organization]);
   await page.goto(origin + "/account#installations");
@@ -1150,7 +1160,7 @@ test("installation list distinguishes installed accounts from the shared install
   for (const item of [personal, organization]) {
     const row = table.getByRole("row").filter({ hasText: item.selection.awsAccountId });
     await expect(row.getByText("@" + item.details.github_account.login, { exact: true })).toBeVisible();
-    await expect(row.getByText("Setup admin: @nicholasjconn", { exact: true })).toBeVisible();
+    await expect(row.getByText("Setup admin: @setup-admin", { exact: true })).toBeVisible();
     const manage = row.getByRole("link", { name: "Manage →", exact: true });
     await expect(manage).toHaveAttribute("href", item.details.dashboard_url);
   }
@@ -1177,4 +1187,468 @@ test("central installation displays last-reported versions and exactly one neutr
  await page.goto(origin+"/account#installations");
  const entry=page.getByRole("link",{name:"Open update",exact:true});await expect(entry).toHaveCount(1);await expect(entry).toHaveAttribute("href","https://syntheticupdate.lambda-url.us-east-1.on.aws/");
  await expect(page.getByText(/Installed v1.0.0/)).toBeVisible();await expect(page.getByText(/Last reported 2026-10-28/)).toBeVisible();
+});
+
+test("installation disconnect confirms, reconciles 503 failures, and updates status on success", async ({ page }) => {
+  let current = [
+    { ...installation, status: "connected", cleanup_available: false },
+    {
+      ...installation,
+      id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
+      label: "Reconnect AWS",
+      status: "pending",
+      cleanup_available: false,
+    },
+  ];
+  await savedInstallations(page, current);
+  await page.route("**/api/account/installations", (route) =>
+    route.fulfill({ json: { installations: current } }),
+  );
+  const disconnects = [];
+  let failOnce = true;
+  await page.route("**/api/account/installations/disconnect", async (route) => {
+    const payload = route.request().postDataJSON();
+    disconnects.push(payload);
+    if (failOnce) {
+      failOnce = false;
+      return route.fulfill({ status: 503, json: { message: "Disconnect storage unavailable." } });
+    }
+    current = current.map((item) =>
+      item.id === payload.installation_id ? { ...item, status: "disconnected" } : item,
+    );
+    return route.fulfill({ json: { installations: current } });
+  });
+
+  await page.goto(origin + "/account#installations");
+  const disconnectBtn = page.getByRole("button", { name: "Disconnect Personal AWS", exact: true });
+  await expect(disconnectBtn).toBeVisible();
+  await expect(page.getByRole("button", { name: "Disconnect Reconnect AWS", exact: true })).toBeVisible();
+
+  await disconnectBtn.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(disconnects).toHaveLength(0);
+
+  await disconnectBtn.click();
+  await dialog.getByRole("button", { name: "Disconnect installation", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("Disconnect storage unavailable.");
+  await expect(dialog.getByRole("alert")).toContainText("its status is still Connected");
+  await expect(dialog).toBeVisible();
+
+  await dialog.getByRole("button", { name: "Disconnect installation", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("status")).toContainText("Installation disconnected.");
+  expect(disconnects).toEqual([
+    { installation_id: installation.id, confirmed: true },
+    { installation_id: installation.id, confirmed: true },
+  ]);
+  await expect(page.getByRole("button", { name: "Disconnect Personal AWS", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Disconnected\. View details/ })).toBeVisible();
+});
+
+test("self-service account deletion blocks active installations, retains errors, and signs out on success", async ({ page }) => {
+  let currentInstallations = [{ ...installation, status: "connected" }];
+  await savedInstallations(page, currentInstallations);
+  await page.route("**/api/account/installations", (route) =>
+    route.fulfill({ json: { installations: currentInstallations } }),
+  );
+  await page.goto(origin + "/account#account");
+  await page.getByRole("button", { name: "Delete account", exact: true }).click();
+  let dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("alert")).toContainText("Disconnect connected installations");
+  await expect(dialog.getByRole("button", { name: "Delete MAR account", exact: true })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  currentInstallations = [{ ...installation, status: "disconnected" }];
+  let deleteAttempt = 0;
+  const deletePayloads = [];
+  await page.route("**/api/account/delete", async (route) => {
+    deletePayloads.push(route.request().postDataJSON());
+    deleteAttempt++;
+    if (deleteAttempt === 1) {
+      return route.fulfill({
+        status: 409,
+        json: { error: "active_subscription", message: "Cancel your commercial subscription first." },
+      });
+    }
+    return route.fulfill({ json: { deleted: true } });
+  });
+  await page.reload();
+  await page.evaluate(() => {
+    window.Clerk = {
+      signOut: async ({ redirectUrl }) => {
+        sessionStorage.setItem("fixture-delete-signout", redirectUrl);
+      },
+    };
+  });
+  await page.getByRole("button", { name: "Delete account", exact: true }).click();
+  dialog = page.getByRole("dialog");
+  const confirmButton = dialog.getByRole("button", { name: "Delete MAR account", exact: true });
+  await expect(confirmButton).toBeDisabled();
+  await dialog.getByRole("checkbox").check();
+  await expect(confirmButton).toBeEnabled();
+  await confirmButton.click();
+  await expect(dialog.getByRole("alert")).toContainText("Cancel your commercial subscription first.");
+  await expect(page).toHaveURL(origin + "/account#account");
+
+  await confirmButton.click();
+  await expect(page).toHaveURL(origin + "/");
+  expect(await page.evaluate(() => sessionStorage.getItem("fixture-delete-signout"))).toBe("/");
+  expect(deletePayloads).toEqual([
+    { revision: 0, confirmed: true },
+    { revision: 0, confirmed: true },
+  ]);
+});
+
+test("Accounts footer tracks trial status and unlinked commercial setups hide dead #accounts links", async ({ page }) => {
+  let currentInstallations = [{ ...installation, use: "commercial" }];
+  let currentTrial = {
+    status: "trial_active",
+    trial_started_at: "2026-10-01T00:00:00Z",
+    trial_ends_at: "2026-10-15T00:00:00Z",
+  };
+  await savedInstallations(page, currentInstallations, currentTrial);
+  await page.route("**/api/account/installations", (route) =>
+    route.fulfill({ json: { installations: currentInstallations } }),
+  );
+  await page.route("**/api/account/license", (route) =>
+    route.fulfill({ json: { trial: currentTrial } }),
+  );
+  await page.goto(origin + "/account#accounts");
+  await expect(page.locator(".table-footer")).toContainText("Trial active (no card required).");
+
+  currentTrial = {
+    status: "trial_expired",
+    trial_started_at: "2026-09-01T00:00:00Z",
+    trial_ends_at: "2026-09-15T00:00:00Z",
+  };
+  await page.reload();
+  await expect(page.locator(".table-footer")).toContainText("Original trial ended.");
+  await expect(page.getByText(/preview yet/i)).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Billing", exact: true })).toBeVisible();
+
+  currentInstallations = [
+    {
+      ...installation,
+      status: "unlinked",
+      use: "commercial",
+      cleanup_available: true,
+      selection: { administrator: { id: 77, login: "setup-admin" }, awsAccountId: "012345678901", region: "us-east-1" },
+    },
+  ];
+  currentTrial = { status: "trial_not_started" };
+  await page.goto(origin + "/account#installations");
+  await page.reload();
+  await expect(page.getByRole("link", { name: /Manage licensed accounts/ })).toHaveCount(0);
+  await page.getByRole("button", { name: /Change license type/ }).click();
+  await expect(page.getByRole("dialog").getByRole("link", { name: /Manage licensed accounts/ })).toHaveCount(0);
+});
+
+for (const width of [1280, 390]) {
+  test(`AccountFrame renders Privacy Policy and Terms of Service footer links (${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await responses(page, "new");
+    await page.goto(origin + "/account");
+    const legalNav = page.locator("footer.workspace-footer nav[aria-label='Legal']");
+    await expect(legalNav.getByRole("link", { name: "Privacy Policy", exact: true })).toHaveAttribute("href", "/privacy");
+    await expect(legalNav.getByRole("link", { name: "Terms of Service", exact: true })).toHaveAttribute("href", "/terms");
+    await expect(page.getByText(/coming next/i)).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  });
+}
+
+test("BillingSection mounts in #billing, manages seats and renewal, updates #accounts summary, and surfaces 409 gating", async ({ page }) => {
+  const alice = { id: 101, login: "alice", name: "Alice", email: null };
+  const bob = { id: 202, login: "bob", name: "Bob", email: null };
+  let currentWorkspace = {
+    account: { ...workspace.account, revision: 2 },
+    github: [alice],
+  };
+  let summary = {
+    accountId: workspace.account.id,
+    accountRevision: 2,
+    licenseStatus: "paid",
+    billingLicense: {
+      status: "paid",
+      paid_through: "2026-12-01T00:00:00Z",
+      licensed_github_ids: [101],
+    },
+    trial: { status: "trial_not_started" },
+    selectedAccounts: [alice],
+    paidCapacity: 1,
+    reusableSeats: 0,
+    scheduledQuantity: null,
+    cancelAtPeriodEnd: false,
+    currentPeriodStart: "2026-11-01T00:00:00Z",
+    currentPeriodEnd: "2026-12-01T00:00:00Z",
+    recoveryEndsAt: null,
+    currency: "usd",
+    unitAmountCents: 500,
+    pendingSeats: [],
+    staleReason: null,
+  };
+
+  await savedInstallations(page, [{ ...installation, use: "commercial" }]);
+  await page.route("**/api/account", (route) =>
+    route.fulfill({ json: currentWorkspace }),
+  );
+  await page.route("**/api/account/billing", (route) =>
+    route.fulfill({ json: summary }),
+  );
+  await page.route("**/api/account/billing/quote", (route) =>
+    route.fulfill({
+      json: {
+        mode: "proration_quote",
+        quote: {
+          quoteId: "q_1",
+          accountId: workspace.account.id,
+          accountRevision: currentWorkspace.account.revision,
+          githubId: bob.id,
+          githubLogin: bob.login,
+          githubName: bob.name,
+          githubEmail: null,
+          subscriptionId: "sub_1",
+          subscriptionItemId: "si_1",
+          priceId: "price_1",
+          quantity: 2,
+          periodStart: 1_760_000_000,
+          periodEnd: 1_762_592_000,
+          currency: "usd",
+          prorationDate: 1_760_100_000,
+          amountDueCents: 350,
+          subtotalCents: 350,
+          taxCents: 0,
+          status: "open",
+          createdAtMs: 1_760_100_000_000,
+          expiresAtMs: 1_760_100_300_000,
+        },
+      },
+    }),
+  );
+  await page.route("**/api/account/billing/seats/add", (route) => {
+    currentWorkspace = {
+      account: { ...currentWorkspace.account, revision: 3 },
+      github: [alice, bob],
+    };
+    summary = {
+      ...summary,
+      accountRevision: 3,
+      paidCapacity: 2,
+      selectedAccounts: [alice, bob],
+      billingLicense: {
+        status: "paid",
+        paid_through: "2026-12-01T00:00:00Z",
+        licensed_github_ids: [101, 202],
+      },
+    };
+    return route.fulfill({ json: { status: "succeeded", summary } });
+  });
+  await page.route("**/api/account/billing/seats/remove", (route) => {
+    currentWorkspace = {
+      account: { ...currentWorkspace.account, revision: 4 },
+      github: [alice],
+    };
+    summary = {
+      ...summary,
+      accountRevision: 4,
+      reusableSeats: 1,
+      scheduledQuantity: 1,
+      selectedAccounts: [alice],
+      billingLicense: {
+        status: "paid",
+        paid_through: "2026-12-01T00:00:00Z",
+        licensed_github_ids: [101],
+      },
+    };
+    return route.fulfill({ json: summary });
+  });
+  await page.route("**/api/account/billing/cancel", (route) => {
+    summary = { ...summary, cancelAtPeriodEnd: true };
+    return route.fulfill({ json: summary });
+  });
+  await page.route("**/api/account/billing/restore", (route) => {
+    summary = { ...summary, cancelAtPeriodEnd: false };
+    return route.fulfill({ json: summary });
+  });
+  await page.route("**/api/account/github/remove", (route) =>
+    route.fulfill({
+      status: 409,
+      json: {
+        error: "subscription_active",
+        message: "Manage GitHub seats in Billing while your commercial subscription is active.",
+      },
+    }),
+  );
+
+  await page.goto(origin + "/account#billing");
+  await expect(page.getByRole("heading", { name: "Commercial subscription", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "+ Add licensed seat", exact: true })).toBeVisible();
+
+  // Add licensed seat via quote -> confirm -> workspace refreshes silently
+  await page.getByRole("button", { name: "+ Add licensed seat", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox", { name: "GitHub username" }).fill("bob");
+  await dialog.getByRole("button", { name: "Preview seat", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: /Confirm & pay/ })).toBeVisible();
+  await dialog.getByRole("button", { name: /Confirm & pay/ }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("table", { name: "Licensed GitHub seats" })).toContainText("@bob");
+
+  // Remove seat -> reusable paid seat appears
+  await page.getByRole("button", { name: "Remove seat bob", exact: true }).click();
+  await dialog.getByRole("button", { name: "Remove seat", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText("Reusable paid seats ($0)")).toBeVisible();
+
+  // Cancel and restore renewal
+  await page.getByRole("button", { name: "Cancel renewal", exact: true }).click();
+  await dialog.getByRole("button", { name: "Cancel renewal", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("button", { name: "Restore renewal", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Restore renewal", exact: true }).click();
+  await dialog.getByRole("button", { name: "Restore renewal", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("button", { name: "Cancel renewal", exact: true })).toBeVisible();
+
+  // Switching to #accounts reflects live subscription summary and handles 409 subscription_active cleanly
+  await page.getByRole("link", { name: "Manage selected accounts", exact: true }).click();
+  const panel = page.getByRole("complementary", { name: "Subscription summary" });
+  await expect(panel).toContainText("Active");
+  await expect(panel).toContainText("Manage billing");
+  await page.getByRole("button", { name: "Remove alice", exact: true }).click();
+  await dialog.getByRole("button", { name: "Remove account", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("Manage GitHub seats in Billing");
+});
+
+for (const [licenseStatus, expectedBanner] of [
+  ["payment_recovery", "Payment recovery active"],
+  ["payment_paused", "Commercial reviews paused after 14-day recovery window"],
+  ["subscription_expired", "Subscription expired"],
+]) {
+  test(`#billing renders ${licenseStatus} alert banner`, async ({ page }) => {
+    await savedInstallations(page, [{ ...installation, use: "commercial" }]);
+    await page.route("**/api/account", (route) =>
+      route.fulfill({
+        json: {
+          account: workspace.account,
+          github: [{ id: 101, login: "alice", name: "Alice", email: null }],
+        },
+      }),
+    );
+    await page.route("**/api/account/billing", (route) =>
+      route.fulfill({
+        json: {
+          accountId: workspace.account.id,
+          accountRevision: 0,
+          licenseStatus,
+          billingLicense: null,
+          trial: { status: "trial_not_started" },
+          selectedAccounts: [{ id: 101, login: "alice", name: "Alice", email: null }],
+          paidCapacity: licenseStatus === "subscription_expired" ? 0 : 1,
+          reusableSeats: 0,
+          scheduledQuantity: null,
+          cancelAtPeriodEnd: false,
+          currentPeriodStart: "2026-10-01T00:00:00Z",
+          currentPeriodEnd: "2026-11-01T00:00:00Z",
+          recoveryEndsAt: "2026-11-15T00:00:00Z",
+          currency: "usd",
+          unitAmountCents: 500,
+          pendingSeats: [],
+          staleReason: null,
+        },
+      }),
+    );
+    await page.goto(origin + "/account#billing");
+    await expect(
+      page.getByRole("alert").getByText(expectedBanner, { exact: true }),
+    ).toBeVisible();
+  });
+}
+
+test("#billing Licensed GitHub seats table stacks cleanly at mobile width without horizontal overflow", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const longOrg = {
+    id: 101,
+    login: "engineering-with-a-very-long-organization-account-name",
+    name: "Engineering With A Very Long Organization Name",
+    email: null,
+  };
+  await savedInstallations(page, [{ ...installation, use: "commercial" }]);
+  await page.route("**/api/account", (route) =>
+    route.fulfill({
+      json: {
+        account: workspace.account,
+        github: [longOrg],
+      },
+    }),
+  );
+  await page.route("**/api/account/billing", (route) =>
+    route.fulfill({
+      json: {
+        accountId: workspace.account.id,
+        accountRevision: 0,
+        licenseStatus: "paid",
+        billingLicense: {
+          status: "paid",
+          paid_through: "2026-12-01T00:00:00Z",
+          licensed_github_ids: [101],
+        },
+        trial: { status: "trial_not_started" },
+        selectedAccounts: [longOrg],
+        paidCapacity: 1,
+        reusableSeats: 0,
+        scheduledQuantity: null,
+        cancelAtPeriodEnd: false,
+        currentPeriodStart: "2026-11-01T00:00:00Z",
+        currentPeriodEnd: "2026-12-01T00:00:00Z",
+        recoveryEndsAt: null,
+        currency: "usd",
+        unitAmountCents: 500,
+        pendingSeats: [],
+        staleReason: null,
+      },
+    }),
+  );
+  await page.goto(origin + "/account#billing");
+  const table = page.getByRole("table", { name: "Licensed GitHub seats" });
+  await expect(table).toBeVisible();
+  await expect(table).toContainText(`@${longOrg.login}`);
+
+  const metrics = await table.evaluate((el) => {
+    const headers = [...el.querySelectorAll("thead th")].map(
+      (th) => getComputedStyle(th).display,
+    );
+    const cells = [...el.querySelectorAll("tbody tr:first-child td")];
+    const rects = cells.map((td) => td.getBoundingClientRect());
+    const statusStyle = getComputedStyle(cells[2]);
+    return {
+      docOverflow: document.documentElement.scrollWidth > innerWidth,
+      tableScrollWidth: el.scrollWidth,
+      tableClientWidth: el.clientWidth,
+      headers,
+      rects: rects.map((r) => ({
+        x: r.x,
+        y: r.y,
+        right: r.right,
+        bottom: r.bottom,
+      })),
+      statusPaddingBottom: parseFloat(statusStyle.paddingBottom),
+    };
+  });
+
+  expect(metrics.docOverflow).toBe(false);
+  expect(metrics.tableScrollWidth).toBeLessThanOrEqual(
+    metrics.tableClientWidth + 1,
+  );
+  expect(metrics.headers).toEqual(["block", "none", "none", "none"]);
+  // Name, handle, and status stack vertically in column 1; action sits to the right.
+  expect(metrics.rects[0].y).toBeLessThan(metrics.rects[1].y);
+  expect(metrics.rects[1].y).toBeLessThan(metrics.rects[2].y);
+  expect(metrics.rects[3].x).toBeGreaterThanOrEqual(metrics.rects[0].right - 1);
+  expect(metrics.rects[3].right).toBeLessThanOrEqual(390);
+  expect(metrics.statusPaddingBottom).toBeGreaterThanOrEqual(14);
 });

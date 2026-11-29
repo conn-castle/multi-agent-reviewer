@@ -216,5 +216,5 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
   new cdk.CfnOutput(scope, "ReviewRecorderExecutionRuleName", {
     value: endRule.ruleName,
   });
-  return recorder;
+  return { recorder, dlq };
 }

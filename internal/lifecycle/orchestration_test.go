@@ -693,7 +693,16 @@ func TestAFinishedUpdatesNoOpChangeSetIsDeletedWithoutWaiting(t *testing.T) {
 		assets := h.cloud.find("MarAssets")
 		assets.Parameters[0].ParameterValue = aws.String(h.target.BundleID) // nothing to change
 		h.start(t)
-		h.through(t, "prepare", "pause", "backup", "apply")
+		h.through(t, "prepare", "pause")
+		for _, cs := range h.cloud.changeSets {
+			if cs.stack == "MarAssets" {
+				t.Fatalf("noop MarAssets change set was not deleted during inspect: %+v", h.cloud.changeSets)
+			}
+		}
+		if len(h.cloud.changeSets) != 2 {
+			t.Fatalf("expected 2 non-noop change sets remaining after pause, got %d", len(h.cloud.changeSets))
+		}
+		h.through(t, "backup", "apply")
 		if checkFails {
 			h.reviews = 40
 			_, cause := h.step("check")
@@ -939,9 +948,148 @@ func TestBackupBehindAnEarlierAttemptsBackupSaysWhenToRetry(t *testing.T) {
 	if _, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil {
 		t.Fatal(e)
 	}
-	h.clock = started.Add(15*time.Minute + time.Second) // the jobs never started
+	h.clock = started.Add(30*time.Minute + time.Second) // the jobs never started
 	_, e = h.updater.Worker(context.Background(), h.input("backup"))
-	if e == nil || !strings.Contains(e.Error(), "The backups were still waiting to start") || !strings.Contains(e.Error(), "Start the update again once the earlier backups finish") {
+	if e == nil || !strings.Contains(e.Error(), "The backups were still waiting to start") || !strings.Contains(e.Error(), "30 minutes after backups started") || !strings.Contains(e.Error(), "Start the update again once the earlier backups finish") {
 		t.Fatalf("queued backup: %v", e)
 	}
+}
+
+func TestSlowBackupUsesThirtyMinuteBudgetAndFiveMinuteApplyGrace(t *testing.T) {
+	h := newHarness(t)
+	started := h.clock
+	h.start(t)
+	// Keep Aurora resuming across pause, backup start, and backup completion so
+	// o.Reviews stays nil when backupsComplete(o) becomes true past waitLimit (15m).
+	resuming := true
+	origReviews := h.updater.Reviews
+	h.updater.Reviews = func(ctx context.Context) (int64, error) {
+		if resuming {
+			return 0, &rdsdatatypes.DatabaseResumingException{Message: aws.String("resuming")}
+		}
+		return origReviews(ctx)
+	}
+	h.through(t, "prepare", "pause")
+	h.clock = started.Add(2 * time.Minute)
+	if out, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil || out.Done {
+		t.Fatalf("backup start: %+v %v", out, e)
+	}
+	for id := range h.cloud.jobs {
+		h.cloud.jobs[id] = bt.BackupJobStateRunning
+	}
+	// Past 15m waitLimit, still within 30m backupWaitLimit from BackupStarted.
+	h.clock = started.Add(20 * time.Minute)
+	if out, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil || out.Done {
+		t.Fatalf("slow backup aborted at 20m: %+v %v", out, e)
+	}
+	h.cloud.complete()
+	// After backupsComplete at T+20m (past waitLimit=15m), waiting on Aurora resume
+	// must use applyDeadline (BackupEnded+5m) so Wait stays recheck (120s), not 1s.
+	if out, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil || out.Done || out.Wait != int64(recheck/time.Second) {
+		t.Fatalf("post-backup wait dropped below recheck: %+v %v (want Wait=%d)", out, e, int64(recheck/time.Second))
+	}
+	resuming = false
+	h.updater.Reviews = origReviews
+	if out, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil || !out.Done {
+		t.Fatalf("completed slow backup failed: %+v %v", out, e)
+	}
+	if _, e := h.updater.Worker(context.Background(), h.input("prepared")); e != nil {
+		t.Fatal(e)
+	}
+	// Within 5m applyStartGrace after BackupEnded (T+20m -> T+25m).
+	h.clock = started.Add(24 * time.Minute)
+	h.through(t, "apply", "check", "resume")
+	if st := h.state(); st.Operation.Phase != "complete" || !st.AdmissionOpen {
+		t.Fatalf("slow backup did not complete cleanly: %+v", st.Operation)
+	}
+
+	// Past 5m applyStartGrace without starting Apply stops before changing stacks.
+	h = newHarness(t)
+	started = h.clock
+	h.start(t)
+	h.through(t, "prepare", "pause")
+	h.clock = started.Add(2 * time.Minute)
+	_, _ = h.updater.Worker(context.Background(), h.input("backup"))
+	h.clock = started.Add(20 * time.Minute)
+	h.cloud.complete()
+	_, _ = h.updater.Worker(context.Background(), h.input("backup"))
+	_, _ = h.updater.Worker(context.Background(), h.input("prepared"))
+	h.clock = started.Add(25*time.Minute + time.Second)
+	if _, e := h.updater.Worker(context.Background(), h.input("apply")); e == nil || !strings.Contains(e.Error(), "5 minutes after backups finished") {
+		t.Fatalf("apply past 5m grace did not fail as expected: %v", e)
+	}
+}
+
+func TestCheckRunsMigrateAndResumeFailKickReplay(t *testing.T) {
+	t.Run("migrate-and-kick-replay-on-resume", func(t *testing.T) {
+		h := newHarness(t)
+		h.start(t)
+		h.through(t, "prepare", "pause", "backup", "apply")
+		polls := 0
+		kicked := 0
+		origReviews := h.updater.Reviews
+		checkReviews := 0
+		h.updater.Reviews = func(ctx context.Context) (int64, error) {
+			checkReviews++
+			return origReviews(ctx)
+		}
+		var reviewsAtMigrate []int
+		h.updater.Migrate = func(_ context.Context, _ Binding, o *Operation, save func() error) (bool, error) {
+			polls++
+			reviewsAtMigrate = append(reviewsAtMigrate, checkReviews)
+			if polls == 1 {
+				o.MigrationToken = "tok-1"
+				o.MigrationTask = "task-1"
+				return false, save()
+			}
+			o.Migrated = true
+			return true, save()
+		}
+		h.updater.KickReplay = func(context.Context) error {
+			kicked++
+			return nil
+		}
+		if out, e := h.updater.Worker(context.Background(), h.input("check")); e != nil || out.Done {
+			t.Fatalf("first migrate poll: %+v %v", out, e)
+		}
+		if st := h.state(); st.Operation.MigrationTask != "task-1" || st.Operation.Migrated {
+			t.Fatalf("unexpected operation after poll 1: %+v", st.Operation)
+		}
+		if len(reviewsAtMigrate) != 1 || reviewsAtMigrate[0] != 1 {
+			t.Fatalf("wakeHistory did not run before initial migration launch: reviewsAtMigrate=%v", reviewsAtMigrate)
+		}
+		if out, e := h.updater.Worker(context.Background(), h.input("check")); e != nil || !out.Done {
+			t.Fatalf("second migrate poll: %+v %v", out, e)
+		}
+		if len(reviewsAtMigrate) != 2 || reviewsAtMigrate[1] != 1 {
+			t.Fatalf("wakeHistory ran redundantly while MigrationTask was already set: reviewsAtMigrate=%v", reviewsAtMigrate)
+		}
+		if checkReviews != 2 {
+			t.Fatalf("check Reviews calls = %d, want 2 (1 wakeHistory + 1 verified)", checkReviews)
+		}
+		if st := h.state(); !st.Operation.Migrated || !st.Operation.Checked {
+			t.Fatalf("check did not finish migration: %+v", st.Operation)
+		}
+		h.through(t, "resume")
+		if kicked != 1 {
+			t.Fatalf("KickReplay calls on resume = %d, want 1", kicked)
+		}
+	})
+
+	t.Run("kick-replay-on-pre-apply-reopen", func(t *testing.T) {
+		h := newHarness(t)
+		kicked := 0
+		h.updater.KickReplay = func(context.Context) error {
+			kicked++
+			return nil
+		}
+		h.start(t)
+		h.through(t, "prepare", "pause")
+		if out, e := h.fail(errors.New("pre-apply failure")); e != nil || !out.Done {
+			t.Fatalf("fail: %+v %v", out, e)
+		}
+		if kicked != 1 || !h.state().AdmissionOpen {
+			t.Fatalf("KickReplay not called on pre-apply reopen: kicked=%d open=%v", kicked, h.state().AdmissionOpen)
+		}
+	})
 }

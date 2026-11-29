@@ -127,6 +127,7 @@ export function browserStarter() {
         PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true },
         OwnershipControls: { Rules: [{ ObjectOwnership: 'BucketOwnerEnforced' }] },
         BucketEncryption: { ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }] },
+        LifecycleConfiguration: { Rules: [{ Id: 'ExpireInstallerCache', Prefix: '', Status: 'Enabled', ExpirationInDays: 30 }] },
       } },
       InstallerRole: { Type: 'AWS::IAM::Role', DeletionPolicy: 'RetainExceptOnCreate', UpdateReplacePolicy: 'Retain', Properties: {
         // IAM role names are account-global: another region or MAR account cannot
@@ -139,6 +140,7 @@ export function browserStarter() {
           { Effect:'Allow',Action:'sts:GetServiceBearerToken',Resource:'*' },
           { Effect:'Allow',Action:['cloudformation:DescribeStacks','cloudformation:DescribeStackEvents','cloudformation:ListStackResources','cloudformation:GetTemplate','cloudformation:CreateStack','cloudformation:CreateChangeSet','cloudformation:DescribeChangeSet','cloudformation:ExecuteChangeSet','cloudformation:DeleteChangeSet','cloudformation:UpdateStack','cloudformation:TagResource'],Resource:['MarAssets','MultiAgentReviewer','MultiAgentReviewerLifecycle'].map(name=>sub(`arn:\${AWS::Partition}:cloudformation:\${AWS::Region}:\${AWS::AccountId}:stack/${name}/*`)) },
           { Effect:'Allow',Action:['iam:CreateRole','iam:DeleteRole','iam:GetRole','iam:TagRole','iam:UntagRole','iam:UpdateRole','iam:UpdateRoleDescription','iam:UpdateAssumeRolePolicy','iam:AttachRolePolicy','iam:DetachRolePolicy','iam:PutRolePolicy','iam:DeleteRolePolicy','iam:GetRolePolicy','iam:ListRolePolicies','iam:ListAttachedRolePolicies','iam:PassRole'],Resource:['MarAssets-*','MultiAgentReviewer-*','MultiAgentReviewerLifecycle-*','MultiAgentReviewerLifecyc-*'].map(name=>sub(`arn:\${AWS::Partition}:iam::\${AWS::AccountId}:role/${name}`)) },
+          { Effect:'Allow',Action:'iam:DeleteRolePolicy',Resource:sub('arn:${AWS::Partition}:iam::${AWS::AccountId}:role/MultiAgentReviewerInstallation') },
           // IAM wildcards also match path separators; exclude nested MAR roles/policies.
           { Effect:'Deny',Action:'iam:*',Resource:['role/MarAssets-*/*','role/MultiAgentReviewer*/*','policy/MultiAgentReviewer*/*'].map(resource=>sub(`arn:\${AWS::Partition}:iam::\${AWS::AccountId}:${resource}`)) },
           // CloudFormation names the stack's managed policies (CDK overflow
@@ -216,6 +218,6 @@ export function browserStarter() {
   return template;
 }
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
-  const output=process.argv[2];if(!output)throw new Error('Supply a new output filename under .agent-layer/tmp');
+  const output=process.argv[2];if(!output)throw new Error('Supply a new output filename');
   fs.writeFileSync(path.resolve(output),JSON.stringify(browserStarter()),{flag:'wx'});
 }

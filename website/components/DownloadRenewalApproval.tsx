@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { readJSONResponse } from "../lib/client-response";
 type Preview = {
   request_id: string;
   revision: number;
@@ -13,6 +14,7 @@ export default function DownloadRenewalApproval({ id }: { id: string }) {
   const [preview, setPreview] = useState<Preview | null>(null),
     [message, setMessage] = useState("Loading download request…"),
     [busy, setBusy] = useState(false),
+    [decision, setDecision] = useState<"approve" | "deny" | null>(null),
     [retry, setRetry] = useState(false),
     [signIn, setSignIn] = useState(false),
     [read, setRead] = useState(0);
@@ -108,9 +110,10 @@ export default function DownloadRenewalApproval({ id }: { id: string }) {
       controller.abort();
     };
   }, [id, read]);
-  async function approve() {
+  async function decide(deny: boolean) {
     if (!preview || busy) return;
     setBusy(true);
+    setDecision(deny ? "deny" : "approve");
     try {
       const response = await fetch("/api/account/download-renewal", {
         method: "POST",
@@ -121,6 +124,7 @@ export default function DownloadRenewalApproval({ id }: { id: string }) {
           revision: preview.revision,
           installation_revision: preview.installation_revision,
           confirmed: true,
+          ...(deny ? { deny: true } : {}),
         }),
       });
       if (response.status === 401) {
@@ -131,22 +135,32 @@ export default function DownloadRenewalApproval({ id }: { id: string }) {
         );
         return;
       }
-      const value = await response.json();
-      if (!response.ok) throw new Error(value.message);
+      const value = await readJSONResponse(
+        response,
+        deny
+          ? "Declining this download request could not be confirmed."
+          : "Approval could not be confirmed.",
+        (data) => typeof data.status === "string",
+      );
       setPreview({ ...preview, status: value.status });
       setMessage(
-        "Download access renewed for 8 hours. Return to AWS installation progress, then continue setup.",
+        value.status === "denied"
+          ? "This download request was declined. Request a new renewal from AWS installation progress if needed."
+          : "Download access renewed for 8 hours. Return to AWS installation progress, then continue setup.",
       );
     } catch {
       // The mutation may have committed. Only read saved status before exposing
-      // another confirmation; never automatically repeat the approval POST.
+      // another confirmation; never automatically repeat the POST.
       setPreview(null);
       setMessage(
-        "Approval could not be confirmed. Check saved status before trying again.",
+        deny
+          ? "Declining this download request could not be confirmed. Check saved status before trying again."
+          : "Approval could not be confirmed. Check saved status before trying again.",
       );
       setRetry(true);
     } finally {
       setBusy(false);
+      setDecision(null);
     }
   }
   return (
@@ -184,8 +198,21 @@ export default function DownloadRenewalApproval({ id }: { id: string }) {
           </p>
           {preview.status === "pending" && (
             <div className="actions">
-              <button className="primary" disabled={busy} onClick={approve}>
-                {busy ? "Renewing…" : "Renew download access"}
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() => void decide(false)}
+              >
+                {busy && decision === "approve"
+                  ? "Renewing…"
+                  : "Renew download access"}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide(true)}
+              >
+                {busy && decision === "deny" ? "Declining…" : "Decline"}
               </button>
             </div>
           )}

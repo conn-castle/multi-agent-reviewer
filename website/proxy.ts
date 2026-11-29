@@ -14,6 +14,71 @@ const previewHeaders = {
   "X-Robots-Tag": "noindex, nofollow",
 };
 
+const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const canonicalHosts = new Set([
+  "multiagentreviewer.com",
+  "www.multiagentreviewer.com",
+]);
+const amplifyHostPattern =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+amplifyapp\.com$/;
+
+function isTrustedPreviewHost(parsed: URL, request: NextRequest): boolean {
+  if (parsed.host === request.nextUrl.host.toLowerCase()) return true;
+  if (loopbackHosts.has(parsed.hostname)) return true;
+  if (
+    !parsed.port &&
+    (canonicalHosts.has(parsed.hostname) ||
+      amplifyHostPattern.test(parsed.hostname))
+  ) {
+    return true;
+  }
+  const devHost = process.env.MAR_WEBSITE_DEV_HOST?.trim().toLowerCase();
+  if (
+    process.env.NODE_ENV === "development" &&
+    devHost &&
+    loopbackHosts.has(request.nextUrl.hostname) &&
+    parsed.hostname === devHost
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function safePreviewRedirectURL(request: NextRequest): URL {
+  const fallbackOrigin = request.nextUrl.origin;
+  const protocol = request.nextUrl.protocol === "https:" ? "https:" : "http:";
+  const rawHost = request.headers.get("host");
+  let baseOrigin = fallbackOrigin;
+  if (rawHost) {
+    try {
+      const parsed = new URL(`${protocol}//${rawHost}`);
+      if (
+        !parsed.username &&
+        !parsed.password &&
+        parsed.pathname === "/" &&
+        !parsed.search &&
+        !parsed.hash &&
+        parsed.host === rawHost.toLowerCase() &&
+        isTrustedPreviewHost(parsed, request)
+      ) {
+        baseOrigin = parsed.origin;
+      }
+    } catch {
+      baseOrigin = fallbackOrigin;
+    }
+  }
+  const rawPath = request.nextUrl.pathname;
+  const safePath = /^[/\\]{2,}|\\/.test(rawPath)
+    ? "/" + rawPath.replace(/^[/\\]+/, "").replaceAll("\\", "/")
+    : rawPath || "/";
+  const url = new URL(baseOrigin);
+  url.pathname = safePath;
+  url.search = request.nextUrl.search;
+  url.searchParams.delete("preview");
+  if (url.origin !== baseOrigin) return new URL("/", baseOrigin);
+  return url;
+}
+
 export default async function proxy(
   request: NextRequest,
   event: NextFetchEvent,
@@ -23,6 +88,8 @@ export default async function proxy(
   const apiRequest = pathname.startsWith("/api/");
   const machineRequest =
     pathname === "/api/releases" ||
+    pathname === "/api/releases/latest" ||
+    pathname === "/api/billing/webhook" ||
     pathname === "/api/installation-links" ||
     /^\/api\/installation-links\/[^/]+\/claim$/.test(pathname) ||
     pathname.startsWith("/api/installation-downloads/") ||
@@ -37,11 +104,7 @@ export default async function proxy(
       !apiRequest &&
       (flag === "1" || flag === "0")
     ) {
-      const url = new URL(
-        request.nextUrl.pathname + request.nextUrl.search,
-        `${request.nextUrl.protocol}//${request.headers.get("host") ?? request.nextUrl.host}`,
-      );
-      url.searchParams.delete("preview");
+      const url = safePreviewRedirectURL(request);
       const response = NextResponse.redirect(url, {
         status: 303,
         headers: previewHeaders,

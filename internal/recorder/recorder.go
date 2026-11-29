@@ -64,7 +64,7 @@ func New(cfg aws.Config, env func(string) string) (lambda.Handler, error) {
 	if len(parts) == 0 || !artifacts.ValidBucket(bucket) || err != nil || maxReceiveCount < 1 ||
 		!strings.HasPrefix(queue, parts[1]+":sqs:"+parts[2]+":"+parts[3]+":") ||
 		json.Unmarshal([]byte(env("MAR_RECORDER_NAMESPACE")), &namespace) != nil ||
-		len(namespace.Machines) < 2 || len(namespace.Machines) > 3 || len(namespace.Families) == 0 {
+		len(namespace.Machines) < 1 || len(namespace.Machines) > 2 || len(namespace.Families) == 0 {
 		return nil, errors.New("recorder configuration is invalid")
 	}
 	r := &recorder{bucket: bucket, queue: queue, cluster: cluster, account: parts[3], region: parts[2],

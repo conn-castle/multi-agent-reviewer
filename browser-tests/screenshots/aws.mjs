@@ -162,18 +162,23 @@ export const awsCases = [
     await visit();
     const dialog = page.getByRole('dialog');
     await capture('inherited', dialog);
-    const blocks = ['reviewers', 'normalization', 'combination', 'follow-ups'];
+    const blocks = [
+      ['reviewers', 'reviewers'],
+      ['normalization', 'Normalize'],
+      ['combination', 'Consolidate'],
+      ['follow-ups', 'follow-ups'],
+    ];
     for (let mask = 1; mask < 2 ** blocks.length; mask++) {
       const customized = blocks.filter((_, index) => mask & (1 << index));
-      const state = 'override-' + customized.join('-and-');
+      const state = 'override-' + customized.map(([id]) => id).join('-and-');
       if (!wants(state) && !wants('save-conflict')) continue;
-      for (const block of blocks) {
-        await dialog.getByRole('checkbox', { name: 'Use installation defaults for ' + block, exact: true })
-          .setChecked(!customized.includes(block));
+      for (const [id, label] of blocks) {
+        await dialog.getByRole('checkbox', { name: 'Use installation defaults for ' + label, exact: true })
+          .setChecked(!customized.some(([selected]) => selected === id));
       }
       // The dialog scrolls internally, so each image shows the first custom
       // section and its shared header and save controls.
-      const first = dialog.getByRole('checkbox', { name: 'Use installation defaults for ' + customized[0], exact: true });
+      const first = dialog.getByRole('checkbox', { name: 'Use installation defaults for ' + customized[0][1], exact: true });
       await first.scrollIntoViewIfNeeded();
       await capture(state, first);
     }

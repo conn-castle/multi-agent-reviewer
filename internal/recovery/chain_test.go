@@ -41,6 +41,7 @@ type githubState struct {
 	patches        int
 	patchStatus    int
 	normalizePatch bool
+	lagList        bool
 }
 
 func (g *githubState) serve(t *testing.T) *httptest.Server {
@@ -59,9 +60,11 @@ func (g *githubState) serve(t *testing.T) *httptest.Server {
 		switch {
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/repos/acme/repo/commits/"):
 			runs := []any{}
-			for _, c := range g.checks {
-				if c["head_sha"] == strings.Split(r.URL.Path, "/")[5] {
-					runs = append(runs, identity(c))
+			if !g.lagList {
+				for _, c := range g.checks {
+					if c["head_sha"] == strings.Split(r.URL.Path, "/")[5] {
+						runs = append(runs, identity(c))
+					}
 				}
 			}
 			json.NewEncoder(w).Encode(map[string]any{"check_runs": runs})
@@ -230,13 +233,10 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 		queued = nil
 	}
 
-	// The terminal report creates the failed Check, then its retry finds that
-	// Check, registers the root and attaches Resume.
-	if _, err := reporter.ReportResult(ctx, reviewstatus.Event{ExecutionARN: originalARN}); err == nil || !strings.Contains(err.Error(), "original Check identity has not been recorded yet") {
-		t.Fatalf("first terminal report: %v", err)
-	}
+	// The first terminal report creates the failed Check, registers the
+	// recovery root, and attaches Resume in a single pass.
 	if _, err := reporter.ReportResult(ctx, reviewstatus.Event{ExecutionARN: originalARN}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("first terminal report: %v", err)
 	}
 	original := gh.checks[0]
 	if len(gh.checks) != 1 || original["conclusion"] != "action_required" || !strings.Contains(fmt.Sprint(original["actions"]), reviewstatus.ResumeAction) {
@@ -302,5 +302,42 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 		if want := map[bool]int{true: 2, false: 1}[id == "reviewer5"]; count != want {
 			t.Fatalf("%s native calls=%d", id, count)
 		}
+	}
+}
+
+func TestTerminalReportDefeatsGitHubListLagWhenOfferingResume(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.pr.r = reviewprogress.Recovery{}
+	gh := &githubState{head: f.action.Head, lagList: true}
+	server := gh.serve(t)
+	t.Cleanup(server.Close)
+	client := func(context.Context, string) (reviewstatus.GitHub, error) {
+		return reviewstatus.GitHub{URL: server.URL, AppID: 9}, nil
+	}
+	f.controller.GitHub = client
+	reporter := reviewstatus.Reporter{
+		SFN:             f.ex,
+		Evidence:        f.s,
+		ExecutionPrefix: "arn:aws:states:us-east-1:123456789012:execution:",
+		Bucket:          bucket,
+		GitHub:          client,
+		ReadProviderManifest: func(ctx context.Context, run string, id stage.ProviderAttemptIdentity) (stage.LoadedProviderAttempt, error) {
+			return stage.LoadProviderManifest(ctx, f.s, bucket, run, id)
+		},
+		Read: func(ctx context.Context, key string) ([]byte, error) {
+			f.s.mu.Lock()
+			defer f.s.mu.Unlock()
+			return f.s.objects[key], nil
+		},
+		Published:   f.controller.Published,
+		Recovery:    f.pr.Recovery,
+		OfferResume: f.controller.Offer,
+	}
+	if _, err := reporter.ReportResult(ctx, reviewstatus.Event{ExecutionARN: originalARN}); err != nil {
+		t.Fatalf("terminal report failed under GitHub list lag: %v", err)
+	}
+	if len(gh.checks) != 1 || f.pr.r.CheckID != 100 || !strings.Contains(fmt.Sprint(gh.checks[0]["actions"]), reviewstatus.ResumeAction) {
+		t.Fatalf("check=%v root=%+v", gh.checks, f.pr.r)
 	}
 }

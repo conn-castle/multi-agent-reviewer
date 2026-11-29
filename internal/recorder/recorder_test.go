@@ -45,7 +45,6 @@ const (
 	testQueue       = arnBase + "sqs:" + regionAccount + ":review-recorder"
 	testBucket      = "test-artifacts"
 	review          = "ReviewMachine49B6703C-j2EExb6HMc0p"
-	fixture         = "FixtureMachine-123"
 	canary          = "ResumeCanaryMachine-456"
 	runID           = "abcdefghijklmnop"
 	executionARN    = statePrefix + ":execution:" + review + ":" + runID
@@ -55,9 +54,9 @@ const (
 )
 
 var testFamilies = map[string]uint8{
-	"native-review": 7, "native-extract": 7, "native-normalize": 7,
-	"fixture-review": 7, "fixture-extract": 7, "fixture-normalize": 7,
-	"prepare": 5, "finalize": 5, "fixture-prepare": 2, "fixture-finalize": 2, "fixture-launch-failed": 2,
+	"native-review": 3, "native-extract": 3, "native-normalize": 3,
+	"fixture-review": 3, "fixture-extract": 3, "fixture-normalize": 3,
+	"prepare": 3, "finalize": 3,
 }
 
 func testInput() cloudstage.PrepareRequest {
@@ -290,7 +289,7 @@ func startHandler(t *testing.T) (lambda.Handler, *awsTransport, *bytes.Buffer) {
 		"MAR_BUCKET": testBucket, "MAR_CLUSTER_ARN": cluster, "MAR_RECORDER_QUEUE_ARN": testQueue,
 		"MAR_LIFECYCLE_TABLE": "test-table", "MAR_RECORDER_MAX_RECEIVE_COUNT": strconv.Itoa(testMaxReceives),
 		"MAR_RECORDER_NAMESPACE": string(jsonBytes(t, map[string]any{
-			"machines": []string{machineARN(review), machineARN(fixture), machineARN(canary)},
+			"machines": []string{machineARN(review), machineARN(canary)},
 			"families": testFamilies,
 		})),
 	}
@@ -771,30 +770,13 @@ func TestRecorderStopFamiliesAndRedelivery(t *testing.T) {
 	h, f, logs := startHandler(t)
 	deadline := time.Now().Add(time.Minute)
 	i := 0
-	for _, family := range []string{"native-review", "native-extract", "native-normalize", "fixture-review", "fixture-extract", "fixture-normalize", "prepare", "finalize", "fixture-prepare", "fixture-finalize", "fixture-launch-failed"} {
-		for j, machine := range []string{review, fixture, canary} {
+	for _, family := range []string{"native-review", "native-extract", "native-normalize", "fixture-review", "fixture-extract", "fixture-normalize", "prepare", "finalize"} {
+		for _, machine := range []string{review, canary} {
 			i++
 			arn := taskPrefix + fmt.Sprintf("%032x", i)
 			detail := ecsDetail(machine, family, arn)
 			invoke(t, h, stopEvent(t, detail), deadline, false)
 			key := fmt.Sprintf("ecs-stop-reports/%x.json", sha256.Sum256([]byte(arn)))
-			var want bool
-			switch family {
-			case "prepare", "finalize":
-				want = j != 1
-			case "fixture-prepare", "fixture-finalize", "fixture-launch-failed":
-				want = j == 1
-			default:
-				want = true
-			}
-			if !want {
-				assertLog(t, logs, "validate_event")
-				logs.Reset()
-				if f.objects[key] != nil {
-					t.Fatalf("untrusted family %s for %s was written", family, machine)
-				}
-				continue
-			}
 			assertLog(t, logs, "")
 			var stored taskproof.StopReport
 			if err := json.Unmarshal(f.objects[key], &stored); err != nil ||
@@ -949,7 +931,7 @@ func TestRecorderConflictReadBack(t *testing.T) {
 
 func TestRecorderRecordsFailedStartWithStopTime(t *testing.T) {
 	h, f, logs := startHandler(t)
-	detail := ecsDetail(fixture, "fixture-launch-failed", task)
+	detail := ecsDetail(review, "native-review", task)
 	detail["stopCode"] = "TaskFailedToStart"
 	delete(detail, "containers")
 	invoke(t, h, stopEvent(t, detail), time.Now().Add(time.Minute), false)
@@ -962,4 +944,38 @@ func TestRecorderRecordsFailedStartWithStopTime(t *testing.T) {
 		t.Fatalf("missing host facts caused failed-start evidence loss: %s (%v)", body, err)
 	}
 	assertLog(t, logs, "")
+}
+
+func TestRecorderSingleMachineNamespace(t *testing.T) {
+	f := &awsTransport{t: t, open: true, objects: map[string][]byte{}}
+	env := map[string]string{
+		"MAR_BUCKET": testBucket, "MAR_CLUSTER_ARN": cluster, "MAR_RECORDER_QUEUE_ARN": testQueue,
+		"MAR_LIFECYCLE_TABLE": "test-table", "MAR_RECORDER_MAX_RECEIVE_COUNT": strconv.Itoa(testMaxReceives),
+		"MAR_RECORDER_NAMESPACE": string(jsonBytes(t, map[string]any{
+			"machines": []string{machineARN(review)},
+			"families": map[string]uint8{"native-review": 1, "prepare": 1, "finalize": 1},
+		})),
+	}
+	cfg := aws.Config{
+		Region: region, HTTPClient: f, Credentials: credentials.NewStaticCredentialsProvider("synthetic", "synthetic", ""),
+	}
+	h, err := New(cfg, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("single-machine namespace failed: %v", err)
+	}
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(logctx.New(&logs, "review-recorder"))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	invoke(t, h, stopEvent(t, ecsDetail(review, "native-review", task)), time.Now().Add(time.Minute), false)
+	assertLog(t, &logs, "")
+	if len(f.objects) != 1 {
+		t.Fatalf("expected 1 stop report, got %d", len(f.objects))
+	}
+
+	// Unlisted machine is rejected.
+	arn2 := taskPrefix + strings.Repeat("b", 32)
+	invoke(t, h, stopEvent(t, ecsDetail(canary, "native-review", arn2)), time.Now().Add(time.Minute), false)
+	assertLog(t, &logs, "validate_event")
 }

@@ -40,10 +40,16 @@ const LifecycleStack = "MultiAgentReviewerLifecycle"
 
 const (
 	backupRetentionDays = 30
-	// waitLimit bounds Prepare, Pause and Back up, measured from the update's
-	// start; past it the update stops before anything changes. The CodeBuild
-	// job's timeout matches it.
+	// waitLimit bounds Prepare, Pause and starting Back up, measured from the
+	// update's start; past it the update stops before anything changes. The
+	// CodeBuild job's timeout matches it.
 	waitLimit = 15 * time.Minute
+	// backupWaitLimit bounds active AWS Backup jobs from BackupStarted so slow
+	// Aurora backups do not abort healthy updates at 15 minutes.
+	backupWaitLimit = 30 * time.Minute
+	// applyStartGrace guarantees at least 5 minutes after backups finish to
+	// finish planning checks and execute the first stack update.
+	applyStartGrace = 5 * time.Minute
 	// launchGrace is longer than the page Lambda's 30-second timeout, so a
 	// launch still in flight is never taken for one that never started.
 	launchGrace = time.Minute
@@ -103,8 +109,10 @@ type Updater struct {
 	Now                               func() time.Time
 	Vault, BackupRole, DeploymentRole string
 	// Signals and Tasks connect AWS events to the workflow's waits.
-	Signals Waiter
-	Tasks   TaskAPI
+	Signals    Waiter
+	Tasks      TaskAPI
+	Migrate    func(context.Context, Binding, *Operation, func() error) (bool, error)
+	KickReplay func(context.Context) error
 }
 
 // StepInput is one call from the update workflow. Step "wait" parks Token
@@ -360,15 +368,68 @@ func (o *Operation) clone() Operation {
 }
 
 // waiting is a step that is not done yet. Before Update changes anything, the
-// re-check comes no later than the 15-minute limit, so the limit is enforced
-// even when no event arrives.
+// re-check comes no later than the active step deadline, so the limit is
+// enforced even when no event arrives.
 func (u Updater) waiting(o *Operation, d time.Duration) StepOutput {
 	if !started(o) {
-		if left := waitLimit - u.now().Sub(o.Created) + time.Second; left < d {
+		if left := u.stepDeadline(o).Sub(u.now()) + time.Second; left < d {
 			d = left
 		}
 	}
 	return later(d)
+}
+
+func backupStart(o *Operation) time.Time {
+	if !o.BackupStarted.IsZero() {
+		return o.BackupStarted
+	}
+	return o.Created
+}
+
+func backupsComplete(o *Operation) bool {
+	if len(o.Backups) != 2 {
+		return false
+	}
+	for _, job := range o.Backups {
+		if job.State != string(bt.BackupJobStateCompleted) {
+			return false
+		}
+	}
+	return true
+}
+
+func backupDeadline(o *Operation) time.Time {
+	if backupsComplete(o) {
+		return applyDeadline(o)
+	}
+	if len(o.Backups) > 0 {
+		return backupStart(o).Add(backupWaitLimit)
+	}
+	return o.Created.Add(waitLimit)
+}
+
+func applyDeadline(o *Operation) time.Time {
+	d := o.Created.Add(waitLimit)
+	if !o.BackupEnded.IsZero() {
+		if grace := o.BackupEnded.Add(applyStartGrace); grace.After(d) {
+			d = grace
+		}
+	}
+	if maxD := o.Created.Add(waitLimit + backupWaitLimit + applyStartGrace); d.After(maxD) {
+		d = maxD
+	}
+	return d
+}
+
+func (u Updater) stepDeadline(o *Operation) time.Time {
+	switch o.Step {
+	case "backup":
+		return backupDeadline(o)
+	case "apply":
+		return applyDeadline(o)
+	default:
+		return o.Created.Add(waitLimit)
+	}
 }
 
 // later is a step that is not done yet and has no time limit of its own.
@@ -571,6 +632,7 @@ func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error)
 			"aurora":   cluster,
 			"dynamodb": fmt.Sprintf("arn:aws:dynamodb:%s:%s:table/%s", st.Binding.Region, st.Binding.Account, st.Binding.AppTable),
 		}
+		o.BackupStarted = u.now()
 		o.Backups = map[string]BackupJob{}
 		for _, kind := range []string{"aurora", "dynamodb"} {
 			// Prepare runs beside Back up, so its failure can end the update
@@ -630,6 +692,9 @@ func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error)
 			return StepOutput{}, fmt.Errorf("the %s backup ended %s (AWS Backup job %s). %s", backupLabel(kind), out.State, job.Job, unchanged(o))
 		}
 	}
+	if complete && o.BackupEnded.IsZero() {
+		o.BackupEnded, changed = u.now(), true
+	}
 	// Prepare runs alongside Back up. Wait for all three checked plans before
 	// starting Update so an invalid change set cannot reach execution.
 	unplanned := len(o.Changes) == 0
@@ -646,7 +711,11 @@ func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error)
 		case complete:
 			waiting = "CloudFormation was still planning the stack updates"
 		}
-		if e := u.late(o, waiting, again); e != nil {
+		if !complete {
+			if u.now().After(backupStart(o).Add(backupWaitLimit)) {
+				return StepOutput{}, fmt.Errorf("%s %d minutes after backups started. %s Start the update again %s", waiting, int(backupWaitLimit.Minutes()), unchanged(o), again)
+			}
+		} else if e := u.applyLate(o, waiting, again); e != nil {
 			return StepOutput{}, e
 		}
 		if changed {
@@ -688,6 +757,19 @@ func (u Updater) images(o *Operation) (StepOutput, error) {
 		return StepOutput{}, e
 	}
 	return u.waiting(o, recheck), nil
+}
+
+// applyLate stops the update before Apply changes anything once applyDeadline
+// has passed.
+func (u Updater) applyLate(o *Operation, waiting, again string) error {
+	d := applyDeadline(o)
+	if !u.now().After(d) {
+		return nil
+	}
+	if d.Equal(o.Created.Add(waitLimit)) {
+		return fmt.Errorf("%s %d minutes after the update started. %s Start the update again %s", waiting, int(waitLimit.Minutes()), unchanged(o), again)
+	}
+	return fmt.Errorf("%s %d minutes after backups finished. %s Start the update again %s", waiting, int(applyStartGrace.Minutes()), unchanged(o), again)
 }
 
 // late stops the update before Apply changes anything once waitLimit has
@@ -739,7 +821,7 @@ func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) 
 	// happens before it is started; after that, CloudFormation finishing or
 	// rolling back decides the outcome.
 	if !started(o) {
-		if e := u.late(o, "Updating the stacks had not started", "later"); e != nil {
+		if e := u.applyLate(o, "Updating the stacks had not started", "later"); e != nil {
 			return StepOutput{}, e
 		}
 	}
@@ -800,7 +882,7 @@ func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) 
 			// A later invocation cannot tell an unsent request from one that
 			// CloudFormation does not report yet, so it only repeats it.
 			if first {
-				if e := u.late(o, "Updating the stacks had not started", "later"); e != nil {
+				if e := u.applyLate(o, "Updating the stacks had not started", "later"); e != nil {
 					slog.InfoContext(applyCtx, "stack_apply_receipt", "operation", "apply_change_set", "outcome", "blocked", "reason", "update_window_expired")
 					return StepOutput{}, e
 				}
@@ -944,6 +1026,11 @@ func (u Updater) inspect(ctx context.Context, c StackChange, o *Operation) (stri
 		case ct.ChangeSetStatusFailed:
 			reason := aws.ToString(page.StatusReason)
 			if strings.Contains(reason, "didn't contain changes") || strings.Contains(reason, "No updates are to be performed") {
+				_, delErr := u.Stacks.DeleteChangeSet(ctx, &cloudformation.DeleteChangeSetInput{ChangeSetName: aws.String(c.ChangeSet)})
+				var api smithy.APIError
+				if delErr != nil && !(errors.As(delErr, &api) && api.ErrorCode() == "ChangeSetNotFound") {
+					slog.ErrorContext(ctx, "lifecycle_change_set_delete_failed", "stack", c.Stack, "change_set", c.ChangeSet, "reason", SafeDiagnostic(delErr))
+				}
 				return "noop", nil
 			}
 			slog.ErrorContext(ctx, "lifecycle_change_set_failed", "stack", c.Stack, "change_set", c.ChangeSet, "reason", reason)
@@ -1084,14 +1171,43 @@ func resuming(e error) bool {
 	return errors.As(e, new(*rdsdatatypes.DatabaseResumingException)) || errors.As(e, new(*rdsdatatypes.DatabaseUnavailableException))
 }
 
-// check confirms that the endpoints respond and no review history was lost.
+// check runs any forward-only schema migration and confirms that the endpoints
+// respond and no review history was lost.
 func (u Updater) check(ctx context.Context, st, next State) (StepOutput, error) {
-	if e := u.verified(ctx, st.Binding, next.Operation); errors.Is(e, errResuming) {
+	o := next.Operation
+	if !o.Migrated && u.Migrate != nil {
+		if o.MigrationTask == "" {
+			u.wakeHistory(ctx)
+		}
+		save := func() error {
+			var se error
+			st, next, se = u.commit(ctx, st, next)
+			o = next.Operation
+			return se
+		}
+		done, e := u.Migrate(ctx, st.Binding, o, save)
+		if errors.Is(e, errResuming) {
+			return later(recheck), nil
+		}
+		if e != nil {
+			return StepOutput{}, fmt.Errorf(checkFailed+"%s", SafeDiagnostic(e))
+		}
+		if !done {
+			return later(recheck), nil
+		}
+		if !o.Migrated {
+			o.Migrated = true
+			if e := save(); e != nil {
+				return StepOutput{}, e
+			}
+		}
+	}
+	if e := u.verified(ctx, st.Binding, o); errors.Is(e, errResuming) {
 		return later(recheck), nil
 	} else if e != nil {
 		return StepOutput{}, e
 	}
-	next.Operation.Checked = true
+	o.Checked = true
 	_, e := u.save(ctx, st, next)
 	return StepOutput{Done: e == nil}, e
 }
@@ -1168,6 +1284,11 @@ func (u Updater) resume(ctx context.Context, st, next State) (StepOutput, error)
 		o.Phase, o.Failure = "complete", ""
 	}
 	_, e = u.save(ctx, st, next)
+	if e == nil && next.AdmissionOpen && u.KickReplay != nil {
+		if ke := u.KickReplay(ctx); ke != nil {
+			slog.WarnContext(ctx, "lifecycle_kick_replay_failed", "operation", o.ID, "reason", SafeDiagnostic(ke))
+		}
+	}
 	return StepOutput{Done: e == nil}, e
 }
 
@@ -1241,6 +1362,11 @@ func (u Updater) fail(ctx context.Context, st, next State, message string, workf
 		}
 	}
 	_, e := u.save(ctx, st, next)
+	if e == nil && !st.AdmissionOpen && next.AdmissionOpen && u.KickReplay != nil {
+		if ke := u.KickReplay(ctx); ke != nil {
+			slog.WarnContext(ctx, "lifecycle_kick_replay_failed", "operation", o.ID, "reason", SafeDiagnostic(ke))
+		}
+	}
 	return StepOutput{Done: e == nil}, e
 }
 
@@ -1597,6 +1723,9 @@ func (c Controller) RetryChecks(ctx context.Context, owner, revision int64) erro
 	next.Operation = &o
 	o.Attempt++
 	o.Phase, o.Step, o.Updated, o.Failure, o.Checked = "running", "check", c.now(), "", false
+	if !o.Migrated {
+		o.MigrationToken, o.MigrationTask = "", ""
+	}
 	o.Cleanup = time.Time{} // the earlier attempt's failure handling, now finished
 	return c.run(ctx, st, next, true)
 }

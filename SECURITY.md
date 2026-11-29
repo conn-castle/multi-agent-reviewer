@@ -64,7 +64,13 @@ IAM `Deny` policies on `s3:DeleteObject`, `s3:DeleteObjectVersion`,
 `/multi-agent-reviewer/license/*` SSM parameters (`ssm:GetParameter`,
 `ssm:GetParameters`), and `ssm:GetParametersByPath` (`*`), while GitHub App
 private keys and Aurora database secrets are not granted or injected into
-provider stage tasks (no explicit IAM `Deny` policy exists for them).
+provider stage tasks (no explicit IAM `Deny` policy exists for them). At the
+bucket level, the `MarAssets/Artifacts` bucket policy (`DenyArtifactDeletion` in
+`infrastructure/lib/storage.ts`) denies `s3:DeleteObject` and
+`s3:DeleteObjectVersion` to MAR's own IAM roles (`aws:PrincipalArn` `ArnLike`
+patterns matching `${stackName}-*`, `MultiAgentReviewer-*`,
+`MultiAgentReviewerLifecycle-*`, and `MultiAgentReviewerLifecyc-*`), rather
+than `*`, so customer AWS account administrators retain delete authority.
 
 Even with those controls, a malicious pull request or prompt injection can
 execute arbitrary commands inside the ephemeral Fargate container and:
@@ -129,4 +135,20 @@ execute arbitrary commands inside the ephemeral Fargate container and:
   URLs (`AuthType: NONE`) protected in application code by GitHub webhook HMAC
   signature verification (`Webhook`) and customer-owned GitHub App OAuth,
   `__Host-` cookies, CSRF protection, and an explicit numeric GitHub user-ID
-  allowlist (`Management`).
+  allowlist (`Management`). `Webhook`, `Management`, and `ControlHTTP` support
+  an opt-in `-c functionUrlConcurrencyCap=<N>` deployment guardrail
+  (`reservedConcurrentExecutions`, unset by default).
+- **S3 Object Lock, retention, and uninstall:** `MarAssets/Artifacts`
+  (`infrastructure/lib/release.ts`) enables S3 Object Lock
+  (`objectLockEnabled: true`) without any default `COMPLIANCE` retention, MAR
+  writes objects (`internal/artifacts/s3.go`) without per-object `COMPLIANCE`
+  retention headers, and no scheduled object-lock renewal exists. MAR
+  runtime roles remain blocked from deleting artifacts, while customer AWS
+  account administrators retain authority to delete objects (for example, to
+  purge accidentally committed secrets or PII beyond `internal/credential/`'s
+  best-effort screening) or run a full teardown with `node scripts/uninstall.mjs`
+  (`--plan`, `--execute`, `--cleanup-setup-only`, which fails loudly if any
+  legacy `COMPLIANCE`-locked objects remain on preexisting buckets). Temporary
+  prefixes expire via S3 lifecycle rules (`snapshots/` and `status-queue/` after
+  14 days current / 1 day noncurrent; `releases/` after 30 days current / 7 days
+  noncurrent).

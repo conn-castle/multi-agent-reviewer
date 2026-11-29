@@ -173,6 +173,19 @@ func TestCloudStageHeartbeatTracksLiveReviewAndStops(t *testing.T) {
 	}
 }
 
+type emptyStore struct{}
+
+func (emptyStore) HeadBucket(context.Context, string) error { return nil }
+func (emptyStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
+	return errors.New("read-only store")
+}
+func (emptyStore) GetVerified(context.Context, string, string, io.Writer, int64, string) error {
+	return errors.New("object not found")
+}
+func (emptyStore) GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error) {
+	return 0, "", errors.New("object not found")
+}
+
 func TestReviewStartupHeartbeatCarriesReviewerIdentity(t *testing.T) {
 	const request = `{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","provider":"codex","provider_attempt_id":"codexattempt0001","fixture":true`
 	for _, tc := range []struct {

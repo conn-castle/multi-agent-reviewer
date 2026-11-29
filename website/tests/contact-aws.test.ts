@@ -82,7 +82,7 @@ test("AWS contact delivery enforces a shared limit and reports an unconfirmed se
     delete process.env.AWS_PROFILE;
     delete process.env.AWS_SESSION_TOKEN;
     delete process.env.AWS_ENDPOINT_URL_DYNAMODB;
-    delete process.env.AWS_ENDPOINT_URL_SES_V2;
+    delete process.env.AWS_ENDPOINT_URL_SESV2;
 
     const results = await Promise.all(
       Array.from({ length: 6 }, () => submit()),

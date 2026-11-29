@@ -4,17 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ecs"
-	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/smithy-go"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
 // captureServiceFailures installs the production JSON logger into a buffer and
@@ -34,38 +29,6 @@ func captureServiceFailures(t *testing.T) func() []map[string]any {
 			}
 		}
 		return records
-	}
-}
-
-// A failed hosted-auth AWS call is logged with the attempt it belongs to,
-// including the stop call made after the caller's wait failed.
-func TestAuthenticateServiceFailuresCarryAttemptCorrelation(t *testing.T) {
-	records := captureServiceFailures(t)
-	throttled := &smithy.GenericAPIError{Code: "ThrottlingException", Message: "sensitive SDK text"}
-	api := &fakeECS{describeErr: throttled, stopErr: throttled, run: &ecs.RunTaskOutput{Tasks: []ecstypes.Task{{TaskArn: aws.String("arn:task")}}}}
-	var attemptID string
-	err := Authenticate(context.Background(), AuthOptions{Provider: reviewer.Codex, Stdout: io.Discard, Progress: func(id, _ string) { attemptID = id }},
-		Clients{Barrier: openAdmission{}, ECS: api, SSM: &hostedSSM{values: map[string]string{}}}, testAuthOutputs())
-	if err == nil || attemptID == "" {
-		t.Fatalf("err=%v attempt=%q", err, attemptID)
-	}
-	if got := AuthFailureReason(err); got != "task_observation_failed" {
-		t.Fatalf("failure reason=%q", got)
-	}
-	got := records()
-	operations := map[string]bool{}
-	for _, record := range got {
-		operations[record["aws_operation"].(string)] = true
-		if record["attempt_id"] != attemptID || record["provider"] != reviewer.Codex || record["task_arn"] != "arn:task" {
-			t.Fatalf("uncorrelated service failure: %v", record)
-		}
-	}
-	if !operations["DescribeTasks"] || !operations["StopTask"] {
-		t.Fatalf("records=%v", got)
-	}
-	// The primary cause leads; the stop failure is appended.
-	if detail := reviewer.FailureMessage(err); detail != err.Error() || !bytes.HasPrefix([]byte(detail), []byte("hosted auth task could not be described: ")) || !bytes.Contains([]byte(detail), []byte("; stop also failed: hosted auth task could not be stopped: ")) {
-		t.Fatalf("detail=%q", detail)
 	}
 }
 

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +37,19 @@ var ErrConflict = errors.New("maintenance state changed; reload and retry")
 const Partition = "lifecycle"
 const Control = "control"
 
+const (
+	finishedWriterTTL    = 90 * 24 * time.Hour
+	rejectedWriterTTL    = 7 * 24 * time.Hour
+	maxLambdaWriterLease = 14*time.Minute + 58*time.Second
+	maxFinishAttempts    = 4
+)
+
+const (
+	maxTxConflictAttempts = 5
+	txConflictBaseDelay   = 25 * time.Millisecond
+	txConflictMaxDelay    = 400 * time.Millisecond
+)
+
 type API interface {
 	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
 	TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
@@ -47,6 +62,9 @@ type Store struct {
 
 // PartitionFor separates untrusted application writes from controller authority.
 func PartitionFor(sk string) string {
+	if strings.HasPrefix(sk, "finished/") {
+		return "lifecycle-writer"
+	}
 	for _, prefix := range []string{"writer/", "intent/", "delivery/", "provision/", "status/"} {
 		if strings.HasPrefix(sk, prefix) {
 			return "lifecycle-" + strings.TrimSuffix(prefix, "/")
@@ -70,26 +88,99 @@ func N(v int64) types.AttributeValue {
 func Check(table, gate string) types.TransactWriteItem {
 	return types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: aws.String(table), Key: Key(Control), ConditionExpression: aws.String("#gate = :open"), ExpressionAttributeNames: map[string]string{"#gate": gate}, ExpressionAttributeValues: map[string]types.AttributeValue{":open": &types.AttributeValueMemberBOOL{Value: true}}}}
 }
-func Conflict(err error) bool {
-	var c *types.TransactionCanceledException
-	if !errors.As(err, &c) {
+func isTransactionConflict(err error) bool {
+	var conflict *types.TransactionConflictException
+	if errors.As(err, &conflict) {
+		return true
+	}
+	var canceled *types.TransactionCanceledException
+	if !errors.As(err, &canceled) {
 		return false
 	}
-	for _, r := range c.CancellationReasons {
-		if aws.ToString(r.Code) == "ConditionalCheckFailed" || aws.ToString(r.Code) == "TransactionConflict" {
+	hasConflict := false
+	for _, r := range canceled.CancellationReasons {
+		code := aws.ToString(r.Code)
+		if code == "TransactionConflict" {
+			hasConflict = true
+			continue
+		}
+		if code != "" && code != "None" {
+			return false
+		}
+	}
+	return hasConflict
+}
+
+func isConditionalCheckFailed(err error) bool {
+	var canceled *types.TransactionCanceledException
+	if !errors.As(err, &canceled) {
+		return false
+	}
+	for _, r := range canceled.CancellationReasons {
+		if aws.ToString(r.Code) == "ConditionalCheckFailed" {
 			return true
 		}
 	}
 	return false
 }
 
+func Conflict(err error) bool {
+	return isTransactionConflict(err) || isConditionalCheckFailed(err)
+}
+
+func jitterDelay(delay time.Duration) time.Duration {
+	half := delay / 2
+	if half <= 0 {
+		return delay
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func transactWithRetry(ctx context.Context, api API, in *dynamodb.TransactWriteItemsInput) (*dynamodb.TransactWriteItemsOutput, error) {
+	var lastErr error
+	for attempt := 0; attempt < maxTxConflictAttempts; attempt++ {
+		out, err := api.TransactWriteItems(ctx, in)
+		if err == nil || !isTransactionConflict(err) {
+			return out, err
+		}
+		lastErr = err
+		if attempt+1 == maxTxConflictAttempts {
+			break
+		}
+		delay := txConflictBaseDelay << attempt
+		if delay > txConflictMaxDelay {
+			delay = txConflictMaxDelay
+		}
+		timer := time.NewTimer(jitterDelay(delay))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, lastErr
+}
+
 // logRegistrationCancelled records DynamoDB's reason codes, in transaction-item
 // order, for a cancelled registration transaction. A failed condition is a
 // race the code handles, so it is Info; any other reason is a Warn. It does
-// nothing unless err is a cancelled transaction.
+// nothing unless err is a cancelled transaction or standalone conflict.
 func logRegistrationCancelled(ctx context.Context, operation, kind string, err error) {
 	var canceled *types.TransactionCanceledException
 	if !errors.As(err, &canceled) {
+		var conflict *types.TransactionConflictException
+		if !errors.As(err, &conflict) {
+			return
+		}
+		attrs := []slog.Attr{
+			slog.String("operation", operation),
+			slog.Any("cancellation_reason_codes", []string{"TransactionConflict"}),
+		}
+		if kind != "" {
+			attrs = append(attrs, slog.String("writer_kind", kind))
+		}
+		slog.LogAttrs(ctx, slog.LevelWarn, "maintenance_registration_cancelled", attrs...)
 		return
 	}
 	level := slog.LevelInfo
@@ -170,7 +261,7 @@ func (s Store) Register(ctx context.Context, w Writer, admission bool) error {
 	if w.LaunchedAt != 0 {
 		item["launched_at"] = N(w.LaunchedAt)
 	}
-	_, err := s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{Check(s.Table, gate), {Put: &types.Put{TableName: aws.String(s.Table), Item: item, ConditionExpression: aws.String("attribute_not_exists(pk)")}}}})
+	_, err := transactWithRetry(ctx, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{Check(s.Table, gate), {Put: &types.Put{TableName: aws.String(s.Table), Item: item, ConditionExpression: aws.String("attribute_not_exists(pk)")}}}})
 	if Conflict(err) {
 		open, e := s.Open(ctx, gate)
 		if e == nil && !open {
@@ -189,24 +280,110 @@ func (s Store) Register(ctx context.Context, w Writer, admission bool) error {
 	return nil
 }
 func (s Store) Finish(ctx context.Context, id string) error {
-	// Keep managed launch identities/receipts permanently: native idempotency
-	// expires, so deleting this row could turn old re-entry into a second launch.
-	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + id), ConsistentRead: aws.Bool(true)})
-	if e != nil {
-		return e
-	}
-	if out != nil {
-		request, _ := out.Item["launch_request"].(*types.AttributeValueMemberS)
-		if request != nil && request.Value != "" {
-			_, e = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Update: &types.Update{TableName: aws.String(s.Table), Key: Key("writer/" + id), UpdateExpression: aws.String("SET launch_state=:finished"), ConditionExpression: aws.String("launch_request=:request"), ExpressionAttributeValues: map[string]types.AttributeValue{":finished": S("finished"), ":request": request}}}}})
+	// Archive managed launch identities/receipts under finished/<id> with TTL so
+	// Writers() scans only active writer/ rows while re-entry stays bounded.
+	for attempt := 0; attempt < maxFinishAttempts; attempt++ {
+		out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + id), ConsistentRead: aws.Bool(true)})
+		if e != nil {
 			return e
 		}
+		if out == nil || len(out.Item) == 0 {
+			_, e = transactWithRetry(ctx, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Delete: &types.Delete{TableName: aws.String(s.Table), Key: Key("writer/" + id)}}}})
+			if e != nil {
+				return fmt.Errorf("finish maintenance writer: %w", e)
+			}
+			return nil
+		}
+		request, _ := out.Item["launch_request"].(*types.AttributeValueMemberS)
+		if request == nil || request.Value == "" {
+			_, e = transactWithRetry(ctx, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Delete: &types.Delete{TableName: aws.String(s.Table), Key: Key("writer/" + id)}}}})
+			if e != nil {
+				return fmt.Errorf("finish maintenance writer: %w", e)
+			}
+			return nil
+		}
+		archived := maps.Clone(out.Item)
+		archived["pk"] = S(PartitionFor("finished/" + id))
+		archived["sk"] = S("finished/" + id)
+		archived["launch_state"] = S("finished")
+		archived["expires"] = N(time.Now().Add(finishedWriterTTL).Unix())
+
+		conds := []string{"attribute_exists(pk)", "launch_request=:request"}
+		values := map[string]types.AttributeValue{":request": request}
+		for _, attr := range []struct {
+			name string
+			val  string
+		}{
+			{"launch_state", ":launch_state"},
+			{"launch_response", ":launch_response"},
+			{"task_arn", ":task_arn"},
+			{"launched_at", ":launched_at"},
+		} {
+			if v, ok := out.Item[attr.name]; ok {
+				conds = append(conds, attr.name+"="+attr.val)
+				values[attr.val] = v
+			} else {
+				conds = append(conds, "attribute_not_exists("+attr.name+")")
+			}
+		}
+
+		_, e = transactWithRetry(ctx, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+			{Delete: &types.Delete{
+				TableName:                 aws.String(s.Table),
+				Key:                       Key("writer/" + id),
+				ConditionExpression:       aws.String(strings.Join(conds, " AND ")),
+				ExpressionAttributeValues: values,
+			}},
+			{Put: &types.Put{
+				TableName:           aws.String(s.Table),
+				Item:                archived,
+				ConditionExpression: aws.String("attribute_not_exists(pk)"),
+			}},
+		}})
+		if e == nil {
+			return nil
+		}
+		if !isConditionalCheckFailed(e) {
+			return e
+		}
+		wOut, wErr := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + id), ConsistentRead: aws.Bool(true)})
+		if wErr != nil {
+			return wErr
+		}
+		if wOut != nil && len(wOut.Item) > 0 {
+			// Another writer updated writer/<id> in-flight; retry with the fresh snapshot.
+			continue
+		}
+		fOut, fErr := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("finished/" + id), ConsistentRead: aws.Bool(true)})
+		if fErr != nil {
+			return fErr
+		}
+		if fOut != nil {
+			if finReq, ok := fOut.Item["launch_request"].(*types.AttributeValueMemberS); ok && finReq.Value == request.Value {
+				return nil
+			}
+		}
+		return e
 	}
-	_, e = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Delete: &types.Delete{TableName: aws.String(s.Table), Key: Key("writer/" + id)}}}})
+	return fmt.Errorf("finish maintenance writer conflicted repeatedly (%s): %w", id, ErrConflict)
+}
+
+func (s Store) getWriterOrFinished(ctx context.Context, id string) (string, map[string]types.AttributeValue, error) {
+	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + id), ConsistentRead: aws.Bool(true)})
 	if e != nil {
-		return fmt.Errorf("finish maintenance writer: %w", e)
+		return "", nil, e
 	}
-	return nil
+	if out != nil && len(out.Item) > 0 {
+		return "writer/" + id, out.Item, nil
+	}
+	fin, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("finished/" + id), ConsistentRead: aws.Bool(true)})
+	if e != nil {
+		return "", nil, e
+	}
+	if fin != nil && len(fin.Item) > 0 {
+		return "finished/" + id, fin.Item, nil
+	}
+	return "", nil, nil
 }
 func (s Store) Writers(ctx context.Context) ([]Writer, error) {
 	return s.writers(ctx, "writer/")
@@ -287,7 +464,7 @@ func writerFrom(item map[string]types.AttributeValue) (Writer, bool, error) {
 	return Writer{ID: id[7:], Kind: read("kind"), Native: read("native"), Pin: read("pin"), Token: read("token"), Definition: read("definition"), TaskARN: read("task_arn"), LaunchOwner: read("launch_owner"), LaunchState: read("launch_state"), Request: read("launch_request"), Started: num("started"), NotBefore: num("not_before"), LaunchedAt: num("launched_at")}, true, nil
 }
 func LambdaWriter(id string, now time.Time) Writer {
-	return Writer{ID: id, Kind: "lambda", Started: now.Unix(), NotBefore: now.Add(16 * time.Minute).Unix()}
+	return Writer{ID: id, Kind: "lambda", Started: now.Unix(), NotBefore: now.Add(maxLambdaWriterLease).Unix()}
 }
 
 // CheckEpoch prevents a delayed, unadmitted execution prepared before maintenance

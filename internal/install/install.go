@@ -143,6 +143,9 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if err := b.validateTemplates(); err != nil {
 		return err
 	}
+	if len(opts.CatalogURL) > 160 {
+		return fail("invalid_arguments", "catalog URL must be at most 160 characters", nil)
+	}
 	cfg, err := AWSConfig(ctx, opts)
 	if err != nil {
 		return err
@@ -243,6 +246,11 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		}
 
 		if bootstrap || outputs["InstallPhase"] != "bootstrap" {
+			if !bootstrap {
+				if err = ensureHistoryDeletionProtection(ctx, cfn, b.ApplicationTemplate, bundleID); err != nil {
+					return err
+				}
+			}
 			return phaseOutputs(outputs, bootstrap)
 		}
 		existing, err = findStack(ctx, cfn, aws.ToString(existing.StackId))
@@ -425,6 +433,9 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if existing == nil && catalogURL != "" {
 		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("CatalogURL"), ParameterValue: aws.String(catalogURL)})
 	}
+	if (bootstrap || existing == nil || isBootstrap(existing)) && templateHasParameter(template, "HistoryDeletionProtection") {
+		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("HistoryDeletionProtection"), ParameterValue: aws.String("false")})
+	}
 	outputs, err := ensureStack(ctx, cfn, &cloudformation.CreateStackInput{
 		StackName:   aws.String("MultiAgentReviewer"),
 		TemplateURL: aws.String(fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", assets["Bucket"], opts.Region, key)),
@@ -435,6 +446,11 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	}
 	if err = validateOutputs(outputs); err != nil {
 		return err
+	}
+	if !bootstrap {
+		if err = ensureHistoryDeletionProtection(ctx, cfn, b.ApplicationTemplate, bundleID); err != nil {
+			return err
+		}
 	}
 	if err = phaseOutputs(outputs, bootstrap); err != nil {
 		return err
@@ -498,9 +514,6 @@ func checkAssetBindings(assets, application *cfntypes.Stack) error {
 }
 
 func requiredApplicationOutputs(outputs map[string]string) error {
-	if outputs["FixtureStateMachineArn"] == "" {
-		return fail("application_outputs_missing", "deployment completed without fixture workflow output", nil)
-	}
 	if outputs["ManagementUrl"] == "" {
 		return fail("application_outputs_missing", "deployment completed without management URL output", nil)
 	}

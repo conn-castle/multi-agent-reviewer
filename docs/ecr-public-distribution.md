@@ -1,13 +1,13 @@
 # ECR Public release distribution
 
-Issue #98 makes the source path interface5 only. Official images use one actual
+The browser installer uses installer interface 5 (`installer_interface: 5`). Official images use one actual
 publisher alias and exactly nine repositories:
 `public.ecr.aws/<alias>/mar/<target>@sha256:<digest>`. All targets, templates,
 linux/amd64 single-platform validation and the original `Bundle.ID()` algorithm
 remain required. A release artifact's byte SHA-256 is separate from that ID.
 
 `package-browser-release` copies the exact preparation worker and original `release.json`
-(maximum 2 MiB) without reserializing it. `manifest.json` identifies interface5,
+(maximum 2 MiB) without reserializing it. `manifest.json` identifies `installer_interface: 5`,
 the release ID, and the worker/release byte lengths and SHA-256 values. The browser metadata
 packager has no registry credentials, image downloads, `images/`, OCI export or `bundle.tar`.
 The website signs version-pinned private worker/metadata objects only; image
@@ -19,71 +19,64 @@ CSRF and customer-owned deployment controls still apply.
 
 ## Publisher prerequisites and publication gates
 
-The vendor account is **555566667777**, region **us-east-1**. On October 30,
-2026, authorized release preparation provisioned the
-`mar-ecr-public-publisher` stack with nine empty retained repositories, the
-GitHub OIDC provider and `MarECRPublicPublisher` role. The verified ACTIVE public
-alias is **v4f0t3y0**. Repository Actions variables `MAR_ECR_PUBLIC_ALIAS` and
-`MAR_ECR_PUBLIC_PUBLISHER_ROLE` are configured and read back. No release image has
-been published; exact-base native acquisition and real AWS upgrade qualification
-remain prerequisites to publication/cutover.
+The publisher deploys into `<publisher-account-id>`, region **us-east-1**,
+using the `mar-ecr-public-publisher` stack with nine retained repositories,
+the GitHub OIDC provider, `MarECRPublicPublisher`, `MarECRPublicReader`,
+`MarReleaseWithdrawal`, and the retained versioned `ArtifactBucket` plus
+CloudFront OAC distribution. Repository Actions variables `MAR_ECR_PUBLIC_ALIAS`,
+`MAR_ECR_PUBLIC_PUBLISHER_ROLE`, and `MAR_ECR_PUBLIC_READER_ROLE` supply the
+active public alias and role ARNs.
 
-Read-only policy simulation allowed inventory/push in `mar/trusted` and denied
-unrelated repository writes and deletion. The policy readback covers all nine
-repositories. An actual GitHub OIDC publisher invocation is still required; a
-policy simulation is not that proof.
-AWS accounts **111122223333** and **333344445555** contain protected installations
-and accumulating data. Neither installation nor its data is disposable; do not
-use either for destructive qualification, reset or cleanup. The October 30
-qualification authorization covers only new, uniquely owned synthetic fixtures
-in separately inspected `333344445555` / `us-west-2`. It grants no standing
-permission for later tests or changes to existing resources. Both accounts'
-existing installations, history and recovery material remain protected.
+Existing protected installations and accumulating review history are never
+disposable; never use protected accounts for destructive qualification, reset,
+or cleanup.
 
 `infrastructure/ecr-public-publisher.json` is the canonical, reviewable publisher
-template. Edit it directly. Inspect the deployed stack and all
+template (reconciled against the live `mar-ecr-public-publisher` stack). Edit it
+directly. Inspect the deployed stack and all
 existing resources before provisioning or updating publisher infrastructure.
 The tracked template owns the OIDC provider and retains it and all nine
-repositories. Its existing repository/OIDC identities match the original deployed stack; the additive artifact resources below still need deployment. Import or
-reconcile any preexisting provider rather than recreating it or removing its
-retained ownership record. Import or reconcile existing repositories instead of
-replacing them. Its role trusts only audience `sts.amazonaws.com` and
+repositories. Import or reconcile any preexisting provider rather than recreating
+it or removing its retained ownership record. Import or reconcile existing
+repositories instead of replacing them. The publisher role trusts only audience
+`sts.amazonaws.com` and
 `repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*`.
-The direct read-only GitHub API response for
-`repos/conn-castle/multi-agent-reviewer/actions/oidc/customization/sub` reported
-`use_default=true`, `use_immutable_subject=true` and that repository-ID prefix.
-Recheck the actual subject before provisioning. This is repository/tag scope,
+Recheck the actual repository OIDC subject customization before provisioning a
+new publisher environment. This is repository/tag scope,
 not workflow-only enforcement. The active `Owner release tags` ruleset restricts
 creation, update and deletion of flat `refs/tags/v*` and nested
-`refs/tags/v*/**/*` tags to the numeric GitHub owner
-`nicholasjconn` (350756). The owner can still intentionally run a tagged workflow;
+`refs/tags/v*/**/*` tags to the repository owner (`<repo-owner>`, numeric ID
+`<owner-github-id>`). The owner can still intentionally run a tagged workflow;
 review every workflow that can request OIDC on a release tag. Required branch CI
 checks remain enforced separately.
 [GitHub documents that AWS does not support custom OIDC claims](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws);
 no `job_workflow_ref` IAM condition or subject-setting mutation is used. ECR push permissions cover
 only those repositories, without create/delete/policy writes. Authentication
 uses OIDC, with no long-lived AWS keys. The AWS credentials action is pinned to
-commit `8e892652a41b1e9ca2f311aa8742dfd36271f739`, verified against upstream during
-implementation (2026-10-28 UTC).
+commit `8e892652a41b1e9ca2f311aa8742dfd36271f739`.
 
-The package job uses the separate retained `MarECRPublicPackageReader` role,
-added by this template, with only `ecr-public:GetAuthorizationToken` and
-`sts:GetServiceBearerToken`. It cannot push images, write S3 artifacts or mutate
-infrastructure. Its trust uses `StringEquals` for audience `sts.amazonaws.com`
-and the exact immutable environment subject
+The `package` job uses the separate `MarECRPublicReader` role (`PackageReaderRole`
+in `infrastructure/ecr-public-publisher.json`), whose `ReadPublicBases` policy
+grants four least-privilege statements:
+1. `ecr-public:GetAuthorizationToken` and `sts:GetServiceBearerToken` on `*`
+2. `cloudformation:DescribeStacks` on `arn:aws:cloudformation:us-east-1:<publisher-account-id>:stack/mar-ecr-public-publisher/*`
+3. `s3:GetObject` on `${ArtifactBucket.Arn}/releases/*`
+4. `s3:ListBucket` on `ArtifactBucket`
+
+It cannot push images, write S3 artifacts, or mutate infrastructure. Its trust
+uses `StringEquals` for audience `sts.amazonaws.com` and the exact immutable
+environment subject
 `repo:conn-castle@256624241/multi-agent-reviewer@1355324347:environment:release-package-reader`.
-That subject cannot match the existing publisher's tag-form trust; the publisher
-role, its grants and all preexisting resources remain unchanged.
+That subject cannot match the publisher's tag-form trust; `MarECRPublicPublisher`
+and `MarReleaseWithdrawal` remain separate roles.
 
-Before using this workflow, the owner must create the GitHub environment
-`release-package-reader` and restrict its deployment policy to `v*` tags, inspect
-and deploy the additive reader-role change without replacing existing resources,
-and configure `MAR_ECR_PUBLIC_READER_ROLE` from `PackageReaderRoleArn`.
+When provisioning a new publisher environment from scratch, create the GitHub
+environment `release-package-reader` with deployment policy restricted to `v*`
+tags, deploy `infrastructure/ecr-public-publisher.json`, and configure
+`MAR_ECR_PUBLIC_READER_ROLE` from `PackageReaderRoleArn` (`MarECRPublicReader`).
 Referencing an unconfigured environment may automatically create it without
-protections. These are setup prerequisites, not actions performed by this code
-change. Verify the actual minted environment subject and assumed reader role
-before a live release; retained API subject settings and offline tests do not
-establish that live proof.
+protections. On the reconciled vendor stack, these resources and environment
+protections are already deployed (`UPDATE_COMPLETE`).
 
 The pinned credential action supports `output-env-credentials: false` with
 `output-credentials: true`. Only the `package-release.mjs` invocation consumes
@@ -167,7 +160,7 @@ Docker config/layer media types and valid digest/size descriptors, then verify
 linux/amd64 and all source labels. The upstream
 [buildx raw printer preserves bytes without adding a newline](https://raw.githubusercontent.com/docker/buildx/master/util/imagetools/printers.go).
 Small manifest and provenance records live under
-`.agent-layer/tmp/release-images/candidate-<sha256>/`; image bytes remain in
+`<scratch>/release-images/candidate-<sha256>/`; image bytes remain in
 BuildKit/the local daemon/registries, without retained full-image export archives. CI retains these small JSON records even after failed or
 interrupted publication, in a separate artifact for each run attempt. Preserve
 active-candidate records and qualification evidence in the operator inventory
@@ -253,12 +246,11 @@ remain provenance independent.
 ## Public original release artifacts
 
 The private GitHub repository's release assets are not an anonymous transport.
-Original interface5 worker/metadata and notices instead use the retained
+Original `installer_interface: 5` worker/metadata and notices instead use the retained
 private versioned S3 bucket and CloudFront OAC resources in the vendor publisher
-template. This additive template change still requires an actual stack update;
-local fixture tests establish no deployed bucket, CDN, OIDC or publication proof.
-Before deployment, inspect a change set: none of the existing nine repositories,
-OIDC provider or physical `MarECRPublicPublisher` role may be removed or replaced.
+template. When updating the stack, inspect the change set so none of the existing
+nine repositories, OIDC provider or physical `MarECRPublicPublisher` role are
+removed or replaced.
 Their trust and original ECR policy remain unchanged. All new origin resources
 and the role have retain policies. S3 uses AES256, BucketOwnerEnforced and all
 four public-access blocks. Only the exact distribution can anonymously serve
@@ -276,11 +268,11 @@ public readback finitely rather than treating propagation failures as success.
 `ArtifactDistributionDomainName` and `ArtifactDistributionId` from the actual
 `mar-ecr-public-publisher` stack before any image push. No copied CDN/bucket
 repository variables are used. The artifact helper verifies vendor STS account
-555566667777, region us-east-1, stable stack ARN/status and those outputs before
-object calls. Release mode also requires the exact tagged source/run and
-`MarECRPublicPublisher/mar-release-<run_id>` session. The role can only Put/Get
-`releases/*`, plus DescribeStacks on the exact publisher stack. It has no bucket
-list, delete, policy or distribution mutation permissions.
+`<publisher-account-id>`, region `us-east-1`, stable stack ARN/status and those
+outputs before object calls. Release mode also requires the exact tagged
+source/run and `MarECRPublicPublisher/mar-release-<run_id>` session. The role
+can only Put/Get `releases/*`, plus DescribeStacks on the exact publisher
+stack. It has no bucket list, delete, policy or distribution mutation permissions.
 
 The package job obtains only the dedicated reader session described above for
 native-pin computation. After native preparation and the canonical Go packager,
@@ -315,8 +307,8 @@ Same original bytes reuse; a different cohort or object never clobbers existing
 bytes.
 
 Every write uses a bounded single `s3api put-object`, `IfNoneMatch=*`, expected
-owner 555566667777, AES256 and a base64-encoded full SHA256 checksum (manifest
-hashes stay hex). The bucket policy also denies PutObject without the conditional
+owner `<publisher-account-id>`, AES256 and a base64-encoded full SHA256 checksum
+(manifest hashes stay hex). The bucket policy also denies PutObject without the conditional
 header for all principals. No HEAD-based absence check, ListBucket, multipart,
 copy, overwrite or delete path exists. 409 and ambiguous responses retry the
 same conditional bytes up to three PUT attempts; 412 proceeds to verification.

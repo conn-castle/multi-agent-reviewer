@@ -195,9 +195,6 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 				return
 			}
 			output := "<member><OutputKey>ManagementAuthTable</OutputKey><OutputValue>auth-table</OutputValue></member>"
-			if phase == "" {
-				output += `<member><OutputKey>FixtureStateMachineArn</OutputKey><OutputValue>fixture-workflow</OutputValue></member>`
-			}
 			if phase != "" {
 				output += `<member><OutputKey>InstallPhase</OutputKey><OutputValue>` + phase + `</OutputValue></member>`
 			}
@@ -215,7 +212,6 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 					response = response[:a] + "<Outputs>" + response[z:]
 				} else {
 					response = strings.ReplaceAll(response, "<OutputValue>bootstrap</OutputValue>", "<OutputValue>complete</OutputValue>")
-					response = strings.Replace(response, "</Outputs>", "<member><OutputKey>FixtureStateMachineArn</OutputKey><OutputValue>fixture-workflow</OutputValue></member></Outputs>", 1)
 					switch completionMode {
 					case "ManagementUrl":
 						response = strings.ReplaceAll(response, "https://dashboard.example/", "https://changed.example/")

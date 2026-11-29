@@ -172,7 +172,9 @@ export function useInstallationProgress(
   // A completed wizard step waits for Continue. Read the latest pause state
   // without restarting the effect and issuing another automatic request.
   const paused = useRef(pause);
-  paused.current = pause;
+  useEffect(() => {
+    paused.current = pause;
+  }, [pause]);
   const phaseStart = useRef<{
     stage: string;
     at: number;

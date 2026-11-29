@@ -406,6 +406,33 @@ func TestAntigravitySecretDoesNotReplaceDurableToken(t *testing.T) {
 	}
 }
 
+func TestCheckAuthMissingCredentialsDirectsOperatorToConnections(t *testing.T) {
+	root := t.TempDir()
+	durable := filepath.Join(root, "durable")
+	auth := filepath.Join(root, "auth")
+	if err := os.MkdirAll(durable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(auth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(durable, "auth.json"), filepath.Join(auth, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	inv := invocationRuntime{
+		projectedRuntime: projectedRuntime{Auth: auth},
+		provider:         Codex,
+		durable:          durable,
+	}
+	err := inv.checkAuth()
+	if Classify(err) != AuthenticationRequired {
+		t.Fatalf("classification=%s err=%v", Classify(err), err)
+	}
+	if !strings.Contains(err.Error(), "reconnect this provider in Connections") || strings.Contains(err.Error(), "hosted-auth") {
+		t.Fatalf("unexpected auth error message: %q", err.Error())
+	}
+}
+
 type refreshThenFailRunner struct {
 	body     []byte
 	authHome string

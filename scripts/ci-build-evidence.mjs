@@ -6,6 +6,7 @@ import {dockerfileInstructions} from './dockerfile-instructions.mjs';
 import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {basename, join, relative, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
@@ -120,8 +121,9 @@ export function captureBuildInputs(root) {
 
 export function main(root=resolve(import.meta.dirname,'..')) {
   const started=performance.now();
-  const output=join(root,'.agent-layer/tmp/ci-build-evidence/build-inputs.json');
-  mkdirSync(join(root,'.agent-layer/tmp/ci-build-evidence'),{recursive:true});
+  const evidenceDir=join(resolve(process.env.MAR_CI_BUILD_EVIDENCE_ROOT || process.env.RUNNER_TEMP || tmpdir()),'ci-build-evidence');
+  const output=join(evidenceDir,'build-inputs.json');
+  mkdirSync(evidenceDir,{recursive:true});
   const report={version:1,status:'collecting',semantics:'COPY-root filesystem metadata/content hashes and declared checksum-pinned read-only archive stage mounts; symlinks are not traversed; not an exact BuildKit checksum or atomic filesystem snapshot.',
     build_records:'Existing build-push-action logs/.dockerbuild artifacts retain resolved dependencies, builder/frontend versions and import scopes. Selected imported cache-index key/ref/DAG is not captured.'};
   writeFileSync(output,JSON.stringify(report,null,2)+'\n');

@@ -56,7 +56,6 @@ func TestRecorderDescriptionAttributionAndIsolation(t *testing.T) {
 		{name: "canary original", machine: canary, state: "ResumeCanaryMachinePrepare", saved: true},
 		{name: "Resume", machine: canary, state: "ResumeCanaryMachinePrepare", generation: 2},
 		{name: "other machine's state", state: "ResumeCanaryMachinePrepare"},
-		{name: "fixture", machine: fixture, state: "FixtureMachinePrepare", member: "absent"},
 		{name: "capacity fallback", state: "ReviewMachinePrepareCapacityFallback"},
 		{name: "foreign run", run: "aaaaaaaaaaaaaaaa", member: "invalid"},
 		{name: "foreign stage", stage: "admission"},

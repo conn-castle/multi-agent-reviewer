@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/browserinstall"
-	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/nativebuild"
 	"log/slog"
 	"os"
 	"strconv"
@@ -18,7 +18,7 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "internal-native" {
 		ctx, cancel := context.WithTimeout(context.Background(), 26*time.Minute)
 		defer cancel()
-		if err := install.RunNativeEngineering(ctx, os.Args[2:]); err != nil {
+		if err := nativebuild.RunNativeEngineering(ctx, os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "native preparation failed:", err)
 			os.Exit(1)
 		}

@@ -3,6 +3,7 @@ import { KMSClient, EncryptCommand, DecryptCommand } from "@aws-sdk/client-kms";
 import { authenticationConfigured } from "./auth.ts";
 import { accountStore } from "./account-store.ts";
 import { LicenseStore } from "./license-store.ts";
+import { billingLicenseForAccount } from "./stripe-aws.ts";
 import {
   Licensing,
   scopes,
@@ -184,9 +185,38 @@ export class ClerkKeys implements Keys {
   }
 }
 
-let service: Licensing | undefined;
+let awsClients:
+  | {
+      key: string;
+      db: DynamoDBClient;
+      kms: KMSClient;
+    }
+  | undefined;
+
+function clients(region: string) {
+  const key = JSON.stringify([
+    region,
+    process.env.AWS_ENDPOINT_URL ?? "",
+    process.env.AWS_ENDPOINT_URL_DYNAMODB ?? "",
+    process.env.AWS_ENDPOINT_URL_KMS ?? "",
+  ]);
+  if (!awsClients || awsClients.key !== key) {
+    const options = {
+      region,
+      maxAttempts: 2,
+      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
+    };
+    awsClients = {
+      key,
+      db: new DynamoDBClient(options),
+      kms: new KMSClient(options),
+    };
+  }
+  return awsClients;
+}
+
+let service: { key: string; value: Licensing } | undefined;
 export async function licensing() {
-  if (service) return service;
   if (!(await authenticationConfigured()))
     throw new Error("Website authentication is unavailable.");
   const region = process.env.MAR_AWS_REGION,
@@ -194,92 +224,115 @@ export async function licensing() {
     keyId = process.env.MAR_LICENSE_DELIVERY_KEY;
   if (!region || !table || !keyId)
     throw new Error("Installation licensing is not configured.");
-  const options = {
-    region,
-    maxAttempts: 2,
-    requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
+  const aws = clients(region);
+  const key = JSON.stringify([
+    aws.key,
+    table,
+    keyId,
+    process.env.CLERK_SECRET_KEY ?? "",
+  ]);
+  if (service && service.key === key) return service.value;
+  const kms = aws.kms;
+  service = {
+    key,
+    value: new Licensing({
+      store: new LicenseStore(aws.db, table),
+      keys: new ClerkKeys(process.env.CLERK_SECRET_KEY!),
+      delivery: {
+        async encrypt(secret, link) {
+          const result = await kms.send(
+            new EncryptCommand({
+              KeyId: keyId,
+              Plaintext: Buffer.from(secret),
+              EncryptionContext: { purpose: "mar-installation-delivery", link },
+            }),
+          );
+          if (!result.CiphertextBlob)
+            throw new Error("KMS did not encrypt installation delivery.");
+          return Buffer.from(result.CiphertextBlob).toString("base64");
+        },
+        async decrypt(encrypted, link) {
+          const result = await kms.send(
+            new DecryptCommand({
+              KeyId: keyId,
+              CiphertextBlob: Buffer.from(encrypted, "base64"),
+              EncryptionContext: { purpose: "mar-installation-delivery", link },
+            }),
+          );
+          if (!result.Plaintext)
+            throw new Error("KMS did not decrypt installation delivery.");
+          return Buffer.from(result.Plaintext).toString();
+        },
+      },
+      account: (id) => accountStore().account(id),
+      billing: billingLicenseForAccount,
+      now: Date.now,
+      origin: "https://multiagentreviewer.com",
+    }),
   };
-  const kms = new KMSClient(options);
-  service = new Licensing({
-    store: new LicenseStore(new DynamoDBClient(options), table),
-    keys: new ClerkKeys(process.env.CLERK_SECRET_KEY!),
-    delivery: {
-      async encrypt(secret, link) {
-        const result = await kms.send(
-          new EncryptCommand({
-            KeyId: keyId,
-            Plaintext: Buffer.from(secret),
-            EncryptionContext: { purpose: "mar-installation-delivery", link },
-          }),
-        );
-        if (!result.CiphertextBlob)
-          throw new Error("KMS did not encrypt installation delivery.");
-        return Buffer.from(result.CiphertextBlob).toString("base64");
-      },
-      async decrypt(encrypted, link) {
-        const result = await kms.send(
-          new DecryptCommand({
-            KeyId: keyId,
-            CiphertextBlob: Buffer.from(encrypted, "base64"),
-            EncryptionContext: { purpose: "mar-installation-delivery", link },
-          }),
-        );
-        if (!result.Plaintext)
-          throw new Error("KMS did not decrypt installation delivery.");
-        return Buffer.from(result.Plaintext).toString();
-      },
-    },
-    account: (id) => accountStore().account(id),
-    now: Date.now,
-    origin: "https://multiagentreviewer.com",
-  });
-  return service;
+  return service.value;
 }
+
+let renewals:
+  | {
+      key: string;
+      value: import("./download-renewal.ts").DownloadRenewals;
+    }
+  | undefined;
 
 // Same KMS key, separate encryption context and no Clerk key operations.
 export async function downloadRenewals() {
-  const { DownloadRenewals } = await import("./download-renewal.ts");
-  const { installationDownloads } =
-    await import("./installation-downloads-aws.ts");
   const region = process.env.MAR_AWS_REGION,
     table = process.env.MAR_ACCOUNT_TABLE,
     keyId = process.env.MAR_LICENSE_DELIVERY_KEY;
   if (!region || !table || !keyId)
     throw new Error("Download renewal is not configured.");
-  const options = {
-    region,
-    maxAttempts: 2,
-    requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
+  const aws = clients(region);
+  const key = JSON.stringify([
+    aws.key,
+    table,
+    keyId,
+    process.env.MAR_INSTALLATION_BUCKET ?? "",
+    process.env.AWS_ENDPOINT_URL_SSM ?? "",
+    process.env.AWS_ENDPOINT_URL_S3 ?? "",
+  ]);
+  if (renewals && renewals.key === key) return renewals.value;
+  const { DownloadRenewals } = await import("./download-renewal.ts");
+  const { installationDownloads } =
+    await import("./installation-downloads-aws.ts");
+  const kms = aws.kms;
+  renewals = {
+    key,
+    value: new DownloadRenewals(
+      new LicenseStore(aws.db, table),
+      installationDownloads(),
+      {
+        async encrypt(secret, request) {
+          const result = await kms.send(
+            new EncryptCommand({
+              KeyId: keyId,
+              Plaintext: Buffer.from(secret),
+              EncryptionContext: { purpose: "mar-download-renewal", request },
+            }),
+          );
+          if (!result.CiphertextBlob)
+            throw new Error("Download delivery encryption failed.");
+          return Buffer.from(result.CiphertextBlob).toString("base64");
+        },
+        async decrypt(secret, request) {
+          const result = await kms.send(
+            new DecryptCommand({
+              KeyId: keyId,
+              CiphertextBlob: Buffer.from(secret, "base64"),
+              EncryptionContext: { purpose: "mar-download-renewal", request },
+            }),
+          );
+          if (!result.Plaintext)
+            throw new Error("Download delivery decryption failed.");
+          return Buffer.from(result.Plaintext).toString();
+        },
+      },
+    ),
   };
-  const kms = new KMSClient(options);
-  return new DownloadRenewals(
-    new LicenseStore(new DynamoDBClient(options), table),
-    installationDownloads(),
-    {
-      async encrypt(secret, request) {
-        const result = await kms.send(
-          new EncryptCommand({
-            KeyId: keyId,
-            Plaintext: Buffer.from(secret),
-            EncryptionContext: { purpose: "mar-download-renewal", request },
-          }),
-        );
-        if (!result.CiphertextBlob)
-          throw new Error("Download delivery encryption failed.");
-        return Buffer.from(result.CiphertextBlob).toString("base64");
-      },
-      async decrypt(secret, request) {
-        const result = await kms.send(
-          new DecryptCommand({
-            KeyId: keyId,
-            CiphertextBlob: Buffer.from(secret, "base64"),
-            EncryptionContext: { purpose: "mar-download-renewal", request },
-          }),
-        );
-        if (!result.Plaintext)
-          throw new Error("Download delivery decryption failed.");
-        return Buffer.from(result.Plaintext).toString();
-      },
-    },
-  );
+  return renewals.value;
 }

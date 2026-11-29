@@ -14,8 +14,8 @@ const productionContext = JSON.parse(
 // the IAM grants for Prepare, Review, Normalize, Consolidate, and Publish results.
 // Regenerate them only for an intended change outside the recorder.
 const baseline = {
-  default: "00eecc1c5795c876ee0ef5863da333444b7de7e0cc42a91e416f4a83ee55ecc1",
-  canary: "bc650ff2f0b8b971070792eca4442a9b6c8ef4a1f528fd666ea09510b83b532b",
+  default: "cfe691548414d33dffa3c464ecb713f60e41cde4981f13dcb87bee31419f1c58",
+  canary: "721bdeff748553b532851ed10de71623b69901fe38067b10b8a68b159a2646f4",
 };
 
 function synth(canary: boolean) {
@@ -171,7 +171,6 @@ test.each([false, true])(
     }
     const machineIds = [
       "ReviewMachine",
-      "FixtureMachine",
       ...(canary ? ["ResumeCanaryMachine"] : []),
     ].map((prefix) =>
       ids.find(
@@ -294,18 +293,16 @@ test.each([false, true])(
         .join(""),
     );
     expect(namespace.machines).toEqual(machineIds);
-    expect(Object.keys(namespace.families)).toHaveLength(23);
+    expect(Object.keys(namespace.families)).toHaveLength(canary ? 20 : 17);
     for (const family of ids
       .filter((id) => resources[id].Type === "AWS::ECS::TaskDefinition")
       .map((id) => resources[id].Properties.Family)) {
-      if (/ReviewTask|ExtractTask|NormalizeTask/.test(family))
-        expect(namespace.families[family]).toBe(canary ? 7 : 3);
-      else if (
-        /Fixture(PrepareTask|FinalizeTask|LaunchFailedTask)/.test(family)
+      if (
+        /ReviewTask|ExtractTask|NormalizeTask|PrepareTask|FinalizeTask/.test(
+          family,
+        )
       )
-        expect(namespace.families[family]).toBe(2);
-      else if (/PrepareTask|FinalizeTask/.test(family))
-        expect(namespace.families[family]).toBe(canary ? 5 : 1);
+        expect(namespace.families[family]).toBe(canary ? 3 : 1);
       else expect(namespace.families[family]).toBeUndefined();
     }
   },

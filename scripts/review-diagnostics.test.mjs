@@ -1,15 +1,18 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { inspectRun } from './review-diagnostics.mjs';
 
+const scratch=mkdtempSync(join(tmpdir(),'mar-diagnostics-test-'));
+after(()=>rmSync(scratch,{recursive:true,force:true}));
+
 function fixture(bucketLayout = false) {
-  mkdirSync('.agent-layer/tmp', {recursive:true});
-  const download=mkdtempSync('.agent-layer/tmp/diagnostics-test-');
+  const download=mkdtempSync(join(scratch,'diagnostics-test-'));
   const root=bucketLayout ? join(download,'runs','abcdefghijklmnop') : download;
   mkdirSync(root,{recursive:true});
   putPrepare(root);
@@ -250,7 +253,7 @@ function put(root,path,body) {
 const attempt='codexattempt0001';
 test('the CLI names the failure code when a run directory cannot be inspected',()=>{
   const script=join(import.meta.dirname,'review-diagnostics.mjs');
-  const result=spawnSync(process.execPath,[script,join(import.meta.dirname,'..','.agent-layer/tmp/diagnostics-test-missing-run')],{encoding:'utf8'});
+  const result=spawnSync(process.execPath,[script,join(scratch,'diagnostics-test-missing-run')],{encoding:'utf8'});
   assert.equal(result.status,2);
   const record=JSON.parse(result.stderr.trim());
   assert.equal(record.msg,'review_diagnostics_failed');

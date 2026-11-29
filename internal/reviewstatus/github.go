@@ -29,15 +29,16 @@ type GitHub struct {
 }
 
 type Check struct {
-	Actions    []Action `json:"actions"`
-	StartedAt  string   `json:"started_at,omitempty"`
-	Name       string   `json:"name"`
-	Head       string   `json:"head_sha,omitempty"`
-	RunID      string   `json:"external_id"`
-	Status     string   `json:"status"`
-	Conclusion string   `json:"conclusion,omitempty"`
-	DetailsURL string   `json:"details_url,omitempty"`
-	Output     Output   `json:"output"`
+	Actions         []Action `json:"actions"`
+	PreserveActions bool     `json:"-"`
+	StartedAt       string   `json:"started_at,omitempty"`
+	Name            string   `json:"name"`
+	Head            string   `json:"head_sha,omitempty"`
+	RunID           string   `json:"external_id"`
+	Status          string   `json:"status"`
+	Conclusion      string   `json:"conclusion,omitempty"`
+	DetailsURL      string   `json:"details_url,omitempty"`
+	Output          Output   `json:"output"`
 }
 
 type Output struct {
@@ -170,7 +171,29 @@ func (g GitHub) Upsert(ctx context.Context, repository string, check Check, know
 	if found != nil {
 		check.Head = ""
 		outcome = "updated"
-		err = g.request(ctx, "PATCH", fmt.Sprintf("/repos/%s/check-runs/%d", repository, found.ID), check, &result)
+		var payload any = check
+		if check.PreserveActions {
+			payload = struct {
+				StartedAt  string `json:"started_at,omitempty"`
+				Name       string `json:"name"`
+				Head       string `json:"head_sha,omitempty"`
+				RunID      string `json:"external_id"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion,omitempty"`
+				DetailsURL string `json:"details_url,omitempty"`
+				Output     Output `json:"output"`
+			}{
+				StartedAt:  check.StartedAt,
+				Name:       check.Name,
+				Head:       check.Head,
+				RunID:      check.RunID,
+				Status:     check.Status,
+				Conclusion: check.Conclusion,
+				DetailsURL: check.DetailsURL,
+				Output:     check.Output,
+			}
+		}
+		err = g.request(ctx, "PATCH", fmt.Sprintf("/repos/%s/check-runs/%d", repository, found.ID), payload, &result)
 	} else {
 		err = g.request(ctx, "POST", "/repos/"+repository+"/check-runs", check, &result)
 	}

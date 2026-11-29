@@ -27,8 +27,9 @@ type Tasks interface {
 // Scan active cluster tasks as well, covering a launch whose response was lost.
 // StopEvidence supplies a trusted immutable source alongside historical/live proof.
 type StopEvidence struct {
-	Store  artifacts.Store
-	Bucket string
+	Store      artifacts.Store
+	Bucket     string
+	AllowNoECS bool
 }
 
 func Stopped(ctx context.Context, api reviewstatus.Executions, tasks Tasks, cluster, arn, run string, evidence ...StopEvidence) error {
@@ -43,7 +44,13 @@ func Stopped(ctx context.Context, api reviewstatus.Executions, tasks Tasks, clus
 	if err != nil {
 		return err
 	}
-	if len(arns) == 0 {
+	allowNoECS := false
+	for _, source := range evidence {
+		if source.AllowNoECS {
+			allowNoECS = true
+		}
+	}
+	if len(arns) == 0 && !allowNoECS {
 		return failure.New("previous workflow has no retained ECS task identities")
 	}
 	var proofErrors []error

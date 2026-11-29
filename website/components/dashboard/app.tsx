@@ -1,10 +1,12 @@
 import {
+  Component,
   createContext,
   useContext,
   useEffect,
   useId,
   useRef,
   useState,
+  type ErrorInfo,
   type ReactNode,
 } from "react";
 import { createRoot } from "react-dom/client";
@@ -4719,11 +4721,6 @@ function App({ initial }: { initial: Workspace }) {
               location.hash = "installation";
             }}
           >
-            {snapshot.retentionWarning && (
-              <div className="workspace-error" role="alert">
-                {snapshot.retentionWarning}
-              </div>
-            )}
             {actionError && (
               <div className="workspace-error" role="alert">
                 {actionError}
@@ -4909,6 +4906,78 @@ function App({ initial }: { initial: Workspace }) {
     </WorkspaceContext.Provider>
   );
 }
+function WorkspaceErrorView({
+  title,
+  detail,
+  onRetry,
+}: {
+  title: string;
+  detail: string;
+  onRetry?: () => void;
+}) {
+  const csrf =
+    document.querySelector<HTMLMetaElement>('meta[name="mar-csrf"]')?.content ||
+    "";
+  return (
+    <div className="startup-error">
+      <img src="/assets/logo.svg" alt="MAR" width="40" />
+      <h1>{title}</h1>
+      <p role="alert">{detail}</p>
+      <div className="startup-error-actions">
+        {onRetry && (
+          <button className="button button-primary" onClick={onRetry}>
+            Try again
+          </button>
+        )}
+        <button
+          className={
+            onRetry ? "button button-secondary" : "button button-primary"
+          }
+          onClick={() => location.reload()}
+        >
+          Reload workspace
+        </button>
+      </div>
+      <a href="/settings">Open saved review settings</a>
+      <form method="post" action="/auth/logout">
+        <input type="hidden" name="csrf" value={csrf} />
+        <button className="text-button">Sign out</button>
+      </form>
+    </div>
+  );
+}
+
+class DashboardErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, _info: ErrorInfo) {
+    console.error("Dashboard render error:", error.message);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <WorkspaceErrorView
+          title="Something went wrong in your workspace"
+          detail={
+            this.state.error.message ||
+            "An unexpected error interrupted rendering. Try again or reload the workspace."
+          }
+          onRetry={() => this.setState({ error: null })}
+        />
+      );
+    }
+    return this.props.children;
+  }
+}
+
 async function boot() {
   const root = createRoot(document.getElementById("dashboard-root")!);
   try {
@@ -4920,32 +4989,17 @@ async function boot() {
       throw new Error(
         "The initial workspace data could not be read. Reload to retry.",
       );
-    root.render(<App initial={data} />);
+    root.render(
+      <DashboardErrorBoundary>
+        <App initial={data} />
+      </DashboardErrorBoundary>,
+    );
   } catch (error) {
     root.render(
-      <div className="startup-error">
-        <img src="/assets/logo.svg" alt="MAR" width="40" />
-        <h1>Your workspace could not be loaded</h1>
-        <p role="alert">{message(error)}</p>
-        <button
-          className="button button-primary"
-          onClick={() => location.reload()}
-        >
-          Reload workspace
-        </button>
-        <a href="/settings">Open saved review settings</a>
-        <form method="post" action="/auth/logout">
-          <input
-            type="hidden"
-            name="csrf"
-            value={
-              document.querySelector<HTMLMetaElement>('meta[name="mar-csrf"]')
-                ?.content || ""
-            }
-          />
-          <button className="text-button">Sign out</button>
-        </form>
-      </div>,
+      <WorkspaceErrorView
+        title="Your workspace could not be loaded"
+        detail={message(error)}
+      />,
     );
   }
 }

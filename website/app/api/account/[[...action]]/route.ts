@@ -17,6 +17,17 @@ async function handle(request: Request) {
     },
     store: accountStore,
     lookup: publicGitHubAccount,
+    async deleteOwner(owner) {
+      if (!(await requestAuthenticationReady()))
+        throw new Error("Website authentication is unavailable.");
+      const { clerkClient } = await import("@clerk/nextjs/server");
+      try {
+        await (await clerkClient()).users.deleteUser(owner);
+      } catch (error) {
+        const status = (error as { status?: number } | null)?.status;
+        if (status !== 404) throw error;
+      }
+    },
   });
 }
 export {

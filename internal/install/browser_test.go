@@ -107,7 +107,7 @@ func TestBrowserSetupResumesExactReleaseWithoutCreatingResources(t *testing.T) {
 					if test.foreign {
 						id = testOther
 					}
-					outputs = map[string]string{"ManagementUrl": "https://customer.example/", "WebhookUrl": "https://webhook.example/", "ManagementAuthTable": "auth-table", "FixtureStateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:fixture"}
+					outputs = map[string]string{"ManagementUrl": "https://customer.example/", "WebhookUrl": "https://webhook.example/", "ManagementAuthTable": "auth-table"}
 					if test.finalPhase != "" {
 						outputs["InstallPhase"] = test.finalPhase
 					}

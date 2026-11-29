@@ -22,18 +22,24 @@ administrators can view status. Closing the browser does not stop an update.
 
 ## Which release is offered
 
-The page offers the newest non-withdrawn release in the `/api/releases` catalog
-(protocol `mar-lifecycle/2`). Each entry names the release metadata and the
-release worker with HTTPS URL, size and SHA-256. The update downloads both and
-refuses any byte that does not match. The release metadata's identity must equal
-the catalog's bundle ID.
+MAR checks `GET /api/releases/latest` first (cached 300 seconds) as a fast
+up-to-date check, then reads the `/api/releases` catalog (protocol
+`mar-lifecycle/2`). Rather than jumping directly to the newest release,
+`Catalog.Latest` offers the **oldest non-withdrawn stepping-stone release newer
+than the installed release** (or the oldest non-withdrawn release if the
+installed release is absent from the catalog), so installations never skip
+intermediate releases. Each entry names the release metadata and the release
+worker with HTTPS URL, size and SHA-256. The update downloads both and refuses
+any byte that does not match. The release metadata's identity must equal the
+catalog's bundle ID.
 
-Updates only install a release with the same database schema. A release's
-`schema` is the SHA-256 of `internal/postgres/schema.sql`, written by
-`scripts/package-release.mjs`. The installed schema comes from the database's
-schema ledger at installation. If the newest release has another schema, or
-declares none, the page explains why Update is unavailable. Update requires
-the newest release to declare the installed database schema.
+Forward-only, backward-compatible database schema migrations are supported: if
+the target release's `schema` SHA-256 (`internal/postgres/schema.sql`, written by
+`scripts/package-release.mjs`) advances beyond the installed schema recorded in
+`public.mar_schema_migrations`, the **Check** step runs `LifecycleSQL` with
+`MAR_SQL_MODE=migrate` automatically before completing the update, while
+verifying the resulting schema matches the candidate's target schema. If a
+release declares no valid schema, the page explains why Update is unavailable.
 
 ## The six steps
 
@@ -118,32 +124,40 @@ complete. See [How the update waits](#how-the-update-waits).
    Secrets Manager secret or the ECR image repository. Back up finishes only
    once Prepare has recorded all three change sets, CloudFormation has
    finished each and all three passed this check, so a refusal comes before
-   or during Back up, before any stack changes. Then, because reviews are
-   already paused, Back up waits for the image job if it is still running,
-   and fails the update at the 15-minute limit. Step Functions then tries to
-   stop the job, which AWS documents as best effort, and the CodeBuild project
-   runs one build at a time: before starting the update again, check in
-   CodeBuild that the latest build of project `MultiAgentReviewerLifecycle`
-   has ended, and stop it there if it has not.
+   or during Back up, before any stack changes. Active AWS Backup jobs are
+   bounded by `backupWaitLimit` (30 minutes from backup start) so slow Aurora
+   backups do not abort healthy updates at the 15-minute `waitLimit` that
+   bounds Prepare, Pause, and starting Back up; once backups finish,
+   `applyStartGrace` guarantees at least 5 minutes to finish change-set planning
+   checks and start the first stack update. Because reviews are already paused,
+   Back up also waits for the image job if it is still running, and fails the
+   update at the 15-minute CodeBuild limit. Step Functions then tries to stop
+   the job, which AWS documents as best effort, and the CodeBuild project runs
+   one build at a time (`ApplyBuildLogs` retains build logs for 30 days): before
+   starting the update again, check in CodeBuild that the latest build of project
+   `MultiAgentReviewerLifecycle` has ended, and stop it there if it has not.
 4. **Update.** Once the images are prepared and both backups are complete, the
    change sets run one at a time (MAR also refuses to start one unless the
    image job is recorded as done), in order: `MarAssets`, `MultiAgentReviewer`,
    then `MultiAgentReviewerLifecycle`, with CloudFormation's automatic
    rollback. MAR records each stack update as started before it starts it.
-5. **Check.** The update page, review dashboard and webhook must respond, and
-   the saved review count must equal the count recorded after pausing. While
-   the review history database is resuming or unavailable, which resolves on
-   its own, Back up, Check, Resume and the failure step wait for it; other
-   database errors, such as a statement timeout, fail the step. So that an
-   update cannot stay running forever, the workflow stops after 4 hours, far
-   longer than a normal update. That deadline can stop any step, including
-   Update; the outcome is then recorded from the stacks as in
-   [When something fails](#when-something-fails).
+5. **Check.** The update page, review dashboard and webhook must respond; when
+   the target release introduces a forward-only schema migration, Check runs
+   `LifecycleSQL` (`MAR_SQL_MODE=migrate`) and verifies the resulting schema
+   against the target release; and the saved review count must equal the count
+   recorded after pausing. While the review history database is resuming or
+   unavailable, which resolves on its own, Back up, Check, Resume and the
+   failure step wait for it; other database errors, such as a statement timeout,
+   fail the step. So that an update cannot stay running forever, the workflow
+   stops after 4 hours, far longer than a normal update. That deadline can stop
+   any step, including Update; the outcome is then recorded from the stacks as
+   in [When something fails](#when-something-fails).
 6. **Resume.** Reviews reopen by the rule in
-   [When something fails](#when-something-fails). The binding records the new
-   release only when all three stacks report its `ReleaseID`, and stored
-   requests are replayed. A stack that had nothing to change keeps its unused
-   change set until the update ends; MAR then deletes it.
+   [When something fails](#when-something-fails), and MAR triggers `Replay` on
+   demand (`KickReplay`). The binding records the new release only when all
+   three stacks report its `ReleaseID`, and stored requests are replayed. When a
+   stack had nothing to change, `Updater.inspect` immediately deletes the unused
+   change set via `DeleteChangeSet` and records `"noop"`.
 
 ### How the update waits
 
@@ -277,13 +291,13 @@ checks pass and records the new release only if every stack is at it.
   handling. Once the page shows the update as failed, loading it does not look
   for change sets again; delete any `mar-*` change set left on a MAR stack by
   hand. While failure handling waits, no other step of the failed update
-  runs. If 15 minutes
-  have passed since the update started at any point before Update starts the
-  first stack update (for example, a review is still running), the update
-  stops this way, and the page names what it was waiting for. Pause does not
-  close admission, Back up does not start backups and Update does not start a
-  stack after that point; backups already started expire on their own after
-  30 days. AWS Backup runs one backup or copy job per resource at a time, so
+  runs. If `waitLimit` (15 minutes from update start) passes before Back up
+  starts, or `backupWaitLimit` (30 minutes from backup start) or `applyStartGrace`
+  (5 minutes after backups finish) passes before Update starts the first stack
+  update, the update stops this way, and the page names what it was waiting for.
+  Pause does not close admission, Back up does not start backups and Update does
+  not start a stack after that point; backups already started expire on their own
+  after 30 days. AWS Backup runs one backup or copy job per resource at a time, so
   an attempt started while the previous attempt's backups still run has to
   wait for them. AWS documents that such a job can fail with "Backup job failed
   because there was a running job for the same resource" or wait to start; it
@@ -342,10 +356,14 @@ pre-update backup into new resources; never restore over live data.
 ## Requests while paused
 
 New review requests are acknowledged only after durable storage in the
-lifecycle table, and coalesce per PR. After reopening, a scheduled worker checks
-repository access, PR state and settings, then starts the latest eligible
-revision. Closed, inaccessible, disabled or already-claimed work is skipped. An
-execution admitted before the pause cannot cross the reopened admission epoch.
+lifecycle table, and coalesce per PR. After reopening (or after a pre-apply
+failure), `Management` or `Webhook` invokes `Replay` on demand (`KickReplay`),
+and `ReplaySchedule` runs once per day (`rate(1 day)`) as a backstop; similarly,
+`LifecycleMetadataDaily` (`rate(1 day)`) refreshes installation metadata
+alongside dashboard loads. The replay worker checks repository access, PR state
+and settings, then starts the latest eligible revision. Closed, inaccessible,
+disabled or already-claimed work is skipped. An execution admitted before the
+pause cannot cross the reopened admission epoch.
 
 ## Other backups
 
@@ -362,7 +380,8 @@ The public catalog is configured by the website's non-secret
 at public CloudFront HTTPS artifact URLs; see
 [public artifact transport](ecr-public-distribution.md#public-original-release-artifacts).
 `cmd/package-browser-release` copies the exact worker used to compute the
-prepared image pins and writes its manifest. Installer interface 5 is unchanged.
+prepared image pins and writes its manifest. The browser installer contract
+(`installer_interface: 5`) is unchanged.
 
 Local tests cover the step order, the parallel start, the event waits and
 their re-checks, failure handling, data-store refusal, catalog checks, the

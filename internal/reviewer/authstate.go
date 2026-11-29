@@ -87,7 +87,7 @@ func (inv invocationRuntime) checkAuth() error {
 		return err
 	}
 	if !HasRequiredCredentials(inv.provider, inv.durable) {
-		return classified(inv.provider, "auth-source", AuthenticationRequired, "shared subscription credentials are missing or empty; run hosted-auth")
+		return classified(inv.provider, "auth-source", AuthenticationRequired, "shared subscription credentials are missing or empty; reconnect this provider in Connections")
 	}
 	return nil
 }

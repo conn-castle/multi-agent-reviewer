@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // Regenerate checked-in raster assets from the approved SVG using playwright-cli.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dir = path.join(root, 'internal/branding/assets');
-const scratch = path.join(root, '.agent-layer/tmp/branding-render');
-fs.mkdirSync(scratch, {recursive: true});
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mar-branding-render-'));
 const svg = fs.readFileSync(path.join(dir, 'logo.svg'), 'utf8');
 const run = args => execFileSync('playwright-cli', ['-s=branding-assets', ...args], {
   cwd: scratch, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'],
@@ -47,5 +47,6 @@ try {
   fs.writeFileSync(path.join(dir,'favicon.ico'),Buffer.concat([header,...[16,32,48].map(s=>images.get(s))]));
   console.log('Generated Apple touch icon, GitHub App logo, and favicon ICO.');
 } finally {
-  run(['close']);
+  try { run(['close']); }
+  finally { fs.rmSync(scratch, {recursive: true, force: true}); }
 }

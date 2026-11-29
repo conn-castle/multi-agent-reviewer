@@ -8,16 +8,24 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strconv"
+	"sync"
 	"time"
 
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	lt "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
+	"github.com/aws/smithy-go/middleware"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 )
 
 // Updater wires the update steps to AWS.
@@ -40,7 +48,134 @@ func (a *AWS) Updater() Updater {
 		Health: health,
 		Vault:  a.Vault, BackupRole: a.BackupRole, DeploymentRole: a.DeploymentRole,
 		Signals: Signals{API: a.Dynamo, Table: a.Store.Table}, Tasks: a.SFN,
+		Migrate:    a.migrate,
+		KickReplay: a.kickReplay,
 	}
+}
+
+func (a *AWS) kickReplay(ctx context.Context) error {
+	if a.ReplayFunction == "" || a.Lambda == nil {
+		return nil
+	}
+	_, e := a.Lambda.Invoke(ctx, &lambda.InvokeInput{
+		FunctionName:   aws.String(a.ReplayFunction),
+		InvocationType: lt.InvocationTypeEvent,
+		Payload:        []byte(`{}`),
+	})
+	return e
+}
+
+func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() error) (bool, error) {
+	if o.Migrated {
+		return true, nil
+	}
+	var hosted struct {
+		LifecycleSQL SQLTask `json:"lifecycleSQL"`
+	}
+	if e := a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &hosted); e != nil {
+		return false, e
+	}
+	task := hosted.LifecycleSQL
+	if task.Definition == "" || task.Cluster == "" || len(task.Subnets) == 0 || len(task.SecurityGroups) == 0 {
+		return false, errors.New("the application stack does not publish its schema helper task")
+	}
+	if o.MigrationTask == "" {
+		if o.MigrationToken == "" {
+			o.MigrationToken = fingerprint(o.ID + ":migrate:" + strconv.Itoa(o.Attempt))
+			if e := save(); e != nil {
+				return false, e
+			}
+			receipt := "initialization/migration-" + o.MigrationToken + ".json"
+			env := []ecstypes.KeyValuePair{
+				{Name: aws.String("MAR_SQL_MODE"), Value: aws.String("migrate")},
+				{Name: aws.String("MAR_SQL_RECEIPT"), Value: aws.String(receipt)},
+				{Name: aws.String("MAR_LIFECYCLE_OPERATION"), Value: aws.String(o.MigrationToken)},
+				{Name: aws.String("MAR_INIT_STACK_ARN"), Value: aws.String(b.AppStack)},
+			}
+			request := &ecs.RunTaskInput{
+				Cluster:        aws.String(task.Cluster),
+				TaskDefinition: aws.String(task.Definition),
+				ClientToken:    aws.String(o.MigrationToken),
+				StartedBy:      aws.String(o.MigrationToken[:36]),
+				Group:          aws.String(b.AppStack),
+				LaunchType:     ecstypes.LaunchTypeFargate,
+				NetworkConfiguration: &ecstypes.NetworkConfiguration{
+					AwsvpcConfiguration: &ecstypes.AwsVpcConfiguration{
+						Subnets:        task.Subnets,
+						SecurityGroups: task.SecurityGroups,
+						AssignPublicIp: ecstypes.AssignPublicIpEnabled,
+					},
+				},
+				Overrides: &ecstypes.TaskOverride{
+					ContainerOverrides: []ecstypes.ContainerOverride{
+						{Name: aws.String("host"), Environment: env},
+					},
+				},
+			}
+			var metadata middleware.Metadata
+			logctx.Phase(logctx.With(ctx, "update_operation_id", o.MigrationToken, "stack_arn", logctx.CloudFormationID(b.AppStack)), "launch_migration_task")
+			out, start := a.ECS.RunTask(ctx, request, func(options *ecs.Options) {
+				options.APIOptions = append(options.APIOptions, maintenance.CaptureLaunchMetadata(&metadata))
+			})
+			if code, rejected := maintenance.TaskLaunchRejection(start, out, metadata); rejected {
+				o.MigrationToken = ""
+				_ = save()
+				return false, errors.New("schema migration helper launch was rejected (" + code + ")")
+			}
+			if start != nil {
+				return false, start
+			}
+			if out == nil || len(out.Failures) > 0 || len(out.Tasks) != 1 {
+				o.MigrationToken = ""
+				_ = save()
+				return false, errors.New("schema migration helper launch did not return one native task")
+			}
+			o.MigrationTask = aws.ToString(out.Tasks[0].TaskArn)
+			if e := save(); e != nil {
+				return false, e
+			}
+		} else {
+			id, e := a.findSQL(ctx, task, o.MigrationToken)
+			if e != nil {
+				return false, e
+			}
+			o.MigrationTask = id
+			if e := save(); e != nil {
+				return false, e
+			}
+		}
+	}
+	native, done, e := a.observeStoppedTask(ctx, task.Cluster, o.MigrationTask)
+	if e != nil {
+		return false, e
+	}
+	if !done {
+		return false, nil
+	}
+	if !native.Succeeded {
+		failedTask := o.MigrationTask
+		o.MigrationToken = ""
+		o.MigrationTask = ""
+		_ = save()
+		return false, fmt.Errorf("schema migration failed; inspect task %s", failedTask)
+	}
+	receiptKey := "initialization/migration-" + o.MigrationToken + ".json"
+	raw, e := a.Cache.Read(ctx, receiptKey, 16<<20)
+	if e != nil {
+		return false, e
+	}
+	var receipt SQLReceipt
+	if json.Unmarshal(raw, &receipt) != nil || receipt.Operation != o.MigrationToken || !hashPattern.MatchString(receipt.Baseline.Schema) || !hashPattern.MatchString(receipt.Baseline.Catalog) {
+		return false, errors.New("schema migration receipt is invalid")
+	}
+	if receipt.Baseline.Schema == postgres.R1SchemaSourceID {
+		return false, errors.New("schema migration did not advance from R1 schema")
+	}
+	o.Migrated = true
+	if e := save(); e != nil {
+		return false, e
+	}
+	return true, nil
 }
 
 // Controller starts update executions of machine.
@@ -110,9 +245,37 @@ type ReplayResult struct {
 	Pull         int    `json:"pull"`
 }
 
-// Replay runs requests that arrived while reviews were paused, retained
-// status updates and installation version reporting.
+const maxPendingRequeueAttempts = 3
+
+var (
+	replayClaimBackoff  = []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, 1 * time.Second, 1500 * time.Millisecond}
+	pendingRequeueDelay = func(attempt int) time.Duration {
+		return 5 * time.Second << attempt
+	}
+)
+
+// Replay runs requests that arrived while reviews were paused and retained
+// status updates.
 func (a *AWS) Replay(ctx context.Context) error {
+	return a.replay(ctx, 0)
+}
+
+// ReplayEvent handles scheduled, kicked, and delayed self-requeue invocations
+// of the replay Lambda.
+func (a *AWS) ReplayEvent(ctx context.Context, raw json.RawMessage) error {
+	var ev struct {
+		Attempt int `json:"attempt"`
+	}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &ev)
+	}
+	if ev.Attempt < 0 {
+		ev.Attempt = 0
+	}
+	return a.replay(ctx, ev.Attempt)
+}
+
+func (a *AWS) replay(ctx context.Context, attempt int) error {
 	st, e := a.Store.Read(ctx)
 	if e != nil {
 		return e
@@ -124,60 +287,116 @@ func (a *AWS) Replay(ctx context.Context) error {
 		ReplayFunction string `json:"lifecycleReplayFunction"`
 		Table          string `json:"settingsTable"`
 	}
-	// Binding failure belongs to the affected stage; retained status has its
-	// own binding lookup and must still get an independent attempt.
-	replayErr := a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &app)
-	if replayErr == nil && (app.ReplayFunction == "" || app.Table == "") {
-		replayErr = errors.New("automatic replay application binding is missing")
-	}
-	if replayErr == nil {
-		replayErr = a.Store.Replay(ctx, func(ctx context.Context, intent Intent) error {
-			// IAM invokes the installed app's normal authorization/settings/start code.
-			// Its HTTP envelope cannot invoke this private operation.
-			out, e := a.Lambda.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(app.ReplayFunction), Payload: mustJSON(map[string]any{"operation": "lifecycle_replay", "intent": intent, "epoch": st.AdmissionEpoch})})
-			if e != nil {
-				return e
+	var appOnce sync.Once
+	var appErr error
+	loadApp := func() error {
+		appOnce.Do(func() {
+			appErr = a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &app)
+			if appErr == nil && (app.ReplayFunction == "" || app.Table == "") {
+				appErr = errors.New("automatic replay application binding is missing")
 			}
-			if out == nil || out.FunctionError != nil {
-				return errors.New("waiting request eligibility/start failed; intent remains saved")
-			}
-			var result ReplayResult
-			if json.Unmarshal(out.Payload, &result) != nil {
-				return errors.New("waiting request replay result is invalid")
-			}
-			if result.Skipped {
-				return nil
-			}
-			if result.RunID == "" || result.RepositoryID != intent.RepositoryID || result.Pull != intent.Pull {
-				return errors.New("waiting request native identity differs from intent")
-			}
-			// A StartExecution receipt is not a review admission. Only the real claim
-			// proves the request crossed the same atomic maintenance gate; absent claims
-			// remain durable, including a start racing maintenance closure.
-			claim, e := a.Dynamo.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(app.Table), ConsistentRead: aws.Bool(true), Key: map[string]dt.AttributeValue{"pk": &dt.AttributeValueMemberS{Value: "review-progress"}, "sk": &dt.AttributeValueMemberS{Value: fmt.Sprintf("%d/%d/run/%s", intent.RepositoryID, intent.Pull, result.RunID)}}})
-			if e != nil {
-				return e
-			}
-			if claim == nil || len(claim.Item) == 0 {
-				return ErrReplayPending
-			}
-			return nil
 		})
+		return appErr
 	}
-	// Intent, retained status and metadata have independent durable obligations.
-	// A permanent per-request failure must not starve the other stages.
+	hasPending := false
+	replayErr := a.Store.Replay(ctx, func(ctx context.Context, intent Intent) error {
+		if e := loadApp(); e != nil {
+			return e
+		}
+		// IAM invokes the installed app's normal authorization/settings/start code.
+		// Its HTTP envelope cannot invoke this private operation.
+		out, e := a.Lambda.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(app.ReplayFunction), Payload: mustJSON(map[string]any{"operation": "lifecycle_replay", "intent": intent, "epoch": st.AdmissionEpoch})})
+		if e != nil {
+			return e
+		}
+		if out == nil || out.FunctionError != nil {
+			return errors.New("waiting request eligibility/start failed; intent remains saved")
+		}
+		var result ReplayResult
+		if json.Unmarshal(out.Payload, &result) != nil {
+			return errors.New("waiting request replay result is invalid")
+		}
+		if result.Skipped {
+			return nil
+		}
+		if result.RunID == "" || result.RepositoryID != intent.RepositoryID || result.Pull != intent.Pull {
+			return errors.New("waiting request native identity differs from intent")
+		}
+		// A StartExecution receipt is not a review admission. Only the real claim
+		// proves the request crossed the same atomic maintenance gate; poll briefly
+		// so a freshly launched execution confirms on pass 1, and requeue if still absent.
+		claimed, e := a.waitForReplayClaim(ctx, app.Table, intent, result.RunID)
+		if e != nil {
+			return e
+		}
+		if !claimed {
+			hasPending = true
+			return ErrReplayPending
+		}
+		return nil
+	})
+	// Intent and retained status have independent durable obligations.
+	// A permanent per-request failure must not starve the other stage.
 	statusErr := a.replayStatus(ctx)
-	var metadataErr error
-	if app.ReplayFunction == "" {
-		metadataErr = errors.New("installation version reporting binding is missing")
-	} else {
-		out, invokeErr := a.Lambda.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(app.ReplayFunction), Payload: mustJSON(map[string]string{"operation": "lifecycle_metadata"})})
-		metadataErr = invokeErr
-		if metadataErr == nil && (out == nil || out.FunctionError != nil) {
-			metadataErr = errors.New("installation version reporting failed; inspect application logs; waiting requests remain durable")
+	if hasPending {
+		if attempt >= maxPendingRequeueAttempts {
+			slog.WarnContext(ctx, "lifecycle_replay_pending_cap_reached", "attempt", attempt)
+		} else {
+			if delay := pendingRequeueDelay(attempt); delay > 0 {
+				select {
+				case <-ctx.Done():
+					return errors.Join(replayErr, statusErr, ctx.Err())
+				case <-time.After(delay):
+				}
+			}
+			if current, readErr := a.Store.Read(ctx); readErr == nil && current.AdmissionOpen && !current.Binding.Setup {
+				target := a.ReplayFunction
+				if lc, ok := lambdacontext.FromContext(ctx); ok && lc.InvokedFunctionArn != "" {
+					target = lc.InvokedFunctionArn
+				}
+				if target != "" {
+					if _, invErr := a.Lambda.Invoke(ctx, &lambda.InvokeInput{
+						FunctionName:   aws.String(target),
+						InvocationType: lt.InvocationTypeEvent,
+						Payload:        mustJSON(map[string]int{"attempt": attempt + 1}),
+					}); invErr != nil {
+						slog.WarnContext(ctx, "lifecycle_replay_requeue_failed", "attempt", attempt+1, "reason", SafeDiagnostic(invErr))
+					}
+				}
+			}
 		}
 	}
-	return errors.Join(replayErr, statusErr, metadataErr)
+	return errors.Join(replayErr, statusErr)
+}
+
+func (a *AWS) waitForReplayClaim(ctx context.Context, table string, intent Intent, runID string) (bool, error) {
+	key := map[string]dt.AttributeValue{
+		"pk": &dt.AttributeValueMemberS{Value: "review-progress"},
+		"sk": &dt.AttributeValueMemberS{Value: fmt.Sprintf("%d/%d/run/%s", intent.RepositoryID, intent.Pull, runID)},
+	}
+	check := func() (bool, error) {
+		claim, e := a.Dynamo.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(table), ConsistentRead: aws.Bool(true), Key: key})
+		if e != nil {
+			return false, e
+		}
+		return claim != nil && len(claim.Item) > 0, nil
+	}
+	if ok, e := check(); e != nil || ok {
+		return ok, e
+	}
+	for _, delay := range replayClaimBackoff {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		if ok, e := check(); e != nil || ok {
+			return ok, e
+		}
+	}
+	return false, nil
 }
 
 var ErrReplayPending = errors.New("review admission is pending; waiting request remains durable")
@@ -272,6 +491,13 @@ type Summary struct {
 }
 
 func (a *AWS) replayStatus(ctx context.Context) error {
+	rows, e := a.Store.query(ctx, "status/")
+	if e != nil {
+		return e
+	}
+	if len(rows) == 0 {
+		return nil
+	}
 	var outputs struct {
 		Function string `json:"lifecycleStatusFunction"`
 	}
@@ -281,13 +507,7 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 	if outputs.Function == "" {
 		return errors.New("durable status replay function binding is missing")
 	}
-	rows, e := a.Store.query(ctx, "status/")
-	if e != nil {
-		return e
-	}
-	if len(rows) > 0 {
-		logctx.Phase(ctx, "replay_saved_status")
-	}
+	logctx.Phase(ctx, "replay_saved_status")
 	var cursor struct{ Key string }
 	var previous any
 	if read := a.Store.get(ctx, "status-replay-cursor", &cursor); read == nil {
@@ -316,10 +536,20 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 			return errors.New("durable status envelope is invalid")
 		}
 		cursor.Key = keyOf(row)
-		if e = a.Store.Record(ctx, "status-replay-cursor", cursor, previous); e != nil {
+		if e = a.Store.Record(ctx, "status-replay-cursor", cursor, previous); errors.Is(e, ErrStale) {
+			var current struct{ Key string }
+			if read := a.Store.get(ctx, "status-replay-cursor", &current); read == nil {
+				previous = current
+			} else if errors.Is(read, ErrMissing) {
+				previous = nil
+			} else {
+				failures = append(failures, read)
+			}
+		} else if e != nil {
 			return errors.Join(errors.Join(failures...), e)
+		} else {
+			previous = cursor
 		}
-		previous = cursor
 		out, e := a.Lambda.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(outputs.Function), Payload: []byte(raw.Value)})
 		if e != nil {
 			failures = append(failures, e)
@@ -331,8 +561,18 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 		}
 		key := map[string]dt.AttributeValue{"pk": row["pk"], "sk": row["sk"]}
 		_, e = a.Dynamo.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{maintenance.Check(a.Store.Table, "writers_open"), {Delete: &dt.Delete{TableName: aws.String(a.Store.Table), Key: key, ConditionExpression: aws.String("#data=:before"), ExpressionAttributeNames: map[string]string{"#data": "data"}, ExpressionAttributeValues: map[string]dt.AttributeValue{":before": raw}}}}})
+		if maintenance.Conflict(e) {
+			open, openErr := a.Store.Barrier().Open(ctx, "writers_open")
+			if openErr != nil {
+				return errors.Join(errors.Join(failures...), openErr)
+			}
+			if !open {
+				return errors.Join(errors.Join(failures...), maintenance.ErrPaused)
+			}
+			continue
+		}
 		if e != nil {
-			return e
+			return errors.Join(errors.Join(failures...), e)
 		}
 	}
 	return errors.Join(failures...)

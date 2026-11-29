@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as cdk from "aws-cdk-lib";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
@@ -11,16 +12,25 @@ import * as codebuild from "aws-cdk-lib/aws-codebuild";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as ssm from "aws-cdk-lib/aws-ssm";
+import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
 import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
-import platformLogging from "./platform-logging.json";
+import { parseFunctionUrlConcurrencyCap } from "./release";
 
 // The update system: the update page, the six-step workflow and the pre-update
 // backup vault. Updates change this stack last, with the same change-set rules.
 export class LifecycleStack extends cdk.Stack {
-  constructor(app: cdk.App, application: cdk.Stack) {
+  constructor(
+    app: cdk.App,
+    application: cdk.Stack,
+    props?: { functionUrlConcurrencyCap?: number },
+  ) {
     super(app, "MultiAgentReviewerLifecycle", {
       synthesizer: new cdk.BootstraplessSynthesizer(),
     });
+    const functionUrlConcurrencyCap = parseFunctionUrlConcurrencyCap(
+      props?.functionUrlConcurrencyCap ??
+        app.node.tryGetContext("functionUrlConcurrencyCap"),
+    );
     const logLevel = applicationLogLevel(this);
     applyPlatformLogging(this, logLevel);
     const repository = new cdk.CfnParameter(this, "ImageRepositoryName", {
@@ -34,6 +44,7 @@ export class LifecycleStack extends cdk.Stack {
     const catalogURL = new cdk.CfnParameter(this, "CatalogURL", {
       type: "String",
       minLength: 1,
+      maxLength: 160,
       default: "https://multiagentreviewer.com/api/releases",
     });
     const key = new kms.Key(this, "RecoveryKey", {
@@ -48,12 +59,26 @@ export class LifecycleStack extends cdk.Stack {
       encryption: dynamodb.TableEncryption.CUSTOMER_MANAGED,
       encryptionKey: key,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      timeToLiveAttribute: "expires",
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
     const cache = new s3.Bucket(this, "RecoveryCache", {
       encryption: s3.BucketEncryption.KMS,
       encryptionKey: key,
       versioned: true,
+      lifecycleRules: [
+        {
+          id: "ExpireOperationsCache",
+          prefix: "operations/",
+          expiration: cdk.Duration.days(30),
+          noncurrentVersionExpiration: cdk.Duration.days(7),
+        },
+        {
+          id: "RemoveExpiredOperationsDeleteMarkers",
+          prefix: "operations/",
+          expiredObjectDeleteMarker: true,
+        },
+      ],
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       enforceSSL: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
@@ -131,9 +156,10 @@ export class LifecycleStack extends cdk.Stack {
       MAR_AWS_ACCOUNT: this.account,
       MAR_CATALOG_URL: catalogURL.valueAsString,
     };
-    const logging = Object.entries(platformLogging.lambda)
-      .map(([name, value]) => `${name}=${value}`)
-      .join(" ");
+    const versions: Array<{
+      f: lambda.CfnFunction;
+      version: lambda.CfnVersion;
+    }> = [];
     const fn = (id: string, mode: string, seconds: number) => {
       const role = new iam.Role(this, `${id}Role`, {
         assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
@@ -154,17 +180,20 @@ export class LifecycleStack extends cdk.Stack {
         architectures: ["x86_64"],
         memorySize: 512,
         timeout: seconds,
+        ...(id === "ControlHTTP" && functionUrlConcurrencyCap !== undefined
+          ? { reservedConcurrentExecutions: functionUrlConcurrencyCap }
+          : {}),
         environment: { variables: { ...env, MAR_HANDLER_MODE: mode } },
         loggingConfig: { logGroup: log.logGroupName },
       });
       table.grantReadWriteData(role);
       key.grantEncryptDecrypt(role);
       f.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
-      // Published versions snapshot logging settings. Changing Description
-      // replaces the version when the digest or any logging setting changes.
+      // Published versions snapshot configuration and logging settings via the
+      // aspect below. Changing Description replaces the version when any change.
       const version = new lambda.CfnVersion(this, `${id}InitialVersion`, {
         functionName: f.ref,
-        description: `Lifecycle controller ${digest.valueAsString} (${logging} MAR_LOG_LEVEL=${logLevel})`,
+        description: digest.valueAsString,
       });
       version.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
       const active = new lambda.CfnAlias(this, `${id}Active`, {
@@ -173,6 +202,7 @@ export class LifecycleStack extends cdk.Stack {
         name: "active",
       });
       active.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
+      versions.push({ f, version });
       return { f, role, active, arn: `${f.attrArn}:active` };
     };
     const http = fn("ControlHTTP", "lifecycle-http", 30),
@@ -191,6 +221,10 @@ export class LifecycleStack extends cdk.Stack {
 
     // Image preparation runs the target release's worker, verified against the
     // SHA-256 in the release catalog, with the first-install image loop.
+    const buildLogs = new logs.LogGroup(this, "ApplyBuildLogs", {
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
     const buildRole = new iam.Role(this, "ApplyBuildRole", {
       assumedBy: new iam.ServicePrincipal("codebuild.amazonaws.com"),
     });
@@ -225,9 +259,7 @@ export class LifecycleStack extends cdk.Stack {
           "logs:CreateLogStream",
           "logs:PutLogEvents",
         ],
-        resources: [
-          arn("logs", "log-group:/aws/codebuild/MultiAgentReviewerLifecycle:*"),
-        ],
+        resources: [buildLogs.logGroupArn],
       }),
     );
     const build = new codebuild.CfnProject(this, "ApplyBuild", {
@@ -239,6 +271,12 @@ export class LifecycleStack extends cdk.Stack {
       queuedTimeoutInMinutes: 5,
       concurrentBuildLimit: 1,
       artifacts: { type: "NO_ARTIFACTS" },
+      logsConfig: {
+        cloudWatchLogs: {
+          status: "ENABLED",
+          groupName: buildLogs.logGroupName,
+        },
+      },
       environment: {
         type: "LINUX_CONTAINER",
         computeType: "BUILD_GENERAL1_SMALL",
@@ -599,6 +637,47 @@ export class LifecycleStack extends cdk.Stack {
         resources: [arn("ecs", "task/*/*")],
       }),
     );
+    worker.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:RunTask"],
+        resources: [
+          arn("ecs", "task-definition/multi-agent-reviewer-lifecycle-sql:*"),
+        ],
+        conditions: {
+          ArnLike: {
+            "ecs:cluster": arn("ecs", "cluster/MultiAgentReviewer-*"),
+          },
+        },
+      }),
+    );
+    worker.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["iam:PassRole"],
+        resources: [
+          arn("iam", "role/MultiAgentReviewer-LifecycleSQLTaskRole*"),
+          arn("iam", "role/MultiAgentReviewer-LifecycleSQLExecutionRole*"),
+        ],
+        conditions: {
+          StringEquals: { "iam:PassedToService": "ecs-tasks.amazonaws.com" },
+        },
+      }),
+    );
+    worker.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [cache.arnForObjects("initialization/*")],
+      }),
+    );
+    worker.f.addPropertyOverride(
+      "Environment.Variables.MAR_LIFECYCLE_REPLAY",
+      replay.arn,
+    );
+    worker.role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["lambda:InvokeFunction"],
+        resources: [replay.arn],
+      }),
+    );
     // Pause (worker) and the Failure function on an event close a workflow's
     // or sign-in task's registration from AWS's current answer: the workflow's
     // status (states:DescribeExecution, above), the review cluster's tasks
@@ -811,6 +890,8 @@ export class LifecycleStack extends cdk.Stack {
         resources: [
           arn("lambda", "function:MultiAgentReviewer-Management*"),
           arn("lambda", "function:MultiAgentReviewer-ReviewStatus*"),
+          arn("lambda", "function:MultiAgentReviewerLifecycle-Replay*"),
+          arn("lambda", "function:MultiAgentReviewerLifecyc-Replay*"),
         ],
       }),
     );
@@ -975,6 +1056,10 @@ export class LifecycleStack extends cdk.Stack {
     );
     allow(["states:*"], [...machineArns, ...executionArns, machineArn]);
     allow(
+      ["states:DeleteStateMachine"],
+      [arn("states", "stateMachine:FixtureMachine*-*")],
+    );
+    allow(
       ["codebuild:BatchGetProjects", "codebuild:UpdateProject"],
       [arn("codebuild", "project/MultiAgentReviewerLifecycle")],
     );
@@ -1092,9 +1177,18 @@ export class LifecycleStack extends cdk.Stack {
       [cache.bucketArn],
     );
     // The application owns the policy on the imported artifacts bucket.
-    allow(
-      ["s3:GetBucketPolicy", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy"],
-      ["arn:aws:s3:::marassets-artifacts*"],
+    deploymentRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "s3:GetBucketPolicy",
+          "s3:PutBucketPolicy",
+          "s3:DeleteBucketPolicy",
+        ],
+        resources: ["arn:aws:s3:::marassets-artifacts*"],
+        conditions: {
+          StringEquals: { "aws:ResourceAccount": this.account },
+        },
+      }),
     );
     // Lambda image deployment may check or add its retrieval policy.
     allow(
@@ -1149,18 +1243,27 @@ export class LifecycleStack extends cdk.Stack {
         ...lifecycleNames("cloudwatch", "alarm:"),
       ],
     );
-    // Preserve the existing EC2 mutation scope within this account and region.
+    // Preserve the existing EC2 creation/tagging scope within this account and region.
     allow(
-      [
-        "ec2:CreateSecurityGroup",
-        "ec2:CreateTags",
-        "ec2:AuthorizeSecurityGroupIngress",
-        "ec2:RevokeSecurityGroupIngress",
-        "ec2:AuthorizeSecurityGroupEgress",
-        "ec2:RevokeSecurityGroupEgress",
-        "ec2:DeleteSecurityGroup",
-      ],
+      ["ec2:CreateSecurityGroup", "ec2:CreateTags"],
       [arn("ec2", "security-group/*"), arn("ec2", "vpc/*")],
+    );
+    deploymentRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "ec2:AuthorizeSecurityGroupIngress",
+          "ec2:RevokeSecurityGroupIngress",
+          "ec2:AuthorizeSecurityGroupEgress",
+          "ec2:RevokeSecurityGroupEgress",
+          "ec2:DeleteSecurityGroup",
+        ],
+        resources: [arn("ec2", "security-group/*")],
+        conditions: {
+          StringLike: {
+            "ec2:ResourceTag/aws:cloudformation:stack-id": applicationStackArn,
+          },
+        },
+      }),
     );
     // Stack-tag updates also reach the rest of the application network, and
     // rule descriptions can change. Only resources CloudFormation already
@@ -1225,18 +1328,17 @@ export class LifecycleStack extends cdk.Stack {
       [arn("rds", "subgrp:multiagentreviewer-*")],
     );
     allow(
-      [
-        "elasticfilesystem:Describe*",
-        "elasticfilesystem:ListTagsForResource",
-        "elasticfilesystem:TagResource",
-        "elasticfilesystem:UntagResource",
-        "elasticfilesystem:PutFileSystemPolicy",
-      ],
+      ["elasticfilesystem:Describe*", "elasticfilesystem:ListTagsForResource"],
       [arn("elasticfilesystem", "file-system/*")],
     );
     deploymentRole.addToPolicy(
       new iam.PolicyStatement({
-        actions: ["elasticfilesystem:DeleteTags"],
+        actions: [
+          "elasticfilesystem:TagResource",
+          "elasticfilesystem:UntagResource",
+          "elasticfilesystem:PutFileSystemPolicy",
+          "elasticfilesystem:DeleteTags",
+        ],
         resources: [arn("elasticfilesystem", "file-system/*")],
         conditions: {
           StringLike: {
@@ -1313,8 +1415,52 @@ export class LifecycleStack extends cdk.Stack {
       "Environment.Variables.MAR_DEPLOYMENT_ROLE",
       deploymentRole.roleArn,
     );
+    const canonicalize = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(canonicalize);
+      if (value && typeof value === "object") {
+        return Object.fromEntries(
+          Object.entries(value as Record<string, unknown>)
+            .filter(([, v]) => v !== undefined)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([k, v]) => [k, canonicalize(v)]),
+        );
+      }
+      return value;
+    };
+    const versionMap = new Map(versions.map(({ f, version }) => [f, version]));
+    cdk.Aspects.of(this).add({
+      visit: (node) => {
+        if (!(node instanceof lambda.CfnFunction)) return;
+        const version = versionMap.get(node);
+        if (!version) return;
+        const resolved = this.resolve(
+          (
+            node as unknown as { _toCloudFormation(): unknown }
+          )._toCloudFormation(),
+        ) as {
+          Resources?: Record<string, { Properties?: Record<string, unknown> }>;
+        };
+        const props =
+          Object.values(resolved.Resources ?? {})[0]?.Properties ?? {};
+        const config = canonicalize({
+          Architectures: props.Architectures,
+          Code: props.Code,
+          Environment: props.Environment,
+          LoggingConfig: props.LoggingConfig,
+          MemorySize: props.MemorySize,
+          PackageType: props.PackageType,
+          Role: props.Role,
+          Timeout: props.Timeout,
+        });
+        const cfgHash = createHash("sha256")
+          .update(JSON.stringify(config))
+          .digest("hex")
+          .slice(0, 12);
+        version.description = `${digest.valueAsString} ${logLevel} ${cfgHash} ${catalogURL.valueAsString}`;
+      },
+    });
     const rule = new events.Rule(this, "ReplaySchedule", {
-      schedule: events.Schedule.rate(cdk.Duration.minutes(1)),
+      schedule: events.Schedule.rate(cdk.Duration.days(1)),
     });
     rule.addTarget(
       new targets.LambdaFunction(
@@ -1357,5 +1503,45 @@ export class LifecycleStack extends cdk.Stack {
     new cdk.CfnOutput(this, "LifecycleTable", { value: table.tableName });
     new cdk.CfnOutput(this, "LifecycleCache", { value: cache.bucketName });
     new cdk.CfnOutput(this, "LifecycleKey", { value: key.keyArn });
+
+    for (const [alarmId, fnRef] of [
+      ["AlarmPhaseWorkerErrors", worker.f.ref],
+      ["AlarmFailureErrors", failure.f.ref],
+      ["AlarmReplayErrors", replay.f.ref],
+    ] as const) {
+      new cloudwatch.Alarm(this, alarmId, {
+        metric: new cloudwatch.Metric({
+          namespace: "AWS/Lambda",
+          metricName: "Errors",
+          dimensionsMap: { FunctionName: fnRef },
+          period: cdk.Duration.minutes(5),
+          statistic: "Sum",
+        }),
+        evaluationPeriods: 1,
+        threshold: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+    }
+    for (const [alarmId, metricName] of [
+      ["AlarmWorkflowFailed", "ExecutionsFailed"],
+      ["AlarmWorkflowTimedOut", "ExecutionsTimedOut"],
+    ] as const) {
+      new cloudwatch.Alarm(this, alarmId, {
+        metric: new cloudwatch.Metric({
+          namespace: "AWS/States",
+          metricName,
+          dimensionsMap: { StateMachineArn: machine.attrArn },
+          period: cdk.Duration.minutes(5),
+          statistic: "Sum",
+        }),
+        evaluationPeriods: 1,
+        threshold: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+    }
   }
 }

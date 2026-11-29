@@ -276,7 +276,7 @@ function assertInstallationRecord(value: Installation) {
   ) {
     throw Object.assign(
       new Error(
-        "Unsupported installation record. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; saved releases cannot be repinned.",
+        "Unsupported installation record. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration; saved releases cannot be repinned.",
       ),
       {
         name: "InvalidInstallationRecordError",
@@ -299,7 +299,7 @@ function assertCurrentInstallation(value: Installation) {
     throw new AccountError(
       409,
       "unsupported_installer_interface",
-      "This saved setup uses an unsupported installer. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; do not repin its release.",
+      "This saved setup uses an unsupported installer. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration; do not repin its release.",
     );
 }
 

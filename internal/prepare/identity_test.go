@@ -223,3 +223,68 @@ type identityTransport func(*http.Request) (*http.Response, error)
 func (transport identityTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return transport(req)
 }
+
+func TestResolveIdentityExtractsAndValidatesAuthor(t *testing.T) {
+	head := strings.Repeat("b", 40)
+	base := strings.Repeat("a", 40)
+
+	t.Run("extracts valid author and max safe int", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			user string
+			want PullAuthor
+		}{
+			{"dependabot", `{"id":49699333,"login":"dependabot[bot]","type":"Bot"}`, PullAuthor{ID: 49699333, Login: "dependabot[bot]", Type: "Bot"}},
+			{"max_safe_int", `{"id":9007199254740991,"login":"alice","type":"User"}`, PullAuthor{ID: 9007199254740991, Login: "alice", Type: "User"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &http.Client{Transport: identityTransport(func(*http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					fmt.Fprintf(rec, `{"number":3,"base":{"sha":%q,"repo":{"id":42,"full_name":"acme/widget"}},"head":{"sha":%q},"user":%s}`, base, head, tc.user)
+					return rec.Result(), nil
+				})}
+				id, err := ResolveIdentity(t.Context(), client, "https://github.test", "synthetic", "acme/widget", 3)
+				if err != nil || id.Author == nil || *id.Author != tc.want {
+					t.Fatalf("got author=%+v, err=%v, want %+v", id.Author, err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects invalid author id", func(t *testing.T) {
+		for _, user := range []string{
+			`{"id":0,"login":"alice","type":"User"}`,
+			`{"id":-1,"login":"alice","type":"User"}`,
+			`{"id":9007199254740992,"login":"alice","type":"User"}`,
+			`{"id":1.5,"login":"alice","type":"User"}`,
+			`{"login":"alice","type":"User"}`,
+		} {
+			client := &http.Client{Transport: identityTransport(func(*http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				fmt.Fprintf(rec, `{"number":3,"base":{"sha":%q,"repo":{"id":42,"full_name":"acme/widget"}},"head":{"sha":%q},"user":%s}`, base, head, user)
+				return rec.Result(), nil
+			})}
+			if _, err := ResolveIdentity(t.Context(), client, "https://github.test", "synthetic", "acme/widget", 3); err == nil {
+				t.Fatalf("accepted invalid user payload %s", user)
+			}
+		}
+	})
+}
+
+func TestIsGenuineDependabot(t *testing.T) {
+	if !IsGenuineDependabot(49699333, "Bot", "dependabot[bot]") || !IsGenuineDependabot(49699333, "Bot", "Dependabot[bot]") {
+		t.Fatal("genuine dependabot rejected")
+	}
+	for _, tc := range []struct {
+		id         int64
+		typ, login string
+	}{
+		{123, "Bot", "dependabot[bot]"},
+		{49699333, "User", "dependabot[bot]"},
+		{49699333, "Bot", "dependabot"},
+	} {
+		if IsGenuineDependabot(tc.id, tc.typ, tc.login) {
+			t.Fatalf("spoofed dependabot accepted: %+v", tc)
+		}
+	}
+}

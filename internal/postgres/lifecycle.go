@@ -6,10 +6,72 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func beginLifecycleTx(ctx context.Context, databaseURL string, txOptions pgx.TxOptions) (*pgxpool.Pool, pgx.Tx, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, connectionError(err)
+	}
+	cfg, err := parseConfig(databaseURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	started := time.Now()
+	deadline := started.Add(resumeBudget)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	var last error
+	attempts := 0
+	for time.Now().Before(deadline) {
+		attempts++
+		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
+		pool, err := pgxpool.NewWithConfig(attemptCtx, cfg)
+		var tx pgx.Tx
+		if err == nil {
+			tx, err = pool.BeginTx(attemptCtx, txOptions)
+			if err != nil {
+				pool.Close()
+			}
+		}
+		cancel()
+		if err == nil {
+			return pool, tx, nil
+		}
+		last = err
+		if !isRetryableDatabaseError(err) || ctx.Err() != nil || !time.Now().Add(resumeRetry).Before(deadline) {
+			break
+		}
+		timer := time.NewTimer(resumeRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, nil, resumeFailure(attempts, errors.Join(ctx.Err(), connectionError(last)))
+		case <-timer.C:
+		}
+	}
+	if last == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, connectionError(err)
+		}
+		return nil, nil, &dbError{message: "database connection failed: no time remained to connect", reason: "timeout", cause: context.DeadlineExceeded}
+	}
+	connErr := connectionError(last)
+	if err := ctx.Err(); err != nil && !errors.Is(connErr, err) {
+		connErr = errors.Join(err, connErr)
+	} else if !time.Now().Before(deadline) && !errors.Is(connErr, context.DeadlineExceeded) {
+		connErr = errors.Join(context.DeadlineExceeded, connErr)
+	}
+	return nil, nil, resumeFailure(attempts, connErr)
+}
+
+// R1SchemaSourceID is the Bridge Release R1 schema.sql SHA-256 accepted for
+// pre-migration reads/initialization and forward-migrated by MigrateLifecycleSchema.
+const R1SchemaSourceID = "388785194b953215544733cc01dbdef5e263a164d7a04d2ff22c495080bf3a22"
 
 // SchemaSourceID is a source identity, separate from the installed catalog
 // fingerprint. Updates only install releases with the installed schema; the
@@ -101,22 +163,21 @@ func forwardMigratedFrom(ctx context.Context, tx pgx.Tx, priorSource string) (bo
 	return exists, nil
 }
 
+func supportedSourceSchema(ctx context.Context, tx pgx.Tx, source string) (bool, error) {
+	if source == SchemaSourceID() || source == R1SchemaSourceID {
+		return true, nil
+	}
+	return forwardMigratedFrom(ctx, tx, SchemaSourceID())
+}
+
 // ReadLifecycleSchema reads only the ledger and catalog in a readonly
 // transaction; it never calls Open, OpenWithResume or initializeSchema.
 func ReadLifecycleSchema(ctx context.Context, databaseURL string) (InstalledSchema, error) {
-	cfg, e := parseConfig(databaseURL)
+	pool, tx, e := beginLifecycleTx(ctx, databaseURL, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if e != nil {
 		return InstalledSchema{}, e
-	}
-	pool, e := pgxpool.NewWithConfig(ctx, cfg)
-	if e != nil {
-		return InstalledSchema{}, connectionError(e)
 	}
 	defer pool.Close()
-	tx, e := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if e != nil {
-		return InstalledSchema{}, e
-	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var b InstalledSchema
 	var recorded string
@@ -127,11 +188,8 @@ func ReadLifecycleSchema(ctx context.Context, databaseURL string) (InstalledSche
 	if e != nil {
 		return b, e
 	}
-	if b.Schema != SchemaSourceID() {
-		migrated, me := forwardMigratedFrom(ctx, tx, SchemaSourceID())
-		if me != nil || !migrated {
-			return b, errors.New("the database schema differs from this release's schema; MAR updates never change the database schema, so install a release with the installed schema")
-		}
+	if ok, me := supportedSourceSchema(ctx, tx, b.Schema); me != nil || !ok {
+		return b, errors.New("the database schema differs from this release's schema; MAR updates never change the database schema, so install a release with the installed schema")
 	}
 	if b.Catalog != recorded {
 		return b, errors.New("installed schema is unknown or has drifted from its ledger")
@@ -143,19 +201,11 @@ func ReadLifecycleSchema(ctx context.Context, databaseURL string) (InstalledSche
 // An empty expected source permits only an actually empty database. Existing
 // unversioned databases are never adopted by probing or by the first review.
 func InitializeLifecycleSchema(ctx context.Context, databaseURL, expectedSource, expectedCatalog string) error {
-	cfg, e := parseConfig(databaseURL)
-	if e != nil {
-		return e
-	}
-	pool, e := pgxpool.NewWithConfig(ctx, cfg)
+	pool, tx, e := beginLifecycleTx(ctx, databaseURL, pgx.TxOptions{})
 	if e != nil {
 		return e
 	}
 	defer pool.Close()
-	tx, e := pool.Begin(ctx)
-	if e != nil {
-		return e
-	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, e = tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", schemaLockKey1, schemaLockKey2); e != nil {
 		return e
@@ -181,6 +231,12 @@ func InitializeLifecycleSchema(ctx context.Context, databaseURL, expectedSource,
 			return errors.New("source schema changed before qualified maintenance initialization")
 		}
 		if expectedSource != SchemaSourceID() {
+			if expectedSource == R1SchemaSourceID {
+				// During Apply, keep the R1 schema and ledger untouched so an
+				// interrupted Apply can roll back cleanly to R1. Check runs
+				// MigrateLifecycleSchema explicitly after Apply succeeds.
+				return tx.Commit(ctx)
+			}
 			migrated, me := forwardMigratedFrom(ctx, tx, SchemaSourceID())
 			if me != nil {
 				return me
@@ -203,6 +259,85 @@ func InitializeLifecycleSchema(ctx context.Context, databaseURL, expectedSource,
 	}
 	if e = recordSchema(ctx, tx); e != nil {
 		return e
+	}
+	return tx.Commit(ctx)
+}
+
+// MigrateLifecycleSchema performs the idempotent forward-only R1->R2 schema
+// migration inside the Check step after Apply succeeds.
+func MigrateLifecycleSchema(ctx context.Context, databaseURL string) error {
+	pool, tx, e := beginLifecycleTx(ctx, databaseURL, pgx.TxOptions{})
+	if e != nil {
+		return e
+	}
+	defer pool.Close()
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, e = tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", schemaLockKey1, schemaLockKey2); e != nil {
+		return e
+	}
+	var source, recorded string
+	if e = tx.QueryRow(ctx, `SELECT source_sha256,catalog_sha256 FROM mar_schema_ledger WHERE version=1`).Scan(&source, &recorded); e != nil {
+		return errors.New("known source schema ledger is required")
+	}
+	actual, e := catalogFingerprint(ctx, tx)
+	if e != nil {
+		return e
+	}
+	if actual != recorded {
+		return errors.New("installed schema is unknown or has drifted from its ledger")
+	}
+	if source == SchemaSourceID() {
+		return tx.Commit(ctx)
+	}
+	if source != R1SchemaSourceID {
+		migrated, me := forwardMigratedFrom(ctx, tx, SchemaSourceID())
+		if me != nil {
+			return me
+		}
+		if migrated {
+			return tx.Commit(ctx)
+		}
+		return errors.New("no schema migration is registered for this source; existing schema and ledger were not changed")
+	}
+	if _, e = tx.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS public.mar_schema_migrations (
+			source_sha256 TEXT PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		);
+		ALTER TABLE public.review_runs DROP CONSTRAINT IF EXISTS review_runs_run_manifest_path_check;
+		ALTER TABLE public.stage_attempts DROP CONSTRAINT IF EXISTS stage_attempts_provider_scope_check;
+	`); e != nil {
+		return schemaError(e)
+	}
+	if _, e = tx.Exec(ctx, `INSERT INTO public.mar_schema_migrations (source_sha256) VALUES ($1) ON CONFLICT (source_sha256) DO NOTHING`, R1SchemaSourceID); e != nil {
+		return e
+	}
+	if _, e = tx.Exec(ctx, `SELECT set_config('mar.reader_role', $1, true)`, HistoryReaderRole); e != nil {
+		return e
+	}
+	if _, e = tx.Exec(ctx, `
+		DO $grant$
+		DECLARE
+			reader text := current_setting('mar.reader_role');
+		BEGIN
+			IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = reader) THEN
+				EXECUTE format('GRANT SELECT ON public.mar_schema_migrations TO %I', reader);
+			END IF;
+		END
+		$grant$
+	`); e != nil {
+		return e
+	}
+	migratedCatalog, e := catalogFingerprint(ctx, tx)
+	if e != nil {
+		return e
+	}
+	tag, e := tx.Exec(ctx, `UPDATE mar_schema_ledger SET source_sha256=$1, catalog_sha256=$2 WHERE version=1`, SchemaSourceID(), migratedCatalog)
+	if e != nil {
+		return e
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("known schema ledger is missing; cannot record migrated catalog fingerprint")
 	}
 	return tx.Commit(ctx)
 }

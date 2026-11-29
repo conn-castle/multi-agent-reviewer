@@ -24,26 +24,53 @@ qualified before release.
 
 ## Get started
 
-MAR uses a browser installation journey and a customer-hosted dashboard. Public
-MAR CLI binaries are no longer packaged; release availability remains subject to
-distribution and qualification gates:
+Start at [multiagentreviewer.com](https://multiagentreviewer.com) using the
+browser installation journey and customer-hosted dashboard (see the
+[website docs](https://multiagentreviewer.com/docs) and
+[installation guide](docs/installation.md)). Public MAR CLI binaries are no
+longer packaged; release availability remains subject to distribution and
+qualification gates:
 
-1. [Install MAR in your browser](docs/installation.md) in your AWS account.
+1. Sign in at [multiagentreviewer.com](https://multiagentreviewer.com) and
+   [install MAR in your browser](docs/installation.md) in a dedicated AWS account.
 2. Approve the customer-owned GitHub App and choose its repositories.
-3. Sign in to the dashboard and connect the accounts selected for your reviewers
-   and the agents for Normalize and Consolidate.
+3. Sign in to the AWS-hosted dashboard and connect the accounts selected for
+   your reviewers and the agents for Normalize and Consolidate.
 4. Open or update a pull request and follow its **Multi-Agent Review** Check.
 
 Supported reviewers are Codex, Claude, Antigravity, Grok, and opt-in Muse.
 Normalize and Consolidate each have their own agent, model, and reasoning
-settings in the dashboard and default to Codex. Connect those stage agents as
-well as your reviewers; Codex is required when selected for either role.
-The dashboard supports multiple configurations of a provider and up to ten
-enabled reviewer instances. Connecting an account does not add it to the roster.
+settings in the dashboard and default to Codex (or any other connected provider
+can be chosen). Connect those stage agents as well as your reviewers. The
+dashboard supports multiple configurations of a provider and up to ten enabled
+reviewer instances. Connecting an account does not add it to the roster.
+
+## Licensing, billing, and data ownership
+
+- **Non-commercial use:** Free for personal, educational, open-source, or
+  non-profit projects (evaluated per installation; see [LICENSE](LICENSE) and
+  the [Terms of Service](https://multiagentreviewer.com/terms)).
+- **Commercial use:** Starts with a **14-day no-card free trial** on your first
+  qualifying commercial review (no automatic charge when the trial ends), then
+  **$5 USD per licensed GitHub PR-author account per month** with no minimum
+  seat count via Stripe Billing. Each PR-author account (human, agent, or
+  automation) is counted once across repositories and linked AWS installations;
+  read-only viewers and genuine GitHub Dependabot PRs do not require a seat.
+- **Account and installation lifecycle:** Manage seats, Stripe payment methods
+  and invoices, **Disconnect**, and self-service account deletion in your
+  [multiagentreviewer.com](https://multiagentreviewer.com) account. When you want
+  to tear down AWS resources cleanly, use `scripts/uninstall.mjs` (see
+  [Data retention and removal](docs/installation.md#data-retention-and-removal)).
+- **Data custody:** Source code, PR diffs, GitHub App keys, provider
+  credentials, and review artifacts stay in your AWS account and are sent
+  directly to your connected AI providers. See the
+  [Privacy Policy](https://multiagentreviewer.com/privacy) and
+  [Security Policy](SECURITY.md).
 
 AWS compute, requests, and retained storage incur charges. Provider subscriptions
-and usage are separate. See [browser installation](docs/browser-installation.md) for setup behavior and
-release availability gates. Source changes do not imply a published or deployed release.
+and usage are separate. See [browser installation](docs/browser-installation.md)
+for setup architecture and release availability gates. Source changes do not
+imply a published or deployed release.
 
 ## Everyday review behavior
 
@@ -69,14 +96,16 @@ completed native reviews are reused. See [recovery](docs/installation.md#recover
 
 ## Documentation
 
-Start with the [documentation guide](docs/README.md).
+Start with the [online user guide](https://multiagentreviewer.com/docs) or the
+[repository documentation guide](docs/README.md).
 
-- [Installation and updates](docs/installation.md)
+- [Installation, updates, and uninstall](docs/installation.md)
 - [Architecture and trust boundaries](docs/architecture.md)
 - [Diagnostics and review timings](docs/review-evidence.md)
 - [Development and releases](docs/development.md)
-- [Public website development](website/README.md)
 - [Qualification gates](docs/review-qualification.md)
+- [Security policy](SECURITY.md)
+- [Terms of Service](https://multiagentreviewer.com/terms) · [Privacy Policy](https://multiagentreviewer.com/privacy) · [Contact](https://multiagentreviewer.com/contact)
 - [Repository map](TOC.md)
 
 The [North Star](NORTH_STAR.md) defines the product's direction. Dated run reports

@@ -11,6 +11,9 @@ const required = [
   "MAR_LICENSE_DELIVERY_KEY",
   "MAR_CONTACT_FROM",
   "MAR_CONTACT_TO",
+  "MAR_STRIPE_PRICE_ID",
+  "MAR_STRIPE_SECRET_PARAMETER",
+  "MAR_STRIPE_WEBHOOK_SECRET_PARAMETER",
 ];
 const optional = [
   "MAR_UPGRADE_CATALOG",
@@ -18,6 +21,7 @@ const optional = [
   "MAR_GITHUB_OAUTH_SECRET_PARAMETER",
   "MAR_INSTALLATION_BUCKET",
   "MAR_INSTALLATION_RELEASE_PARAMETER",
+  "MAR_STRIPE_PORTAL_CONFIGURATION_ID",
   "MAR_WEBSITE_COMING_SOON",
   "NEXT_PUBLIC_CLERK_SIGN_IN_URL",
   "NEXT_PUBLIC_CLERK_SIGN_UP_URL",
@@ -29,6 +33,34 @@ if (
   !["true", "false"].includes(process.env.MAR_WEBSITE_COMING_SOON)
 )
   throw new Error("Invalid Amplify configuration: MAR_WEBSITE_COMING_SOON");
+if (
+  process.env.MAR_STRIPE_PRICE_ID !== undefined &&
+  process.env.MAR_STRIPE_PRICE_ID !== "" &&
+  !/^price_[A-Za-z0-9]+$/.test(process.env.MAR_STRIPE_PRICE_ID)
+)
+  throw new Error("Invalid Amplify configuration: MAR_STRIPE_PRICE_ID");
+if (
+  process.env.MAR_STRIPE_SECRET_PARAMETER !== undefined &&
+  process.env.MAR_STRIPE_SECRET_PARAMETER !== "" &&
+  !/^\/[A-Za-z0-9_./-]+$/.test(process.env.MAR_STRIPE_SECRET_PARAMETER)
+)
+  throw new Error("Invalid Amplify configuration: MAR_STRIPE_SECRET_PARAMETER");
+if (
+  process.env.MAR_STRIPE_WEBHOOK_SECRET_PARAMETER !== undefined &&
+  process.env.MAR_STRIPE_WEBHOOK_SECRET_PARAMETER !== "" &&
+  !/^\/[A-Za-z0-9_./-]+$/.test(process.env.MAR_STRIPE_WEBHOOK_SECRET_PARAMETER)
+)
+  throw new Error(
+    "Invalid Amplify configuration: MAR_STRIPE_WEBHOOK_SECRET_PARAMETER",
+  );
+if (
+  process.env.MAR_STRIPE_PORTAL_CONFIGURATION_ID !== undefined &&
+  process.env.MAR_STRIPE_PORTAL_CONFIGURATION_ID !== "" &&
+  !/^bpc_[A-Za-z0-9]+$/.test(process.env.MAR_STRIPE_PORTAL_CONFIGURATION_ID)
+)
+  throw new Error(
+    "Invalid Amplify configuration: MAR_STRIPE_PORTAL_CONFIGURATION_ID",
+  );
 const values = required.map((name) => {
   const value = process.env[name];
   if (!value || /[\r\n\0]/.test(value))

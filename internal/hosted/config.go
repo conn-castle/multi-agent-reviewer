@@ -39,7 +39,7 @@ type Outputs struct {
 	GitHubAppID                 int64               `json:"githubAppId"`
 	GitHubInstallationID        int64               `json:"githubInstallationId"`
 	StateMachineArn             string              `json:"stateMachineArn"`
-	FixtureStateMachineArn      string              `json:"fixtureStateMachineArn"`
+	FixtureStateMachineArn      string              `json:"fixtureStateMachineArn,omitempty"`
 	ResumeCanaryStateMachineArn string              `json:"resumeCanaryStateMachineArn,omitempty"`
 	ResumeCanaryRepository      string              `json:"resumeCanaryRepository,omitempty"`
 	ClusterName                 string              `json:"clusterName"`
@@ -114,7 +114,7 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		GitHubAppID                 json.RawMessage     `json:"githubAppId"`
 		GitHubInstallationID        json.RawMessage     `json:"githubInstallationId"`
 		StateMachineArn             string              `json:"stateMachineArn"`
-		FixtureStateMachineArn      string              `json:"fixtureStateMachineArn"`
+		FixtureStateMachineArn      string              `json:"fixtureStateMachineArn,omitempty"`
 		ResumeCanaryStateMachineArn string              `json:"resumeCanaryStateMachineArn,omitempty"`
 		ResumeCanaryRepository      string              `json:"resumeCanaryRepository,omitempty"`
 		ClusterName                 string              `json:"clusterName"`
@@ -123,7 +123,7 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 		AuthHandoffPrefix           string              `json:"authHandoffPrefix"`
 		Auth                        map[string]AuthTask `json:"auth"`
 	}
-	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.LifecycleTable == "" || decoded.StateMachineArn == "" || decoded.FixtureStateMachineArn == "" || decoded.Bucket == "" || (decoded.ResumeCanaryStateMachineArn == "") != (decoded.ResumeCanaryRepository == "") {
+	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.LifecycleTable == "" || decoded.StateMachineArn == "" || decoded.Bucket == "" || (decoded.ResumeCanaryStateMachineArn == "") != (decoded.ResumeCanaryRepository == "") {
 		return Outputs{}, failure.New("hosted operational configuration is invalid")
 	}
 	appID, appErr := parseGitHubID(decoded.GitHubAppID)

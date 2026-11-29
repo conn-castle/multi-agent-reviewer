@@ -2,6 +2,9 @@ import { requestAuthenticationReady } from "../../../../../../lib/request-authen
 import { accountStore } from "../../../../../../lib/account-store";
 import { licensing } from "../../../../../../lib/licensing-aws";
 import { json, safely } from "../../../../../../lib/license-http";
+
+export const dynamic = "force-dynamic";
+
 export async function GET(
   _request: Request,
   { params }: { params: Promise<{ id: string }> },

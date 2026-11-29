@@ -1,8 +1,25 @@
 package lifecycle
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	stypes "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 )
 
 func TestSchemaWindowAllowsApplyCheckSetupAndIdleStates(t *testing.T) {
@@ -29,5 +46,116 @@ func TestSchemaWindowAllowsApplyCheckSetupAndIdleStates(t *testing.T) {
 				t.Fatalf("expected refusal, got %v", err)
 			}
 		})
+	}
+}
+
+type memCacheS3 struct {
+	objects map[string][]byte
+	hashes  map[string]string
+}
+
+func (m *memCacheS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	body, err := io.ReadAll(in.Body)
+	if err != nil {
+		return nil, err
+	}
+	if m.objects == nil {
+		m.objects = map[string][]byte{}
+		m.hashes = map[string]string{}
+	}
+	m.objects[aws.ToString(in.Key)] = body
+	m.hashes[aws.ToString(in.Key)] = in.Metadata["sha256"]
+	return &s3.PutObjectOutput{VersionId: aws.String("v1")}, nil
+}
+
+func (m *memCacheS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	key := aws.ToString(in.Key)
+	body, ok := m.objects[key]
+	if !ok {
+		return nil, fmt.Errorf("missing key %s", key)
+	}
+	return &s3.GetObjectOutput{
+		Body:                 io.NopCloser(bytes.NewReader(body)),
+		ServerSideEncryption: stypes.ServerSideEncryptionAwsKms,
+		SSEKMSKeyId:          aws.String("arn:aws:kms:us-east-1:111122223333:key/k"),
+		Metadata:             map[string]string{"sha256": m.hashes[key]},
+		VersionId:            aws.String("v1"),
+	}, nil
+}
+
+func TestAWSMigrateLaunchesTaskVerifiesReceiptAndHandlesFailure(t *testing.T) {
+	store, _ := localStore(t)
+	ctx := context.Background()
+	cacheS3 := &memCacheS3{}
+	cache := Cache{API: cacheS3, Bucket: "cache", Account: "111122223333", KeyARN: "arn:aws:kms:us-east-1:111122223333:key/k"}
+
+	var taskStatus atomic.Value
+	taskStatus.Store("RUNNING")
+	var exitCode atomic.Int32
+	var runCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.Header.Get("X-Amz-Target")
+		switch {
+		case strings.HasSuffix(target, ".GetParameter"):
+			fmt.Fprint(w, `{"Parameter":{"Value":"{\"lifecycleSQL\":{\"Cluster\":\"arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-c\",\"Definition\":\"arn:aws:ecs:us-east-1:111122223333:task-definition/multi-agent-reviewer-lifecycle-sql:1\",\"Subnets\":[\"subnet-1\"],\"SecurityGroups\":[\"sg-1\"]}}"}}`)
+		case strings.HasSuffix(target, ".RunTask"):
+			n := runCount.Add(1)
+			var in map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if n == 1 {
+				// Verify MAR_SQL_MODE=migrate and MAR_SQL_RECEIPT are passed in container overrides.
+				raw, _ := json.Marshal(in)
+				if !strings.Contains(string(raw), "MAR_SQL_MODE") || !strings.Contains(string(raw), "migrate") {
+					t.Errorf("missing MAR_SQL_MODE=migrate in RunTask: %s", string(raw))
+				}
+			}
+			fmt.Fprintf(w, `{"tasks":[{"taskArn":"arn:aws:ecs:us-east-1:111122223333:task/MultiAgentReviewer-c/t-%d"}]}`, n)
+		case strings.HasSuffix(target, ".DescribeTasks"):
+			status := taskStatus.Load().(string)
+			code := exitCode.Load()
+			fmt.Fprintf(w, `{"tasks":[{"taskArn":"arn:aws:ecs:us-east-1:111122223333:task/MultiAgentReviewer-c/t-1","lastStatus":%q,"containers":[{"exitCode":%d}]}]}`, status, code)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	cfg := syntheticConfig(server.URL)
+	a := &AWS{Store: store, Cache: cache, SSM: ssm.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg)}
+	b := Binding{AppStack: "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewer/1"}
+	o := &Operation{ID: strings.Repeat("a", 64), Attempt: 1}
+	saves := 0
+	save := func() error { saves++; return nil }
+
+	// Poll 1: launches task and observes RUNNING.
+	done, err := a.migrate(ctx, b, o, save)
+	if err != nil || done || o.MigrationTask == "" || o.MigrationToken == "" {
+		t.Fatalf("poll 1: done=%v err=%v token=%q task=%q", done, err, o.MigrationToken, o.MigrationTask)
+	}
+
+	// Failure: task stops with exitCode 1 -> clears token & task for RetryChecks.
+	taskStatus.Store("STOPPED")
+	exitCode.Store(1)
+	if done, err = a.migrate(ctx, b, o, save); err == nil || done || o.MigrationToken != "" || o.MigrationTask != "" {
+		t.Fatalf("failed task should clear token/task: done=%v err=%v token=%q task=%q", done, err, o.MigrationToken, o.MigrationTask)
+	}
+
+	// Retry (attempt 2): succeeds with valid receipt.
+	o.Attempt = 2
+	exitCode.Store(0)
+	taskStatus.Store("RUNNING")
+	done, err = a.migrate(ctx, b, o, save)
+	if err != nil || done || runCount.Load() != 2 {
+		t.Fatalf("retry launch: done=%v err=%v runCount=%d", done, err, runCount.Load())
+	}
+	taskStatus.Store("STOPPED")
+	sum := sha256.Sum256([]byte("catalog"))
+	_, _ = cache.Write(ctx, "initialization/migration-"+o.MigrationToken+".json", SQLReceipt{
+		Operation: o.MigrationToken,
+		Baseline:  postgres.InstalledSchema{Schema: postgres.SchemaSourceID(), Catalog: hex.EncodeToString(sum[:])},
+	})
+	done, err = a.migrate(ctx, b, o, save)
+	if err != nil || !done || !o.Migrated {
+		t.Fatalf("completed migration failed: done=%v migrated=%v err=%v", done, o.Migrated, err)
 	}
 }

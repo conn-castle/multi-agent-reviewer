@@ -19,8 +19,10 @@ import (
 var ErrIneligible = failure.New("resume requires only usage-limit failures and no publication; investigate other failures or start a new review")
 
 type Evidence struct {
-	Run       stage.LoadedRun
-	Providers []stage.LoadedProviderAttempt
+	Run            stage.LoadedRun
+	Providers      []stage.LoadedProviderAttempt
+	LicenseBlocked *cloudstage.LicenseBlock
+	ReuseNative    []bool
 }
 
 // Inspect rejects missing/corrupt success evidence rather than rerunning it. All
@@ -88,6 +90,45 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 			return out, err
 		}
 		return out, failure.Wrap("original prepared input could not be verified", err)
+	}
+	gen := int64(0)
+	if req.Recovery != nil {
+		gen = req.Recovery.Generation
+	}
+	blocked, err := loadLicenseBlockEvidence(ctx, store, req.Bucket, req.RunID, gen)
+	if err != nil {
+		return out, err
+	}
+	if blocked != nil {
+		out.LicenseBlocked = blocked
+		out.ReuseNative = make([]bool, len(req.Providers))
+		for i, p := range req.Providers {
+			if !p.ReuseNative {
+				continue
+			}
+			id := stage.ProviderAttemptIdentity{ReviewerID: p.ReviewerID, Provider: p.Provider, AttemptID: p.ProviderAttemptID}
+			loaded, err := stage.LoadProviderManifest(ctx, store, req.Bucket, req.RunID, id)
+			if err != nil {
+				return out, err
+			}
+			m := loaded.Manifest
+			if !slices.Contains(run.Manifest.ReviewerIDs(), m.ReviewerKey()) {
+				return out, failure.New("native reviewer was not selected")
+			}
+			if run.Manifest.Settings != nil {
+				if selected, ok := run.Manifest.Settings.Settings.FindInstance(m.ReviewerKey()); ok && m.Outcome == "success" && (selected.Provider != m.Provider || selected.Model != m.Model || selected.Reasoning != m.Reasoning || selected.ReviewIntensity != m.ReviewIntensity) {
+					return out, failure.New("native model differs from frozen selection")
+				}
+			}
+			if m.SchemaVersion != manifests.ProviderAttemptSchema || m.Outcome != "success" {
+				return out, ErrIneligible
+			}
+			if m.Input.RunManifestSHA256 != run.SHA256 || m.Input.RunManifestSizeBytes != run.Size {
+				return out, failure.New("native attempt differs from pinned run")
+			}
+			out.ReuseNative[i] = true
+		}
+		return out, nil
 	}
 	ids := make([]stage.ProviderAttemptIdentity, len(req.Providers))
 	for i, p := range req.Providers {
@@ -159,4 +200,30 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 		return out, ErrIneligible
 	}
 	return out, nil
+}
+
+func loadLicenseBlockEvidence(ctx context.Context, store artifacts.Store, bucket, runID string, gen int64) (*cloudstage.LicenseBlock, error) {
+	key, err := artifacts.RunKey(runID, cloudstage.LicenseBlockPath(gen))
+	if err != nil {
+		return nil, err
+	}
+	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
+	if err != nil {
+		return nil, err
+	}
+	if probed && !found {
+		return nil, nil
+	}
+	var body bytes.Buffer
+	if _, _, err := store.GetExact(ctx, bucket, key, &body, artifacts.MaxManifestBytes); err != nil {
+		if !probed && artifacts.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	block, err := cloudstage.DecodeLicenseBlock(body.Bytes(), runID, gen)
+	if err != nil {
+		return nil, err
+	}
+	return &block, nil
 }

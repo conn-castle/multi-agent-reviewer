@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -25,12 +26,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/recorder"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewindex"
@@ -251,12 +252,94 @@ func host(t *testing.T, s fixtureStore) cloudstage.Host {
 	return cloudstage.Host{Store: s, PrepareRoot: t.TempDir(), Now: func() time.Time { return origin }, Lookup: func(string) (string, bool) { return "", false }}
 }
 
+func uploadPreparedRun(t *testing.T, s fixtureStore, i hosted.ExecutionInput, workDir string) {
+	t.Helper()
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	owner, name, ok := strings.Cut(i.Repository, "/")
+	if !ok {
+		t.Fatalf("invalid repository %q", i.Repository)
+	}
+	repo := t.TempDir()
+	git := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	git("config", "user.name", "Test")
+	git("config", "user.email", "test@example.com")
+	git("config", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "README.md")
+	git("commit", "-q", "-m", "base")
+	baseSHA := git("rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("head\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "README.md")
+	git("commit", "-q", "-m", "head")
+	headSHA := git("rev-parse", "HEAD")
+
+	checkoutPath := filepath.Join(workDir, "checkout.tar.gz")
+	if err := prepare.PackCheckout(repo, checkoutPath); err != nil {
+		t.Fatal(err)
+	}
+	checkoutBytes, err := os.ReadFile(checkoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkoutSize, checkoutSHA := artifacts.HashBytes(checkoutBytes)
+
+	diffOut := git("diff", baseSHA, headSHA)
+	diffBytes := []byte(diffOut + "\n")
+	diffPath := filepath.Join(workDir, "diff.patch")
+	if err := os.WriteFile(diffPath, diffBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diffSize, diffSHA := artifacts.HashBytes(diffBytes)
+
+	repoID := int64(1)
+	if i.Settings != nil && i.Settings.RepositoryID > 0 {
+		repoID = i.Settings.RepositoryID
+	}
+	manifest := prepare.Manifest{
+		SchemaVersion: prepare.RunManifestSchema,
+		RunID:         i.RunID,
+		Artifacts: []prepare.Artifact{
+			{Path: "checkout.tar.gz", SizeBytes: checkoutSize, SHA256: checkoutSHA},
+			{Path: "diff.patch", SizeBytes: diffSize, SHA256: diffSHA},
+		},
+		Repository:        prepare.RepositoryIdentity{ID: repoID, Owner: owner, Name: name},
+		PullRequest:       i.PullNumber,
+		SelectedReviewers: cloudstage.SelectedReviewers(i.Providers),
+		Settings:          i.Settings,
+		HeadCommit:        headSHA,
+		BaseCommit:        baseSHA,
+		MergeBaseCommit:   baseSHA,
+		PreparedAt:        origin.UTC().Format(time.RFC3339),
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, sum := artifacts.HashBytes(raw)
+	result := prepare.Result{Manifest: manifest, ManifestBytes: raw, ManifestSize: size, ManifestSHA256: sum}
+	if err := stage.UploadRun(t.Context(), s, testBucket, result, workDir); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func prepareRun(t *testing.T, s fixtureStore, i hosted.ExecutionInput) stage.LoadedRun {
 	t.Helper()
 	h := host(t, s)
-	if _, err := cloudstage.FixturePrepare(t.Context(), encode(t, i), h); err != nil {
-		t.Fatal(err)
-	}
+	uploadPreparedRun(t, s, i, filepath.Join(h.PrepareRoot, "prepare"))
 	m, err := stage.LoadRunManifest(t.Context(), s, testBucket, i.RunID)
 	if err != nil {
 		t.Fatal(err)
@@ -485,7 +568,7 @@ func provider(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstag
 func providerWith(t *testing.T, s fixtureStore, i hosted.ExecutionInput, p cloudstage.ProviderWork, m stage.LoadedRun, usage, succeed bool, edit func(*reviewer.EvidenceIndex)) {
 
 	t.Helper()
-	sel := containerrun.Defaults[p.Provider]
+	sel := stage.DefaultSelections[p.Provider]
 	if i.Settings != nil {
 		item, _ := i.Settings.Settings.FindInstance(p.ReviewerKey())
 		sel = item.Selection

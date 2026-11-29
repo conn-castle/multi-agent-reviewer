@@ -162,6 +162,27 @@ async function runCase(item, origin, context, size, viewport, states) {
     ['/api/account', { json: fallback.workspace }],
     ['/api/account/license', { json: { trial: fallback.trial } }],
     ['/api/account/installations', { json: { installations: fallback.installations } }],
+    ['/api/account/billing', {
+      json: fallback.billing ?? {
+        accountId: fallback.workspace.account.id,
+        accountRevision: fallback.workspace.account.revision,
+        licenseStatus: fallback.trial.status,
+        billingLicense: null,
+        trial: fallback.trial,
+        selectedAccounts: fallback.workspace.github,
+        paidCapacity: 0,
+        reusableSeats: 0,
+        scheduledQuantity: null,
+        cancelAtPeriodEnd: false,
+        currentPeriodStart: null,
+        currentPeriodEnd: null,
+        recoveryEndsAt: null,
+        currency: 'usd',
+        unitAmountCents: 500,
+        pendingSeats: [],
+        staleReason: null,
+      },
+    }],
   ]);
   const mocks = [];
   const unexpected = new Set();

@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
-const artifactRoot = fileURLToPath(
-  new URL("../../.agent-layer/tmp/", import.meta.url),
-);
-mkdirSync(artifactRoot, { recursive: true });
+const directories: string[] = [];
+after(() => {
+  for (const directory of directories) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 const script = fileURLToPath(
   new URL("../scripts/runtime-env.mjs", import.meta.url),
 );
@@ -25,10 +29,14 @@ const config = {
   MAR_LICENSE_DELIVERY_KEY: "arn:aws:kms:us-east-1:123456789012:key/example",
   MAR_CONTACT_FROM: "no-reply@example.com",
   MAR_CONTACT_TO: "contact@example.com",
+  MAR_STRIPE_PRICE_ID: "price_test500",
+  MAR_STRIPE_SECRET_PARAMETER: "/mar/website/stripe-secret-key",
+  MAR_STRIPE_WEBHOOK_SECRET_PARAMETER: "/mar/website/stripe-webhook-secret",
 };
 
 function run(overrides: Record<string, string | undefined> = {}) {
-  const directory = mkdtempSync(artifactRoot + "website-runtime-env-");
+  const directory = mkdtempSync(join(tmpdir(), "website-runtime-env-"));
+  directories.push(directory);
   const result = spawnSync(process.execPath, [script], {
     cwd: directory,
     encoding: "utf8",
@@ -70,8 +78,12 @@ test("Amplify's runtime config contains only approved non-secret values", () => 
     MAR_WEBSITE_COMING_SOON: "true",
     MAR_GITHUB_OAUTH_CLIENT_ID: "Ov23li0TX4SVLsZcnvo7",
     MAR_GITHUB_OAUTH_SECRET_PARAMETER: "/test/server-profile-secret",
+    MAR_STRIPE_PORTAL_CONFIGURATION_ID: "bpc_test123",
     MAR_GITHUB_OAUTH_SECRET:
       "synthetic-github-secret-must-not-enter-the-bundle",
+    MAR_STRIPE_SECRET_KEY: "synthetic-stripe-secret-must-not-enter-the-bundle",
+    MAR_STRIPE_WEBHOOK_SECRET:
+      "synthetic-stripe-webhook-must-not-enter-the-bundle",
     CLERK_SECRET_KEY: "synthetic-secret-must-not-enter-the-bundle",
     AWS_SECRET_ACCESS_KEY: "synthetic-aws-secret-must-not-enter-the-bundle",
     NEXT_PUBLIC_UNRELATED_VALUE: "unexpected-variable",
@@ -82,10 +94,11 @@ test("Amplify's runtime config contains only approved non-secret values", () => 
     MAR_WEBSITE_COMING_SOON: "true",
     MAR_GITHUB_OAUTH_CLIENT_ID: "Ov23li0TX4SVLsZcnvo7",
     MAR_GITHUB_OAUTH_SECRET_PARAMETER: "/test/server-profile-secret",
+    MAR_STRIPE_PORTAL_CONFIGURATION_ID: "bpc_test123",
   });
   assert.doesNotMatch(
     readFileSync(directory + "/.env.production", "utf8"),
-    /synthetic-|SECRET_ACCESS_KEY|CLERK_SECRET_KEY|UNRELATED/,
+    /synthetic-|SECRET_ACCESS_KEY|CLERK_SECRET_KEY|MAR_STRIPE_SECRET_KEY\b|MAR_STRIPE_WEBHOOK_SECRET\b|UNRELATED/,
   );
   assert.equal(result.stdout, "");
 });
@@ -111,6 +124,37 @@ test("Amplify rejects missing required configuration before writing its env file
     /Missing or invalid Amplify configuration: MAR_CLERK_SECRET_PARAMETER/,
   );
   assert.equal(existsSync(directory + "/.env.production"), false);
+});
+
+test("Amplify rejects missing or invalid Stripe configuration before writing its env file", () => {
+  for (const [name, value, expected] of [
+    [
+      "MAR_STRIPE_PRICE_ID",
+      undefined,
+      /Missing or invalid.*MAR_STRIPE_PRICE_ID/,
+    ],
+    ["MAR_STRIPE_PRICE_ID", "prod_123", /Invalid.*MAR_STRIPE_PRICE_ID/],
+    [
+      "MAR_STRIPE_SECRET_PARAMETER",
+      "no-leading-slash",
+      /Invalid.*MAR_STRIPE_SECRET_PARAMETER/,
+    ],
+    [
+      "MAR_STRIPE_WEBHOOK_SECRET_PARAMETER",
+      undefined,
+      /Missing or invalid.*MAR_STRIPE_WEBHOOK_SECRET_PARAMETER/,
+    ],
+    [
+      "MAR_STRIPE_PORTAL_CONFIGURATION_ID",
+      "bad_portal",
+      /Invalid.*MAR_STRIPE_PORTAL_CONFIGURATION_ID/,
+    ],
+  ] as const) {
+    const { directory, result } = run({ [name]: value });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, expected);
+    assert.equal(existsSync(directory + "/.env.production"), false);
+  }
 });
 
 test("configuration cannot inject additional environment entries", () => {

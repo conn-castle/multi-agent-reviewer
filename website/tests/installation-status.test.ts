@@ -277,10 +277,9 @@ finally:fixture.doCleanups()
     const retiredSetup = (await store.get<any>(originalSetup.pk))!;
     const retiredStatus = await send();
     assert.equal(retiredStatus.status, 409);
-    assert.equal(
-      (await retiredStatus.json()).error,
-      "unsupported_installer_interface",
-    );
+    const retiredStatusBody = await retiredStatus.json();
+    assert.equal(retiredStatusBody.error, "unsupported_installer_interface");
+    assert.doesNotMatch(retiredStatusBody.message, /interface5/i);
     assert.deepEqual(await store.get(originalSetup.pk), retiredSetup);
     assert.equal(
       await store.get(`installation-progress/${winner.installation_id}`),

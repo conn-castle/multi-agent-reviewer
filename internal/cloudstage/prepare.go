@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
-// prepareDeadline bounds Prepare and FixturePrepare below the 900 s Step
+// prepareDeadline bounds Prepare below the 900 s Step
 // Functions task timeout, so the stage deadline, not task cancellation, ends
 // slow work and stage_deadline_ended_work names it. The task clock starts when
 // the state is entered, before Fargate provisioning and image pull (about 46 s
@@ -251,8 +252,14 @@ func preparationOperationError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
-	if ctx.Err() != nil && err == ctx.Err() {
-		err = errors.Join(err, context.Cause(ctx))
+	if ctx.Err() != nil {
+		// A plain signaled exec failure can omit CommandContext's cause.
+		// Independent permission/application errors survive later cleanup.
+		var native *exec.ExitError
+		interrupted := errors.As(err, &native) && native.ProcessState != nil && native.ProcessState.ExitCode() < 0
+		if err == ctx.Err() || errors.Is(err, context.Cause(ctx)) || interrupted {
+			err = errors.Join(err, ctx.Err(), context.Cause(ctx))
+		}
 	}
 	if errors.Is(err, ErrExecutionDeadline) {
 		return preparationHourFailure(err)

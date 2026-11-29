@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
@@ -523,4 +524,106 @@ func TestDeliveryFailureKeepsTheStorageCause(t *testing.T) {
 		}
 	}
 	t.Fatalf("missing delivery failure: %s", &logs)
+}
+
+type captureSender struct {
+	inputs []*sqs.SendMessageInput
+}
+
+func (s *captureSender) SendMessage(_ context.Context, in *sqs.SendMessageInput, _ ...func(*sqs.Options)) (*sqs.SendMessageOutput, error) {
+	s.inputs = append(s.inputs, in)
+	return &sqs.SendMessageOutput{MessageId: aws.String("msg-1")}, nil
+}
+
+func TestSendScopesMessageGroupIDAndWorkerAcceptsScopedAndLegacyGroups(t *testing.T) {
+	sender := &captureSender{}
+	const url = "https://sqs.us-east-1.amazonaws.com/123456789012/status.fifo"
+
+	// 1. ValidID RunID on resume envelope -> review-status/run/<runID>
+	resumeValid := Envelope{
+		Version:   Version,
+		Kind:      "resume",
+		RequestID: strings.Repeat("a", 32),
+		Event:     reviewstatus.Event{CheckAction: &reviewstatus.CheckActionRequest{RunID: "testrun000000001"}},
+	}
+	if _, err := Send(context.Background(), sender, url, resumeValid); err != nil {
+		t.Fatal(err)
+	}
+	if got := aws.ToString(sender.inputs[0].MessageGroupId); got != "review-status/run/testrun000000001" {
+		t.Fatalf("valid RunID MessageGroupId = %q", got)
+	}
+
+	// 2. Non-standard / long RunID -> hashed <= 83 chars
+	resumeLong := Envelope{
+		Version:   Version,
+		Kind:      "resume",
+		RequestID: strings.Repeat("b", 32),
+		Event:     reviewstatus.Event{CheckAction: &reviewstatus.CheckActionRequest{RunID: strings.Repeat("X", 200)}},
+	}
+	if _, err := Send(context.Background(), sender, url, resumeLong); err != nil {
+		t.Fatal(err)
+	}
+	gotLong := aws.ToString(sender.inputs[1].MessageGroupId)
+	if !strings.HasPrefix(gotLong, "review-status/run/") || len(gotLong) > 83 || !ValidGroup(gotLong) {
+		t.Fatalf("long RunID MessageGroupId = %q (len=%d)", gotLong, len(gotLong))
+	}
+
+	// 3. Workflow / refresh with long ExecutionARN -> hashed <= 83 chars
+	wf := envelope()
+	wf.Event.ExecutionARN = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine:" + strings.Repeat("z", 120)
+	if _, err := Send(context.Background(), sender, url, wf); err != nil {
+		t.Fatal(err)
+	}
+	gotExec := aws.ToString(sender.inputs[2].MessageGroupId)
+	if !strings.HasPrefix(gotExec, "review-status/exec/") || len(gotExec) > 83 || !ValidGroup(gotExec) {
+		t.Fatalf("ExecutionARN MessageGroupId = %q (len=%d)", gotExec, len(gotExec))
+	}
+
+	// 4. Resume without RunID or ExecutionARN -> falls back to legacy Group
+	resumeEmpty := Envelope{
+		Version:   Version,
+		Kind:      "resume",
+		RequestID: strings.Repeat("c", 32),
+		Event:     reviewstatus.Event{CheckAction: &reviewstatus.CheckActionRequest{Delivery: "d"}},
+	}
+	if _, err := Send(context.Background(), sender, url, resumeEmpty); err != nil {
+		t.Fatal(err)
+	}
+	if got := aws.ToString(sender.inputs[3].MessageGroupId); got != Group {
+		t.Fatalf("fallback MessageGroupId = %q want %q", got, Group)
+	}
+
+	// Worker.Handle accepts legacy Group as well as valid scoped groups.
+	for _, grp := range []string{Group, "review-status/run/testrun000000001", gotExec} {
+		w, _, cb, calls := setup()
+		e := envelope()
+		body, _ := json.Marshal(e)
+		raw, _ := json.Marshal(events.SQSEvent{Records: []events.SQSMessage{{
+			MessageId:      messageID,
+			EventSource:    "aws:sqs",
+			EventSourceARN: queueARN,
+			Body:           string(body),
+			Attributes:     map[string]string{"MessageGroupId": grp, "SentTimestamp": "1"},
+		}}})
+		if err := w.Handle(context.Background(), raw); err != nil || *calls != 1 || cb.success != 1 {
+			t.Fatalf("group %q rejected: calls=%d success=%d err=%v", grp, *calls, cb.success, err)
+		}
+	}
+
+	// Worker.Handle rejects empty, trailing-slash, oversized, whitespace, and foreign groups.
+	for _, badGrp := range []string{"", "other", "review-status/", "review-status/" + strings.Repeat("a", 120), "review-status/bad group", "review-status/bad\ngroup"} {
+		w, store, _, calls := setup()
+		e := envelope()
+		body, _ := json.Marshal(e)
+		raw, _ := json.Marshal(events.SQSEvent{Records: []events.SQSMessage{{
+			MessageId:      messageID,
+			EventSource:    "aws:sqs",
+			EventSourceARN: queueARN,
+			Body:           string(body),
+			Attributes:     map[string]string{"MessageGroupId": badGrp, "SentTimestamp": "1"},
+		}}})
+		if err := w.Handle(context.Background(), raw); err != nil || *calls != 0 || len(store.objects) != 0 {
+			t.Fatalf("bad group %q caused side effects: calls=%d objects=%d err=%v", badGrp, *calls, len(store.objects), err)
+		}
+	}
 }

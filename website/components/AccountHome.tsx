@@ -202,8 +202,9 @@ export default function AccountHome({
         </a>
       </section>
       <p className="home-note">
-        The PR page is coming next. You can complete installation and account
-        connections now.
+        Pull request reviews run in your AWS installation and post results
+        directly to GitHub. Manage review history, repositories, and provider
+        settings from each installation’s AWS dashboard.
       </p>
     </>
   );

@@ -17,7 +17,6 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/retention"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -83,12 +82,10 @@ const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
 type Handler struct {
-	UpdateSummary       func(context.Context) (lifecycle.Summary, error)
-	RetentionCheckpoint func(context.Context) (retention.Checkpoint, error)
-	RetentionActivated  time.Time
-	LifecycleURL        string
-	Lifecycle           *lifecycle.AWS
-	KickReplay          func(context.Context) error
+	UpdateSummary func(context.Context) (lifecycle.Summary, error)
+	LifecycleURL  string
+	Lifecycle     *lifecycle.AWS
+	KickReplay    func(context.Context) error
 	// PrivatePage reuses this handler's PKCE, session and CSRF boundary on an independent origin.
 	PrivatePage func(http.ResponseWriter, *http.Request, Config, Record)
 

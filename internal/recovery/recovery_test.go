@@ -1403,3 +1403,104 @@ func TestInspectRejectsCorruptFindingsResultPayloads(t *testing.T) {
 		})
 	}
 }
+
+func TestLicenseBlockedOfferHandleAndReusePreservation(t *testing.T) {
+	ctx := context.Background()
+
+	// Gen 0 blocked after Prepare (no review tasks completed): Offer=true and Handle creates gen 1 with ReuseNative=false.
+	f := newFixture(t)
+	for k := range f.s.objects {
+		if strings.Contains(k, "/review/") || strings.Contains(k, "/normalize/") || strings.Contains(k, "/group/") {
+			delete(f.s.objects, k)
+		}
+	}
+	block0, err := json.Marshal(cloudstage.LicenseBlock{
+		SchemaVersion: cloudstage.LicenseBlockSchema,
+		RunID:         runID,
+		Generation:    0,
+		Reason:        "trial_expired",
+		AuthorID:      101,
+		AuthorLogin:   "alice",
+		RecordedAt:    "2026-11-28T12:00:00Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.objects["runs/"+runID+"/"+cloudstage.LicenseBlockPath(0)] = block0
+
+	ok, err := f.controller.Offer(ctx, f.request, originalARN)
+	if err != nil || !ok {
+		t.Fatalf("gen-0 license_blocked Offer = (%v, %v), want (true, nil)", ok, err)
+	}
+	arn, err := f.controller.Handle(ctx, f.action)
+	if err != nil || arn == "" || arn == originalARN {
+		t.Fatalf("gen-0 Handle = (%q, %v), want non-empty new arn", arn, err)
+	}
+	gen1Req, err := cloudstage.DecodeExecutionInput([]byte(f.ex.input[arn]))
+	if err != nil || gen1Req.Recovery == nil || gen1Req.Recovery.Generation != 1 {
+		t.Fatalf("gen1Req = %+v, err=%v", gen1Req, err)
+	}
+	loaded1, _, err := f.controller.input(ctx, f.pr.r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range loaded1.Providers {
+		if p.ReuseNative {
+			t.Fatalf("expected ReuseNative=false on gen-0 license block, got %+v", loaded1.Providers)
+		}
+	}
+
+	// Repeated license_blocked at gen 1 preserves prior gen-0 partial work on gen 2!
+	f2 := newFixture(t) // has native reviews complete except codex usage_limit (index 5)
+	gen1ExecutionARN, err := f2.controller.Handle(ctx, f2.action)
+	if err != nil || gen1ExecutionARN == "" {
+		t.Fatalf("gen1 Handle = (%q, %v)", gen1ExecutionARN, err)
+	}
+	f2.ex.mu.Lock()
+	f2.ex.status[gen1ExecutionARN] = st.ExecutionStatusSucceeded
+	f2.ex.mu.Unlock()
+	gen1Req2, err := cloudstage.DecodeExecutionInput([]byte(f2.ex.input[gen1ExecutionARN]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block1, _ := json.Marshal(cloudstage.LicenseBlock{
+		SchemaVersion: cloudstage.LicenseBlockSchema,
+		RunID:         runID,
+		Generation:    1,
+		Reason:        "subscription_expired",
+		AuthorID:      101,
+		AuthorLogin:   "alice",
+		RecordedAt:    "2026-11-28T12:05:00Z",
+	})
+	f2.s.objects["runs/"+runID+"/"+cloudstage.LicenseBlockPath(1)] = block1
+	f2.pr.r.LatestCheckID = 8
+	ok, err = f2.controller.Offer(ctx, gen1Req2, gen1ExecutionARN)
+	if err != nil || !ok {
+		t.Fatalf("gen-1 license_blocked Offer = (%v, %v), want (true, nil)", ok, err)
+	}
+	act2 := f2.action
+	act2.Generation = 1
+	act2.CheckID = 8
+	act2.Delivery = strings.Repeat("e", 64)
+	arn2, err := f2.controller.Handle(ctx, act2)
+	if err != nil || arn2 == "" || arn2 == gen1ExecutionARN {
+		t.Fatalf("gen-1 Handle = (%q, %v), want non-empty gen2 arn", arn2, err)
+	}
+	gen2Req, err := cloudstage.DecodeExecutionInput([]byte(f2.ex.input[arn2]))
+	if err != nil || gen2Req.Recovery == nil || gen2Req.Recovery.Generation != 2 {
+		t.Fatalf("gen2Req = %+v, err=%v", gen2Req, err)
+	}
+	loaded2, _, err := f2.controller.input(ctx, f2.pr.r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReuse := []bool{true, true, true, true, true, false}
+	if len(loaded2.Providers) != len(wantReuse) {
+		t.Fatalf("gen2 Providers len = %d, want %d", len(loaded2.Providers), len(wantReuse))
+	}
+	for i := range wantReuse {
+		if loaded2.Providers[i].ReuseNative != wantReuse[i] {
+			t.Fatalf("gen2 ReuseNative[%d] = %v, want %v (full=%+v)", i, loaded2.Providers[i].ReuseNative, wantReuse[i], loaded2.Providers)
+		}
+	}
+}

@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version: "24"
       - name: Require a release version tag
         env:
           TAG: ${{ github.ref_name }}
@@ -89,7 +89,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version: "24"
       # Keep this check on publishing retries that reuse successful validation.
       - name: Recheck the live RDS CA bundle before publishing with reused qualification
         if: needs.validate.outputs.reused-run-id != ''
@@ -125,8 +125,8 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           path: |
-            .agent-layer/tmp/release-images/**/*.json
-            .agent-layer/tmp/release-images/publisher-inventory/*.txt
+            ${{ runner.temp }}/release-images/**/*.json
+            ${{ runner.temp }}/release-images/publisher-inventory/*.txt
   package:
     needs: publish
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
@@ -148,7 +148,7 @@ jobs:
           cache: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version: "24"
       - name: Require this publication's immutable artifact ID
         env:
           PUBLICATION_ARTIFACT_ID: ${{ needs.publish.outputs.publication-artifact-id }}
@@ -157,7 +157,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ needs.publish.outputs.publication-artifact-id }}
-          path: .agent-layer/tmp/release-images
+          path: ${{ runner.temp }}/release-images
           merge-multiple: true
       - name: Install packaging dependencies
         run: npm ci --prefix infrastructure
@@ -180,13 +180,13 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ steps.package-reader.outputs.aws-secret-access-key }}
           AWS_SESSION_TOKEN: ${{ steps.package-reader.outputs.aws-session-token }}
         run: |
-          node scripts/package-release.mjs --version "$TAG" --images .agent-layer/tmp/release-images/images.json --out .agent-layer/tmp/release
+          node scripts/package-release.mjs --version "$TAG" --images "$RUNNER_TEMP/release-images/images.json" --out "$RUNNER_TEMP/release"
       - name: Package original browser artifacts
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          timeout -k 30s 240s go run ./cmd/package-browser-release --worker .agent-layer/tmp/release/worker --release .agent-layer/tmp/release/release.json --out .agent-layer/tmp/browser-release
-          timeout -k 30s 90s node scripts/publish-public-artifacts.mjs --prepare --browser .agent-layer/tmp/browser-release --checksums .agent-layer/tmp/release/checksums.txt --notices docs/redistribution --out .agent-layer/tmp/public-release
+          timeout -k 30s 240s go run ./cmd/package-browser-release --worker "$RUNNER_TEMP/release/worker" --release "$RUNNER_TEMP/release/release.json" --out "$RUNNER_TEMP/browser-release"
+          timeout -k 30s 90s node scripts/publish-public-artifacts.mjs --prepare --browser "$RUNNER_TEMP/browser-release" --checksums "$RUNNER_TEMP/release/checksums.txt" --notices docs/redistribution --out "$RUNNER_TEMP/public-release"
       - name: Retain original immutable artifact package before draft creation
         id: package-artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -194,22 +194,22 @@ jobs:
           name: release-originals-${{ github.run_attempt }}
           include-hidden-files: true
           if-no-files-found: error
-          path: .agent-layer/tmp/public-release
+          path: ${{ runner.temp }}/public-release
       - name: Retain original package pin-computation provenance
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-package-provenance-${{ github.run_attempt }}
           include-hidden-files: true
           if-no-files-found: error
-          path: .agent-layer/tmp/release/native-pins.json
+          path: ${{ runner.temp }}/release/native-pins.json
       - name: Create draft release for human approval
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes \
-            .agent-layer/tmp/release/checksums.txt .agent-layer/tmp/release/release.json \
-            .agent-layer/tmp/browser-release/worker .agent-layer/tmp/browser-release/manifest.json
+            "$RUNNER_TEMP/release/checksums.txt" "$RUNNER_TEMP/release/release.json" \
+            "$RUNNER_TEMP/browser-release/worker" "$RUNNER_TEMP/browser-release/manifest.json"
   publish-artifacts:
     needs: package
     if: ${{ !cancelled() && needs.package.result == 'success' }}
@@ -224,7 +224,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version: "24"
       - name: Require this package's immutable artifact ID
         env:
           PACKAGE_ARTIFACT_ID: ${{ needs.package.outputs.package-artifact-id }}
@@ -233,7 +233,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           artifact-ids: ${{ needs.package.outputs.package-artifact-id }}
-          path: .agent-layer/tmp/public-release
+          path: ${{ runner.temp }}/public-release
           merge-multiple: true
       - name: Authenticate vendor artifact publisher with OIDC
         uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
@@ -246,7 +246,7 @@ jobs:
       - name: Publish and verify original public HTTPS bytes
         env:
           TAG: ${{ github.ref_name }}
-        run: timeout -k 30s 3510s node scripts/publish-public-artifacts.mjs --mode release --package .agent-layer/tmp/public-release --receipts .agent-layer/tmp/artifact-publication
+        run: timeout -k 30s 3510s node scripts/publish-public-artifacts.mjs --mode release --package "$RUNNER_TEMP/public-release" --receipts "$RUNNER_TEMP/artifact-publication"
       - name: Retain per-attempt publication receipts including partial failure
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -255,4 +255,4 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           path: |
-            .agent-layer/tmp/artifact-publication/attempt-*/*.json
+            ${{ runner.temp }}/artifact-publication/attempt-*/*.json

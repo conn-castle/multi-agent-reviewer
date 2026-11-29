@@ -364,13 +364,10 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 }
 
 func TestApplicationOutputsRequireManagementURL(t *testing.T) {
-	if err := requiredApplicationOutputs(map[string]string{"FixtureStateMachineArn": "arn"}); err == nil || !strings.Contains(err.Error(), "management URL") {
+	if err := requiredApplicationOutputs(map[string]string{}); err == nil || !strings.Contains(err.Error(), "management URL") {
 		t.Fatalf("missing management URL accepted: %v", err)
 	}
-	if err := requiredApplicationOutputs(map[string]string{"ManagementUrl": "https://workspace.example"}); err == nil {
-		t.Fatal("missing fixture output accepted")
-	}
-	if err := requiredApplicationOutputs(map[string]string{"FixtureStateMachineArn": "arn", "ManagementUrl": "https://workspace.example"}); err != nil {
+	if err := requiredApplicationOutputs(map[string]string{"ManagementUrl": "https://workspace.example"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -530,6 +527,9 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:user/test</Arn><UserId>test</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
 	case "CreateChangeSet":
 		f.plannedTemplateURL = r.Form.Get("TemplateURL")
+		if r.Form.Get("UsePreviousTemplate") == "true" {
+			f.plannedTemplateURL = f.applicationTemplateURL
+		}
 		if release() != f.applicationRelease {
 			f.t.Error("bootstrap completion changed release identity")
 		}
@@ -593,7 +593,7 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case f.createdRelease != "" && (name == "MarAssets" || strings.Contains(name, "stack/MarAssets/")):
 			describe("MarAssets", f.createdRelease, f.assetOutputs)
 		case f.applicationRelease != "" && (name == "MultiAgentReviewer" || strings.Contains(name, "stack/MultiAgentReviewer/")):
-			outputs := map[string]string{"FixtureStateMachineArn": "arn:aws:states:us-east-1:123456789012:stateMachine:Fixture", "ManagementUrl": "https://workspace.example", "WebhookUrl": "https://webhook.example", "ManagementAuthTable": "auth-table", "InstallPhase": "bootstrap"}
+			outputs := map[string]string{"ManagementUrl": "https://workspace.example", "WebhookUrl": "https://webhook.example", "ManagementAuthTable": "auth-table", "InstallPhase": "bootstrap"}
 			if !strings.HasSuffix(f.applicationTemplateURL, "/bootstrap.json") {
 				delete(outputs, "InstallPhase")
 			}
@@ -1383,5 +1383,115 @@ func TestCachedCompletionDeploysPreparedPrivatePinsWithExternalRegistryDisabled(
 				t.Fatal("cached completion rewrote management")
 			}
 		})
+	}
+}
+
+func TestBrowserPhaseHistoryDeletionProtectionConvergence(t *testing.T) {
+	b := localRelease(t)
+	b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL", "HistoryDeletionProtection", "LogLevel"))
+	b.BootstrapTemplate = b.ApplicationTemplate
+	b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL", "LogLevel"})
+	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	seedPrivateProviders(t, &b)
+
+	cloud := &fakeAWS{
+		t:                       t,
+		calls:                   map[string]int{},
+		assetOutputs:            installedAssets,
+		ecrToken:                base64.StdEncoding.EncodeToString([]byte("AWS:password")),
+		lifecycleCatalogDefault: "https://multiagentreviewer.com/api/releases",
+	}
+	var usePreviousTemplates []string
+	var changeSetParams []map[string]string
+	var rejectNonAurora bool
+	useAWS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		action := r.Form.Get("Action")
+		if action == "CreateChangeSet" {
+			usePreviousTemplates = append(usePreviousTemplates, r.Form.Get("UsePreviousTemplate"))
+			params := map[string]string{}
+			for i := 1; r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i)) != ""; i++ {
+				k := r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i))
+				if r.Form.Get(fmt.Sprintf("Parameters.member.%d.UsePreviousValue", i)) == "true" {
+					params[k] = "<previous>"
+				} else {
+					params[k] = r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
+				}
+			}
+			changeSetParams = append(changeSetParams, params)
+		}
+		if action == "DescribeChangeSet" && rejectNonAurora {
+			w.Header().Set("Content-Type", "text/xml")
+			fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/1</StackId><ChangeSetId>native-completion</ChangeSetId><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Status>CREATE_COMPLETE</Status><ExecutionStatus>AVAILABLE</ExecutionStatus><Changes><member><ResourceChange><Action>Modify</Action><LogicalResourceId>Management</LogicalResourceId><ResourceType>AWS::Lambda::Function</ResourceType><Replacement>True</Replacement></ResourceChange></member></Changes></DescribeChangeSetResult></DescribeChangeSetResponse>`, cloud.applicationRelease)
+			return
+		}
+		if action == "DeleteChangeSet" && rejectNonAurora {
+			cloud.calls["DeleteChangeSet"]++
+			w.Header().Set("Content-Type", "text/xml")
+			fmt.Fprint(w, `<DeleteChangeSetResponse><DeleteChangeSetResult/></DeleteChangeSetResponse>`)
+			return
+		}
+		cloud.ServeHTTP(w, r)
+	}))
+
+	opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
+	if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if cloud.applicationParameters["HistoryDeletionProtection"] != "false" {
+		t.Fatalf("bootstrap HistoryDeletionProtection = %q, want false", cloud.applicationParameters["HistoryDeletionProtection"])
+	}
+
+	if err := BrowserPhase(context.Background(), b, opts, false); err != nil {
+		t.Fatalf("completion: %v", err)
+	}
+	if cloud.calls["ExecuteChangeSet"] != 2 || len(usePreviousTemplates) != 2 || usePreviousTemplates[0] != "" || usePreviousTemplates[1] != "true" {
+		t.Fatalf("expected bootstrap->full then protection convergence: exec=%d prev=%v", cloud.calls["ExecuteChangeSet"], usePreviousTemplates)
+	}
+	if changeSetParams[0]["HistoryDeletionProtection"] != "false" || changeSetParams[1]["HistoryDeletionProtection"] != "true" {
+		t.Fatalf("unexpected HistoryDeletionProtection transitions: %v", changeSetParams)
+	}
+	if cloud.applicationParameters["HistoryDeletionProtection"] != "true" {
+		t.Fatalf("final HistoryDeletionProtection = %q, want true", cloud.applicationParameters["HistoryDeletionProtection"])
+	}
+
+	// Retrying once converged performs no extra change set.
+	if err := BrowserPhase(context.Background(), b, opts, false); err != nil {
+		t.Fatalf("idempotent retry: %v", err)
+	}
+	if cloud.calls["ExecuteChangeSet"] != 2 {
+		t.Fatalf("converged retry ran extra ExecuteChangeSet: %d", cloud.calls["ExecuteChangeSet"])
+	}
+
+	// Simulate Step 2b previously interrupted leaving HistoryDeletionProtection="false".
+	cloud.applicationParameters["HistoryDeletionProtection"] = "false"
+	if err := BrowserPhase(context.Background(), b, opts, false); err != nil {
+		t.Fatalf("converge retry: %v", err)
+	}
+	if cloud.calls["ExecuteChangeSet"] != 3 || cloud.applicationParameters["HistoryDeletionProtection"] != "true" {
+		t.Fatalf("retry did not converge HistoryDeletionProtection: calls=%d val=%q", cloud.calls["ExecuteChangeSet"], cloud.applicationParameters["HistoryDeletionProtection"])
+	}
+
+	// Unexpected resource modification in Step 2b change set is refused and deleted.
+	cloud.applicationParameters["HistoryDeletionProtection"] = "false"
+	rejectNonAurora = true
+	err := BrowserPhase(context.Background(), b, opts, false)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Reason != "change_set_unsafe" || cloud.calls["DeleteChangeSet"] != 1 || cloud.calls["ExecuteChangeSet"] != 3 {
+		t.Fatalf("unsafe Step 2b change set not rejected cleanly: err=%v calls=%v", err, cloud.calls)
+	}
+}
+
+func TestBrowserPhaseRejectsOversizedCatalogURL(t *testing.T) {
+	b := testBundle()
+	opts := Options{
+		Account:    "123456789012",
+		Region:     "us-east-1",
+		CatalogURL: "https://" + strings.Repeat("a", 161-len("https://")),
+	}
+	err := BrowserPhase(context.Background(), b, opts, true)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Reason != "invalid_arguments" {
+		t.Fatalf("expected invalid_arguments for >160-char CatalogURL, got %v", err)
 	}
 }

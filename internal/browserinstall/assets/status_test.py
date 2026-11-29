@@ -358,4 +358,73 @@ class Status(unittest.TestCase):
         self.assertEqual(self.mod.read("status-delivery")["sequence"], 13)
         self.assertEqual(self.disabled, ["MultiAgentReviewerInstallationStatus"])
 
+    def test_stale_non_complete_progress_auto_disables_status_schedule_after_48h(self):
+        stale = (datetime.now(timezone.utc) - timedelta(hours=48, minutes=1)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+        fresh = (datetime.now(timezone.utc) - timedelta(hours=47, minutes=59)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+        for phase in ("starting", "failed", "paused", "connect_github"):
+            with self.subTest(phase=phase):
+                self.disabled.clear()
+                self.vendor.reset_mock()
+                self.mod.write("progress", {"phase": phase, "message": "Stalled", "release": self.c["release"], "execution": self.c["execution"], "updated": fresh}, True)
+                self.versions[self.mod.PREFIX + "progress"] = 5
+                self.mod.handler({}, None)
+                self.assertEqual(self.vendor.call_count, 1)
+                self.assertEqual(self.disabled, [])
+
+                self.vendor.reset_mock()
+                self.mod.write("progress", {"phase": phase, "message": "Stalled", "release": self.c["release"], "execution": self.c["execution"], "updated": stale}, True)
+                output = io.StringIO()
+                with patch.object(self.mod.app_log.handlers[0], "stream", output), \
+                        patch.object(self.mod.time, "sleep") as sleep:
+                    result = self.mod.handler({"source": "aws.events"}, None)
+                self.assertEqual(result, {"status": "inactive", "fast": False})
+                self.vendor.assert_not_called()
+                sleep.assert_not_called()
+                self.assertEqual(self.disabled, ["MultiAgentReviewerInstallationStatus"])
+                records = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertTrue(any(r.get("event") == "installation_status_receipt" and r.get("outcome") == "inactive" for r in records))
+
+        # Stale complete phase must still deliver completion and follow normal ack flow.
+        self.disabled.clear()
+        self.vendor.reset_mock()
+        self.mod.write("progress", {"phase": "complete", "message": "Done", "release": self.c["release"], "execution": self.c["execution"], "updated": stale}, True)
+        self.versions[self.mod.PREFIX + "progress"] = 9
+        self.assertEqual(self.mod.handler({}, None), {"status": "complete", "fast": False})
+        self.assertEqual(self.vendor.call_count, 1)
+        self.assertEqual(self.disabled, ["MultiAgentReviewerInstallationStatus"])
+
+    def test_missing_progress_auto_disables_status_schedule_only_after_48h_with_numeric_created(self):
+        del self.aws.parameters[self.mod.PREFIX + "progress"]
+        now = 1700000000
+        for created, should_disable in [
+            (now - 47 * 3600, False),
+            (now - 48 * 3600 - 1, True),
+            (float(now - 48 * 3600 - 1), True),
+            (None, False),
+            (True, False),
+            ("old", False),
+        ]:
+            with self.subTest(created=created):
+                self.disabled.clear()
+                ctrl = dict(self.c)
+                if created is None:
+                    ctrl.pop("created", None)
+                else:
+                    ctrl["created"] = created
+                self.mod.write("control", ctrl, True)
+                with patch.object(self.mod.time, "time", return_value=now):
+                    if should_disable:
+                        output = io.StringIO()
+                        with patch.object(self.mod.app_log.handlers[0], "stream", output):
+                            result = self.mod.handler({"source": "aws.events"}, None)
+                        self.assertEqual(result, {"status": "inactive", "fast": False})
+                        self.assertEqual(self.disabled, ["MultiAgentReviewerInstallationStatus"])
+                        records = [json.loads(line) for line in output.getvalue().splitlines()]
+                        self.assertTrue(any(r.get("event") == "installation_status_receipt" and r.get("outcome") == "inactive" for r in records))
+                    else:
+                        output = io.StringIO()
+                        with self.assertRaises(RuntimeError), patch.object(self.mod.app_log.handlers[0], "stream", output):
+                            self.mod.handler({}, None)
+                        self.assertEqual(self.disabled, [])
+
 if __name__ == "__main__":unittest.main()

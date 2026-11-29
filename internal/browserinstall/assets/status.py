@@ -29,7 +29,19 @@ def deliver(context, begin):
         if read("control") is None:
             return {"status": "waiting_for_setup"}
         c = control()
-        result = aws_client("ssm").get_parameter(Name=PREFIX + "progress", WithDecryption=True)["Parameter"]
+        try:
+            result = aws_client("ssm").get_parameter(Name=PREFIX + "progress", WithDecryption=True)["Parameter"]
+        except ClientError as error:
+            if error.response["Error"]["Code"] == "ParameterNotFound":
+                created = c.get("created")
+                if type(created) in (int, float) and time.time() - created > 48 * 3600:
+                    begin(c.get("execution"))
+                    aws_client("events").disable_rule(Name=os.environ["MAR_STATUS_RULE"])
+                    work_log("installer_status", "disable_status_schedule", context,
+                             event="installation_status_receipt", outcome="inactive",
+                             execution=c.get("execution"))
+                    return {"status": "inactive", "fast": False}
+            raise
         state = json.loads(result["Value"])
         sequence = result["Version"]
         if state.get("release") != c["release"] or state.get("phase") not in STAGES or not isinstance(sequence, int) or sequence < 1:
@@ -37,6 +49,13 @@ def deliver(context, begin):
         observed = state.get("updated", "")
         if not isinstance(observed, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z", observed):
             raise RuntimeError("Canonical installation progress time is invalid")
+        if state["phase"] != "complete" and datetime.now(timezone.utc) - datetime.fromisoformat(observed) > timedelta(hours=48):
+            begin(state.get("execution"))
+            aws_client("events").disable_rule(Name=os.environ["MAR_STATUS_RULE"])
+            work_log("installer_status", "disable_status_schedule", context,
+                     event="installation_status_receipt", outcome="inactive",
+                     execution=state.get("execution"))
+            return {"status": "inactive", "fast": False}
         receipt = read("status-delivery")
         if receipt and (receipt.get("release") != c["release"] or not isinstance(receipt.get("sequence"), int)):
             raise RuntimeError("Saved status delivery does not match this installation")

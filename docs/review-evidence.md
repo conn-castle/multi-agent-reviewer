@@ -9,14 +9,14 @@ integrity, and user-visible publication.
 
 1. Obtain the Check's run ID and Step Functions execution ARN. Keep reviewer,
    attempt, task, and request identifiers from the affected failure.
-2. Download the private evidence into `.agent-layer/tmp/<download>/` using your
-   authorized AWS tooling. Preserve the bucket paths for the complete
-   `runs/<run-id>/` tree and the affected tasks' stop objects, when present, at
-   `ecs-stop-reports/<sha256(task ARN)>.json`.
+2. Download the private evidence into a private local directory (for example
+   `<scratch>/<download>/`) using your authorized AWS tooling. Preserve the
+   bucket paths for the complete `runs/<run-id>/` tree and the affected tasks'
+   stop objects, when present, at `ecs-stop-reports/<sha256(task ARN)>.json`.
 3. Run the read-only collector from the repository root:
 
 ```bash
-node scripts/review-diagnostics.mjs .agent-layer/tmp/<download>/runs/<run-id>
+node scripts/review-diagnostics.mjs <scratch>/<download>/runs/<run-id>
 ```
 
 The report inventories Review, Normalize, and Consolidate attempts, native outcomes,
@@ -147,8 +147,10 @@ token forms, and private-key blocks before durable writes, including split
 records. It does not collect auth codes, whole credential stores, environment
 dumps, or unrelated sessions. No detector guarantees discovery of every encoded
 or unknown secret; evidence remains private. Publication independently screens
-findings fail-closed rather than rewriting a secret-bearing finding. There is
-no automatic artifact expiration/deletion policy.
+findings fail-closed rather than rewriting a secret-bearing finding. Review
+evidence (`runs/`, `ecs-stop-reports/`, `deployments/`) has no automatic S3
+expiration policy; temporary prefixes (`snapshots/`, `status-queue/`,
+`releases/`) expire via S3 lifecycle rules.
 
 ## Agent output parts
 
@@ -172,10 +174,7 @@ bytes separately as `storage_discarded_bytes`.
 Orderly stop drains capture before committing the result. After an abrupt
 kill, sealed parts remain discoverable under `output/` even when the result
 is missing. Consult the INFO heartbeat and ECS stop report for the last known
-phase, resource readings and bytes observed. Local Docker writes the same
-capture format to its output mount for the host to verify and upload. For
-local `review-pr` runs, the process-wide resource summary covers the MAR host
-process, including concurrent work in that process.
+phase, resource readings and bytes observed.
 
 ### Capture references and readers
 
@@ -443,11 +442,10 @@ Every CloudWatch log group managed by the application and update stacks
 keeps 30 days.
 
 Lambda creates the setup log groups and CodeBuild creates its build log groups
-on demand. Those groups follow the account's CloudWatch retention settings.
+on demand. Those groups follow the account's CloudWatch retention settings,
+while `ApplyBuildLogs` (`MultiAgentReviewerLifecycle`) retains build logs for
+30 days.
 [CloudWatch log retention](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/Working-with-log-groups-and-streams.html).
-
-The application stack retains the **AuthTimingLogs** group and its CloudWatch
-Logs resource policy. Entries in the group expire after 30 days.
 
 Go services and stage containers write one JSON object per log line. Lambda
 functions and the CodeBuild worker log to stdout. Stage containers log to
@@ -947,17 +945,18 @@ establishes that the workload started and was stopped externally or ran out of
 memory. It evaluates every accepted delivery. Count kills by distinct
 `task_arn` because a redelivery can write another line for the same task.
 
-The writer covers all 34 MAR task-definition families in the application
-cluster:
+The writer covers all 28 default MAR task-definition families in the
+application cluster (plus 3 opt-in canary families when synthesized with
+`-c resumeCanaryRepository=<owner>/<name>`):
 
 | Families                                                                  | Count | Launch groups                                               |
 | ------------------------------------------------------------------------- | ----: | ----------------------------------------------------------- |
-| Review, normalization and consolidation                                      |    18 | Review, fixture and configured resume-canary workflows      |
-| Preparation and publication                                              |     2 | Review and configured resume-canary workflows               |
-| Fixture preparation, fixture publication and fixture launch-failure task |     3 | Fixture workflow                                            |
+| Review, normalization and consolidation                                   |    15 | Review and configured resume-canary workflows               |
+| Preparation and publication                                               |     2 | Review and configured resume-canary workflows               |
 | Provider sign-in                                                          |     5 | The provider's connection workflow or direct hosted sign-in |
 | Provider model catalog                                                    |     5 | Model catalog workflow                                      |
-| Lifecycle SQL                                                             |     1 | Application stack during provisioning, including updates    |
+| Lifecycle SQL                                                             |     1 | Application stack provisioning and updates (`Check`)        |
+| Opt-in canary review, normalization and consolidation (`-c resumeCanaryRepository`) | 3 (opt-in) | Configured resume-canary workflow                 |
 
 The observer logs independently of the durable stop report. For preparation,
 publication and other stop-only task families, the line includes the
@@ -1073,8 +1072,8 @@ valid body wins.
   container exit code, AWS task times and stop-reason categories. The full
   ECS reason text is not stored.
 - `runs/<run-id>/execution-end/<generation>-<redrive count>.json`
-  (`execution-end.v1`) for each terminal attempt of a Review, Fixture or
-  configured ResumeCanary execution: terminal status, start and stop times,
+  (`execution-end.v1`) for each terminal attempt of a Review or configured
+  ResumeCanary execution (plus historical Fixture records): terminal status, start and stop times,
   admission outcome, control-state intervals, history event ancestry and
   times, and ECS launch identities. A redriven execution keeps one record per
   terminal attempt. A history event keeps a failure's error name when it

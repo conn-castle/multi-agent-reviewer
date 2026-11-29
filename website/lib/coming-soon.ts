@@ -6,8 +6,8 @@ export const comingSoonHtml = `<!doctype html>
   <meta name="robots" content="noindex, nofollow">
   <title>Coming soon · Multi-Agent Reviewer</title>
   <style>
-    @font-face { font-family: Inter; src: url('/fonts/inter-variable.ttf') format('truetype'); font-display: swap; }
-    @font-face { font-family: Sora; src: url('/fonts/sora-variable.ttf') format('truetype'); font-display: swap; }
+    @font-face { font-family: Inter; src: url('/fonts/inter-variable.woff2') format('woff2'); font-display: swap; }
+    @font-face { font-family: Sora; src: url('/fonts/sora-variable.woff2') format('woff2'); font-display: swap; }
     * { box-sizing: border-box; }
     body { margin: 0; min-height: 100svh; display: grid; place-items: center; background: #fff; color: #292b27; font: 18px/1.6 Inter, sans-serif; }
     main { max-width: 680px; padding: 48px 24px; text-align: center; }

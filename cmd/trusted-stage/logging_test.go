@@ -32,7 +32,7 @@ func TestPreparationStartupWritesJSON(t *testing.T) {
 	}
 	for _, tc := range []struct{ reason, mode, region, profile, component string }{
 		{"aws_config_unavailable", "prepare", "", "absent", "prepare"},
-		{"region_missing", "fixture-prepare", "", "", "fixture-prepare"},
+		{"region_missing", "prepare", "", "", "prepare"},
 		{"artifact_config_unavailable", "prepare", " ", "", "prepare"},
 		{"handler_mode_invalid", "unrecognized", "us-east-1", "", "trusted-stage"},
 	} {
@@ -69,7 +69,7 @@ func TestPreparationInvocationLogsCarryLambdaIdentity(t *testing.T) {
 	cfg := aws.Config{Region: "us-east-1", BaseEndpoint: aws.String(server.URL), Credentials: aws.AnonymousCredentials{}, HTTPClient: server.Client()}
 	now := time.Now()
 	event := preparationInput{Execution: "arn:aws:states:us-east-1:123456789012:execution:mar:review", ExecutionDeadline: now.Add(time.Hour).Format(time.RFC3339Nano), StageStartedAt: now}
-	for _, mode := range []string{"prepare", "fixture-prepare"} {
+	for _, mode := range []string{"prepare"} {
 		t.Run(mode, func(t *testing.T) {
 			var logs bytes.Buffer
 			old := slog.Default()
@@ -92,12 +92,12 @@ func TestPreparationInvocationLogsCarryLambdaIdentity(t *testing.T) {
 	}
 }
 
-type fixturePreparationLogStore struct {
+type preparationLogStore struct {
 	*memoryStore
 	beforeManifest func() error
 }
 
-func (s fixturePreparationLogStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
+func (s preparationLogStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
 	if strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
 		if err := s.beforeManifest(); err != nil {
 			return err
@@ -106,16 +106,16 @@ func (s fixturePreparationLogStore) PutImmutable(ctx context.Context, bucket, ke
 	return s.memoryStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
 }
 
-func TestFixturePreparationPhasesInLambda(t *testing.T) {
+func TestPreparationPhasesInLambda(t *testing.T) {
 	for _, failCommit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fail commit %v", failCommit), func(t *testing.T) {
 			t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 			var logs bytes.Buffer
 			old := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "fixture-prepare"))
+			slog.SetDefault(logctx.New(&logs, "prepare"))
 			defer slog.SetDefault(old)
 			memory := &memoryStore{objects: map[string][]byte{}}
-			store := fixturePreparationLogStore{memory, func() error {
+			store := preparationLogStore{memory, func() error {
 				if bytes.Contains(logs.Bytes(), []byte(`"msg":"preparation_completion"`)) {
 					t.Error("completion preceded the manifest commit")
 				}
@@ -124,13 +124,15 @@ func TestFixturePreparationPhasesInLambda(t *testing.T) {
 				}
 				return nil
 			}}
+			repo, base, head := localPrepareRepo(t)
 			ctx := lambdacontext.NewContext(runtimeContext(t), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
 			scratch := t.TempDir()
 			handler := logctx.LambdaWithStart(func(ctx context.Context, input preparationInput) (cloudstage.Outcome, error) {
-				return handlePreparation(ctx, input, "fixture-prepare", scratch, store,
-					func(context.Context) error { return nil }, func(root string) cloudstage.Host { return cloudstage.Host{PrepareRoot: root} })
+				return handlePreparation(ctx, input, "prepare", scratch, store,
+					func(context.Context) error { return nil },
+					func(root string) cloudstage.Host { return localPrepareHost(t, root, repo, base, head, nil) })
 			})
-			input := inputFor("abcdefghijklmnop")
+			input := admittedPreparation(t, memory, "abcdefghijklmnop", base, head)
 			response, err := logctxtest.Invoke(t, ctx, handler, input)
 			if failCommit {
 				if err == nil || bytes.Contains(logs.Bytes(), []byte(`"msg":"preparation_completion"`)) || memory.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath] != nil {
@@ -138,17 +140,17 @@ func TestFixturePreparationPhasesInLambda(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || string(response) != `{"run_id":"abcdefghijklmnop","stage":"fixture-prepare","status":"recorded","classification":"success"}` {
-				t.Fatalf("fixture response = %s, %v", response, err)
+			if err != nil || string(response) != `{"run_id":"abcdefghijklmnop","stage":"prepare","status":"recorded","classification":"success"}` {
+				t.Fatalf("prepare response = %s, %v", response, err)
 			}
 			firstLogs := bytes.Clone(logs.Bytes())
 			writes := memory.writes
 			response, err = logctxtest.Invoke(t, ctx, handler, input)
 			if err != nil || string(response) != `{"status":"recorded","classification":"success"}` || memory.writes != writes {
-				t.Fatalf("fixture replay response = %s, %v, writes=%d want=%d", response, err, memory.writes, writes)
+				t.Fatalf("prepare replay response = %s, %v, writes=%d want=%d", response, err, memory.writes, writes)
 			}
 			lines := logctxtest.Lines(t, logs.Bytes())
-			logctxtest.RequireCommon(t, lines, "fixture-prepare")
+			logctxtest.RequireCommon(t, lines, "prepare")
 			var starts, phases int
 			for _, line := range lines {
 				switch line["msg"] {
@@ -163,7 +165,7 @@ func TestFixturePreparationPhasesInLambda(t *testing.T) {
 				}
 			}
 			if starts != 2 || phases != 1 {
-				t.Fatalf("fixture liveness phases=%d commit phases=%d: %v", starts, phases, lines)
+				t.Fatalf("prepare liveness phases=%d commit phases=%d: %v", starts, phases, lines)
 			}
 			logbudgettest.Check(t, logbudget.PrepareLambda, firstLogs)
 		})

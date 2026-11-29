@@ -174,13 +174,14 @@ def handler(event, _context):
             "admin": int(properties["Administrator"]), "execution": execution_arn("bootstrap-" + request),
             "setup_digest": digest(properties["SetupToken"]), "progress_url": os.environ["MAR_PROGRESS_URL"],
             "renewal_proof": renewal_proof(properties["DownloadToken"]),
+            "created": int(time.time()),
             **{key: properties[field] for key, field in [("worker_sha256", "WorkerSHA256"), ("release_sha256", "ReleaseSHA256")]}}
         if read("control") is None and (any(read(key) is not None for key in ["attempt", "progress", "workflow", "download-authorization"]) or not no_work(proposed)):
             respond(event, "FAILED", retained_guidance())
             return
         if not write("control", proposed):
             previous = read("control")
-            if previous != proposed:
+            if not isinstance(previous, dict) or {k: v for k, v in previous.items() if k != "created"} != {k: v for k, v in proposed.items() if k != "created"}:
                 if not replacement_allowed(previous, proposed):
                     respond(event, "FAILED", retained_guidance())
                     return

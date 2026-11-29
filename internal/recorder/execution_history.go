@@ -444,7 +444,7 @@ func DeriveExecutionEnd(ex *sfn.DescribeExecutionOutput, history *ExecutionHisto
 	}
 	project(&record, events, history.tasks, history.facts, req.Providers, since)
 	switch output {
-	case `"duplicate_head"`, `"review_limit_reached"`, `"no_changes"`:
+	case `"duplicate_head"`, `"review_limit_reached"`, `"no_changes"`, `"license_blocked"`:
 		outcome := strings.Trim(output, `"`)
 		record.Admission = &outcome
 	default:

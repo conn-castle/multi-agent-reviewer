@@ -1,20 +1,20 @@
 @font-face {
   font-family: Inter;
-  src: url("/fonts/inter-variable.ttf") format("truetype");
+  src: url("/fonts/inter-variable.woff2") format("woff2");
   font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: Sora;
-  src: url("/fonts/sora-variable.ttf") format("truetype");
+  src: url("/fonts/sora-variable.woff2") format("woff2");
   font-weight: 100 800;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
   font-family: STIX;
-  src: url("/fonts/STIXTwoText-Regular.otf") format("opentype");
+  src: url("/fonts/STIXTwoText-Regular.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
@@ -307,7 +307,7 @@ button:disabled,
 .art-panel {
   position: absolute;
   inset: 0 5% 0 0;
-  background: url("/editorial-art.png") center/cover;
+  background: url("/editorial-art.webp") center/cover;
   border-radius: 4px;
 }
 .rear-sheet {
@@ -664,6 +664,71 @@ button:disabled,
   font-size: 17px;
   color: var(--coral);
 }
+.data-ownership {
+  margin: -38px 0 82px;
+  padding: 36px 40px;
+  background: #f7f9f2;
+  border: 1px solid #cbd3c0;
+  border-radius: 12px;
+}
+.data-ownership-header {
+  max-width: 780px;
+  margin-bottom: 26px;
+}
+.data-ownership-header h2 {
+  font: 400 clamp(30px, 3.2vw, 40px)/1.12 var(--serif);
+  letter-spacing: -0.7px;
+  margin-bottom: 12px;
+}
+.data-ownership-header p {
+  font-size: 17px;
+  color: var(--muted);
+  line-height: 1.65;
+  margin: 0;
+}
+.data-ownership-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 24px;
+}
+.data-ownership-card {
+  background: #fffefa;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 22px 24px;
+}
+.data-ownership-card h3 {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 0 0 10px;
+}
+.data-ownership-card p {
+  font-size: 16px;
+  color: var(--muted);
+  line-height: 1.65;
+  margin: 0;
+}
+.data-ownership-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+  margin-top: 22px;
+  font-size: 16px;
+}
+.data-ownership-links a {
+  color: var(--coral);
+}
+@media (max-width: 960px) {
+  .data-ownership-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 550px) {
+  .data-ownership {
+    margin-top: -18px;
+    padding: 26px 20px;
+  }
+}
 .pricing {
   padding: 0 0 75px;
 }
@@ -798,6 +863,52 @@ button:disabled,
 }
 .setup .actions {
   margin-top: 33px;
+}
+.legal-document section {
+  margin-top: 36px;
+  padding-top: 28px;
+  border-top: 1px solid var(--line);
+}
+.legal-document h2 {
+  font: 400 clamp(26px, 2.8vw, 32px)/1.18 var(--serif);
+  letter-spacing: -0.4px;
+  margin: 0 0 14px;
+}
+.legal-document section h3 {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 22px 0 10px;
+}
+.legal-document section p,
+.legal-document section li {
+  font-size: 17px;
+  line-height: 1.7;
+  color: #41483e;
+}
+.legal-document section p {
+  margin: 0 0 14px;
+}
+.legal-document section p:last-child,
+.legal-document section ul:last-child {
+  margin-bottom: 0;
+}
+.legal-document ul {
+  margin: 0 0 16px;
+  padding-left: 24px;
+}
+.legal-document li + li {
+  margin-top: 8px;
+}
+.legal-document a {
+  color: var(--coral);
+}
+.legal-document .back {
+  color: var(--muted);
+}
+.legal-meta {
+  font-size: 15px;
+  color: var(--muted);
+  margin: 14px 0 0;
 }
 /* Installation and release identifiers are unbroken tokens. */
 .setup code {
@@ -2214,752 +2325,4 @@ footer.site-footer {
   .contact-form-status {
     font-size: 16px;
   }
-}
-
-/* Browser installation follows the existing marketing/setup typography. */
-.setup.installation-setup {
-  max-width: 1140px;
-  padding-top: 30px;
-  font-size: 16px;
-  line-height: 1.5;
-}
-.installation-setup h1 {
-  font-size: 44px;
-  margin-bottom: 16px;
-}
-.installation-setup .lead {
-  font-size: 17px;
-  line-height: 1.55;
-}
-.installation-setup > .back {
-  margin-bottom: 20px;
-}
-.installation-setup .install-steps {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 24px;
-  margin: 0 0 24px;
-  color: var(--muted);
-  font-size: 15px;
-}
-.installation-setup .install-steps strong {
-  color: var(--coral);
-  font-weight: 600;
-}
-.installation-setup .install-grid {
-  grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr);
-  gap: clamp(32px, 4vw, 60px);
-  margin-top: 28px;
-}
-.installation-setup .requirements {
-  min-width: 0;
-  border-top: 0;
-  padding-top: 0;
-}
-.installation-setup .install-section {
-  border-top: 1px solid var(--line);
-  padding-top: 20px;
-  margin-top: 20px;
-}
-.installation-setup .install-section h2 {
-  font-size: 20px;
-  line-height: 1.35;
-  margin: 0 0 10px;
-}
-.installation-setup .install-section > p {
-  color: var(--muted);
-  font-size: 16px;
-  line-height: 1.5;
-  margin: 0 0 16px;
-}
-.installation-setup form > label,
-.installation-setup .install-field > label {
-  display: block;
-  font-size: 16px;
-  font-weight: 600;
-}
-.installation-setup .install-lookup-row {
-  display: flex;
-  gap: 12px;
-  align-items: stretch;
-  margin-top: 8px;
-}
-.installation-setup .install-lookup-row input {
-  flex: 1;
-  width: 100%;
-  min-width: 0;
-}
-.installation-setup .install-lookup-row .button {
-  flex: none;
-  min-height: 44px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: white;
-  color: var(--ink);
-  padding: 10px 18px;
-}
-.installation-setup .install-lookup-row .button:not(:disabled):hover {
-  border-color: var(--coral);
-  color: var(--coral);
-}
-.installation-setup .install-admin-confirmation {
-  margin-top: 12px;
-  padding: 14px 16px;
-}
-.installation-setup .install-admin-confirmation p {
-  margin: 0 0 12px;
-}
-.installation-setup .install-admin-confirmation .confirm {
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
-  align-items: start;
-  gap: 10px;
-  font-size: 16px;
-  line-height: 1.5;
-}
-.installation-setup .install-admin-confirmation .confirm input {
-  width: 18px;
-  height: 18px;
-  margin: 3px 0 0;
-}
-.installation-setup .install-request-error,
-.installation-setup .install-section > .install-request-error {
-  margin: 10px 0 0;
-  padding: 12px 14px;
-  background: #fff4ef;
-  border: 1px solid #d8b0a2;
-  border-left: 3px solid #a34c3f;
-  border-radius: 6px;
-  color: #74362d;
-  font-size: 15px;
-  line-height: 1.5;
-}
-.installation-setup .install-field {
-  display: grid;
-  gap: 8px;
-  max-width: 280px;
-  margin-bottom: 16px;
-}
-.installation-setup .install-field-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 280px));
-  align-items: start;
-  gap: 16px;
-}
-.installation-setup .install-field-row .install-field {
-  margin-bottom: 0;
-}
-.installation-setup .install-field-row + .install-aws-note {
-  margin-top: 10px;
-}
-@media (max-width: 550px) {
-  .installation-setup .install-field-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .installation-setup .install-field {
-    max-width: none;
-  }
-}
-.installation-setup .summary {
-  order: 0;
-  padding: 22px;
-}
-.installation-setup .summary h2 {
-  font-size: 20px;
-}
-.installation-setup .summary h3 {
-  font-size: 18px;
-  margin-bottom: 10px;
-}
-.installation-setup .summary p {
-  font-size: 15px;
-  line-height: 1.55;
-}
-.installation-setup .summary .price {
-  font-size: 26px;
-  margin-bottom: 12px;
-}
-.installation-setup .summary hr {
-  margin: 18px 0;
-}
-.installation-setup .summary .price:empty {
-  display: none;
-}
-.installation-setup #installation-costs {
-  scroll-margin-top: 24px;
-}
-@media (min-width: 1100px) and (min-height: 850px) {
-  .installation-setup .summary {
-    position: sticky;
-    top: 28px;
-  }
-}
-@media (max-width: 1000px) {
-  .installation-setup .install-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-@media (max-width: 550px) {
-  .setup.installation-setup {
-    padding-top: 24px;
-  }
-  .installation-setup .install-steps {
-    gap: 8px 16px;
-  }
-  .installation-setup .install-lookup-row {
-    flex-direction: column;
-  }
-  .installation-setup h1 {
-    font-size: 36px;
-  }
-}
-.installation-setup .notice > .button {
-  margin-top: 24px;
-}
-
-.installation-setup input:not([type="checkbox"]):not([type="radio"]),
-.installation-setup select {
-  min-height: 44px;
-  padding: 10px 12px;
-  border: 1px solid var(--line, #d7d3cb);
-  border-radius: 6px;
-  background: white;
-  color: inherit;
-  font: inherit;
-  max-width: 100%;
-}
-.installation-setup button:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-/* Inline field errors sit under their input without the alert box. An
-   invisible copy keeps the message's wrapping height, with the live alert over
-   it, so validation never moves the form. */
-.installation-setup .install-field > .install-field-error {
-  display: grid;
-  margin: 0;
-  padding: 0;
-  background: none;
-  border: 0;
-  font-size: 14px;
-}
-.installation-setup .install-field-error > span {
-  grid-area: 1 / 1;
-}
-.installation-setup .install-field-error > [aria-hidden="true"] {
-  visibility: hidden;
-}
-.installation-setup .install-field input[aria-invalid="true"] {
-  border-color: #a34c3f;
-}
-
-.installation-setup .notice[role="alert"] {
-  background: #fff4ef;
-  border: 1px solid #d8b0a2;
-  color: #74362d;
-}
-
-.installation-use {
-  border: 0;
-  padding: 0;
-  margin: 0;
-  min-width: 0;
-}
-.installation-use legend {
-  font-size: 20px;
-  font-weight: 600;
-  margin-bottom: 10px;
-}
-.installation-use .confirm {
-  margin: 12px 0 0;
-  padding: 14px 16px;
-  background: #f6f8f1;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
-  align-items: flex-start;
-  gap: 10px;
-  font-size: 15px;
-  line-height: 1.6;
-}
-.installation-use .confirm input {
-  flex: none;
-  width: 18px;
-  height: 18px;
-  margin: 3px 0 0;
-}
-.installation-use .choice {
-  margin: 0;
-  padding: 14px 0;
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
-  column-gap: 12px;
-  row-gap: 4px;
-}
-.installation-use .choice input {
-  width: 18px;
-  height: 18px;
-  margin-top: 4px;
-}
-.installation-use .choice strong {
-  font-size: 18px;
-  margin-bottom: 4px;
-}
-.installation-use .choice .detail,
-.installation-use .choice-price {
-  font-size: 15px;
-}
-.installation-setup .quiet-note {
-  font-size: 14px;
-  margin: 12px 0 0;
-}
-.installation-use .choice-content {
-  min-width: 0;
-}
-.installation-use .choice:last-child {
-  border-bottom: 0;
-}
-.installation-use .choice-price {
-  grid-column: 2;
-  margin: 0;
-  padding: 0;
-  white-space: normal;
-}
-
-.stack-completion-example {
-  border: 1px solid #d6ddd0;
-  border-radius: 9px;
-  overflow: hidden;
-  margin: 20px 0 12px;
-  max-width: 470px;
-  background: #fff;
-}
-.stack-completion-example header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 18px 20px;
-}
-.stack-completion-example header strong {
-  font-size: 19px;
-}
-.stack-completion-example header span {
-  color: #0972d3;
-  font-size: 25px;
-}
-.stack-example-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding: 0 20px 20px;
-  color: #545b64;
-  font-size: 12px;
-}
-.stack-example-filters span {
-  padding: 7px 9px;
-  border: 1px solid #9ba7b6;
-  border-radius: 6px;
-}
-.stack-example-filters span:first-child {
-  flex: 1;
-}
-.stack-example-filters small {
-  flex-basis: 100%;
-  font-size: inherit;
-}
-.stack-example-column {
-  padding: 10px 20px 10px 52px;
-  border-bottom: 1px solid #d6ddd0;
-  font-size: 13px;
-  font-weight: 600;
-}
-.stack-example-row {
-  position: relative;
-  padding: 15px 20px;
-  padding-left: 52px;
-  border-bottom: 1px solid #e6eadf;
-}
-.stack-example-row.selected {
-  border: 2px solid #0972d3;
-  border-radius: 6px;
-  background: #f2fcff;
-}
-.stack-example-row strong,
-.stack-example-row > span:last-child {
-  display: block;
-}
-.stack-example-row strong {
-  font-size: 14px;
-}
-.stack-example-row > span:last-child {
-  color: #247043;
-  font-size: 13px;
-  margin-top: 7px;
-}
-.stack-example-radio {
-  position: absolute;
-  left: 17px;
-  top: 26px;
-  color: #545b64;
-}
-.stack-example-row.selected .stack-example-radio {
-  color: #0972d3;
-}
-/* The installation wizard. The private AWS setup pages
-   (internal/githubonboarding/setup.css) mirror these styles. */
-.install-wizard {
-  max-width: 1010px;
-  margin: auto;
-  padding-top: 22px;
-  min-height: 0;
-}
-.journey h1 {
-  font: 400 clamp(32px, 4vw, 44px)/1.15 var(--serif);
-  letter-spacing: -0.8px;
-  margin: 0 0 12px;
-}
-.journey h1:focus {
-  outline: none;
-}
-.journey-overline {
-  font: 600 12px/1.5 var(--sans);
-  color: var(--coral);
-  text-transform: uppercase;
-  letter-spacing: 0.09em;
-  margin: 0 0 10px;
-}
-.journey-intro {
-  color: var(--muted);
-  font-size: 18px;
-  margin: 0 0 24px;
-}
-.install-wizard-context {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 16px;
-  padding: 18px 22px;
-  margin: 0 0 26px;
-  background: var(--soft);
-  border-radius: 10px;
-}
-.install-wizard-context dt {
-  font-size: 13px;
-  color: var(--muted);
-  margin-bottom: 4px;
-}
-.install-wizard-context dd {
-  margin: 0;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.install-wizard-panel {
-  padding: 28px 32px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: #fffefa;
-}
-.journey-milestones {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 22px;
-  list-style: none;
-  padding: 0 0 26px;
-  margin: 0;
-  border-bottom: 1px solid var(--line);
-}
-.journey-milestones li {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  color: var(--muted);
-  font-size: 16px;
-  line-height: 1.35;
-}
-.journey-milestones li.active {
-  color: var(--ink);
-  font-weight: 600;
-}
-.journey-milestones small {
-  display: block;
-  font-size: 12px;
-  color: var(--muted);
-  font-weight: 400;
-  margin-top: 4px;
-}
-.journey-step-number {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 34px;
-  height: 34px;
-  border: 1px solid var(--line);
-  border-radius: 50%;
-  background: var(--paper);
-  font-size: 15px;
-}
-.journey-milestones li.active .journey-step-number {
-  border-color: var(--coral);
-  background: var(--coral);
-  color: #fff;
-}
-.journey-milestones li.done .journey-step-number {
-  border-color: #cbd5be;
-  background: #edf1e6;
-  color: var(--green);
-}
-.journey-current {
-  padding-top: 28px;
-}
-.journey-step-label {
-  font-size: 13px;
-  color: var(--coral);
-  font-weight: 600;
-  margin: 0 0 9px;
-}
-.journey-current h2 {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font: 400 clamp(26px, 3vw, 33px)/1.2 var(--serif);
-  letter-spacing: -0.3px;
-  margin: 0 0 14px;
-}
-.journey-description {
-  font-size: 18px;
-  line-height: 1.6;
-  color: var(--muted);
-  max-width: 760px;
-  margin: 0 0 22px;
-}
-.journey-guidance {
-  margin: 0;
-  border-block: 1px solid var(--line);
-}
-.journey-guidance > div {
-  display: grid;
-  grid-template-columns: 150px minmax(0, 1fr);
-  gap: 20px;
-  padding: 16px 0;
-}
-.journey-guidance > div + div {
-  border-top: 1px solid var(--line);
-}
-.journey-guidance dt {
-  font-size: 14px;
-  color: var(--muted);
-  font-weight: 600;
-  padding-top: 2px;
-}
-.journey-guidance dd {
-  display: flex;
-  gap: 12px;
-  align-items: flex-start;
-  font-size: 17px;
-  line-height: 1.55;
-  margin: 0;
-}
-.journey-guidance svg {
-  flex: none;
-  margin-top: 2px;
-  color: var(--coral);
-}
-.journey-spinner {
-  width: 19px;
-  height: 19px;
-  flex: none;
-  border: 2px solid #dfd4c1;
-  border-top-color: var(--coral);
-  border-radius: 50%;
-  animation: installation-spin 1s linear infinite;
-}
-.journey-check {
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  flex: none;
-  color: var(--green);
-  font: 600 24px var(--sans);
-}
-.journey-wait {
-  margin: 25px 0 0;
-}
-.journey-wait-label {
-  display: flex;
-  gap: 10px;
-  justify-content: space-between;
-  font-size: 14px;
-  margin-bottom: 9px;
-  color: var(--muted);
-}
-.journey-bar {
-  height: 7px;
-  border-radius: 6px;
-  background: #e6e7dc;
-  overflow: hidden;
-}
-.journey-bar span {
-  display: block;
-  height: 100%;
-  background: var(--coral);
-  border-radius: inherit;
-  transition: width 1s linear;
-}
-.journey-wait .quiet-note {
-  font-size: 13px;
-  margin: 8px 0 0;
-}
-.journey-actions {
-  display: flex;
-  gap: 16px;
-  align-items: center;
-  flex-wrap: wrap;
-  margin: 24px 0 0;
-}
-.journey-actions p {
-  font-size: 14px;
-  color: var(--muted);
-  margin: 0;
-  max-width: 380px;
-}
-.journey .button {
-  line-height: 1;
-  min-height: 48px;
-}
-.journey .quiet-note {
-  font-size: 14px;
-  max-width: 760px;
-  margin: 16px 0 0;
-}
-.journey .notice {
-  margin-top: 22px;
-}
-.journey-text-button {
-  border: 0;
-  background: none;
-  color: var(--coral);
-  padding: 8px 0;
-  cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 4px;
-  font: 500 14px/1.4 var(--sans);
-}
-.journey-help {
-  border-top: 1px solid var(--line);
-  padding-top: 20px;
-  margin-top: 26px;
-  font-size: 14px;
-  color: var(--muted);
-}
-.journey-help summary {
-  cursor: pointer;
-  color: var(--ink);
-}
-.journey-help p {
-  margin: 14px 0 0;
-}
-.install-guide-steps {
-  margin: 22px 0 0;
-  padding-left: 24px;
-  font-size: 17px;
-  line-height: 1.55;
-}
-.install-guide-steps > li {
-  padding-left: 4px;
-}
-.install-guide-steps > li + li {
-  margin-top: 14px;
-}
-.install-wizard-panel .install-request-error {
-  margin-top: 18px;
-}
-@media (max-width: 700px) {
-  .install-wizard-context {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .install-wizard-panel {
-    padding: 22px;
-  }
-  .journey-milestones {
-    gap: 10px;
-  }
-  .journey-milestones li {
-    align-items: flex-start;
-    flex-direction: column;
-    font-size: 14px;
-    gap: 8px;
-  }
-  .journey-step-number {
-    width: 29px;
-    height: 29px;
-  }
-  .journey-guidance > div {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 7px;
-  }
-  .journey-guidance dd {
-    font-size: 16px;
-  }
-  .journey-description {
-    font-size: 17px;
-  }
-  .journey-wait-label {
-    flex-direction: column;
-    gap: 4px;
-  }
-  .journey-actions {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .journey-actions .button {
-    width: 100%;
-  }
-  .journey-current h2 {
-    align-items: flex-start;
-  }
-  .journey-spinner {
-    margin-top: 6px;
-  }
-}
-.installation-spinner {
-  display: inline-block;
-  width: 18px;
-  height: 18px;
-  margin-right: 10px;
-  border: 2px solid #d7c2af;
-  border-top-color: var(--coral);
-  border-radius: 50%;
-  vertical-align: middle;
-  animation: installation-spin 1s linear infinite;
-}
-@keyframes installation-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-.installation-refresh {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding-block: 16px;
-}
-.installation-refresh .quiet-note {
-  margin: 0;
-}
-@media (prefers-reduced-motion: reduce) {
-  .installation-spinner,
-  .journey-spinner {
-    animation: none;
-  }
-  .journey-bar span {
-    transition: none;
-  }
-}
-.journey .installation-refresh {
-  margin-top: 24px;
-  padding-block: 0;
-  font-size: 13px;
 }

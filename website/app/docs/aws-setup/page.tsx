@@ -99,9 +99,11 @@ export default function AWSSetup() {
           Region. Use a separate account for installation tests.
         </li>
         <li>
-          Have access to an eligible MAR release, a GitHub user who can approve
-          the App on the intended GitHub account, and accounts for the reviewers
-          and the agents for Normalize and Consolidate.
+          Have a MAR website account, a GitHub user who can approve the App on
+          the intended GitHub account, and provider subscriptions for the
+          reviewers and the agents for Normalize and Consolidate (Codex is the
+          default for Normalize and Consolidate, or you can choose any other
+          connected provider).
         </li>
       </ul>
       <p>

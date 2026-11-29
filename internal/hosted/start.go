@@ -8,13 +8,9 @@ import (
 	"io"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ecs"
-	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
@@ -299,66 +295,6 @@ func fixtureOutcome(provider string, expectUnreconciledFailure bool, launchFaile
 	return "success"
 }
 
-type WaitResult struct {
-	Status string
-	Error  string
-	Cause  string
-	Output string
-}
-
-func (r WaitResult) Failed() bool {
-	return r.Status == string(types.ExecutionStatusFailed) || r.Status == string(types.ExecutionStatusTimedOut) || r.Status == string(types.ExecutionStatusAborted)
-}
-
-// ProvedUnreconciledFailure reports the terminal error the unreconciled-failure
-// fixture must produce. Only the Step Functions error name is trusted; Cause
-// is free text and never proves an outcome.
-func (r WaitResult) ProvedUnreconciledFailure() bool {
-	return r.Failed() && r.Error == "provider_reconciliation_failed"
-}
-
-func rejectActiveAuth(ctx context.Context, api ECSAPI, outputs Outputs) error {
-	if len(outputs.Auth) == 0 {
-		return nil
-	}
-	if api == nil || outputs.ClusterName == "" {
-		return failure.New("hosted auth configuration is invalid")
-	}
-	for _, task := range outputs.Auth {
-		family, err := taskDefinitionFamily(task.TaskDefinition)
-		if err != nil {
-			return err
-		}
-		out, err := api.ListTasks(ctx, &ecs.ListTasksInput{
-			Cluster:       aws.String(outputs.ClusterName),
-			Family:        aws.String(family),
-			DesiredStatus: ecstypes.DesiredStatusRunning,
-			MaxResults:    aws.Int32(1),
-		})
-		if err != nil {
-			return serviceFailure(ctx, "hosted auth tasks could not be listed", "ECS", "ListTasks", family, err)
-		}
-		if len(out.TaskArns) > 0 {
-			return failure.New("hosted authentication is already running")
-		}
-	}
-	return nil
-}
-
-func taskDefinitionFamily(arn string) (string, error) {
-	name := arn
-	if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
-		name = name[slash+1:]
-	}
-	if colon := strings.LastIndexByte(name, ':'); colon >= 0 {
-		name = name[:colon]
-	}
-	if strings.TrimSpace(name) == "" {
-		return "", failure.New("hosted auth task definition is invalid")
-	}
-	return name, nil
-}
-
 func validateStart(opts StartOptions, outputs Outputs) error {
 	if _, _, err := prepare.ParseRepository(opts.Repository); err != nil {
 		return err
@@ -392,35 +328,6 @@ func validateStart(opts StartOptions, outputs Outputs) error {
 		return failure.New("live state machine is not configured")
 	}
 	return nil
-}
-
-func Wait(ctx context.Context, api SFNAPI, arn string) (WaitResult, error) {
-	for {
-		out, err := api.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
-		if err != nil {
-			if ctx.Err() != nil {
-				return WaitResult{}, ctx.Err()
-			}
-			return WaitResult{}, serviceFailure(ctx, "hosted execution could not be described", "StepFunctions", "DescribeExecution", arn, err)
-		}
-		result := WaitResult{
-			Status: string(out.Status),
-			Error:  aws.ToString(out.Error),
-			Cause:  aws.ToString(out.Cause),
-			Output: aws.ToString(out.Output),
-		}
-		switch out.Status {
-		case types.ExecutionStatusSucceeded:
-			return result, nil
-		case types.ExecutionStatusFailed, types.ExecutionStatusTimedOut, types.ExecutionStatusAborted:
-			return result, failure.New("hosted execution " + strings.ToLower(string(out.Status)))
-		}
-		select {
-		case <-ctx.Done():
-			return result, ctx.Err()
-		case <-time.After(5 * time.Second):
-		}
-	}
 }
 
 func NewHandoffID() (string, error) {

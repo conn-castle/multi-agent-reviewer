@@ -1,19 +1,18 @@
 import { test, expect } from "@playwright/test";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { readFileSync, mkdtempSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 const root = resolve(import.meta.dirname, ".."),
   { build } = createRequire(
     new URL("../website/package.json", import.meta.url),
   )("esbuild");
-let server, origin;
+let server, origin, directory;
 test.beforeAll(async () => {
-  const directory = mkdtempSync(
-      join(root, ".agent-layer/tmp/installation-intro-browser-"),
-    ),
-    outfile = join(directory, "app.js");
+  directory = mkdtempSync(join(tmpdir(), "installation-intro-browser-"));
+  const outfile = join(directory, "app.js");
   await build({
     stdin: {
       contents: `import React from 'react';import{createRoot}from'react-dom/client';import InstallationIntro from './components/InstallationIntro';import Cleanup from './components/InstallationCleanup';const params=new URLSearchParams(location.search);const purpose=params.get("purpose");createRoot(document.getElementById('app')).render(<div className="shell"><main>{params.get("step")==="cleanup"?<Cleanup id={params.get("installation")}/>:<InstallationIntro continueSetup={params.get("step") === "continue"} installationId={params.get("installation") ?? undefined} initialPurpose={purpose === "commercial" || purpose === "noncommercial" ? purpose : ""}/> }</main></div>);`,
@@ -46,7 +45,8 @@ test.beforeAll(async () => {
   origin = `http://127.0.0.1:${server.address().port}`;
 });
 test.afterAll(async () => {
-  await new Promise((done) => server.close(done));
+  if (server) await new Promise((done) => server.close(done));
+  if (directory) rmSync(directory, { recursive: true, force: true });
 });
 
 const id="c39b4041-1eb8-4811-9654-23ebd3e24a43";
@@ -77,10 +77,14 @@ async function details(page){
 }
 
 function handoff(token){
- const dir=mkdtempSync(join(root,".agent-layer/tmp/setup-handoff-current-"));
- const result=spawnSync("go",["test","-tags=browserfixture","./internal/browserinstall","-run","^TestWriteSetupHandoffFixture$","-count=1"],{cwd:root,encoding:"utf8",timeout:30000,env:{...process.env,MAR_BROWSER_FIXTURE_DIR:dir,MAR_HANDOFF_TOKEN:token,MAR_HANDOFF_INSTALLATION:id,MAR_HANDOFF_RELEASE:"a".repeat(64),MAR_HANDOFF_REGION:selection.region}});
- expect(result.status,result.stdout+result.stderr).toBe(0);
- return JSON.parse(readFileSync(join(dir,"handoff.json"),"utf8"));
+ const dir=mkdtempSync(join(tmpdir(),"setup-handoff-current-"));
+ try{
+  const result=spawnSync("go",["test","-tags=browserfixture","./internal/browserinstall","-run","^TestWriteSetupHandoffFixture$","-count=1"],{cwd:root,encoding:"utf8",timeout:30000,env:{...process.env,MAR_BROWSER_FIXTURE_DIR:dir,MAR_HANDOFF_TOKEN:token,MAR_HANDOFF_INSTALLATION:id,MAR_HANDOFF_RELEASE:"a".repeat(64),MAR_HANDOFF_REGION:selection.region}});
+  expect(result.status,result.stdout+result.stderr).toBe(0);
+  return JSON.parse(readFileSync(join(dir,"handoff.json"),"utf8"));
+ }finally{
+  rmSync(dir,{recursive:true,force:true});
+ }
 }
 
 test("AWS approval saves one identifiable setup, resumes after reload, and completion stays at the end of Prepare AWS",async({page,context})=>{
@@ -160,7 +164,7 @@ test("invalid SSO details and duplicate AWS destinations retain the form and off
  await page.getByRole("button",{name:"Continue",exact:true}).click();expect(state.starts).toHaveLength(0);await expect(page.getByRole("alert")).toBeVisible();
  await page.getByRole("textbox",{name:"AWS access portal URL",exact:true}).fill("https://example.awsapps.com/start");
  await page.getByRole("button",{name:"Continue",exact:true}).click();
- await expect(page.getByText(/Sign in through your AWS access portal.*example.awsapps.com/)).toBeVisible();
+ await expect(page.getByText(/Sign in through your AWS access portal.*example\.awsapps\.com/)).toBeVisible();
  expect(state.starts).toHaveLength(0);
  await page.getByRole("button",{name:"Edit details",exact:true}).click();
  await page.getByRole("combobox",{name:"How do you sign in to AWS?",exact:true}).selectOption("console");
@@ -359,3 +363,13 @@ for (const direct of [false, true]) {
     }
   });
 }
+
+test("signed-out installation page links back to home instead of account", async ({ page }) => {
+  await page.route("**/api/account", (r) =>
+    r.fulfill({ status: 401, json: { error: "sign_in_required", message: "Sign in to continue." } }),
+  );
+  await page.goto(origin + "/install");
+  await expect(page.getByRole("heading", { name: "First, sign in to MAR.", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "← Back to home", exact: true })).toHaveAttribute("href", "/");
+  await expect(page.getByRole("link", { name: "← Your installations", exact: true })).toHaveCount(0);
+});

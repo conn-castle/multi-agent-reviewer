@@ -6,7 +6,9 @@ import Installations, {
   type Installation,
 } from "./Installations";
 import AccountHome from "./AccountHome";
+import BillingSection, { type BillingSectionProps } from "./BillingSection";
 import type { AccountTrial } from "../lib/licensing";
+import type { BillingSummary } from "../lib/stripe-types";
 import { readJSONResponse } from "../lib/client-response";
 import {
   useCallback,
@@ -20,7 +22,10 @@ import type {
   GitHubAccount,
 } from "../lib/account";
 
-type DialogState = { kind: "add" } | { kind: "remove"; profile: GitHubAccount };
+type DialogState =
+  | { kind: "add" }
+  | { kind: "remove"; profile: GitHubAccount }
+  | { kind: "delete_account" };
 export type InitialAccountState =
   | { workspace: Workspace; trial: AccountTrial; installations: Installation[] }
   | { error: string };
@@ -47,15 +52,20 @@ async function request(path = "", value?: unknown) {
           : path === "/github/lookup"
             ? Number.isSafeInteger(value.profile?.id) &&
               typeof value.profile?.login === "string"
-            : typeof value.account?.id === "string" &&
-              Number.isSafeInteger(value.account?.revision) &&
-              Array.isArray(value.github),
+            : path === "/delete"
+              ? value.deleted === true
+              : typeof value.account?.id === "string" &&
+                Number.isSafeInteger(value.account?.revision) &&
+                Array.isArray(value.github),
   );
 }
 function message(error: unknown) {
   return error instanceof Error && error.name !== "TimeoutError"
     ? error.message
     : "We couldn't confirm the change. Refresh the saved account before retrying.";
+}
+function renderBillingContent(props: BillingSectionProps) {
+  return <BillingSection {...props} />;
 }
 export default function AccountWorkspace({
   name,
@@ -75,6 +85,9 @@ export default function AccountWorkspace({
   const [installations, setInstallations] = useState<Installation[]>(
     initial && "installations" in initial ? initial.installations : [],
   );
+  const [billingSummary, setBillingSummary] = useState<BillingSummary | null>(
+    null,
+  );
   const [view, setView] = useState<View>("home");
   const [error, setError] = useState(
     initial && "error" in initial ? initial.error : "",
@@ -87,27 +100,37 @@ export default function AccountWorkspace({
   const [dialogError, setDialogError] = useState("");
   const [login, setLogin] = useState("");
   const [profile, setProfile] = useState<GitHubAccount | null>(null);
+  const [deleteConfirmed, setDeleteConfirmed] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const mainRef = useRef<HTMLElement>(null);
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const [saved, licensing, linked] = await Promise.all([
-        request(),
-        request("/license"),
-        request("/installations"),
-      ]);
-      setWorkspace(saved);
-      setTrial(licensing.trial);
-      setInstallations(linked.installations);
-    } catch (failure) {
-      setError(message(failure));
-      setTrial(null);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const refresh = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}) => {
+      if (!silent) {
+        setLoading(true);
+        setError("");
+        setBillingSummary(null);
+      }
+      try {
+        const [saved, licensing, linked] = await Promise.all([
+          request(),
+          request("/license"),
+          request("/installations"),
+        ]);
+        setWorkspace(saved);
+        setTrial(licensing.trial);
+        setInstallations(linked.installations);
+        if (silent) setError("");
+      } catch (failure) {
+        if (!silent) {
+          setError(message(failure));
+          setTrial(null);
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [],
+  );
   useEffect(() => {
     if (!initial) void refresh();
   }, [refresh, initial]);
@@ -121,14 +144,49 @@ export default function AccountWorkspace({
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
   useEffect(() => {
-    if (dialog) dialogRef.current?.showModal();
-    else dialogRef.current?.close();
+    if (dialog && !dialogRef.current?.open) dialogRef.current?.showModal();
+    else if (!dialog && dialogRef.current?.open) dialogRef.current?.close();
   }, [dialog]);
   function open(next: DialogState) {
     setDialogError("");
     setProfile(null);
     setLogin("");
+    setDeleteConfirmed(false);
     setDialog(next);
+  }
+  async function deleteAccount() {
+    if (!workspace || busy || !deleteConfirmed) return;
+    setBusy(true);
+    setDialogError("");
+    setNotice("");
+    try {
+      await request("/delete", {
+        revision: workspace.account.revision,
+        confirmed: true,
+      });
+      try {
+        const clerk = (
+          window as Window & {
+            Clerk?: {
+              signOut?: (options?: { redirectUrl?: string }) => Promise<void>;
+            };
+          }
+        ).Clerk;
+        if (clerk?.signOut) {
+          await Promise.race([
+            clerk.signOut({ redirectUrl: "/" }),
+            new Promise((resolve) => setTimeout(resolve, 2000)),
+          ]);
+        }
+      } catch {
+        // The Clerk user has already been deleted server-side.
+      }
+      window.location.assign("/");
+    } catch (failure) {
+      setDialogError(message(failure));
+    } finally {
+      setBusy(false);
+    }
   }
   async function lookup(event: FormEvent) {
     event.preventDefault();
@@ -176,6 +234,9 @@ export default function AccountWorkspace({
     }
   }
   const github = workspace?.github ?? [];
+  const activeInstallations = installations.filter(
+    (item) => !["disconnected", "removed"].includes(item.status),
+  );
   const commercialRelevant =
     github.length > 0 ||
     (trial !== null && trial.status !== "trial_not_started") ||
@@ -188,25 +249,51 @@ export default function AccountWorkspace({
     ),
   );
   const monthly = `$${github.length * 5}`;
-  const status =
-    trial?.status === "trial_active"
-      ? "Trial active"
-      : trial?.status === "trial_expired"
-        ? "Trial expired"
-        : "Trial not started";
+  const effectiveBillingStatus =
+    billingSummary?.licenseStatus ?? trial?.status ?? "trial_not_started";
+  const subscriptionActive =
+    billingSummary !== null &&
+    (billingSummary.licenseStatus === "paid" ||
+      billingSummary.licenseStatus === "payment_recovery" ||
+      billingSummary.licenseStatus === "payment_paused");
+  const subscriptionExpired =
+    billingSummary?.licenseStatus === "subscription_expired";
+  const panelBadge =
+    effectiveBillingStatus === "paid"
+      ? billingSummary?.cancelAtPeriodEnd
+        ? { label: "Canceling at period end", tone: "pill warning" }
+        : { label: "Active", tone: "pill" }
+      : effectiveBillingStatus === "payment_recovery"
+        ? { label: "Payment recovery", tone: "pill warning" }
+        : effectiveBillingStatus === "payment_paused"
+          ? { label: "Paused", tone: "pill danger" }
+          : effectiveBillingStatus === "subscription_expired"
+            ? { label: "Subscription expired", tone: "pill warning" }
+            : effectiveBillingStatus === "trial_active"
+              ? { label: "Trial active", tone: "pill neutral" }
+              : effectiveBillingStatus === "trial_expired"
+                ? { label: "Trial expired", tone: "pill warning" }
+                : { label: "Trial not started", tone: "pill neutral" };
+  const panelAmount = subscriptionActive
+    ? `$${((billingSummary.paidCapacity * billingSummary.unitAmountCents) / 100).toFixed(billingSummary.unitAmountCents % 100 === 0 ? 0 : 2)}`
+    : monthly;
   const subscription = (
     <aside className="subscription-panel" aria-label="Subscription summary">
       <div className="panel-heading">
         <h2>Commercial licensing</h2>
-        <span className="pill neutral">{status}</span>
+        <span className={panelBadge.tone}>{panelBadge.label}</span>
       </div>
       <div className="panel-summary">
         <p className="panel-price">
-          {monthly} <small>/ month after purchase</small>
+          {panelAmount}{" "}
+          <small>
+            {subscriptionActive ? "/ month" : "/ month after purchase"}
+          </small>
         </p>
         <p className="panel-description">
-          {github.length} GitHub accounts × $5. Non-commercial installations are
-          free.
+          {subscriptionActive
+            ? `${billingSummary.paidCapacity} paid seats × $5. Non-commercial installations are free.`
+            : `${github.length} GitHub accounts × $5. Non-commercial installations are free.`}
         </p>
       </div>
       <div className="panel-accounting">
@@ -217,17 +304,44 @@ export default function AccountWorkspace({
           </div>
           <div className="detail-line">
             <dt>Paid subscription</dt>
-            <dd>None</dd>
+            <dd>
+              {subscriptionActive
+                ? panelBadge.label
+                : subscriptionExpired
+                  ? "Expired"
+                  : "None"}
+            </dd>
           </div>
-          {trial?.trial_ends_at && (
+          {subscriptionActive && billingSummary.reusableSeats > 0 && (
             <div className="detail-line">
-              <dt>Original trial ends</dt>
-              <dd>{new Date(trial.trial_ends_at).toLocaleDateString()}</dd>
+              <dt>Reusable paid seats</dt>
+              <dd>{billingSummary.reusableSeats}</dd>
             </div>
+          )}
+          {subscriptionActive && billingSummary.currentPeriodEnd ? (
+            <div className="detail-line">
+              <dt>
+                {billingSummary.cancelAtPeriodEnd
+                  ? "Paid through"
+                  : "Next renewal"}
+              </dt>
+              <dd>
+                {new Date(billingSummary.currentPeriodEnd).toLocaleDateString()}
+              </dd>
+            </div>
+          ) : (
+            trial?.trial_ends_at && (
+              <div className="detail-line">
+                <dt>Original trial ends</dt>
+                <dd>{new Date(trial.trial_ends_at).toLocaleDateString()}</dd>
+              </div>
+            )
           )}
         </dl>
         <a className="button" href="#billing">
-          View billing
+          {subscriptionActive || subscriptionExpired
+            ? "Manage billing"
+            : "View billing"}
         </a>
       </div>
       <hr className="panel-divider" />
@@ -315,9 +429,15 @@ export default function AccountWorkspace({
                         ? `Trial ends ${new Date(trial.trial_ends_at!).toLocaleDateString()}`
                         : "Your first commercial review starts the 14-day trial"}
                   </strong>
-                  {trial?.status === "trial_expired"
-                    ? "Your original trial is retained. Checkout is not available in this preview yet."
-                    : "All accounts can review during the trial. This list selects who will be licensed after purchase. No card is required to try MAR."}
+                  {trial?.status === "trial_expired" ? (
+                    <>
+                      Your original trial is retained. Visit{" "}
+                      <a href="#billing">Billing settings</a> to start or manage
+                      a paid subscription.
+                    </>
+                  ) : (
+                    "All accounts can review during the trial. This list selects who will be licensed after purchase. No card is required to try MAR."
+                  )}
                 </div>
               </div>
               <div className="accounts-layout">
@@ -405,7 +525,12 @@ export default function AccountWorkspace({
                       {filter
                         ? `${filtered.length} matching · ${github.length} selected`
                         : `${github.length} selected`}{" "}
-                      · No payment or trial has been started.
+                      ·{" "}
+                      {trial?.status === "trial_active"
+                        ? "Trial active (no card required)."
+                        : trial?.status === "trial_expired"
+                          ? "Original trial ended."
+                          : "No payment or trial has been started."}
                     </div>
                   </div>
                   <details className="help-disclosure">
@@ -433,50 +558,14 @@ export default function AccountWorkspace({
                   </p>
                 </div>
               </div>
-              <div className="billing-layout">
-                <section className="billing-plan">
-                  <div className="section-header">
-                    <h2>Commercial subscription</h2>
-                    <span className="pill neutral">{status}</span>
-                  </div>
-                  <div className="section-body">
-                    <p className="billing-amount">
-                      {monthly} <small>/ month after purchase</small>
-                    </p>
-                    <p className="plan-description">
-                      {github.length} GitHub accounts × $5. Your trial never
-                      charges automatically.
-                    </p>
-                    <div className="actions">
-                      <button className="primary" disabled>
-                        Subscribe · {monthly} / month
-                      </button>
-                      <a className="button" href="#accounts">
-                        Manage licensed accounts
-                      </a>
-                    </div>
-                    <p className="footnote">
-                      Checkout is not available yet. Your selections are saved;
-                      no payment is collected.
-                    </p>
-                  </div>
-                </section>
-                <section className="billing-details">
-                  <h2>Subscription estimate</h2>
-                  <div className="bill-line">
-                    <span>Selected accounts</span>
-                    <strong>{github.length}</strong>
-                  </div>
-                  <div className="bill-line">
-                    <span>Paid subscription</span>
-                    <strong>None</strong>
-                  </div>
-                  <p className="footnote">
-                    New paid seats are prorated. Reductions apply at renewal,
-                    with no unused-time refund or credit.
-                  </p>
-                </section>
-              </div>
+              {renderBillingContent({
+                accountId: workspace.account.id,
+                accountRevision: workspace.account.revision,
+                selectedAccounts: github,
+                trial,
+                onWorkspaceChanged: () => refresh({ silent: true }),
+                onBillingChanged: setBillingSummary,
+              })}
             </>
           )}
           {view === "installations" && (
@@ -497,6 +586,8 @@ export default function AccountWorkspace({
                 initial={installations}
                 onChange={setInstallations}
                 selectedSeats={github.length}
+                commercialRelevant={commercialRelevant}
+                onNotice={setNotice}
               />
               <p className="installations-note">
                 Source code, PRs, reviews and provider credentials stay in your
@@ -536,6 +627,25 @@ export default function AccountWorkspace({
                     <p>{email ?? name}</p>
                   </div>
                 </section>
+                <section className="setting-row">
+                  <div>
+                    <h2>Delete MAR account</h2>
+                    <p>
+                      Permanently delete your MAR website account and saved
+                      GitHub selections. Disconnect connected installations,
+                      remove unfinished setups, and end any active subscription
+                      first. Customer AWS resources and review history remain in
+                      your AWS account.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="danger-button"
+                    onClick={() => open({ kind: "delete_account" })}
+                  >
+                    Delete account
+                  </button>
+                </section>
               </div>
             </>
           )}
@@ -555,7 +665,9 @@ export default function AccountWorkspace({
               <h2 id="account-dialog-title">
                 {dialog.kind === "add"
                   ? "Add GitHub account"
-                  : `Remove @${dialog.profile.login}?`}
+                  : dialog.kind === "remove"
+                    ? `Remove @${dialog.profile.login}?`
+                    : "Delete MAR account?"}
               </h2>
               <button
                 className="close"
@@ -619,6 +731,40 @@ export default function AccountWorkspace({
                 retained.
               </p>
             )}
+            {dialog.kind === "delete_account" && (
+              <>
+                {activeInstallations.length > 0 ? (
+                  <div className="field-error" role="alert">
+                    Disconnect connected installations and remove unfinished
+                    setups before deleting your MAR account.{" "}
+                    <a href="#installations" onClick={() => setDialog(null)}>
+                      Manage installations
+                    </a>
+                  </div>
+                ) : (
+                  <>
+                    <p className="muted">
+                      This permanently deletes your MAR website account, saved
+                      GitHub selections, and sign-in profile. Any customer AWS
+                      installations and review history remain in your AWS
+                      account.
+                    </p>
+                    <label className="checkbox">
+                      <input
+                        type="checkbox"
+                        checked={deleteConfirmed}
+                        disabled={busy}
+                        onChange={(event) =>
+                          setDeleteConfirmed(event.target.checked)
+                        }
+                      />
+                      I understand this permanently deletes my MAR account and
+                      cannot be undone.
+                    </label>
+                  </>
+                )}
+              </>
+            )}
             {dialogError && (
               <div className="field-error" role="alert">
                 {dialogError}
@@ -648,7 +794,13 @@ export default function AccountWorkspace({
                     void mutate(
                       "/github/add",
                       { login: profile.login, id: profile.id },
-                      `@${profile.login} is selected. No payment or trial started.`,
+                      `@${profile.login} is selected. ${
+                        trial?.status === "trial_active"
+                          ? "Trial is active; no card required."
+                          : trial?.status === "trial_expired"
+                            ? "Your original trial has ended."
+                            : "No payment or trial started."
+                      }`,
                     )
                   }
                 >
@@ -668,6 +820,17 @@ export default function AccountWorkspace({
                   }
                 >
                   Remove account
+                </button>
+              )}
+              {dialog.kind === "delete_account" && (
+                <button
+                  className="danger-button"
+                  disabled={
+                    busy || activeInstallations.length > 0 || !deleteConfirmed
+                  }
+                  onClick={() => void deleteAccount()}
+                >
+                  {busy ? "Deleting…" : "Delete MAR account"}
                 </button>
               )}
             </div>

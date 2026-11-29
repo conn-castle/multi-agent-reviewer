@@ -37,8 +37,8 @@ The helper is byte-for-byte identical to the
 [Grok 1.0.89 capture](https://github.com/conn-castle/multi-agent-reviewer/blob/f3d4e7ad6f921e483bfaaaf6519ad8543919cba9/internal/cloudstage/testdata/grok-1.0.89/README.md).
 The manifest bytes differ. The new binary hash, fresh capture and manifest checksum
 establish provenance for 1.0.92. The manifest, safe protocol projections,
-Docker arguments and termination evidence are retained locally under
-`.agent-layer/tmp/cli-upgrade-20261121/grok-capture/`.
+Docker arguments and termination evidence are retained outside version control
+during the 2026-11-21 qualification capture (`cli-upgrade-20261121/grok-capture`).
 
 The runtime test loads this captured helper and checks the pinned version,
 Python prerequisite, scratch ownership and mode, writes, and cleanup as

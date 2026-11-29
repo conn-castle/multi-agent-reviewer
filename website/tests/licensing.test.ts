@@ -21,6 +21,8 @@ import {
 } from "../lib/licensing.ts";
 import { handleLicense, handleConnect, safely } from "../lib/license-http.ts";
 import { AccountError } from "../lib/account.ts";
+import { licensing } from "../lib/licensing-aws.ts";
+import { billingLicenseForAccount } from "../lib/stripe-aws.ts";
 
 const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT;
 test(
@@ -1321,6 +1323,67 @@ test(
             connected,
           );
           assert.equal((await listed()).status, "connection_incomplete");
+        },
+      );
+      await t.test(
+        "unsupported_installer_interface removes legacy interface5 wording and licensing-aws wires billing projection",
+        async () => {
+          const fakeOwner = {
+            id: accountA.id,
+            owner: accountA.owner,
+            revision: accountA.revision,
+            createdAt: accountA.createdAt,
+          };
+          const legacyId = crypto.randomUUID();
+          await store.save([
+            change(`installation/${legacyId}`, {
+              id: legacyId,
+              account: fakeOwner.id,
+              owner: fakeOwner.owner,
+              label: "Legacy",
+              status: "connected",
+              use: "commercial",
+              release: {
+                installer_interface: 4,
+                release_id: "b".repeat(64),
+              },
+              createdAt: new Date(now).toISOString(),
+            }),
+            change(
+              `account/${fakeOwner.id}`,
+              { installation: legacyId },
+              null,
+              `installation/${legacyId}`,
+            ),
+          ]);
+          await assert.rejects(
+            () => service.removeSetup(fakeOwner, legacyId, 0),
+            (err: unknown) => {
+              assert.ok(err instanceof AccountError);
+              assert.equal(err.code, "unsupported_installer_interface");
+              assert.doesNotMatch(err.message, /interface5/i);
+              return true;
+            },
+          );
+
+          const original = { ...process.env };
+          try {
+            Object.assign(process.env, {
+              MAR_AWS_REGION: "us-east-1",
+              MAR_ACCOUNT_TABLE: table,
+              MAR_LICENSE_DELIVERY_KEY:
+                "arn:aws:kms:us-east-1:123456789012:key/test",
+              NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_fixture",
+              CLERK_SECRET_KEY: "sk_test_fixture",
+            });
+            const awsLicensing = await licensing();
+            assert.equal(awsLicensing.deps.billing, billingLicenseForAccount);
+          } finally {
+            for (const key of Object.keys(process.env)) {
+              if (!(key in original)) delete process.env[key];
+            }
+            Object.assign(process.env, original);
+          }
         },
       );
     } finally {

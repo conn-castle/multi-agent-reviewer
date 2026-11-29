@@ -6,7 +6,7 @@ import AuthLayout from "../../../components/AuthLayout";
 export const metadata: Metadata = { title: "Create your account" };
 export const dynamic = "force-dynamic";
 export default async function SignUpPage() {
-  // Import Clerk only once its secret is loaded; see app/layout.tsx.
+  // Import Clerk only once its secret is loaded; see components/ClerkShell.tsx.
   const SignUp = (await authenticationUiReady())
     ? (await import("@clerk/nextjs")).SignUp
     : null;

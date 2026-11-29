@@ -207,6 +207,51 @@ export default function Home() {
           </a>
         </div>
       </section>
+      <section
+        id="data-ownership"
+        className="data-ownership"
+        aria-labelledby="data-ownership-title"
+      >
+        <div className="data-ownership-header">
+          <h2 id="data-ownership-title">Data ownership and privacy</h2>
+          <p>
+            MAR separates where code runs from the minimal account and licensing
+            metadata stored on this website.
+          </p>
+        </div>
+        <div className="data-ownership-grid">
+          <article className="data-ownership-card">
+            <h3>Stays in your AWS account</h3>
+            <p>
+              Source code, repository names and lists, pull request diffs and
+              comments, GitHub App keys, AI provider credentials, and review
+              artifacts stay in your AWS installation.
+            </p>
+          </article>
+          <article className="data-ownership-card">
+            <h3>Sent to your AI providers</h3>
+            <p>
+              Your AWS installation sends code directly to the AI providers you
+              connect (Codex, Claude, Antigravity, Grok, and Muse) under your
+              own provider accounts and terms.
+            </p>
+          </article>
+          <article className="data-ownership-card">
+            <h3>Stored on MAR’s website</h3>
+            <p>
+              Website sign-in and contact details, selected licensed GitHub
+              profiles and IDs, setup administrator IDs, installed GitHub
+              account IDs, logins, and types, public dashboard URLs, AWS account
+              IDs and regions, commercial trial and Stripe billing state,
+              release download records, and request IP and timing metadata.
+            </p>
+          </article>
+        </div>
+        <div className="data-ownership-links">
+          <a href="/privacy">Read the Privacy Policy</a>
+          <a href="/terms">Read the Terms of Service</a>
+        </div>
+      </section>
       <section className="pricing" id="pricing" aria-labelledby="pricing-title">
         <div className="pricing-title">
           <h2 id="pricing-title">Choose how you use MAR.</h2>
@@ -270,9 +315,10 @@ export default function Home() {
             <summary>What do I need to get started?</summary>
             <p>
               An AWS account you can deploy into, access to your GitHub
-              repositories, and your reviewer subscriptions. Codex is also
-              needed to consolidate findings, even when you choose other
-              reviewers. Installation happens in your browser.
+              repositories, and your connected AI reviewer subscriptions. Codex
+              is the default for normalizing and consolidating findings, or you
+              can choose any other connected provider for those stages.
+              Installation happens in your browser.
             </p>
           </details>
         </div>

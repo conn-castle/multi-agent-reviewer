@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ProvisionLifecycleReader runs schema/privilege initialization inside the
@@ -24,19 +23,11 @@ func ProvisionLifecycleReader(ctx context.Context, url, password, source, catalo
 			return e
 		}
 	}
-	cfg, e := parseConfig(url)
-	if e != nil {
-		return e
-	}
-	pool, e := pgxpool.NewWithConfig(ctx, cfg)
+	pool, tx, e := beginLifecycleTx(ctx, url, pgx.TxOptions{})
 	if e != nil {
 		return e
 	}
 	defer pool.Close()
-	tx, e := pool.Begin(ctx)
-	if e != nil {
-		return e
-	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	verifier, e := scramVerifier(password)
 	if e != nil {
@@ -98,11 +89,8 @@ func (db *DB) checkLifecycleSchema(ctx context.Context) error {
 	if expected != actual {
 		return errSchemaIncompatible
 	}
-	if source != SchemaSourceID() {
-		migrated, me := forwardMigratedFrom(ctx, tx, SchemaSourceID())
-		if me != nil || !migrated {
-			return errSchemaIncompatible
-		}
+	if ok, me := supportedSourceSchema(ctx, tx, source); me != nil || !ok {
+		return errSchemaIncompatible
 	}
 	return tx.Commit(ctx)
 }

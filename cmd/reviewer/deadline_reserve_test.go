@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -25,7 +24,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
 // Run in a disposable root container with private /work and /var/lib/mar,
@@ -161,11 +162,7 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	review := cloudstage.ReviewRequest{RunID: reserveRun, Bucket: reserveBucket, Provider: "codex", ProviderAttemptID: reserveAttempt}
-	prep := cloudstage.PrepareRequest{RunID: reserveRun, Repository: "acme/widget", PullNumber: 1, Bucket: reserveBucket,
-		ConsolidationAttemptID: reserveNorm, Providers: []cloudstage.ProviderWork{{Provider: review.Provider, ProviderAttemptID: reserveAttempt}}}
-	if _, err := cloudstage.FixturePrepare(t.Context(), reserveJSON(t, prep), cloudstage.Host{Store: store, PrepareRoot: t.TempDir()}); err != nil {
-		t.Fatal(err)
-	}
+	seedReserveRun(t, store, review)
 	resultPath := manifests.ReviewResultPath(review.Provider, review.Provider, reserveAttempt)
 	var request any = review
 	if mode == "extract" {
@@ -175,10 +172,6 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 		}
 		request = cloudstage.NormalizeRequest{RunID: reserveRun, Bucket: reserveBucket, Provider: review.Provider, ProviderAttemptID: reserveAttempt, ConsolidationAttemptID: reserveNorm}
 		resultPath = manifests.NormalizeResultPath(review.Provider, reserveNorm)
-	} else {
-		// The fixture preparation uses a single commit. The native review
-		// adapter requires a distinct base even for this offline stub.
-		rewriteReserveManifest(t, filepath.Join(storeDir, artifacts.RunPrefix(reserveRun), artifacts.PrepareResultPath))
 	}
 
 	var logs bytes.Buffer
@@ -283,38 +276,73 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 	assertReserveOutput(t, store, runDir, committed.Evidence, mode, callbackAt)
 }
 
-func rewriteReserveManifest(t *testing.T, path string) {
+func seedReserveRun(t *testing.T, store artifacts.Store, review cloudstage.ReviewRequest) {
 	t.Helper()
-	raw, err := os.ReadFile(path)
+	work := t.TempDir()
+	repo := filepath.Join(work, "git")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Fixture",
+			"GIT_AUTHOR_EMAIL=fixture@example.test",
+			"GIT_COMMITTER_NAME=Fixture",
+			"GIT_COMMITTER_EMAIL=fixture@example.test",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	writeReserveFixture(t, filepath.Join(repo, "README"), "repo\n", 0o644)
+	git("add", "README")
+	git("commit", "--no-gpg-sign", "-m", "base")
+	base := git("rev-parse", "HEAD")
+	writeReserveFixture(t, filepath.Join(repo, "README"), "repo fixture\n", 0o644)
+	git("commit", "--no-gpg-sign", "-am", "head")
+	head := git("rev-parse", "HEAD")
+	if err := prepare.PackCheckout(repo, filepath.Join(work, "checkout.tar.gz")); err != nil {
+		t.Fatal(err)
+	}
+	writeReserveFixture(t, filepath.Join(work, "diff.patch"), "diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+repo fixture\n", 0o600)
+	var list []prepare.Artifact
+	for _, rel := range []string{"checkout.tar.gz", "diff.patch"} {
+		size, sum, err := artifacts.HashRegularFile(filepath.Join(work, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		list = append(list, prepare.Artifact{Path: rel, SizeBytes: size, SHA256: sum})
+	}
+	manifest := prepare.Manifest{
+		SelectedReviewers: cloudstage.SelectedReviewers([]cloudstage.ProviderWork{{Provider: review.Provider, ProviderAttemptID: review.ProviderAttemptID}}),
+		SchemaVersion:     prepare.RunManifestSchema,
+		RunID:             reserveRun,
+		Repository:        prepare.RepositoryIdentity{Owner: "acme", Name: "widget", ID: 1},
+		PullRequest:       1,
+		BaseCommit:        base,
+		HeadCommit:        head,
+		MergeBaseCommit:   base,
+		PreparedAt:        time.Now().UTC().Format(time.RFC3339),
+		Artifacts:         list,
+	}
+	raw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
+	raw = append(raw, '\n')
+	size, sum := artifacts.HashBytes(raw)
+	result := prepare.Result{Manifest: manifest, ManifestBytes: raw, ManifestSHA256: sum, ManifestSize: size}
+	if err := stage.UploadRun(t.Context(), store, reserveBucket, result, work); err != nil {
 		t.Fatal(err)
 	}
-	var result struct {
-		SchemaVersion string          `json:"schema_version"`
-		RunManifest   []byte          `json:"run_manifest"`
-		Measurements  json.RawMessage `json:"measurements"`
-		Diff          json.RawMessage `json:"diff"`
-	}
-	if err := errors.Join(json.NewDecoder(reader).Decode(&result), reader.Close()); err != nil {
-		t.Fatal(err)
-	}
-	var manifest map[string]json.RawMessage
-	if err := json.Unmarshal(result.RunManifest, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	manifest["base_commit"] = reserveJSON(t, strings.Repeat("a", 40))
-	manifest["merge_base_commit"] = manifest["base_commit"]
-	result.RunManifest = reserveJSON(t, manifest)
-	var encoded bytes.Buffer
-	writer := gzip.NewWriter(&encoded)
-	if err := errors.Join(json.NewEncoder(writer).Encode(result), writer.Close()); err != nil {
-		t.Fatal(err)
-	}
-	writeReserveFixture(t, path, encoded.String(), 0o600)
 }
 
 func serveReserveObjects(w http.ResponseWriter, r *http.Request, dir string) {

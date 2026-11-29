@@ -186,6 +186,13 @@ export default function AccountFrame({
         <main id="main" tabIndex={-1} ref={mainRef}>
           {children}
         </main>
+        <footer className="workspace-footer">
+          <p>© 2026 Conn Castle Studios. All rights reserved.</p>
+          <nav className="workspace-footer-links" aria-label="Legal">
+            <a href="/privacy">Privacy Policy</a>
+            <a href="/terms">Terms of Service</a>
+          </nav>
+        </footer>
       </div>
     </div>
   );

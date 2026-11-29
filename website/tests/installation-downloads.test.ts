@@ -648,7 +648,19 @@ test("Release metadata has a size limit and retry leaves a saved interface-4 gra
     region: "us-east-1",
   });
   assert.equal(retry.status, 409);
-  assert.equal((await retry.json()).error, "unsupported_installer_interface");
+  const retryBody = await retry.json();
+  assert.equal(retryBody.error, "unsupported_installer_interface");
+  assert.doesNotMatch(retryBody.message, /interface5/i);
+  const expired = await f.download("x".repeat(43));
+  assert.equal(expired.status, 401);
+  const expired2 = await f.download(launch.token);
+  // Wait 8h to test cleaned download_expired guidance.
+  f.advance(8 * 3600_000);
+  const expiredDownload = await f.download(launch.token);
+  assert.equal(expiredDownload.status, 401);
+  const expiredBody = await expiredDownload.json();
+  assert.equal(expiredBody.error, "download_expired");
+  assert.doesNotMatch(expiredBody.message, /control\.execution|setup\/\*/i);
   assert.equal(f.grants.size, 1);
   assert.equal(JSON.stringify(grant), saved);
 });

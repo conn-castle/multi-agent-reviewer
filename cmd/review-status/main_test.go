@@ -26,16 +26,19 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
@@ -1330,5 +1333,80 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 				t.Fatalf("untrusted event produced a kill or succeeded: err=%v logs=%s", err, logs)
 			}
 		})
+	}
+}
+
+type ssmValueStub struct {
+	value string
+}
+
+func (s ssmValueStub) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Name: in.Name, Value: aws.String(s.value)}}, nil
+}
+
+func TestReadOnlyParametersRefusesMutations(t *testing.T) {
+	ro := readOnlyParameters{ssm: ssmValueStub{value: "secret-key"}}
+	out, err := ro.GetParameter(context.Background(), &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/license/key/1")})
+	if err != nil || aws.ToString(out.Parameter.Value) != "secret-key" {
+		t.Fatalf("GetParameter = %v, err=%v", out, err)
+	}
+	if _, err := ro.PutParameter(context.Background(), &ssm.PutParameterInput{Name: aws.String("/x")}); err == nil {
+		t.Fatal("PutParameter unexpectedly succeeded on readOnlyParameters")
+	}
+	if _, err := ro.DeleteParameter(context.Background(), &ssm.DeleteParameterInput{Name: aws.String("/x")}); err == nil {
+		t.Fatal("DeleteParameter unexpectedly succeeded on readOnlyParameters")
+	}
+}
+
+func TestClassifyLicenseEvaluationError(t *testing.T) {
+	if _, block := classifyLicenseEvaluationError(&smithy.GenericAPIError{Code: "AccessDeniedException", Message: "denied"}); block {
+		t.Fatal("AWS API error should fail as service/internal error, not license_blocked")
+	}
+	if _, block := classifyLicenseEvaluationError(artifacts.ServiceFailure(context.Background(), "DynamoDB", "GetItem", "licensing", errors.New("boom"))); block {
+		t.Fatal("artifacts AWS service failure should not classify as license_blocked")
+	}
+	if _, block := classifyLicenseEvaluationError(context.DeadlineExceeded); block {
+		t.Fatal("DeadlineExceeded should not classify as license_blocked")
+	}
+	if res, block := classifyLicenseEvaluationError(fmt.Errorf("wrapped: %w", management.ErrMissing)); !block || res.Allowed || res.Reason != "disconnected" || res.ErrorCode != "invalid_installation_key" {
+		t.Fatalf("ErrMissing = %+v, block=%v", res, block)
+	}
+	if res, block := classifyLicenseEvaluationError(&licensing.Error{Status: 409, Code: "commercial_use_required"}); !block || res.Allowed || res.Reason != "use_required" || res.ErrorCode != "commercial_use_required" {
+		t.Fatalf("use_required = %+v, block=%v", res, block)
+	}
+	if res, block := classifyLicenseEvaluationError(&licensing.Error{Status: 401, Code: "invalid_installation_key"}); !block || res.Allowed || res.Reason != "disconnected" || res.ErrorCode != "invalid_installation_key" {
+		t.Fatalf("revoked = %+v, block=%v", res, block)
+	}
+	if res, block := classifyLicenseEvaluationError(&licensing.ClientError{Category: "invalid_request"}); !block || res.Allowed || res.Reason != "licensing_unavailable" || res.ErrorCode != "invalid_request" {
+		t.Fatalf("clientErr = %+v, block=%v", res, block)
+	}
+	if _, block := classifyLicenseEvaluationError(&licensing.ClientError{Category: "transport"}); block {
+		t.Fatal("transient ClientError should not classify as license_blocked")
+	}
+}
+
+func TestAdmissionModeExtractionAndDispatch(t *testing.T) {
+	mode, stripped, err := extractAdmissionMode(json.RawMessage(`{"mode":"pre_agent","run_id":"testrun000000001"}`))
+	if err != nil || mode != "pre_agent" || strings.Contains(string(stripped), `"mode"`) {
+		t.Fatalf("mode=%q stripped=%s err=%v", mode, stripped, err)
+	}
+	mode, _, err = extractAdmissionMode(json.RawMessage(`{"run_id":"testrun000000001"}`))
+	if err != nil || mode != "" {
+		t.Fatalf("default mode=%q err=%v", mode, err)
+	}
+	if _, _, err := extractAdmissionMode(json.RawMessage(`{"mode":123}`)); err == nil {
+		t.Fatal("expected invalid mode type error")
+	}
+
+	captureLogs(t)
+	handler, err := testOperationHandler("admission", env(githubEnv), awsClients{S3: &objectStub{}, SSM: &parameterStub{}})
+	if err != nil {
+		t.Fatalf("testOperationHandler(admission): %v", err)
+	}
+	admit := handler.(func(context.Context, json.RawMessage) (cloudstage.AdmissionResult, error))
+	_, err = invocation("admission", admit, aws.Config{}, "").Invoke(context.Background(), json.RawMessage(`{"mode":"bogus","run_id":"testrun000000001"}`))
+	var invErr messages.InvokeResponse_Error
+	if !errors.As(err, &invErr) || invErr.Type != "AdmissionFailed.invalid_request" {
+		t.Fatalf("invalid mode err = %#v (type=%s)", err, invErr.Type)
 	}
 }

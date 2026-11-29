@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/retention"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -457,39 +456,5 @@ func TestWorkspaceAssetsAreCachedOnlyAtTheirExactVersion(t *testing.T) {
 	}
 	if got := f.request("GET", "/assets/dashboard.js", nil).Header().Get("Content-Type"); got != "text/javascript; charset=utf-8" {
 		t.Fatalf("script content type: %q", got)
-	}
-}
-
-func TestWorkspaceReportsReviewRetentionHealth(t *testing.T) {
-	f, _, cookie, _ := workspaceFixture(t)
-	now := f.h.now()
-	for _, row := range []struct {
-		name           string
-		activationDays int
-		checkpoint     retention.Checkpoint
-		err            error
-		want           string
-	}{
-		{"completed cycle still protected", 90, retention.Checkpoint{LastCompleted: now.Add(-43 * 24 * time.Hour), ProtectedUntil: now.Add(16 * 24 * time.Hour), Failures: 2}, nil, ""},
-		{"completed cycle overdue", 90, retention.Checkpoint{LastCompleted: now.Add(-44 * 24 * time.Hour), ProtectedUntil: now.Add(15 * 24 * time.Hour)}, nil, "renewal is overdue"},
-		{"missing during grace period", 74, retention.Checkpoint{}, nil, ""},
-		{"missing after grace period", 75, retention.Checkpoint{}, nil, "renewal is overdue"},
-		{"first cycle restarted", 91, retention.Checkpoint{CycleStarted: now.Add(-time.Hour)}, nil, "renewal is overdue"},
-		{"repeated failures during grace period", 24, retention.Checkpoint{CycleStarted: now.Add(-time.Hour), Failures: 3}, nil, "renewal has failed repeatedly"},
-		{"checkpoint read failed", 90, retention.Checkpoint{}, errors.New("private read error"), "health could not be read"},
-	} {
-		t.Run(row.name, func(t *testing.T) {
-			f.h.RetentionActivated = now.Add(-time.Duration(row.activationDays) * 24 * time.Hour)
-			f.h.RetentionCheckpoint = func(context.Context) (retention.Checkpoint, error) { return row.checkpoint, row.err }
-			res := f.request("GET", "/api/workspace", nil, cookie)
-			var view workspaceView
-			if err := json.Unmarshal(res.Body.Bytes(), &view); err != nil || res.Code != 200 {
-				t.Fatalf("workspace response %d: %v", res.Code, err)
-			}
-			if row.want == "" && view.RetentionWarning != "" || row.want != "" &&
-				(!strings.Contains(view.RetentionWarning, row.want) || !strings.Contains(view.RetentionWarning, "ReviewRetention Lambda logs")) {
-				t.Fatalf("warning = %q, expected %q", view.RetentionWarning, row.want)
-			}
-		})
 	}
 }

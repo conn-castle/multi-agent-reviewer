@@ -38,12 +38,13 @@ type AWS struct {
 	Vault          string
 	BackupRole     string
 	DeploymentRole string
+	ReplayFunction string
 }
 
 func NewAWS(cfg aws.Config, getenv func(string) string) *AWS {
 	d, objects := dynamodb.NewFromConfig(cfg), s3.NewFromConfig(cfg)
 	cache := Cache{API: objects, Bucket: getenv("MAR_LIFECYCLE_CACHE"), Account: getenv("MAR_AWS_ACCOUNT"), KeyARN: getenv("MAR_LIFECYCLE_KEY")}
-	return &AWS{Config: cfg, Store: Store{API: d, Table: getenv("MAR_LIFECYCLE_TABLE")}, Cache: cache, Catalog: Catalog{URL: getenv("MAR_CATALOG_URL")}, CFN: cloudformation.NewFromConfig(cfg), Dynamo: d, SSM: ssm.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), Backup: backup.NewFromConfig(cfg), RDSData: rdsdata.NewFromConfig(cfg), Vault: getenv("MAR_LIFECYCLE_VAULT"), BackupRole: getenv("MAR_BACKUP_ROLE"), DeploymentRole: getenv("MAR_DEPLOYMENT_ROLE")}
+	return &AWS{Config: cfg, Store: Store{API: d, Table: getenv("MAR_LIFECYCLE_TABLE")}, Cache: cache, Catalog: Catalog{URL: getenv("MAR_CATALOG_URL")}, CFN: cloudformation.NewFromConfig(cfg), Dynamo: d, SSM: ssm.NewFromConfig(cfg), SFN: sfn.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), Backup: backup.NewFromConfig(cfg), RDSData: rdsdata.NewFromConfig(cfg), Vault: getenv("MAR_LIFECYCLE_VAULT"), BackupRole: getenv("MAR_BACKUP_ROLE"), DeploymentRole: getenv("MAR_DEPLOYMENT_ROLE"), ReplayFunction: getenv("MAR_LIFECYCLE_REPLAY")}
 }
 
 // Drain reports whether every admitted workflow, task and Lambda writer has

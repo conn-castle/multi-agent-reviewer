@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { requestAuthenticationReady } from "../../lib/request-authentication";
+import ClerkShell from "../../components/ClerkShell";
 import { PublicFrame } from "../../components/SiteFrame";
 import InstallationWorkspace from "../../components/InstallationWorkspace";
 import { accountStore } from "../../lib/account-store";
@@ -11,6 +12,7 @@ import InstallationCleanup from "../../components/InstallationCleanup";
 import InstallationIntro from "../../components/InstallationIntro";
 
 export const metadata: Metadata = { title: "Install in AWS" };
+export const dynamic = "force-dynamic";
 export default async function Install({
   searchParams,
 }: {
@@ -71,15 +73,21 @@ export default async function Install({
         }),
       );
     }
-    return (
-      <InstallationWorkspace
-        name={user.fullName || user.username || "Your MAR account"}
-        email={user.primaryEmailAddress?.emailAddress ?? null}
-        commercialRelevant={commercialRelevant}
-      >
-        {content}
-      </InstallationWorkspace>
-    );
+    return ClerkShell({
+      children: (
+        <InstallationWorkspace
+          name={user.fullName || user.username || "Your MAR account"}
+          email={user.primaryEmailAddress?.emailAddress ?? null}
+          commercialRelevant={commercialRelevant}
+        >
+          {content}
+        </InstallationWorkspace>
+      ),
+    });
   }
-  return <PublicFrame authenticationReady={configured}>{content}</PublicFrame>;
+  return ClerkShell({
+    children: (
+      <PublicFrame authenticationReady={configured}>{content}</PublicFrame>
+    ),
+  });
 }

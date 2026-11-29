@@ -54,12 +54,12 @@ func (h *ExecutionHistory) reviewDescription(machine uint8, run string, latestRe
 	if len(h.descriptions) == 0 {
 		return nil, 0, false
 	}
-	// The configured namespace orders the live, fixture and Resume canary machines.
+	// The configured namespace orders the live and Resume canary machines.
 	var prepareState string
 	switch machine {
 	case 1:
 		prepareState = "ReviewMachinePrepare"
-	case 4:
+	case 2:
 		prepareState = "ResumeCanaryMachinePrepare"
 	default:
 		return nil, 0, false

@@ -1,15 +1,13 @@
 import { test, expect } from "@playwright/test";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, createWriteStream } from "node:fs";
+import { mkdtempSync, createWriteStream, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-let child, origin, log;
+let child, origin, log, directory;
 test.beforeAll(async () => {
-  mkdirSync(join(root, ".agent-layer/tmp"), { recursive: true });
-  const directory = mkdtempSync(
-    join(root, ".agent-layer/tmp/dashboard-browser-"),
-  );
+  directory = mkdtempSync(join(tmpdir(), "dashboard-browser-"));
   log = createWriteStream(join(directory, "server.log"));
   child = spawn(
     "go",
@@ -75,7 +73,8 @@ test.afterAll(async () => {
         done();
       });
     });
-  log?.end();
+  if (log) await new Promise((done) => log.end(done));
+  if (directory) rmSync(directory, { recursive: true, force: true });
 });
 async function open(page, hash = "") {
   await page.goto(origin + "/__fixture__/session");
@@ -2708,4 +2707,44 @@ test("finding source counts use the singular for one source", async ({
     "1 independent source",
     "2 independent sources",
   ]);
+});
+
+test("dashboard ErrorBoundary catches post-mount render errors and ignores legacy retentionWarning", async ({
+  page,
+}) => {
+  await open(page);
+  const valid = await snapshot(page);
+
+  await page.route(origin + "/", async (route) => {
+    const response = await route.fetch();
+    const html = (await response.text()).replace(
+      /<script[^>]*id="workspace-bootstrap"[^>]*>[\s\S]*?<\/script>/,
+      "",
+    );
+    await route.fulfill({ response, body: html });
+  });
+
+  let broken = true;
+  await page.route("**/api/workspace", (route) =>
+    broken
+      ? route.fulfill({ json: {} })
+      : route.fulfill({ json: { ...valid, retentionWarning: "legacy warning" } }),
+  );
+
+  await page.goto(origin + "/");
+  await expect(
+    page.getByRole("heading", { name: "Something went wrong in your workspace", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reload workspace", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open saved review settings", exact: true })).toHaveAttribute("href", "/settings");
+  await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
+
+  broken = false;
+  await page.getByRole("button", { name: "Reload workspace", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Reviews", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("legacy warning")).toHaveCount(0);
 });

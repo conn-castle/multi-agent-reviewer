@@ -22,20 +22,67 @@ import type {
   InstallationRelease,
 } from "./installation-downloads.ts";
 
+let awsClients:
+  | {
+      key: string;
+      db: DynamoDBClient;
+      ssm: SSMClient;
+      s3: S3Client;
+    }
+  | undefined;
+
+let cachedStore:
+  | {
+      key: string;
+      store: LicenseStore;
+    }
+  | undefined;
+
+function clients(region: string) {
+  const key = JSON.stringify([
+    region,
+    process.env.AWS_ENDPOINT_URL ?? "",
+    process.env.AWS_ENDPOINT_URL_DYNAMODB ?? "",
+    process.env.AWS_ENDPOINT_URL_SSM ?? "",
+    process.env.AWS_ENDPOINT_URL_S3 ?? "",
+  ]);
+  if (!awsClients || awsClients.key !== key) {
+    const options = {
+      region,
+      maxAttempts: 2,
+      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
+    };
+    awsClients = {
+      key,
+      db: new DynamoDBClient(options),
+      ssm: new SSMClient(options),
+      s3: new S3Client(options),
+    };
+  }
+  return awsClients;
+}
+
+export function installationLicenseStore(): LicenseStore {
+  const region = process.env.MAR_AWS_REGION,
+    table = process.env.MAR_ACCOUNT_TABLE;
+  if (!region || !table)
+    throw new Error("Installation download storage is not configured.");
+  const aws = clients(region);
+  const key = JSON.stringify([aws.key, table]);
+  if (!cachedStore || cachedStore.key !== key) {
+    cachedStore = { key, store: new LicenseStore(aws.db, table) };
+  }
+  return cachedStore.store;
+}
+
 export function installationDownloads(): DownloadDependencies {
   const region = process.env.MAR_AWS_REGION,
     table = process.env.MAR_ACCOUNT_TABLE,
     bucket = process.env.MAR_INSTALLATION_BUCKET;
   if (!region || !table)
     throw new Error("Installation download storage is not configured.");
-  const options = {
-    region,
-    maxAttempts: 2,
-    requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-  };
-  const db = new DynamoDBClient(options),
-    ssm = new SSMClient(options),
-    s3 = new S3Client(options);
+  const { db, ssm, s3 } = clients(region);
+  const store = installationLicenseStore();
   return {
     profileReady: profileCredentials,
     async registerConnection(grant, proofHash, identity) {
@@ -55,7 +102,6 @@ export function installationDownloads(): DownloadDependencies {
         typeof id === "number" ? true : "Organization",
       ),
     async profileLimit(hash, grant) {
-      const store = new LicenseStore(db, table);
       try {
         await store.limit(`profile-grant/${hash}`, Date.now(), 12, 3_600_000);
         await store.limit(
@@ -101,7 +147,6 @@ export function installationDownloads(): DownloadDependencies {
       return JSON.parse(result.Parameter.Value) as InstallationRelease;
     },
     async destination(account, awsAccount) {
-      const store = new LicenseStore(db, table);
       const index = await store.get<{ installation: string }>(
         `account/${account}`,
         `aws-account/${awsAccount}`,
@@ -109,7 +154,7 @@ export function installationDownloads(): DownloadDependencies {
       return index?.data.installation ?? null;
     },
     installation(id) {
-      return new LicenseStore(db, table).get(`installation/${id}`);
+      return store.get(`installation/${id}`);
     },
     async save(hash, grant, existing) {
       const { selection: _selection, ...downloadGrant } = grant;
@@ -264,7 +309,7 @@ export function installationDownloads(): DownloadDependencies {
             (reason) => reason.Code === "ConditionalCheckFailed",
           )
         ) {
-          const saved = await new LicenseStore(db, table).get<{
+          const saved = await store.get<{
             installation: string;
           }>(`account/${grant.account}`, `aws-account/${awsAccount}`);
           if (saved && saved.data.installation !== grant.installation)
@@ -286,7 +331,7 @@ export function installationDownloads(): DownloadDependencies {
       );
       if (!result.Item?.data?.S) return null;
       const grant = JSON.parse(result.Item.data.S) as DownloadAuthorization;
-      const installation = await new LicenseStore(db, table).get<
+      const installation = await store.get<
         import("./licensing.ts").Installation
       >(`installation/${grant.installation}`);
       if (

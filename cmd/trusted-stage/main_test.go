@@ -27,6 +27,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
 )
 
@@ -101,17 +102,78 @@ func runtimeContext(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 	return ctx
 }
+func localPrepareRepo(t *testing.T) (repo, base, head string) {
+	t.Helper()
+	repo = t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		raw, err := githubcli.Run(runtimeContext(t), "git", args, githubcli.RunOpts{Dir: repo})
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	git("init")
+	for _, content := range []string{"base\n", "head\n"} {
+		if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "file.txt")
+		git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-m", strings.TrimSpace(content))
+	}
+	base, head = git("rev-parse", "HEAD^"), git("rev-parse", "HEAD")
+	git("update-ref", "refs/pull/3/head", head)
+	return repo, base, head
+}
+
+func localPrepareHost(t *testing.T, root, repo, base, head string, gitRun githubcli.Runner) cloudstage.Host {
+	t.Helper()
+	if gitRun == nil {
+		gitRun = githubcli.Run
+	}
+	pullJSON := fmt.Sprintf(`{"head":{"sha":%q},"base":{"sha":%q}}`, head, base)
+	return cloudstage.Host{
+		PrepareRoot:   root,
+		CapacityCheck: cloudstage.IsStorageExhausted,
+		Mint: func(context.Context, string, string, bool) (string, error) {
+			return "test-token", nil
+		},
+		Prepare: func(ctx context.Context, req prepare.Request, deps prepare.Deps) (prepare.Result, error) {
+			deps.RemoteURL = func(string, string) string { return repo }
+			return prepare.Prepare(ctx, req, deps)
+		},
+		TokenRunner: func(token string) prepare.Runner {
+			run := scopedRunner(token, root, gitRun)
+			return func(ctx context.Context, name string, args []string, opts prepare.RunOpts) ([]byte, error) {
+				if name == "gh" {
+					const headers = "HTTP/2.0 200 OK\r\nX-GitHub-Request-Id: test\r\n\r\n"
+					endpoint := args[len(args)-1]
+					switch endpoint {
+					case "repos/acme/widget":
+						return []byte(headers + `{"id":42,"full_name":"acme/widget"}`), nil
+					case "repos/acme/widget/pulls/3":
+						return []byte(headers + pullJSON), nil
+					}
+					t.Fatalf("unexpected gh call %v", args)
+				}
+				return run(ctx, name, args, opts)
+			}
+		},
+	}
+}
+
 func TestPreparationHandlerReplaysExactSnapshotAndRetriesPartialCommit(t *testing.T) {
 	store := &memoryStore{objects: map[string][]byte{}}
 	scratch := t.TempDir()
-	input := inputFor("abcdefghijklmnop")
+	repo, base, head := localPrepareRepo(t)
+	input := admittedPreparation(t, store, "abcdefghijklmnop", base, head)
 	check := func(context.Context) error { return nil }
-	host := func(root string) cloudstage.Host { return cloudstage.Host{PrepareRoot: root} }
-	if out, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, host); err != nil || out.Classification != "success" {
+	host := func(root string) cloudstage.Host { return localPrepareHost(t, root, repo, base, head, nil) }
+	if out, err := handlePreparation(runtimeContext(t), input, "prepare", scratch, store, check, host); err != nil || out.Classification != "success" {
 		t.Fatalf("first invocation: %+v %v", out, err)
 	}
 	writes := store.writes
-	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", filepath.Join(scratch, "missing"), store, check, func(string) cloudstage.Host {
+	if _, err := handlePreparation(runtimeContext(t), input, "prepare", filepath.Join(scratch, "missing"), store, check, func(string) cloudstage.Host {
 		t.Fatal("replay attempted to construct a workspace host")
 		return cloudstage.Host{}
 	}); err != nil {
@@ -120,15 +182,22 @@ func TestPreparationHandlerReplaysExactSnapshotAndRetriesPartialCommit(t *testin
 	if store.writes != writes {
 		t.Fatal("replay mutated immutable snapshot")
 	}
-	input.Request = strings.Replace(input.Request, "acme/widget", "ACME/WIDGET", 1)
-	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, host); err != nil {
-		t.Fatal("logical repository casing broke snapshot replay", err)
+	cased := input
+	req, err := cloudstage.DecodeExecutionInput([]byte(cased.Request))
+	if err != nil {
+		t.Fatal(err)
 	}
-	input.Request = strings.Replace(input.Request, `"pull_number":3`, `"pull_number":4`, 1)
-	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, host); err == nil {
+	req.Repository = "ACME/WIDGET"
+	req.Admission = nil
+	cased.Request = string(preparationTestJSON(t, req))
+	if ok, err := cloudstage.ReplayPreparation(runtimeContext(t), []byte(cased.Request), cloudstage.Host{Store: store}); err != nil || !ok {
+		t.Fatalf("logical repository casing broke snapshot replay: ok=%t err=%v", ok, err)
+	}
+	mismatch := input
+	mismatch.Request = strings.Replace(mismatch.Request, `"pull_number":3`, `"pull_number":4`, 1)
+	if _, err := handlePreparation(runtimeContext(t), mismatch, "prepare", scratch, store, check, host); err == nil {
 		t.Fatal("different PR accepted committed snapshot")
 	}
-	input = inputFor("abcdefghijklmnop")
 	var snapshotKey string
 	for key := range store.objects {
 		if strings.HasPrefix(key, "snapshots/abcdefghijklmnop/") {
@@ -140,11 +209,11 @@ func TestPreparationHandlerReplaysExactSnapshotAndRetriesPartialCommit(t *testin
 		t.Fatal("no snapshot was written")
 	}
 	store.objects[snapshotKey] = []byte("corrupt")
-	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, host); err == nil {
+	if _, err := handlePreparation(runtimeContext(t), input, "prepare", scratch, store, check, host); err == nil {
 		t.Fatal("corrupt immutable input accepted")
 	}
 	delete(store.objects, snapshotKey)
-	_, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, func(string) cloudstage.Host {
+	_, err = handlePreparation(runtimeContext(t), input, "prepare", scratch, store, check, func(string) cloudstage.Host {
 		t.Fatal("expired replay attempted to regenerate the checkout")
 		return cloudstage.Host{}
 	})
@@ -155,7 +224,7 @@ func TestPreparationHandlerReplaysExactSnapshotAndRetriesPartialCommit(t *testin
 	}
 	store.objects[snapshotKey] = snapshot
 	delete(store.objects, "runs/abcdefghijklmnop/"+artifacts.PrepareResultPath)
-	if _, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, host); err != nil {
+	if _, err := handlePreparation(runtimeContext(t), input, "prepare", scratch, store, check, host); err != nil {
 		t.Fatalf("retry after interrupted commitment: %v", err)
 	}
 }
@@ -302,20 +371,21 @@ func TestPreparationNestedDeadlineDoesNotExhaustOriginalHour(t *testing.T) {
 
 // The public handlers retain original-hour expiry while a dependency's own
 // timeout remains an ordinary stage failure even when the hour is the cap.
-func TestPreparationClockSkewAllowsFixtureAndImmutableReplay(t *testing.T) {
+func TestPreparationClockSkewAllowsPreparationAndImmutableReplay(t *testing.T) {
 	store := &memoryStore{objects: map[string][]byte{}}
-	input := inputFor("abcdefghijklmnop")
+	repo, base, head := localPrepareRepo(t)
+	input := admittedPreparation(t, store, "abcdefghijklmnop", base, head)
 	input.ExecutionDeadline = time.Now().Add(cloudstage.ExecutionClockSkewAllowance).Add(time.Hour).Format(time.RFC3339Nano)
 	input.StageStartedAt = time.Now().Add(cloudstage.ExecutionClockSkewAllowance)
 	scratch := t.TempDir()
 	check := func(ctx context.Context) error { return ctx.Err() }
-	if out, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, func(root string) cloudstage.Host {
-		return cloudstage.Host{PrepareRoot: root}
+	if out, err := handlePreparation(runtimeContext(t), input, "prepare", scratch, store, check, func(root string) cloudstage.Host {
+		return localPrepareHost(t, root, repo, base, head, nil)
 	}); err != nil || out.Classification != "success" {
-		t.Fatalf("skewed fixture: %+v %v", out, err)
+		t.Fatalf("skewed preparation: %+v %v", out, err)
 	}
 	writes := store.writes
-	if out, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, func(string) cloudstage.Host {
+	if out, err := handlePreparation(runtimeContext(t), input, "prepare", scratch, store, check, func(string) cloudstage.Host {
 		t.Fatal("skewed replay recreated snapshot")
 		return cloudstage.Host{}
 	}); err != nil || out.Classification != "success" || store.writes != writes {
@@ -348,7 +418,8 @@ func TestPreparationCleanupRetainsPrimaryInvocationFailure(t *testing.T) {
 			}
 			scratch := t.TempDir()
 			store := &memoryStore{objects: map[string][]byte{}}
-			input := inputFor("abcdefghijklmnop")
+			repo, base, head := localPrepareRepo(t)
+			input := admittedPreparation(t, store, "abcdefghijklmnop", base, head)
 			stopped := false
 			check := func(context.Context) error {
 				if stopped {
@@ -369,30 +440,28 @@ func TestPreparationCleanupRetainsPrimaryInvocationFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = os.Chmod(locked, 0700) })
-				return cloudstage.Host{PrepareRoot: root, CapacityCheck: cloudstage.IsStorageExhausted, TokenRunner: func(string) githubcli.Runner {
-					return func(ctx context.Context, name string, args []string, opts githubcli.RunOpts) ([]byte, error) {
-						if kind == "success" {
-							return githubcli.Run(ctx, name, args, opts)
-						}
-						if kind == "stop" {
-							stopped = true
-							return nil, failure.New("workflow generation stopped")
-						}
-						f, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
-						if err != nil {
-							t.Fatal(err)
-						}
-						_, err = f.Write([]byte("fixture object"))
-						_ = f.Close()
-						return nil, fmt.Errorf("fixture object: %w", err)
+				return localPrepareHost(t, root, repo, base, head, func(ctx context.Context, name string, args []string, opts githubcli.RunOpts) ([]byte, error) {
+					if kind == "success" {
+						return githubcli.Run(ctx, name, args, opts)
 					}
-				}}
+					if kind == "stop" {
+						stopped = true
+						return nil, failure.New("workflow generation stopped")
+					}
+					f, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = f.Write([]byte("prepare object"))
+					_ = f.Close()
+					return nil, fmt.Errorf("prepare object: %w", err)
+				})
 			}
 			var logs bytes.Buffer
 			previous := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "fixture-prepare"))
+			slog.SetDefault(logctx.New(&logs, "prepare"))
 			t.Cleanup(func() { slog.SetDefault(previous) })
-			_, err := handlePreparation(runtimeContext(t), input, "fixture-prepare", scratch, store, check, makeHost)
+			_, err := handlePreparation(runtimeContext(t), input, "prepare", scratch, store, check, makeHost)
 			found := 0
 			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
 				if line["msg"] == "preparation_workspace_cleanup_failed" {
@@ -414,7 +483,7 @@ func TestPreparationCleanupRetainsPrimaryInvocationFailure(t *testing.T) {
 			if !errors.As(err, &response) || response.Type != want || !strings.Contains(response.Message, "workspace cleanup failed") {
 				t.Fatalf("cleanup replaced primary protocol/cause: %v", err)
 			}
-			if kind == "stop" && !strings.Contains(response.Message, "fixture git init failed") {
+			if kind == "stop" && strings.HasPrefix(response.Message, "preparation workspace cleanup failed") {
 				t.Fatalf("primary stop operation lost: %v", err)
 			}
 		})
@@ -489,13 +558,14 @@ exec /bin/sleep 60
 `), 0700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
 			var logs bytes.Buffer
 			old := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "fixture-prepare"))
+			slog.SetDefault(logctx.New(&logs, "prepare"))
 			defer slog.SetDefault(old)
 			store := &memoryStore{objects: map[string][]byte{}}
-			input := inputFor("abcdefghijklmnop")
+			repo, base, head := localPrepareRepo(t)
+			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			input := admittedPreparation(t, store, "abcdefghijklmnop", base, head)
 			if reason == "stage_deadline" {
 				input.StageStartedAt = time.Now().Add(-895*time.Second + 2*time.Second)
 			}
@@ -514,8 +584,8 @@ exec /bin/sleep 60
 				runtime, cancel = context.WithTimeout(runtime, 7*time.Second)
 				defer cancel()
 			}
-			_, err := handlePreparation(runtime, input, "fixture-prepare", t.TempDir(), store, check, func(root string) cloudstage.Host {
-				return cloudstage.Host{PrepareRoot: root}
+			_, err := handlePreparation(runtime, input, "prepare", t.TempDir(), store, check, func(work string) cloudstage.Host {
+				return localPrepareHost(t, work, repo, base, head, nil)
 			})
 			var response messages.InvokeResponse_Error
 			if !errors.As(err, &response) || response.Type != "PreparationFailed" {

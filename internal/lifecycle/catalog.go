@@ -124,10 +124,86 @@ func (c Catalog) Document(ctx context.Context) (CatalogDocument, error) {
 	return doc, nil
 }
 
+// LatestRelease is the newest non-withdrawn entry returned by /api/releases/latest.
+type LatestRelease struct {
+	Version  string `json:"version"`
+	BundleID string `json:"bundle_id"`
+}
+
+// LatestDocument is the cached version-check payload served at /api/releases/latest.
+type LatestDocument struct {
+	Protocol string         `json:"protocol"`
+	Latest   *LatestRelease `json:"latest"`
+}
+
+func (c Catalog) latestURL() (string, bool) {
+	u, e := url.Parse(c.URL)
+	if e != nil || u.Scheme != "https" || u.User != nil || u.Host == "" {
+		return "", false
+	}
+	trimmed := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(trimmed, "/api/releases") {
+		return "", false
+	}
+	u.Path = trimmed + "/latest"
+	return u.String(), true
+}
+
+func (c Catalog) fetchLatest(ctx context.Context, endpoint string) (LatestDocument, bool, error) {
+	u, e := url.Parse(endpoint)
+	if e != nil || u.Scheme != "https" || u.User != nil || u.Host == "" {
+		return LatestDocument{}, false, errors.New("release object needs an HTTPS URL")
+	}
+	r, e := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+	if e != nil {
+		return LatestDocument{}, false, e
+	}
+	out, e := c.client().Do(r)
+	if e != nil {
+		return LatestDocument{}, false, fmt.Errorf("release download from %s failed: %s", u.Host, SafeDiagnostic(e))
+	}
+	defer out.Body.Close()
+	if out.StatusCode == http.StatusNotFound || out.StatusCode == http.StatusMethodNotAllowed {
+		return LatestDocument{}, false, nil
+	}
+	if out.StatusCode != http.StatusOK {
+		return LatestDocument{}, false, fmt.Errorf("release download from %s returned HTTP %d", u.Host, out.StatusCode)
+	}
+	raw, e := io.ReadAll(io.LimitReader(out.Body, (64<<10)+1))
+	if e != nil {
+		return LatestDocument{}, false, fmt.Errorf("release download from %s was interrupted", u.Host)
+	}
+	if len(raw) > 64<<10 {
+		return LatestDocument{}, false, errors.New("release object is larger than allowed")
+	}
+	var doc LatestDocument
+	if json.Unmarshal(raw, &doc) != nil || doc.Protocol != Protocol {
+		return LatestDocument{}, false, errors.New("release catalog format is not supported by this version")
+	}
+	return doc, true, nil
+}
+
 // Latest offers the oldest non-withdrawn stepping-stone release newer than
 // b.Installed (or the oldest non-withdrawn release if b.Installed is absent from
 // the catalog), so installations never skip intermediate releases.
 func (c Catalog) Latest(ctx context.Context, b Binding) (Candidate, error) {
+	if latestEndpoint, ok := c.latestURL(); ok {
+		latestDoc, hit, e := c.fetchLatest(ctx, latestEndpoint)
+		if e != nil {
+			return Candidate{}, e
+		}
+		if hit {
+			if latestDoc.Latest == nil {
+				return Candidate{}, ErrUpToDate
+			}
+			if !hashPattern.MatchString(latestDoc.Latest.BundleID) {
+				return Candidate{}, errors.New("release catalog latest entry is invalid")
+			}
+			if latestDoc.Latest.BundleID == b.Installed && hashPattern.MatchString(b.Installed) {
+				return Candidate{}, ErrUpToDate
+			}
+		}
+	}
 	doc, e := c.Document(ctx)
 	if e != nil {
 		return Candidate{}, e

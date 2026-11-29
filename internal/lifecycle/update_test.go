@@ -1106,7 +1106,7 @@ func TestWaitingStepsStopFifteenMinutesAfterTheUpdateStarted(t *testing.T) {
 				for id := range h.cloud.jobs {
 					h.cloud.jobs[id] = bt.BackupJobStateRunning
 				}
-				h.clock = started.Add(15*time.Minute + time.Second)
+				h.clock = started.Add(30*time.Minute + time.Second)
 				_, cause = h.updater.Worker(context.Background(), h.input("backup"))
 			}
 			if waiting != "prepare" && waiting != "queue" {
@@ -1118,7 +1118,7 @@ func TestWaitingStepsStopFifteenMinutesAfterTheUpdateStarted(t *testing.T) {
 				}
 			}
 			st := h.state()
-			want := map[string]string{"prepare": "was still running after its 15-minute limit", "queue": "waited 5 minutes in CodeBuild's queue without starting", "pause": "A review was still running 15 minutes after the update started", "backup": "The backups were still running 15 minutes after the update started"}[waiting]
+			want := map[string]string{"prepare": "was still running after its 15-minute limit", "queue": "waited 5 minutes in CodeBuild's queue without starting", "pause": "A review was still running 15 minutes after the update started", "backup": "The backups were still running 30 minutes after backups started"}[waiting]
 			if !st.AdmissionOpen || st.Operation.Phase != "failed" || !strings.Contains(st.Operation.Failure, want) || !strings.Contains(st.Operation.Failure, "Reviews were reopened") || (waiting == "backup") == strings.Contains(st.Operation.Failure, "Nothing was changed") || (waiting == "backup") != strings.Contains(st.Operation.Failure, "expire on their own after 30 days") {
 				t.Fatalf("waiting %s: open=%v %q", waiting, st.AdmissionOpen, st.Operation.Failure)
 			}

@@ -165,42 +165,6 @@ test("review task starts refresh canonical Checks across every stage without tas
   }
 });
 
-test("retains the sign-in timing log group and its resource policy", () => {
-  const template = synth();
-  expect(
-    template.findResources("AWS::Logs::LogGroup").AuthTimingLogsD3240CBB,
-  ).toMatchObject({
-    DeletionPolicy: "Retain",
-    UpdateReplacePolicy: "Retain",
-  });
-  const policy = template.findResources(
-    "AWS::Logs::ResourcePolicy",
-  ).AuthTimingPolicyResourcePolicy5D20C2A5;
-  const fragments = policy.Properties.PolicyDocument["Fn::Join"][1];
-  expect(fragments.filter((part: unknown) => typeof part !== "string")).toEqual(
-    [{ "Fn::GetAtt": ["AuthTimingLogsD3240CBB", "Arn"] }],
-  );
-  const statement = JSON.parse(
-    fragments
-      .map((part: unknown) =>
-        typeof part === "string" ? part : "timing-log-arn",
-      )
-      .join(""),
-  ).Statement[0];
-  expect(statement.Action).toEqual([
-    "logs:CreateLogStream",
-    "logs:PutLogEvents",
-  ]);
-  expect(statement.Resource).toBe("timing-log-arn");
-  expect(statement.Principal.Service).toEqual([
-    "events.amazonaws.com",
-    "delivery.logs.amazonaws.com",
-  ]);
-  expect(statement.Condition).toEqual({
-    StringEquals: { "aws:SourceAccount": "333344445555" },
-  });
-});
-
 test("release parameters match required installer inputs and the optional catalog setting", () => {
   // Mirrors releaseParameters in internal/install/install_test.go;
   // install.DecodeBundle refuses a release template missing any of these.
@@ -228,7 +192,14 @@ test("release parameters match required installer inputs and the optional catalo
       .filter(([, p]: any) => !p.Type.startsWith("AWS::SSM::Parameter::Value"))
       .map(([k]) => k)
       .sort(),
-  ).toEqual([...installerParameters, "CatalogURL", "LogLevel"].sort());
+  ).toEqual(
+    [
+      ...installerParameters,
+      "CatalogURL",
+      "HistoryDeletionProtection",
+      "LogLevel",
+    ].sort(),
+  );
   const bindings = Object.values(template.Parameters).filter((p: any) =>
     p.Type.startsWith("AWS::SSM::Parameter::Value"),
   ) as any[];
@@ -414,17 +385,11 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
     expect(IMAGE_TARGETS.map(imageParameter)).toContain(parameter);
     seen.add(parameter);
   };
-  for (const [taskID, task] of Object.entries(
+  for (const [, task] of Object.entries(
     template.findResources("AWS::ECS::TaskDefinition"),
   )) {
     for (const container of task.Properties.ContainerDefinitions) {
-      if (taskID.startsWith("FixtureLaunchFailedTask")) {
-        expect(JSON.stringify(container.Image)).toContain(
-          `sha256:${"0".repeat(64)}`,
-        );
-      } else {
-        assertDigest(container.Image);
-      }
+      assertDigest(container.Image);
     }
     // Custom digest binding must retain ECR access on the execution role.
     const roleID = task.Properties.ExecutionRoleArn["Fn::GetAtt"][0];
@@ -454,7 +419,7 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(15);
+  expect(functions).toHaveLength(13);
   for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
   expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
 });
@@ -598,8 +563,8 @@ test("completion broker environments fit Lambda's 4 KB configuration limit", () 
         expect(bytes).toBeLessThanOrEqual(4096);
         const config = JSON.parse(variables.MAR_COMPLETION_DEFINITIONS);
         expect(config.prefix).toBe(taskPrefix);
-        expect(config.definitions).toHaveLength(18);
-        expect(new Set(config.images).size).toBe(6);
+        expect(config.definitions).toHaveLength(canary ? 18 : 15);
+        expect(new Set(config.images).size).toBe(canary ? 6 : 5);
         for (const definition of config.definitions) {
           expect(definition.name).toMatch(
             new RegExp(`^[A-Za-z0-9_-]+:${revision}$`),
@@ -746,7 +711,7 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero and durably accepts requests for replay", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 15);
+  template.resourceCountIs("AWS::Lambda::Function", 13);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
@@ -1112,7 +1077,7 @@ test("management reads history only as a provisioned read-only role, never with 
     expect(
       resources[id].Properties.GenerateSecretString.GenerateStringKey,
     ).toBe("password");
-    expect(resources[id].DeletionPolicy).toBe("Retain");
+    expect(resources[id].DeletionPolicy).toBe("RetainExceptOnCreate");
   }
   // Management holds only the reader secret.
   const managementEnv = resources[management].Properties.Environment.Variables;
@@ -1244,7 +1209,15 @@ test("admission skips finish before Fargate and accepted work carries a verified
       expect(preparation.Arguments.Payload.request).toContain(
         '"admission": $exists($states.input.admission)',
       );
-      const report = states[preparation.Next];
+      const preAgentBudget = states[preparation.Next];
+      expect(preAgentBudget.Type).toBe("Pass");
+      const preAgent = states[preAgentBudget.Next];
+      expect(preAgent.Resource).toBe("arn:aws:states:::lambda:invoke");
+      const preAgentChoice = states[preAgent.Next];
+      expect(preAgentChoice.Type).toBe("Choice");
+      const recoveryChoice = states[preAgentChoice.Choices[0].Next];
+      expect(recoveryChoice.Type).toBe("Choice");
+      const report = states[recoveryChoice.Default];
       expect(report.Resource).toBe(
         "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
       );
@@ -1310,11 +1283,28 @@ test("admission skips finish before Fargate and accepted work carries a verified
     template,
     fn.Properties.Role["Fn::GetAtt"][0],
   );
-  const writes = ["runs/*/admission.json"];
+  const writes = [
+    "runs/*/admission.json",
+    "runs/*/license-block/*.json",
+    "runs/*/license-status.json",
+  ].sort();
   expect(objectPatterns(statements, "s3:PutObject")).toEqual(writes);
   expect(objectPatterns(statements, "s3:GetObject")).toEqual(
-    [...writes, "runs/*/execution-input.json", "deployments/*.json"].sort(),
+    [
+      ...writes,
+      "runs/*/execution-input.json",
+      "runs/*/recovery/*/execution-input.json",
+      "runs/*/prepare/result.json.gz",
+      "deployments/*.json",
+    ].sort(),
   );
+  expect(listPrefixes(statements)).toEqual([
+    [
+      "runs/*/admission.json",
+      "runs/*/license-status.json",
+      "runs/*/prepare/result.json.gz",
+    ],
+  ]);
 });
 
 test("reporting payloads evaluate with and without a caught workflow failure", async () => {
@@ -1424,6 +1414,8 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "runs/*/recovery/*/execution-input.json",
       "snapshots/*/*.tar.gz",
       "runs/*/admission.json",
+      "runs/*/license-block/*.json",
+      "runs/*/license-status.json",
       "runs/*/prepare/result.json.gz",
       "runs/*/review/*/*/*/result.json.gz",
       "runs/*/review/*/*/*/evidence/launch/*.json",
@@ -1479,7 +1471,12 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         expect(state.Output).toContain('"reconciliation"');
         continue;
       }
-      if (name.endsWith("Admission") || name.endsWith("Prepare")) continue;
+      if (
+        name.endsWith("Admission") ||
+        name.endsWith("Prepare") ||
+        name.endsWith("PreAgentLicense")
+      )
+        continue;
       if (name.endsWith("ReportExtraction")) {
         expect(state.Output).toContain('"extraction_status"');
         expect(state.Retry).toEqual([
@@ -1565,13 +1562,6 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
       "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
     );
   }
-  const fixture = machineDefinitions(template).find(
-    (text) =>
-      text.includes("MachinePrepare") && !text.includes("AdmissionDecision"),
-  )!;
-  expect(fixture).toContain("Reconcile");
-  expect(fixture).toContain("ReportExtraction");
-  expect(fixture).not.toContain("ReportProvider");
 });
 
 test("extraction reports use independent capacity without Check authority", () => {
@@ -1630,8 +1620,7 @@ test("extraction reports use independent capacity without Check authority", () =
       "AWS::StepFunctions::StateMachine",
     );
     for (const [name, machine] of Object.entries(machines)) {
-      if (!/^(ReviewMachine|FixtureMachine|ResumeCanaryMachine)/.test(name))
-        continue;
+      if (!/^(ReviewMachine|ResumeCanaryMachine)/.test(name)) continue;
       const parts = machine.Properties.DefinitionString["Fn::Join"][1];
       const uses = parts.flatMap((part: unknown, index: number) =>
         JSON.stringify(part).includes(extractionId) ? [index] : [],
@@ -1648,13 +1637,10 @@ test("extraction reports use independent capacity without Check authority", () =
 
 test("join reports both decisions without changing the handoff or blocking on telemetry failure", () => {
   let checked = 0;
-  for (const definition of machineDefinitions(synth()).filter((text) =>
+  for (const definition of machineDefinitions(synthCanary()).filter((text) =>
     text.includes("MachinePrepare"),
   )) {
     const states = parseDefinition(definition).States as Record<string, any>;
-    const fixture = !Object.keys(states).some((name) =>
-      name.endsWith("Admission"),
-    );
     checked++;
     const gate = Object.entries(states).find(([name]) =>
       name.endsWith("ReconciliationGate"),
@@ -1675,7 +1661,7 @@ test("join reports both decisions without changing the handoff or blocking on te
       expect(reportEvent(report).execution_arn).toBe(
         "{% $states.context.Execution.Id %}",
       );
-      expect(reportEvent(report).fixture_join).toBe(fixture ? true : undefined);
+      expect(reportEvent(report).fixture_join).toBeUndefined();
       expect(report.Output).toBe("{% $states.input %}");
       expect(report.Catch[0].Next).toBe(report.Next);
       expect(report.Catch[0].Output).toBe("{% $states.input %}");
@@ -1920,14 +1906,19 @@ async function evaluateField(
 
 function boundMachines(template: Template): Record<string, any> {
   const machines = template.findResources("AWS::StepFunctions::StateMachine");
-  const find = (prefix: string) =>
-    JSON.parse(
-      binding(
-        Object.entries(machines).find(([id]) => id.startsWith(prefix))![1]
-          .Properties.DefinitionString,
-      ),
+  const find = (prefix: string) => {
+    const entry = Object.entries(machines).find(([id]) =>
+      id.startsWith(prefix),
     );
-  return { live: find("ReviewMachine"), fixture: find("FixtureMachine") };
+    return entry
+      ? JSON.parse(binding(entry[1].Properties.DefinitionString))
+      : undefined;
+  };
+  const canary = find("ResumeCanaryMachine");
+  return {
+    live: find("ReviewMachine")!,
+    ...(canary ? { canary } : {}),
+  };
 }
 
 // Identifies each Task by its bound resource, so a state that invokes the
@@ -2107,7 +2098,7 @@ function cloudRequest(args: any): unknown {
 }
 
 test("each branch extracts after its own review and maps every outcome to a typed result", async () => {
-  const machines = boundMachines(synth());
+  const machines = boundMachines(synthCanary());
   const item = {
     provider: "claude",
     reviewer_id: "claude-medium",
@@ -2397,7 +2388,7 @@ test("each branch extracts after its own review and maps every outcome to a type
   ];
   let simulated = 0;
   for (const [machine, definition] of Object.entries(machines)) {
-    const fixture = machine === "fixture";
+    const fixture = machine === "canary";
     for (const scenario of scenarios) {
       const { result, calls } = await runBranch(
         definition,
@@ -2411,9 +2402,7 @@ test("each branch extracts after its own review and maps every outcome to a type
         },
       );
       const label = `${machine}: ${scenario.name}`;
-      // Without a provider report the fixture machine always extracts.
-      const extracted =
-        scenario.extracted || (fixture && scenario.reported === true);
+      const extracted = scenario.extracted;
       const reporting = scenario.responses.reporting;
       const reportError =
         reporting && "error" in reporting ? reporting.error.Error : undefined;
@@ -2446,7 +2435,7 @@ test("each branch extracts after its own review and maps every outcome to a type
         label,
         reports: reported ? 1 : 0,
       });
-      // The Check update names this branch whenever the live machine reports.
+      // The Check update names this branch whenever the machine reports.
       for (const call of calls.filter(
         (call) => call.kind === "reporting" && !call.args.Payload.extraction,
       )) {
@@ -2493,18 +2482,17 @@ test("each branch extracts after its own review and maps every outcome to a type
         calls.some(
           (call) => call.kind === "reporting" && !call.args.Payload.extraction,
         ),
-      ).toBe(!fixture);
+      ).toBe(true);
       simulated++;
     }
   }
-  expect(simulated).toBe(
-    scenarios.filter((s) => s.extracted).length +
-      scenarios.filter((s) => s.extracted || s.reported).length,
-  );
+  expect(simulated).toBe(2 * scenarios.filter((s) => s.extracted).length);
 });
 
 test("Normalize shares bounded pre-start pull recovery and fails closed", async () => {
-  for (const [machine, definition] of Object.entries(boundMachines(synth()))) {
+  for (const [machine, definition] of Object.entries(
+    boundMachines(synthCanary()),
+  )) {
     for (const scenario of [
       "recovers",
       "exhausts",
@@ -2555,7 +2543,7 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
             }
             const pinnedImage =
               states[
-                `${machine === "live" ? "ReviewMachine" : "FixtureMachine"}NormalizeRetryProbe1`
+                `${machine === "live" ? "ReviewMachine" : "ResumeCanaryMachine"}NormalizeRetryProbe1`
               ].Arguments.Payload.normalization.task.image;
             failureCause = JSON.stringify({
               TaskArn:
@@ -2590,7 +2578,7 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
               failureCause,
             );
             expect(decoded.event.normalization.fixture).toBe(
-              machine === "fixture",
+              machine !== "live",
             );
             expect(decoded.event.normalization.skip_github).toBe(
               machine === "fixture",
@@ -2651,14 +2639,14 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
         repository: execution.repository,
         pull_number: 7,
         normalization_attempt_id: execution.normalization_attempt_id,
-        providers: machine === "fixture" ? execution.providers : null,
+        providers: machine === "live" ? null : execution.providers,
         stored_input:
           machine === "live"
             ? { size_bytes: 100, sha256: "a".repeat(64) }
             : null,
         stored_input_path: "",
-        fixture: machine === "fixture",
-        skip_github: machine === "fixture",
+        fixture: machine !== "live",
+        skip_github: false,
       };
       for (const launch of launches) {
         expect(cloudRequest(launch.args)).toEqual(expectedRequest);
@@ -2698,14 +2686,11 @@ test("Normalize shares bounded pre-start pull recovery and fails closed", async 
 
 test("Finalize retries only proven pre-start pulls and preserves publication routing", async () => {
   const template = synthCanary("acme/canary", completionTestImages);
-  const machines = {
-    ...boundMachines(template),
-    canary: canaryMachine(template),
-  };
+  const machines = boundMachines(template);
   const taskDefinitions = template.findResources("AWS::ECS::TaskDefinition");
   for (const [machine, definition] of Object.entries(machines)) {
     const fixture = machine !== "live";
-    const skipGitHub = machine === "fixture";
+    const skipGitHub = false;
     const states = definition.States as Record<string, any>;
     const start = Object.keys(states).find((name) =>
       name.endsWith("Finalize"),
@@ -2941,7 +2926,7 @@ test("a proven pre-start extraction pull retries without retaining the old failu
     stage_agents: { normalization: "codex", combination: "codex" },
     providers: [identity],
   };
-  for (const definition of Object.values(boundMachines(synth()))) {
+  for (const definition of Object.values(boundMachines(synthCanary()))) {
     for (const recover of [true, false]) {
       const { result, calls } = await runBranch(
         definition,
@@ -3016,7 +3001,7 @@ test("relaunch loop is bounded by the launch-attempt contract and names each unr
     ),
   );
   const launches = schema.properties.launch_attempt.maximum + 1;
-  const machines = boundMachines(synth());
+  const machines = boundMachines(synthCanary());
   for (const definition of Object.values(machines)) {
     const map = Object.values(definition.States as Record<string, any>).find(
       (state) => state.Type === "Map",
@@ -3201,7 +3186,7 @@ test("relaunch loop is bounded by the launch-attempt contract and names each unr
 });
 
 test("fixture uncommitted outcome reaches the provider_reconciliation_failed terminal error", async () => {
-  const fixture = boundMachines(synth()).fixture;
+  const fixture = boundMachines(synthCanary()).canary;
   const top = fixture.States as Record<string, any>;
   const map = Object.values(top).find((state) => state.Type === "Map");
   const providers = ["codex", "claude", "antigravity", "grok", "muse"].map(
@@ -3235,7 +3220,7 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
     }
     const report = top[name];
     expect(report.Type).toBe("Task");
-    expect(reportEvent(report).fixture_join).toBe(true);
+    expect(reportEvent(report).fixture_join).toBeUndefined();
     return top[report.Next];
   };
   for (const uncommitted of [true, false]) {
@@ -3321,9 +3306,11 @@ test("synthesized extraction handoff round-trips the actual Go reporting API", a
     stage_agents: { normalization: "codex", combination: "codex" },
     providers: [item],
   };
-  for (const [machine, definition] of Object.entries(boundMachines(synth()))) {
+  for (const [machine, definition] of Object.entries(
+    boundMachines(synthCanary()),
+  )) {
     // A Go-verified committed native failure skips the extraction task on
-    // the live machine; the extraction report still decodes as usual.
+    // both live and canary machines; the extraction report still decodes as usual.
     const { calls } = await runBranch(definition, execution, item, (call) => {
       if (call.kind === "reporting" && !call.args.Payload.extraction)
         return {
@@ -3340,7 +3327,7 @@ test("synthesized extraction handoff round-trips the actual Go reporting API", a
     expect({
       machine,
       extracts: calls.filter((call) => call.kind === "extract").length,
-    }).toEqual({ machine, extracts: machine === "fixture" ? 1 : 0 });
+    }).toEqual({ machine, extracts: 0 });
     for (const failed of [false, true]) {
       let serializedBranch: unknown;
       let decoded: any;
@@ -3373,7 +3360,7 @@ test("synthesized extraction handoff round-trips the actual Go reporting API", a
 }, 60000);
 
 test("siblings finish independently and the join admits failed extraction to grouping", async () => {
-  const machines = boundMachines(synth());
+  const machines = boundMachines(synthCanary());
   for (const definition of Object.values(machines)) {
     const top = definition.States as Record<string, any>;
     const [mapName, map] = Object.entries(top).find(
@@ -3387,7 +3374,7 @@ test("siblings finish independently and the join admits failed extraction to gro
       name.endsWith("Extract"),
     );
     expect(extracts).toHaveLength(
-      Object.keys(top).some((name) => name.endsWith("Admission")) ? 5 : 1,
+      Object.keys(top).some((name) => name.endsWith("CanaryTarget")) ? 1 : 5,
     );
     for (const [name, state] of Object.entries(top)) {
       if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") continue;
@@ -3482,7 +3469,7 @@ test("siblings finish independently and the join admits failed extraction to gro
 });
 
 test("extraction, grouping, and reporting get only stage-scoped artifact and credential access", () => {
-  const template = synth();
+  const template = synthCanary();
   const tasks = Object.entries(
     template.findResources("AWS::ECS::TaskDefinition"),
   );
@@ -3523,9 +3510,8 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   for (const prefix of ["NormalizeTask", "FixtureNormalizeTask"]) {
     expect(access(prefix)).toEqual({
       reads: [
-        ...(prefix === "NormalizeTask"
-          ? ["runs/*/recovery/*/execution-input.json", "deployments/*.json"]
-          : []),
+        "runs/*/recovery/*/execution-input.json",
+        "deployments/*.json",
         "runs/*/execution-input.json",
         ...native,
         ...extraction,
@@ -3600,7 +3586,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   const reportingLogicalId = Object.keys(
     template.findResources("AWS::Lambda::Function"),
   ).find((id) => id.startsWith("ReviewStatus"))!;
-  for (const prefix of ["ReviewMachine", "FixtureMachine"]) {
+  for (const prefix of ["ReviewMachine", "ResumeCanaryMachine"]) {
     const [, machine] = machines.find(([id]) => id.startsWith(prefix))!;
     const role = machine.Properties.RoleArn["Fn::GetAtt"][0];
     const invokes = statementsForRole(template, role)
@@ -3625,7 +3611,8 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
     [describe[0].Resource].flat().map(binding).join(" "),
   );
   expect(described).toContain("ReviewMachine");
-  expect(described).toContain("FixtureMachine");
+  expect(described).toContain("ResumeCanaryMachine");
+  expect(described).not.toContain("FixtureMachine");
   expect(described).not.toContain("Connection");
 });
 
@@ -3854,7 +3841,7 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
 });
 
 test("every reconciler is bound to its paired ECS task and actual container image", () => {
-  const template = synth();
+  const template = synthCanary();
   const tasks = Object.entries(
     template.findResources("AWS::ECS::TaskDefinition"),
   );
@@ -3931,7 +3918,7 @@ test("every reconciler is bound to its paired ECS task and actual container imag
       }
     });
   }
-  expect(pairs).toBe(45);
+  expect(pairs).toBe(30);
 });
 
 test("history, database credentials, and provider auth survive stack removal or replacement", () => {
@@ -3941,21 +3928,36 @@ test("history, database credentials, and provider auth survive stack removal or 
     "AWS::RDS::DBInstance",
     "AWS::SecretsManager::Secret",
     "AWS::SecretsManager::SecretTargetAttachment",
-    "AWS::EFS::FileSystem",
-    "AWS::DynamoDB::Table",
   ]) {
     const resources = Object.values(template.findResources(type));
-    // The master and history-reader secrets are both retained.
+    // The master and history-reader secrets both use RetainExceptOnCreate.
     expect(resources).toHaveLength(
       type === "AWS::SecretsManager::Secret" ? 2 : 1,
     );
+    for (const resource of resources) {
+      expect(resource.DeletionPolicy).toBe("RetainExceptOnCreate");
+      expect(resource.UpdateReplacePolicy).toBe("Retain");
+    }
+  }
+  for (const type of ["AWS::EFS::FileSystem", "AWS::DynamoDB::Table"]) {
+    const resources = Object.values(template.findResources(type));
+    expect(resources).toHaveLength(1);
     for (const resource of resources) {
       expect(resource.DeletionPolicy).toBe("Retain");
       expect(resource.UpdateReplacePolicy).toBe("Retain");
     }
   }
+  const json = template.toJSON();
+  expect(json.Parameters.HistoryDeletionProtection).toEqual({
+    Type: "String",
+    AllowedValues: ["true", "false"],
+    Default: "true",
+  });
+  expect(json.Conditions.ProtectHistory).toEqual({
+    "Fn::Equals": [{ Ref: "HistoryDeletionProtection" }, "true"],
+  });
   template.hasResourceProperties("AWS::RDS::DBCluster", {
-    DeletionProtection: true,
+    DeletionProtection: { "Fn::If": ["ProtectHistory", true, false] },
   });
 });
 
@@ -4433,23 +4435,11 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       reads: [...prepared, "stored_input", "admission", "deployment"],
       probes: prepared,
     },
-    FixturePrepareLambda: {
-      reads: [...prepared, "stored_input", "admission", "deployment"],
-      probes: prepared,
-    },
     PrepareTask: {
       reads: [...prepared, "stored_input", "admission", "deployment"],
       probes: prepared,
     },
-    FixturePrepareTask: {
-      reads: [...prepared, "stored_input"],
-      probes: prepared,
-    },
     ExtractTask: {
-      reads: [...prepareCommit, ...native, ...normalizeCommits],
-      probes: [...prepareCommit, ...native, ...normalizeCommits],
-    },
-    FixtureExtractTask: {
       reads: [...prepareCommit, ...native, ...normalizeCommits],
       probes: [...prepareCommit, ...native, ...normalizeCommits],
     },
@@ -4459,21 +4449,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         ...prepareCommit,
         "stored_input",
         "deployment",
-        ...native,
-        ...extraction,
-        ...consolidateCommits,
-      ],
-      probes: [
-        ...prepareCommit,
-        ...native,
-        ...extraction,
-        ...consolidateCommits,
-      ],
-    },
-    FixtureNormalizeTask: {
-      reads: [
-        ...prepareCommit,
-        "stored_input",
         ...native,
         ...extraction,
         ...consolidateCommits,
@@ -4498,17 +4473,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       ],
       probes: [...publishProbes],
     },
-    FixtureFinalizeTask: {
-      reads: [
-        ...prepareCommit,
-        "stored_input",
-        "review_result",
-        ...normalizeCommits,
-        ...consolidateCommits,
-        "publish_result",
-      ],
-      probes: [...publishProbes],
-    },
     ReviewStatus: {
       reads: [
         "deployment",
@@ -4516,6 +4480,8 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         "recovery_input",
         "snapshot",
         "admission",
+        "license_block",
+        "license_status",
         ...prepareCommit,
         ...native,
         ...extraction,
@@ -4524,6 +4490,8 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       probes: [
         "snapshot",
         "admission",
+        "license_block",
+        "license_status",
         ...prepareCommit,
         ...native,
         ...extraction,
@@ -4539,8 +4507,16 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       probes: [...prepareCommit, "review_result", "review_launch_evidence"],
     },
     ReviewAdmission: {
-      reads: ["admission", "stored_input", "deployment"],
-      probes: [],
+      reads: [
+        "admission",
+        "stored_input",
+        "recovery_input",
+        ...prepareCommit,
+        "license_block",
+        "license_status",
+        "deployment",
+      ],
+      probes: ["admission", ...prepareCommit, "license_status"],
     },
     Webhook: {
       reads: ["stored_input"],
@@ -4563,10 +4539,6 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       ...extraction.filter((key) => key !== "normalize_launch_evidence"),
       ...consolidateCommits,
     ],
-  };
-  roles.FixtureReviewTask = {
-    reads: [...prepareCommit, "snapshot", ...native],
-    probes: [...prepareCommit, "snapshot", ...native],
   };
   for (const provider of ["codex", "claude", "antigravity", "grok", "muse"])
     roles[`${provider[0].toUpperCase()}${provider.slice(1)}ReviewTask`] = {
@@ -4702,7 +4674,13 @@ test("artifact bucket policy denies object deletion and insecure transport", () 
       ],
     ],
   };
-  // Keep the existing transport and object deletion denies intact.
+  const roleArn = (pattern: string) => ({
+    "Fn::Join": [
+      "",
+      ["arn:", { Ref: "AWS::Partition" }, `:iam::333344445555:role/${pattern}`],
+    ],
+  });
+  // Keep the existing transport and scoped object deletion denies intact.
   const [policy] = Object.values(
     template.findResources("AWS::S3::BucketPolicy"),
   );
@@ -4711,13 +4689,7 @@ test("artifact bucket policy denies object deletion and insecure transport", () 
   // deny-all policy would block an intentional wipe after uninstall.
   expect(policy.DeletionPolicy).toBeUndefined();
   expect(policy.UpdateReplacePolicy).toBeUndefined();
-  expect({
-    ...policy.Properties,
-    PolicyDocument: {
-      ...policy.Properties.PolicyDocument,
-      Statement: policy.Properties.PolicyDocument.Statement.slice(0, 2),
-    },
-  }).toEqual({
+  expect(policy.Properties).toEqual({
     Bucket: "mar-v3-development-artifacts-333344445555",
     PolicyDocument: {
       Version: "2012-10-17",
@@ -4736,6 +4708,16 @@ test("artifact bucket policy denies object deletion and insecure transport", () 
           Principal: "*",
           Action: ["s3:DeleteObject", "s3:DeleteObjectVersion"],
           Resource: objectsArn,
+          Condition: {
+            ArnLike: {
+              "aws:PrincipalArn": [
+                "Test-*",
+                "MultiAgentReviewer-*",
+                "MultiAgentReviewerLifecycle-*",
+                "MultiAgentReviewerLifecyc-*",
+              ].map(roleArn),
+            },
+          },
         },
       ],
     },
@@ -4787,21 +4769,19 @@ test("log groups keep their documented retention", () => {
     [/^Webhook/, "Retain"],
     [/^ReviewStatus/, "Retain"],
     [/^ReviewRecorder/, "Retain"],
-    [/^ReviewRetention/, "Retain"],
     [/^ExtractionStatus/, "Retain"],
     [/^ReviewAuthorizer/, "Retain"],
     [/^Management/, "Retain"],
     [/^ModelCatalogResult/, "Retain"],
     [/^HistoryReaderProvisioner/, "Retain"],
     [/^ReviewAdmission/, "Retain"],
-    [/^(Fixture)?PrepareLambda/, "Retain"],
+    [/^PrepareLambda/, "Retain"],
     [/^LaunchReconciliation/, "Retain"],
-    [/^AuthTiming/, "Retain"],
     [/^ECSCompletion|^ECSStoppedEvidence/, "Retain"],
     [/Task|^LifecycleSQL/, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 16);
+  expect(groups).toHaveLength(tasks.length + 13);
   for (const [id, resource] of groups) {
     const rule = removalPolicies.find(([pattern]) => pattern.test(id));
     expect({
@@ -4828,7 +4808,7 @@ test.each([false, true])(
   (canary) => {
     const template = canary ? synthCanary() : synth();
     const groups = template.findResources("AWS::Logs::LogGroup");
-    expect(Object.keys(groups)).toHaveLength(50);
+    expect(Object.keys(groups)).toHaveLength(canary ? 44 : 41);
     const logGroup = (construct: string) => {
       const matches = Object.keys(groups).filter((id) =>
         new RegExp(`^${construct}Logs[A-F0-9]{8}$`).test(id),
@@ -4837,7 +4817,7 @@ test.each([false, true])(
       return { Ref: matches[0] };
     };
     const tasks = template.findResources("AWS::ECS::TaskDefinition");
-    expect(Object.keys(tasks)).toHaveLength(34);
+    expect(Object.keys(tasks)).toHaveLength(canary ? 31 : 28);
     for (const [id, task] of Object.entries(tasks)) {
       const construct = id.replace(/[A-F0-9]{8}$/, "");
       if (construct === "LifecycleSQL") {
@@ -4872,7 +4852,7 @@ test.each([false, true])(
       }
     }
     const functions = template.findResources("AWS::Lambda::Function");
-    expect(Object.keys(functions)).toHaveLength(15);
+    expect(Object.keys(functions)).toHaveLength(13);
     for (const [id, fn] of Object.entries(functions)) {
       // The application stack runs Go images.
       expect(fn.Properties.PackageType).toBe("Image");
@@ -4887,7 +4867,7 @@ test.each([false, true])(
     }
     const machines = template.findResources("AWS::StepFunctions::StateMachine");
     const roles = template.findResources("AWS::IAM::Role");
-    expect(Object.keys(machines)).toHaveLength(canary ? 9 : 8);
+    expect(Object.keys(machines)).toHaveLength(canary ? 8 : 7);
     for (const machine of Object.values(machines)) {
       expect(machine.Properties.LoggingConfiguration).toEqual({
         Level: "OFF",
@@ -5060,7 +5040,7 @@ test("provider auth mounts one provider-specific shared EFS directory", () => {
 
 test("Step Functions Standard Map has bounded concurrency 40 and no copied provider branches", () => {
   const template = synth();
-  template.resourceCountIs("AWS::StepFunctions::StateMachine", 8);
+  template.resourceCountIs("AWS::StepFunctions::StateMachine", 7);
   const machines = template.findResources("AWS::StepFunctions::StateMachine");
   for (const resource of Object.values(machines)) {
     expect(resource.Properties.StateMachineType).toBe("STANDARD");
@@ -5068,7 +5048,7 @@ test("Step Functions Standard Map has bounded concurrency 40 and no copied provi
   const reviewDefinitions = machineDefinitions(template).filter((def) =>
     def.includes("MachinePrepare"),
   );
-  expect(reviewDefinitions).toHaveLength(2);
+  expect(reviewDefinitions).toHaveLength(1);
   for (const def of reviewDefinitions) {
     const parsed = parseDefinition(def);
     let maps = 0;
@@ -5307,9 +5287,6 @@ test("deployed HostedOutputs decode through hosted.LoadOutputs", () => {
     stateMachineArn: expect.stringMatching(
       /^arn:aws:states:us-east-1:333344445555:stateMachine:ReviewMachine/,
     ),
-    fixtureStateMachineArn: expect.stringMatching(
-      /:stateMachine:FixtureMachine/,
-    ),
     clusterName: expect.stringMatching(/^Cluster/),
     claudeSetupTokenParameter: "/multi-agent-reviewer/claude/setup-token",
     authHandoffPrefix: "/multi-agent-reviewer/auth-handoff",
@@ -5362,7 +5339,6 @@ test("deployed snapshot decodes and validates through deployment.Decode", () => 
   });
   expect(Object.keys(decoded.functions).sort()).toEqual([
     "admission",
-    "fixture_prepare",
     "prepare",
     "reconciliation",
     "recorder",
@@ -5397,12 +5373,12 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "claudeSetupTokenParameter",
     "clusterName",
     "deploymentParameter",
-    "fixtureStateMachineArn",
     "githubAppId",
     "githubInstallationId",
     "historyCluster",
     "historyReaderSecret",
     "lifecycleReplayFunction",
+    "lifecycleSQL",
     "lifecycleStatusFunction",
     "lifecycleTable",
     "settingsTable",
@@ -5428,41 +5404,6 @@ test("HostedOutputs JSON keys match the starter contract", () => {
       "subnets",
       "taskDefinition",
     ]);
-  }
-});
-
-test("credential-free fixture machine uses only fixture stage tasks", () => {
-  const template = synth();
-  const tasks = template.findResources("AWS::ECS::TaskDefinition");
-  const taskId = (prefix: string): string => {
-    const found = Object.keys(tasks).find((id) => id.startsWith(prefix));
-    if (!found) throw new Error(`missing ${prefix}`);
-    return found;
-  };
-  const machines = template.findResources("AWS::StepFunctions::StateMachine");
-  const fixture = Object.entries(machines).find(([id]) =>
-    id.startsWith("FixtureMachine"),
-  )?.[1];
-  if (!fixture) throw new Error("missing fixture machine");
-  const definition = JSON.stringify(fixture.Properties.DefinitionString);
-  for (const prefix of [
-    "FixturePrepareTask",
-    "FixtureReviewTask",
-    "FixtureExtractTask",
-    "FixtureNormalizeTask",
-  ]) {
-    expect(definition).toContain(taskId(prefix));
-  }
-  for (const prefix of [
-    "PrepareTask",
-    "CodexReviewTask",
-    "ClaudeReviewTask",
-    "AntigravityReviewTask",
-    "GrokReviewTask",
-    "ExtractTask",
-    "NormalizeTask",
-  ]) {
-    expect(definition).not.toContain(taskId(prefix));
   }
 });
 
@@ -5806,7 +5747,6 @@ test("release interruption can inventory every workflow and the dedicated cluste
     [
       "ReviewMachine",
       "ModelCatalogMachine",
-      "FixtureMachine",
       "CodexConnection",
       "ClaudeConnection",
       "AntigravityConnection",
@@ -5842,7 +5782,13 @@ test("recovery skips admission and retained native work but schedules every extr
   expect(top[top[mode.Default].Next].Resource).toBe(
     "arn:aws:states:::lambda:invoke",
   );
-  const recoveryReport = top[mode.Choices[0].Next];
+  const preAgentBudget = top[mode.Choices[0].Next];
+  expect(preAgentBudget.Type).toBe("Pass");
+  const preAgent = top[preAgentBudget.Next];
+  expect(preAgent.Resource).toBe("arn:aws:states:::lambda:invoke");
+  const preAgentChoice = top[preAgent.Next];
+  const recoveryChoice = top[preAgentChoice.Choices[0].Next];
+  const recoveryReport = top[recoveryChoice.Choices[0].Next];
   const map = top[recoveryReport.Next];
   expect(map.Type).toBe("Map");
   const branch = map.ItemProcessor;
@@ -6176,10 +6122,10 @@ test("resume canary injects its usage limit into the original attempt only", asy
     fixture: true,
     skip_github: false,
   });
-  const machines = boundMachines(synth());
-  expect(await finalizeRequest(machines.fixture)).toMatchObject({
+  const machines = boundMachines(synthCanary());
+  expect(await finalizeRequest(machines.canary)).toMatchObject({
     fixture: true,
-    skip_github: true,
+    skip_github: false,
   });
   expect(await finalizeRequest(machines.live)).toMatchObject({
     fixture: false,
@@ -6233,18 +6179,9 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
             expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
           }
           expect(payload.stage_started_at).toBe(redrive);
-          // Standalone fixture preparation retains terminal application failure;
-          // only capacity is caught. Live preparation and existing reporting
-          // tasks retain their local expiry catches.
-          if (name === "FixtureMachinePrepare") {
-            expect(task.Catch).toEqual([
-              expect.objectContaining({ ErrorEquals: ["PrepareCapacity"] }),
-            ]);
-          } else {
-            expect(
-              task.Catch.some((c: any) => c.ErrorEquals.includes("States.ALL")),
-            ).toBe(true);
-          }
+          expect(
+            task.Catch.some((c: any) => c.ErrorEquals.includes("States.ALL")),
+          ).toBe(true);
         }
         if (task.Resource === "arn:aws:states:::ecs:runTask.sync") {
           const env =
@@ -6296,7 +6233,7 @@ test("expired branches retain local catches and do not run extraction or abort s
     normalization_attempt_id: "n0000000000000001",
     providers: [item],
   };
-  for (const definition of Object.values(boundMachines(synth()))) {
+  for (const definition of Object.values(boundMachines(synthCanary()))) {
     const { result, calls } = await runBranch(
       definition,
       execution,
@@ -6322,10 +6259,7 @@ test("expired branches retain local catches and do not run extraction or abort s
 });
 
 test("preparation Lambda and capacity fallback share original identity and budget in every topology", async () => {
-  const machines = [
-    ...Object.values(boundMachines(synth())),
-    canaryMachine(synthCanary()),
-  ];
+  const machines = Object.values(boundMachines(synthCanary()));
   const started = "2026-10-11T12:00:00.000Z";
   const executionStart = "2026-10-11T11:15:00.000Z";
   for (const machine of machines) {
@@ -6403,11 +6337,8 @@ test("preparation Lambda and capacity fallback share original identity and budge
 });
 
 test("every Prepare discards the Lambda response before the report and Map", async () => {
-  const machines = [
-    ...Object.values(boundMachines(synth())),
-    canaryMachine(synthCanary()),
-  ];
-  expect(machines).toHaveLength(3);
+  const machines = Object.values(boundMachines(synthCanary()));
+  expect(machines).toHaveLength(2);
   const payload = {
     run_id: "abcdefghijklmnop",
     stage: "prepare",
@@ -6511,7 +6442,45 @@ test("every Prepare discards the Lambda response before the report and Map", asy
     let map = next;
     let bareMapInput = bareInput;
     let enrichedMapInput = enrichedInput;
-    if (next.Type === "Task") {
+    if (next.Type === "Pass") {
+      expect(prepare.Next).toBe(
+        name.replace(/Prepare$/, "PreAgentLicenseBudget"),
+      );
+      const preAgent = states[next.Next];
+      expect(preAgent.Resource).toBe("arn:aws:states:::lambda:invoke");
+      const preAgentChoice = states[preAgent.Next];
+      const recoveryChoice = states[preAgentChoice.Choices[0].Next];
+      const report = states[recoveryChoice.Default];
+      expect(report.Resource).toBe(
+        "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      );
+      bareMapInput = await evaluateField(preAgent.Output, {
+        context,
+        input: bareInput,
+        result: env({ decision: "allowed" }),
+      });
+      enrichedMapInput = await evaluateField(preAgent.Output, {
+        context,
+        input: enrichedInput,
+        result: env({ decision: "allowed" }),
+      });
+      bareMapInput = await evaluateField(report.Output, {
+        context,
+        input: bareMapInput,
+      });
+      enrichedMapInput = await evaluateField(report.Output, {
+        context,
+        input: enrichedMapInput,
+      });
+      // Strip license_decision for input equality comparison after verifying it was added.
+      const bareRecord = bareMapInput as Record<string, unknown>;
+      const enrichedRecord = enrichedMapInput as Record<string, unknown>;
+      expect(bareRecord.license_decision).toBe("allowed");
+      expect(enrichedRecord.license_decision).toBe("allowed");
+      delete bareRecord.license_decision;
+      delete enrichedRecord.license_decision;
+      map = states[report.Next];
+    } else if (next.Type === "Task") {
       expect(prepare.Next).toBe(name.replace(/Prepare$/, "ReportPrepared"));
       compare(
         await evaluateField(next.Arguments, { context, input: bareInput }),
@@ -6544,10 +6513,10 @@ test("preparation Lambda reuses trusted digest with no VPC, database or provider
   const template = synth();
   const functions = template.findResources("AWS::Lambda::Function");
   const preparations = Object.entries(functions).filter(([id]) =>
-    /^(Fixture)?PrepareLambda/.test(id),
+    /^PrepareLambda/.test(id),
   );
-  expect(preparations).toHaveLength(2);
-  for (const [id, resource] of preparations) {
+  expect(preparations).toHaveLength(1);
+  for (const [, resource] of preparations) {
     const p = resource.Properties;
     expect(p.VpcConfig).toBeUndefined();
     expect(p.MemorySize).toBe(2048);
@@ -6570,19 +6539,14 @@ test("preparation Lambda reuses trusted digest with no VPC, database or provider
       /states:(?:SendTask|StartExecution|StopExecution)|secretsmanager:|elasticfilesystem:/,
     );
     expect(p.Environment.Variables.MAR_DATABASE_SECRET_ARN).toBeUndefined();
-    if (id.startsWith("Fixture"))
-      expect(
-        p.Environment.Variables.MAR_GITHUB_PRIVATE_KEY_PARAMETER,
-      ).toBeUndefined();
-    else
-      expect(
-        p.Environment.Variables.MAR_GITHUB_PRIVATE_KEY_PARAMETER,
-      ).toBeDefined();
+    expect(
+      p.Environment.Variables.MAR_GITHUB_PRIVATE_KEY_PARAMETER,
+    ).toBeDefined();
   }
 });
 
 test("finalization retains the trusted ECS sync path and IPv4 network", () => {
-  const template = synth();
+  const template = synthCanary();
   template.resourceCountIs("AWS::EC2::NatGateway", 0);
   template.resourceCountIs("AWS::EC2::EgressOnlyInternetGateway", 0);
   template.resourceCountIs("AWS::EC2::VPCCidrBlock", 0);
@@ -6590,7 +6554,7 @@ test("finalization retains the trusted ECS sync path and IPv4 network", () => {
   expect(
     Object.keys(functions).some((id) => /Finalize|Publisher/.test(id)),
   ).toBe(false);
-  for (const [name, machine] of Object.entries(boundMachines(template))) {
+  for (const [, machine] of Object.entries(boundMachines(template))) {
     const finalize = Object.values(machine.States as Record<string, any>).find(
       (s) =>
         s.Resource === "arn:aws:states:::ecs:runTask.sync" &&
@@ -6598,9 +6562,7 @@ test("finalization retains the trusted ECS sync path and IPv4 network", () => {
     )!;
     expect(finalize).toBeDefined();
     expect(finalize.TimeoutSeconds).toBe(300);
-    expect(finalize.Arguments.TaskDefinition).toContain(
-      name === "fixture" ? "FixtureFinalizeTask" : "FinalizeTask",
-    );
+    expect(finalize.Arguments.TaskDefinition).toContain("FinalizeTask");
     expect(
       finalize.Arguments.NetworkConfiguration.AwsvpcConfiguration
         .AssignPublicIp,
@@ -6647,8 +6609,7 @@ test("native normal fixture and canary stages retain sync with root-only complet
   expect(new Set(pinConfig.images).size).toBe(6);
   let callbacks = 0;
   for (const [machineID, machine] of Object.entries(machines)) {
-    if (!/^(ReviewMachine|FixtureMachine|ResumeCanaryMachine)/.test(machineID))
-      continue;
+    if (!/^(ReviewMachine|ResumeCanaryMachine)/.test(machineID)) continue;
     const graph = JSON.parse(binding(machine.Properties.DefinitionString));
     walkStates(graph, (_name, state) => {
       if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") return;
@@ -6662,9 +6623,9 @@ test("native normal fixture and canary stages retain sync with root-only complet
         (c: any) => c.Name === "host",
       );
       const env = args.Overrides.ContainerOverrides[0].Environment;
-      const native =
-        ["review", "extract", "normalize"].includes(host.Command[1]) &&
-        !taskID.startsWith("FixtureLaunchFailedTask");
+      const native = ["review", "extract", "normalize"].includes(
+        host.Command[1],
+      );
       expect(env.some((e: any) => e.Name === "MAR_ECS_COMPLETION_TOKEN")).toBe(
         native,
       );
@@ -6700,15 +6661,13 @@ test("native normal fixture and canary stages retain sync with root-only complet
 
 test("completion namespaces match CloudFormation unnamed state machines across all consumers", () => {
   for (const [template, count] of [
-    [synth(), 2],
-    [synthCanary(), 3],
+    [synth(), 1],
+    [synthCanary(), 2],
   ] as const) {
     const machines = Object.entries(
       template.findResources("AWS::StepFunctions::StateMachine"),
     ).filter(([id]) =>
-      /^(ReviewMachine|FixtureMachine|ResumeCanaryMachine)[0-9A-F]{8}$/.test(
-        id,
-      ),
+      /^(ReviewMachine|ResumeCanaryMachine)[0-9A-F]{8}$/.test(id),
     );
     expect(machines).toHaveLength(count);
     // Deployed ReviewMachine49B6703C-j2EExb6HMc0p and the independent
@@ -6760,7 +6719,7 @@ test("completion namespaces match CloudFormation unnamed state machines across a
       expect(prefixes.sort()).toEqual(expected);
       for (const prefix of prefixes) {
         expect(prefix).toMatch(
-          /:execution:(ReviewMachine|FixtureMachine|ResumeCanaryMachine)[0-9A-F]{8}-$/,
+          /:execution:(ReviewMachine|ResumeCanaryMachine)[0-9A-F]{8}-$/,
         );
         expect(prefix).not.toContain(":execution:Test-");
         expect(prefix).not.toContain(":execution:MultiAgentReviewer-");
@@ -6841,7 +6800,7 @@ test("paid native roles can invoke only the broker and cannot write retained sto
   const families: unknown[] = [];
   for (const [, rule] of rules) {
     expect(rule.Properties.EventPattern.detail.lastStatus).toEqual(["STOPPED"]);
-    expect(rule.Properties.EventPattern.detail.group).toHaveLength(3);
+    expect(rule.Properties.EventPattern.detail.group).toHaveLength(2);
     families.push(...rule.Properties.EventPattern.detail.taskDefinitionArn);
     expect(JSON.stringify(rule.Properties.Targets)).toContain(observer[0]);
   }
@@ -7030,7 +6989,7 @@ test("native stop patterns retain every family once within EventBridge's 2 KB qu
     );
     expect(pattern.detail.desiredStatus).toEqual(["STOPPED"]);
     expect(pattern.detail.lastStatus).toEqual(["STOPPED"]);
-    expect(pattern.detail.group).toHaveLength(3);
+    expect(pattern.detail.group).toHaveLength(2);
     actual.push(
       ...pattern.detail.taskDefinitionArn.map(
         (entry: { prefix: string }) => entry.prefix,
@@ -7135,7 +7094,7 @@ test("all task families have one narrow STOPPED route and only native tasks are 
     }
 
     const taskDefinitions = template.findResources("AWS::ECS::TaskDefinition");
-    expect(Object.keys(taskDefinitions)).toHaveLength(34);
+    expect(Object.keys(taskDefinitions)).toHaveLength(canary ? 31 : 28);
     expect([...routes.keys()].sort()).toEqual(
       Object.values(taskDefinitions)
         .map(({ Properties }) => `${taskPrefix}${Properties.Family}:`)
@@ -7153,7 +7112,6 @@ test("all task families have one narrow STOPPED route and only native tasks are 
     };
     const live = [machineGroup("ReviewMachine")];
     if (canary) live.push(machineGroup("ResumeCanaryMachine"));
-    const fixture = machineGroup("FixtureMachine");
     const configured = JSON.parse(
       resolveValue(
         observer.Properties.Environment.Variables.MAR_STOP_ONLY_TASKS,
@@ -7182,7 +7140,7 @@ test("all task families have one narrow STOPPED route and only native tasks are 
     }
     expect(allowed.has(configured.sql.family)).toBe(false);
     allowed.set(configured.sql.family, [configured.sql.stack]);
-    expect(allowed.size).toBe(16);
+    expect(allowed.size).toBe(13);
     const native = JSON.parse(
       resolveValue(
         observer.Properties.Environment.Variables.MAR_COMPLETION_DEFINITIONS,
@@ -7194,9 +7152,7 @@ test("all task families have one narrow STOPPED route and only native tasks are 
       const prefix = `${taskPrefix}${family}:`;
       const auth = id.match(/^(Codex|Claude|Antigravity|Grok|Muse)AuthTask/);
       let expected;
-      if (/^Fixture(Prepare|Finalize|LaunchFailed)Task/.test(id)) {
-        expected = [fixture];
-      } else if (/^(Prepare|Finalize)Task/.test(id)) {
+      if (/^(Prepare|Finalize)Task/.test(id)) {
         expected = live;
       } else if (auth) {
         expected = [machineGroup(`${auth[1]}Connection`), `family:${family}`];
@@ -7226,7 +7182,7 @@ test("all task families have one narrow STOPPED route and only native tasks are 
       } else {
         expect(id).toMatch(/(Review|Extract|Normalize)Task/);
         expectedNative.push(family);
-        expect(routes.get(prefix)).toEqual([...live, fixture]);
+        expect(routes.get(prefix)).toEqual(live);
         expect(allowed.has(family)).toBe(false);
         continue;
       }
@@ -7403,6 +7359,13 @@ test("model catalogs discover metadata with isolated provider authority and fixe
     ScheduleExpression: "rate(1 day)",
     Target: Match.objectLike({ Input: '{"operation":"catalog_refresh"}' }),
   });
+  template.hasResourceProperties("AWS::Scheduler::Schedule", {
+    ScheduleExpression: "rate(1 day)",
+    Target: Match.objectLike({ Input: '{"operation":"lifecycle_metadata"}' }),
+  });
+  expect(
+    Buffer.byteLength(JSON.stringify(template.toJSON()), "utf8"),
+  ).toBeLessThan(1_048_576);
   template.hasResourceProperties("AWS::Events::Rule", {
     EventPattern: Match.objectLike({
       source: ["aws.cloudformation"],
@@ -7482,7 +7445,7 @@ test("one private FIFO status writer needs no positive Lambda reservation or dir
     ),
   ).not.toContain(reporterId);
   let reports = 0;
-  for (const definition of Object.values(boundMachines(template)))
+  for (const definition of Object.values(boundMachines(synthCanary())))
     walkStates(definition, (_name, state) => {
       if (
         state.Resource !== "arn:aws:states:::sqs:sendMessage.waitForTaskToken"
@@ -7546,11 +7509,12 @@ test("short Lambda retries consume their original stage and hour budgets", async
       expect(later).toBeLessThanOrEqual(first);
       // Early in the hour, the task must leave the handler time to retain and
       // return its outcome after the original work budget, including on retry.
-      const workSeconds = name.endsWith("Admission")
-        ? 60
-        : name.includes("Reconcile")
-          ? 30
-          : 90;
+      const workSeconds =
+        name.endsWith("Admission") || name.endsWith("PreAgentLicense")
+          ? 60
+          : name.includes("Reconcile")
+            ? 30
+            : 90;
       const early = await expr.evaluate(
         {},
         {
@@ -7652,4 +7616,222 @@ test("application lifecycle writes cannot change update control and no secret ha
       JSON.stringify(r.Properties.EventSourceArn).includes("ReviewStatusDLQ"),
     ),
   ).toBe(true);
+});
+
+test("ReviewStatus sets MAR_STATE_MACHINE_ARN to ReviewMachine only when canary is absent", () => {
+  const defaultTemplate = synth();
+  const defaultFunctions = defaultTemplate.findResources(
+    "AWS::Lambda::Function",
+  );
+  const defaultStatus = Object.entries(defaultFunctions).find(([id]) =>
+    /^ReviewStatus[A-F0-9]{8}$/.test(id),
+  )![1];
+  const defaultReviewMachineId = Object.keys(
+    defaultTemplate.findResources("AWS::StepFunctions::StateMachine"),
+  ).find((id) => /^ReviewMachine[A-F0-9]{8}$/.test(id))!;
+  expect(
+    defaultStatus.Properties.Environment.Variables.MAR_STATE_MACHINE_ARN,
+  ).toEqual({ Ref: defaultReviewMachineId });
+
+  const canaryTemplate = synthCanary();
+  const canaryFunctions = canaryTemplate.findResources("AWS::Lambda::Function");
+  const canaryStatus = Object.entries(canaryFunctions).find(([id]) =>
+    /^ReviewStatus[A-F0-9]{8}$/.test(id),
+  )![1];
+  expect(
+    canaryStatus.Properties.Environment.Variables.MAR_STATE_MACHINE_ARN,
+  ).toBeUndefined();
+});
+
+test("application stack emits baseline CloudWatch alarms without SNS, alarmName, or ReviewRecorder prefix", () => {
+  const template = synth();
+  const alarms = Object.entries(
+    template.findResources("AWS::CloudWatch::Alarm"),
+  );
+  expect(alarms.map(([id]) => id.replace(/[A-F0-9]{8}$/, "")).sort()).toEqual([
+    "AlarmManagementErrors",
+    "AlarmReviewAdmissionErrors",
+    "AlarmReviewMachineFailed",
+    "AlarmReviewMachineTimedOut",
+    "AlarmReviewRecorderDLQ",
+    "AlarmReviewRecorderErrors",
+    "AlarmReviewStatusDLQ",
+    "AlarmReviewStatusErrors",
+    "AlarmWebhookErrors",
+  ]);
+  for (const [id, alarm] of alarms) {
+    expect(id.startsWith("ReviewRecorder")).toBe(false);
+    expect(alarm.Properties.AlarmName).toBeUndefined();
+    expect(alarm.Properties.AlarmActions).toBeUndefined();
+    expect(alarm.Properties.OKActions).toBeUndefined();
+    expect(alarm.Properties.InsufficientDataActions).toBeUndefined();
+    expect(alarm.Properties.EvaluationPeriods).toBe(1);
+    expect(alarm.Properties.Threshold).toBe(1);
+    expect(alarm.Properties.TreatMissingData).toBe("notBreaching");
+  }
+  expect(template.findResources("AWS::SNS::Topic")).toEqual({});
+});
+
+test("functionUrlConcurrencyCap optionally caps Webhook and Management without setting ReservedConcurrentExecutions by default", () => {
+  const baseline = synth();
+  const baselineFunctions = baseline.findResources("AWS::Lambda::Function");
+  for (const prefix of ["Webhook", "Management"]) {
+    const [, fn] = Object.entries(baselineFunctions).find(([id]) =>
+      id.startsWith(prefix),
+    )!;
+    expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
+  }
+
+  const app = new cdk.App({
+    context: {
+      ...JSON.parse(readFileSync(resolve(__dirname, "../cdk.json"), "utf8"))
+        .context,
+      functionUrlConcurrencyCap: "10",
+    },
+  });
+  const capped = Template.fromStack(releaseStacks(app).reviewer).toJSON();
+  for (const prefix of ["Webhook", "Management"]) {
+    const [, fn] = Object.entries<any>(capped.Resources).find(
+      ([id, r]) => id.startsWith(prefix) && r.Type === "AWS::Lambda::Function",
+    )!;
+    expect(fn.Properties.ReservedConcurrentExecutions).toBe(10);
+  }
+
+  for (const invalid of [0, -1, 1.5]) {
+    const badApp = new cdk.App();
+    expect(
+      () =>
+        new ReviewerStack(badApp, "Test", {
+          ...releaseImages,
+          githubAppId: 4697897,
+          githubInstallationId: 156094796,
+          githubPrivateKeyParameterName:
+            "/multi-agent-reviewer/github-app/conn-castle/private-key",
+          artifactBucketName: "mar-v3-development-artifacts-333344445555",
+          functionUrlConcurrencyCap: invalid,
+        }),
+    ).toThrow("functionUrlConcurrencyCap must be a positive integer");
+  }
+});
+
+test("ReviewAdmission gets least-privilege licensing IAM while ReviewStatus, Webhook, PrepareLambda, and ECS tasks stay isolated", () => {
+  const template = synth();
+  const functions = template.findResources("AWS::Lambda::Function");
+  const authTable = Object.keys(
+    template.findResources("AWS::DynamoDB::Table"),
+  ).find((id) => id.startsWith("ManagementAuth"))!;
+  const [, admission] = Object.entries(functions).find(([id]) =>
+    id.startsWith("ReviewAdmission"),
+  )!;
+  expect(admission.Properties.Environment.Variables.MAR_AUTH_TABLE).toEqual({
+    Ref: authTable,
+  });
+  const admissionRole = admission.Properties.Role["Fn::GetAtt"][0];
+  const admissionStatements = statementsForRole(template, admissionRole);
+  const licenseSSM = admissionStatements.filter(
+    (s) =>
+      s.Effect === "Allow" &&
+      JSON.stringify(s.Resource).includes("multi-agent-reviewer/license/"),
+  );
+  expect(licenseSSM).toHaveLength(1);
+  expect(actionsOf(licenseSSM[0])).toEqual(["ssm:GetParameter"]);
+  expect(JSON.stringify(licenseSSM[0].Resource)).toContain(
+    "multi-agent-reviewer/license/key/*",
+  );
+  const licenseDynamo = admissionStatements.filter(
+    (s) =>
+      s.Effect === "Allow" &&
+      JSON.stringify(s.Condition ?? {}).includes('"licensing"'),
+  );
+  expect(licenseDynamo).toHaveLength(1);
+  expect(actionsOf(licenseDynamo[0]).sort()).toEqual([
+    "dynamodb:GetItem",
+    "dynamodb:PutItem",
+  ]);
+  expect(JSON.stringify(licenseDynamo[0].Resource)).toContain(authTable);
+
+  for (const prefix of ["ReviewStatus", "Webhook", "PrepareLambda"]) {
+    const [, fn] = Object.entries(functions).find(([id]) =>
+      id.startsWith(prefix),
+    )!;
+    const roleStatements = statementsForRole(
+      template,
+      fn.Properties.Role["Fn::GetAtt"][0],
+    );
+    const text = JSON.stringify(roleStatements);
+    expect(text).not.toContain("multi-agent-reviewer/license/");
+    if (prefix === "ReviewStatus") {
+      expect(
+        fn.Properties.Environment.Variables.MAR_AUTH_TABLE,
+      ).toBeUndefined();
+      const authStatements = roleStatements.filter((s) =>
+        JSON.stringify(s.Resource).includes(authTable),
+      );
+      expect(authStatements).toHaveLength(1);
+      expect(JSON.stringify(authStatements[0].Condition)).toContain(
+        '"review-progress"',
+      );
+      expect(JSON.stringify(authStatements[0].Condition)).not.toContain(
+        '"licensing"',
+      );
+    }
+  }
+});
+
+test("ReviewMachine routes Prepare and RecoveryMode through PreAgentLicense while ResumeCanaryMachine skips it", async () => {
+  const canaryTemplate = synthCanary();
+  const { live, canary } = boundMachines(canaryTemplate);
+  expect(canary).toBeDefined();
+
+  const liveStates = live.States;
+  expect(liveStates.ReviewMachinePreAgentLicense).toBeDefined();
+  expect(liveStates.ReviewMachinePreAgentLicenseChoice).toBeDefined();
+  expect(liveStates.ReviewMachineRecoveryLicenseChoice).toBeDefined();
+  expect(liveStates.ReviewMachinePreAgentNoChanges).toMatchObject({
+    Type: "Succeed",
+    Output: '{% "no_changes" %}',
+  });
+  expect(liveStates.ReviewMachineLicenseBlocked).toMatchObject({
+    Type: "Succeed",
+    Output: '{% "license_blocked" %}',
+  });
+
+  const preAgent = liveStates.ReviewMachinePreAgentLicense;
+  expect(preAgent.Resource).toBe("arn:aws:states:::lambda:invoke");
+  expect(preAgent.Arguments.Payload).toContain('"mode": "pre_agent"');
+  expect(preAgent.Catch).toEqual([
+    {
+      ErrorEquals: ["States.ALL"],
+      Next: "ReviewMachineReportPreparationFailure",
+      Output: expect.stringContaining('"stage": "admission"'),
+    },
+  ]);
+
+  const choice = liveStates.ReviewMachinePreAgentLicenseChoice;
+  expect(choice.Default).toBe("ReviewMachineInvalidAdmission");
+  for (const [decision, expectedNext] of [
+    ["allowed", "ReviewMachineRecoveryLicenseChoice"],
+    ["no_changes", "ReviewMachinePreAgentNoChanges"],
+    ["license_blocked", "ReviewMachineLicenseBlocked"],
+  ]) {
+    const matched = choice.Choices.find(
+      (c: any) => c.Condition && c.Condition.includes(`"${decision}"`),
+    );
+    expect(matched?.Next).toBe(expectedNext);
+  }
+  const recoveryChoice = liveStates.ReviewMachineRecoveryLicenseChoice;
+  expect(recoveryChoice.Default).toBe("ReviewMachineReportPrepared");
+  expect(recoveryChoice.Choices[0].Next).toBe("ReviewMachineReportRecovery");
+  expect(
+    await evaluateField(recoveryChoice.Choices[0].Condition, {
+      input: { recovery: { generation: 1 } },
+    }),
+  ).toBe(true);
+  expect(
+    await evaluateField(recoveryChoice.Choices[0].Condition, { input: {} }),
+  ).toBe(false);
+
+  const canaryJSON = JSON.stringify(canary);
+  expect(canaryJSON).not.toContain("PreAgentLicense");
+  expect(canaryJSON).not.toContain("license_blocked");
 });

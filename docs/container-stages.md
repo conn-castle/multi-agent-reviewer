@@ -8,12 +8,12 @@ S3 objects; containers need no shared checkout or output volume.
 
 ## Runtime requirements
 
-Build `trusted` for Prepare and Publish and the corresponding provider
-runtime for reviews; normalization and consolidation each use their selected agent's
-prepared provider runtime. `docker/Dockerfile` provider targets are payload-free
-bases. Installation, upgrades and local build drivers automatically acquire pinned
-tools with the shared Go assembler before these images run. The trusted target
-runs directly and contains GitHub CLI, not a model.
+Build `trusted` for Prepare and Publish, and build `runtime-base` for reviews,
+normalization, consolidation, `auth`, and `catalog` images. `docker/Dockerfile`
+provides `runtime-base` as the payload-free base shared by all five providers;
+installation, upgrades, and local build drivers automatically assemble pinned
+tools onto `runtime-base` with the shared Go assembler before these images run.
+The `trusted` target runs directly and contains GitHub CLI, not a model.
 
 The common runtime parent supplies Python 3 for Normalize and Consolidate JSON
 processing and exact UTF-8 byte slicing in every provider image. Normalize and Consolidate
@@ -22,8 +22,7 @@ Other helpers such as jq, Node, Ruby and file are not part of this runtime
 contract.
 
 The stage parent runs as root. Review, Normalize, and Consolidate children run as UID/GID
-65532 with a restricted environment. These entrypoints cannot use the local
-`review-pr` driver's unprivileged-parent launch flags unchanged. They need
+65532 with a restricted environment. Containers need
 CHOWN, DAC_OVERRIDE, FOWNER, SETUID, and SETGID capabilities to read mounted
 credentials, prepare permissions, and drop the child's identity. Keep the
 root filesystem read-only with private writable `/work` and `/tmp`. Do not
@@ -44,8 +43,10 @@ official `global-bundle.pem` from
 `https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`, compute
 its SHA256 digest, update the `ADD --checksum=sha256:...` directive in
 `docker/Dockerfile` (`trusted` target), and rebuild the trusted image.
-Fixture Publish does not receive GitHub App credentials. The parent does
-not pass these credentials to the native child.
+Opt-in canary `FixtureReviewTask`, `FixtureExtractTask`, and `FixtureNormalizeTask`
+definitions do not receive GitHub App credentials or provider secrets. `FinalizeTask`
+(`Publish`) skips GitHub token minting and publication when `skip_github` is true, and
+the parent does not pass GitHub App credentials to a native child.
 
 All reviewers and selected Normalize/Consolidate agents use native YOLO permissions, with no
 interactive approval or command-specific allowlist. The outer container, not
@@ -54,8 +55,9 @@ to its own native child; trusted orchestration credentials are not forwarded
 to native environments. Fargate's task endpoint remains a residual authority
 risk: see [trust boundaries](architecture.md#trust-and-credentials). Native
 reviewer adapters invoke their tools directly; Normalize and Consolidate require the
-checksum-pinned Agent Layer executable bundled in the images. Do not run the native
-`review`, `extract`, or `normalize` entrypoints directly on an unsandboxed development host.
+checksum-pinned Agent Layer executable bundled in the images. Do not run
+`reviewer review`, `reviewer normalize`, or the native `cloud-stage` stages
+(`review`, `extract`, `normalize`) directly on an unsandboxed development host.
 
 Hosted Codex, Antigravity, Grok, and Muse review/auth tasks mount provider
 credentials from EFS at `/var/lib/mar/auth`. Normalization and consolidation use the same
@@ -70,7 +72,8 @@ sessions, caches, or memories. Review-time credential refresh updates the shared
 missing credentials, and detached credential links are explicit failures.
 Shared storage is not a guarantee against native refresh races.
 
-Local `demo-native` and `review-pr` mount credential stores in `.mar-auth/<provider>/`. They do not import native homes or mount
+Local container builds and `reviewer review` / `reviewer normalize` invocations can
+mount credential stores in `.mar-auth/<provider>/`. They do not import native homes or mount
 developer homes or copy credentials back to them. Antigravity may also receive the host's
 already-authorized Secret Service token as a read-only `/antigravity-secret`
 file. Hosted Claude uses a subscription setup token supplied through
@@ -80,10 +83,11 @@ loaded before native execution and excluded from command arguments and evidence.
 Native qualification requires this path. The native `.credentials.json`
 credential-file path uses a fail-closed replacement check;
 it does not qualify hosted authentication and can fail on native atomic writes.
-`cloud-stage auth` runs browser-driven native login in a fresh home and persists
-only credentials. `hosted-auth` starts native auth tasks for other providers,
-but imports a pre-created Claude setup token from stdin directly to SSM. Fixture tasks
-do not mount EFS or receive provider secrets.
+`cloud-stage auth` handles provider sign-in and `disconnect` for all five
+providers: it runs browser-driven native login (or PTY `claude setup-token` +
+browser OAuth handoff for Claude) in a fresh home and persists only credentials
+(SSM for Claude, EFS for the other four). Opt-in canary fixture tasks do not
+mount EFS or receive provider secrets.
 
 See [Trust and credentials](architecture.md#trust-and-credentials)
 for the accepted native-concurrency risk and the shared-store contract.
@@ -101,18 +105,20 @@ Repository identity for downstream work comes from the verified run manifest.
 | `prepare`               | `run_id`, `repository` (`owner/name`), `pull_number`, `bucket`, `normalization_attempt_id`, `providers`                                                          |
 | `review`                | `run_id`, `bucket`, `provider`, `provider_attempt_id`                                                                                                            |
 | `extract`               | `run_id`, `bucket`, `provider`, `provider_attempt_id`, `normalization_attempt_id`; optional `reviewer_id` (as in the review request)                             |
-| `normalize`, `finalize` | `run_id`, `bucket`, `normalization_attempt_id`, `providers`                                                                                                      |
-| `fixture-prepare`       | same required fields as `prepare`                                                                                                                                |
-| `auth`                  | `provider`, `attempt_id`, `handoff_id`, `checkpoint_parameter`; Claude and Antigravity also send `response_parameter`; optional attempt-bound `result_parameter` |
+| `normalize`, `finalize` | `run_id`, `bucket`, `normalization_attempt_id`, `providers`                                                                                                                                      |
+| `auth`                  | `provider`, `attempt_id`, `handoff_id`, `checkpoint_parameter`; optional `operation` (`"disconnect"`); Claude and Antigravity also send `response_parameter`; optional attempt-bound `result_parameter` |
+| `catalog`               | `provider`, `id`, `image_digest`, `connection_hash`, `started`, `expires`                                                                                                                        |
 
 `providers` is an array of objects with `provider` and `provider_attempt_id`.
 Fixture reviews must set `fixture` and may set `product_outcome` to `success`,
-`native_failed`, `uncommitted`, or `launch_failed`. The last value is hosted
+`native_failed`, `usage_limit`, `extraction_usage_limit`, `uncommitted`, or
+`launch_failed` (`usage_limit` applies to review and `extraction_usage_limit`
+applies to extract). The last value is hosted
 workflow control for a dedicated task definition with a nonexistent digest and
 never reaches the container request. `product_outcome` is rejected unless
 `fixture` is true. Fixture `extract`, `normalize`, and `finalize` requests must set `fixture`.
 `skip_github` is allowed only on fixture `normalize` and `finalize`
-requests, not on fixture review or `fixture-prepare`. Unknown fields remain
+requests, not on fixture review. Unknown fields remain
 rejected. Use the same run ID, bucket, and selected attempts across stages.
 Downstream requests may carry `repository` and `pull_number`, but these do not
 override verified S3 identity. Hosted native models and reasoning use the settings
@@ -127,11 +133,11 @@ replace only the model: they drive the real `reviewer findings` tool, normalizat
 commit, consolidation validation, and host renderer deterministically.
 
 Example review invocation, with `MAR_CLOUD_REQUEST` already set to the review
-request and AWS credentials already in the shell environment. `MAR_STAGE_AUTH_DIR`
-must identify a dedicated credential-only directory accessible and writable by
-UID/GID 65532, matching the hosted EFS access-point identity. Do not mount a
-developer home. For ordinary local development use `review-pr`, whose containers
-run as the host user against `.mar-auth/` instead.
+request and AWS credentials already in the shell environment. The host shell
+variable `MAR_STAGE_AUTH_DIR` must identify a dedicated credential-only directory
+accessible and writable by UID/GID 65532, matching the hosted EFS access-point
+identity. Do not mount a developer home. For local container builds and
+qualification, use `scripts/qualify-images.mjs` (see [development](development.md)).
 
 ```bash
 docker run --rm --read-only --security-opt no-new-privileges \
@@ -141,7 +147,7 @@ docker run --rm --read-only --security-opt no-new-privileges \
   --mount "type=bind,src=$MAR_STAGE_AUTH_DIR,dst=/var/lib/mar/auth" \
   --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY --env AWS_SESSION_TOKEN \
   --env AWS_REGION --env MAR_CLOUD_REQUEST \
-  multi-agent-reviewer-codex:pr2 cloud-stage review
+  <assembled-codex-image> cloud-stage review
 ```
 
 Once a valid stage command starts, stdout contains one JSON outcome. `recorded`
@@ -161,12 +167,13 @@ failures exit nonzero.
 Invalid CLI usage also exits nonzero. Errors are written to stderr as JSON
 records without native output or credentials. A failed stage logs one ERROR
 `stage_failure` record and reports status `<stage>_failed` (for example
-`fixture-prepare_failed`; publication reports `finalizer_failed`), carrying the MAR-authored message and, for
-preparation, fixture preparation, and publication, the failing phase.
+`prepare_failed` or `review_failed`; publication reports `finalizer_failed`),
+carrying the MAR-authored message and, for preparation and publication, the
+failing phase.
 Prepare, Review, Normalize, and Consolidate retain timing events and any ECS
 task metadata in their results. Review, Normalize, and Consolidate each have
-a 30-minute deadline. Preparation and fixture preparation retain their
-12-minute work deadline. Hosted preparation invokes the
+a 30-minute deadline. Preparation retains its 12-minute work deadline. Hosted
+preparation invokes the
 existing trusted image through `/opt/mar/trusted-stage` in a non-VPC Lambda
 with 10 GiB scratch. Each invocation owns its GitHub token, Git/gh environment
 and temporary workspace; a completed immutable snapshot is verified on replay
@@ -182,8 +189,9 @@ task group. Their `RUNNING` events refresh the existing serialized PR Check
 reporter during preparation, native review, normalization, consolidation and
 publication. The event supplies only the execution identity; the reporter
 reloads current workflow history and committed artifacts, including for delayed
-or duplicate events. Authentication and standalone fixture executions are
-excluded. Preparation is shown only after successful admission and entry into
+or duplicate events. Authentication and model-catalog tasks are excluded (opt-in
+resume-canary tasks only exist when synthesized with `-c resumeCanaryRepository`).
+Preparation is shown only after successful admission and entry into
 its task, so a retained head alone cannot make a rejected run visible. Existing
 completion and failure reports remain in place.
 
@@ -197,16 +205,18 @@ creates native output or native execution evidence.
 
 Local Docker invocations do not replace the hosted CDK stack. Fargate
 scheduling, Aurora resume, and scale-to-zero infrastructure are defined in
-`infrastructure/` and started with `hosted-fixture` or `hosted-start`.
-`hosted-auth` starts declared native auth tasks except for Claude's direct token
-import. Native task auth has a 15-minute deadline. Live input must not contain fixture `product_outcome` values.
+`infrastructure/` and started by webhook, management, or AWS Step Functions.
+Management starts native auth tasks via `cloud-stage auth` (including Claude PTY
+setup-token capture). Native task auth has a 15-minute deadline. Live input must
+not contain fixture `product_outcome` values.
 
 Preparation Lambda observes its owning execution and generation during work and
 checks again before immutable writes. On cancellation it joins the Git command
 groups and its status poller before returning. AWS execution status is eventually
 consistent; an ECS inventory alone does not prove immediate Lambda
 quiescence. Browser updates pause admission and drain active work without
-force-stopping it. Local/container preparation keeps its existing entrypoint and paths.
+force-stopping it. ECS capacity-fallback preparation runs `cloud-stage prepare`
+in the `trusted` image.
 
 Hosted Publish runs `cloud-stage finalize` in the existing trusted ECS task.
 It verifies exact S3 artifacts, holds the PostgreSQL publication lock, checks
@@ -228,8 +238,8 @@ validation. Captured stage
 and physical runtime reserves retain their actual deadline causes; a dependency
 failure remains primary if diagnostic cleanup later crosses the hour cutoff.
 
-Explicit `reviewer finalize` and direct `cloud-stage finalize` replay retain the
-same exact-artifact, history, publisher identity, and marker verification rules.
+Direct `cloud-stage finalize` replay retains the same exact-artifact, history,
+publisher identity, and marker verification rules.
 A missing marker permits Create under the baseline replay policy. An accepted
 review whose marker is not yet visible retains the baseline duplicate risk;
 publication and history failures are reported with available accepted identities.

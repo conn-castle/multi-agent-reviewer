@@ -159,7 +159,7 @@ func WorkContext(ctx context.Context, mode string, raw []byte, execution string)
 	if arn := logctx.ExecutionARN(execution); arn != "" {
 		ctx = logctx.With(ctx, "execution_arn", arn)
 		switch mode {
-		case "prepare", "fixture-prepare", "review", "extract", "normalize", "finalize":
+		case "prepare", "review", "extract", "normalize", "finalize":
 			ctx = logctx.ReviewExecution(ctx, arn)
 			// The branch envelope owns run identity even before hydration.
 			ctx = logctx.With(ctx, StageLogAttrs(raw)...)

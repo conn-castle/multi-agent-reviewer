@@ -463,8 +463,8 @@ export default function InstallationIntro({
     );
   return (
     <section className="setup installation-setup">
-      <a className="back" href="/account#installations">
-        ← Your installations
+      <a className="back" href={signIn ? "/" : "/account#installations"}>
+        {signIn ? "← Back to home" : "← Your installations"}
       </a>
       <h1>Create an installation.</h1>
       <p className="lead">

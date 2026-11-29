@@ -73,12 +73,17 @@ type Operation struct {
 	// Cleanup: when failure handling first found one of this attempt's
 	// change sets still being created or unreadable; it waits from then on
 	// for at most cleanupLimit before finishing anyway.
-	Cleanup       time.Time            `json:"cleanup,omitzero"`
-	Backups       map[string]BackupJob `json:"backups,omitempty"`
-	Changes       []StackChange        `json:"changes,omitempty"`
-	SchemaReceipt string               `json:"schema_receipt,omitempty"`
-	Checked       bool                 `json:"checked,omitempty"`
-	Failure       string               `json:"failure,omitempty"`
+	Cleanup        time.Time            `json:"cleanup,omitzero"`
+	BackupStarted  time.Time            `json:"backup_started,omitzero"`
+	BackupEnded    time.Time            `json:"backup_ended,omitzero"`
+	Backups        map[string]BackupJob `json:"backups,omitempty"`
+	Changes        []StackChange        `json:"changes,omitempty"`
+	SchemaReceipt  string               `json:"schema_receipt,omitempty"`
+	MigrationToken string               `json:"migration_token,omitempty"`
+	MigrationTask  string               `json:"migration_task,omitempty"`
+	Migrated       bool                 `json:"migrated,omitempty"`
+	Checked        bool                 `json:"checked,omitempty"`
+	Failure        string               `json:"failure,omitempty"`
 }
 
 // StackChange is one stack's change set during apply. State is planning, noop,

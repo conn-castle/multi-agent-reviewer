@@ -38,7 +38,7 @@ import (
 func main() {
 	mode := os.Getenv("MAR_HANDLER_MODE")
 	component := "trusted-stage"
-	if mode == "prepare" || mode == "fixture-prepare" {
+	if mode == "prepare" {
 		component = mode
 	}
 	logctx.Start(os.Stdout, component)
@@ -111,7 +111,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		}
 		return out, messages.InvokeResponse_Error{Type: kind, Message: reviewer.FailureMessage(err)}
 	}
-	if mode != "prepare" && mode != "fixture-prepare" {
+	if mode != "prepare" {
 		return failed(errors.New("invalid preparation mode"))
 	}
 	if input.Execution == "" || input.ExecutionDeadline == "" || input.StageStartedAt.IsZero() || input.RedriveCount < 0 || check == nil {
@@ -209,11 +209,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	host = makeHost(root)
 	host.Store = guarded
 	host.CheckAlive = check
-	if mode == "prepare" {
-		out, err = cloudstage.Prepare(ctx, []byte(input.Request), host)
-	} else {
-		out, err = cloudstage.FixturePrepare(ctx, []byte(input.Request), host)
-	}
+	out, err = cloudstage.Prepare(ctx, []byte(input.Request), host)
 	if err == nil {
 		phase = "verify_workflow_liveness"
 		err = trustedCheckError(ctx, check(ctx))

@@ -60,6 +60,9 @@ func TestRegistrationCancellationLogging(t *testing.T) {
 					db := &registrationDB{open: !test.paused}
 					if len(test.codes) != 0 {
 						db.refusedWrite = operation.refusedWrite
+						if test.name == "transaction_conflict" {
+							db.conflictCount = 5
+						}
 						db.canceled = &types.TransactionCanceledException{}
 						for _, code := range test.codes {
 							db.canceled.CancellationReasons = append(db.canceled.CancellationReasons, types.CancellationReason{
@@ -92,6 +95,9 @@ func TestRegistrationCancellationLogging(t *testing.T) {
 					wantWrites := operation.successWrites
 					if db.canceled != nil {
 						wantWrites = operation.refusedWrite
+						if db.conflictCount > 1 {
+							wantWrites = operation.refusedWrite + db.conflictCount - 1
+						}
 					}
 					if db.writes != wantWrites {
 						t.Errorf("transaction count = %d, want %d", db.writes, wantWrites)
@@ -161,9 +167,21 @@ func TestRegistrationCancellationLoggingBeyondConflicts(t *testing.T) {
 		}
 	})
 
-	t.Run("a conflict that the launch registration recovers from is still recorded", func(t *testing.T) {
+	t.Run("a transient conflict recovers within retry budget without logging", func(t *testing.T) {
 		logs := capture(t)
-		db := &registrationDB{open: true, refusedWrite: 1, canceled: cancelled("TransactionConflict", "None")}
+		db := &registrationDB{open: true, refusedWrite: 1, conflictCount: 2, canceled: cancelled("TransactionConflict", "None")}
+		_, err := maintenance.Store{API: db, Table: "fixture"}.StartExecution(t.Context(), registrationExecutionStarter{}, &sfn.StartExecutionInput{
+			StateMachineArn: aws.String("arn:aws:states:us-east-1:111122223333:stateMachine:review"),
+			Name:            aws.String("refusal-test"),
+		})
+		if err != nil || logs.Len() != 0 || db.writes != 5 {
+			t.Fatalf("error = %v, writes = %d, logs = %s; want transient recovery with 0 warnings", err, db.writes, logs.String())
+		}
+	})
+
+	t.Run("an exhausted conflict that launch registration recovers from is recorded", func(t *testing.T) {
+		logs := capture(t)
+		db := &registrationDB{open: true, refusedWrite: 1, conflictCount: 5, canceled: cancelled("TransactionConflict", "None")}
 		_, err := maintenance.Store{API: db, Table: "fixture"}.StartExecution(t.Context(), registrationExecutionStarter{}, &sfn.StartExecutionInput{
 			StateMachineArn: aws.String("arn:aws:states:us-east-1:111122223333:stateMachine:review"),
 			Name:            aws.String("refusal-test"),
@@ -189,7 +207,7 @@ func TestRegistrationCancellationLoggingBeyondConflicts(t *testing.T) {
 
 	t.Run("a cancellation is recorded when the pause cannot be read", func(t *testing.T) {
 		logs := capture(t)
-		db := &registrationDB{open: true, refusedWrite: 1, canceled: cancelled("TransactionConflict", "None"), gateErr: errors.New("gate read failed")}
+		db := &registrationDB{open: true, refusedWrite: 1, conflictCount: 5, canceled: cancelled("TransactionConflict", "None"), gateErr: errors.New("gate read failed")}
 		err := maintenance.Store{API: db, Table: "fixture"}.Register(t.Context(), writer, false)
 		if records := logctxtest.Lines(t, logs.Bytes()); !errors.Is(err, db.gateErr) || len(records) != 1 {
 			t.Fatalf("error = %v, records = %v; want the gate read failure and one record", err, records)
@@ -201,6 +219,7 @@ type registrationDB struct {
 	maintenance.API
 	open                 bool
 	writes, refusedWrite int
+	conflictCount        int
 	canceled             *types.TransactionCanceledException
 	writer               map[string]types.AttributeValue
 	gateErr              error
@@ -221,8 +240,14 @@ func (d *registrationDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _
 
 func (d *registrationDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWriteItemsInput, _ ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
 	d.writes++
-	if d.writes == d.refusedWrite {
-		return nil, d.canceled
+	if d.refusedWrite > 0 {
+		count := d.conflictCount
+		if count <= 0 {
+			count = 1
+		}
+		if d.writes >= d.refusedWrite && d.writes < d.refusedWrite+count {
+			return nil, d.canceled
+		}
 	}
 	for _, write := range in.TransactItems {
 		if write.Put != nil {

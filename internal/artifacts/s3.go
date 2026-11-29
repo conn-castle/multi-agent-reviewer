@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
@@ -41,8 +40,6 @@ type listClient interface {
 // replay-safe callers can opt into PutImmutableWithRetry or PutVerified.
 type S3 struct {
 	Client Client
-	// ShortRetentionPrefix is set only on hosted snapshot and status-queue writers.
-	ShortRetentionPrefix string
 }
 
 // LoadDefault constructs an S3 store from the standard AWS configuration chain.
@@ -55,7 +52,7 @@ func LoadDefault(ctx context.Context) (*S3, string, error) {
 	if strings.TrimSpace(cfg.Region) == "" {
 		return nil, "", failure.New("AWS Region is not configured")
 	}
-	return &S3{Client: s3.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), ShortRetentionPrefix: os.Getenv("MAR_SHORT_RETENTION_PREFIX")}, cfg.Region, nil
+	return &S3{Client: s3.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE")))}, cfg.Region, nil
 }
 
 func (s *S3) HeadBucket(ctx context.Context, bucket string) error {
@@ -142,10 +139,6 @@ func (s *S3) putImmutable(ctx context.Context, bucket, key string, body io.Reade
 		ChecksumSHA256:       aws.String(base64.StdEncoding.EncodeToString(raw)),
 		ServerSideEncryption: types.ServerSideEncryptionAes256,
 		IfNoneMatch:          aws.String("*"),
-	}
-	if (s.ShortRetentionPrefix == "snapshots/" || s.ShortRetentionPrefix == "status-queue/") && strings.HasPrefix(key, s.ShortRetentionPrefix) {
-		input.ObjectLockMode = types.ObjectLockModeCompliance
-		input.ObjectLockRetainUntilDate = aws.Time(time.Now().UTC().Truncate(time.Second).Add(24 * time.Hour))
 	}
 	_, err = s.Client.PutObject(ctx, input, observe, configure)
 	if err != nil {

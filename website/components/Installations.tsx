@@ -126,10 +126,14 @@ export default function Installations({
   initial,
   onChange,
   selectedSeats,
+  commercialRelevant = true,
+  onNotice,
 }: {
   initial?: Installation[];
   onChange?: (items: Installation[]) => void;
   selectedSeats: number;
+  commercialRelevant?: boolean;
+  onNotice?: (message: string) => void;
 }) {
   const [items, setItems] = useState<Installation[]>(initial ?? []),
     [loading, setLoading] = useState(initial === undefined);
@@ -139,8 +143,12 @@ export default function Installations({
     [selected, setSelected] = useState<Installation | null>(null);
   const [use, setUse] = useState(""),
     [confirmed, setConfirmed] = useState(false);
+  const [disconnecting, setDisconnecting] = useState<Installation | null>(null),
+    [disconnectError, setDisconnectError] = useState(""),
+    [disconnectBusy, setDisconnectBusy] = useState(false);
   const modal = useRef<HTMLDialogElement>(null);
   const progressModal = useRef<HTMLDialogElement>(null);
+  const disconnectModal = useRef<HTMLDialogElement>(null);
   const [viewing, setViewing] = useState<Installation | null>(null);
   const viewingID = viewing?.id;
   const updateViewedProgress = useCallback(
@@ -186,14 +194,81 @@ export default function Installations({
     if (initial === undefined) void load();
   }, [load, initial]);
   useEffect(() => {
-    if (selected) modal.current?.showModal();
-    else modal.current?.close();
+    if (selected && !modal.current?.open) modal.current?.showModal();
+    else if (!selected && modal.current?.open) modal.current?.close();
   }, [selected]);
   useEffect(() => {
     if (viewing && !progressModal.current?.open)
       progressModal.current?.showModal();
-    else if (!viewing) progressModal.current?.close();
+    else if (!viewing && progressModal.current?.open)
+      progressModal.current?.close();
   }, [viewing]);
+  useEffect(() => {
+    if (disconnecting && !disconnectModal.current?.open)
+      disconnectModal.current?.showModal();
+    else if (!disconnecting && disconnectModal.current?.open)
+      disconnectModal.current?.close();
+  }, [disconnecting]);
+  async function disconnect() {
+    if (!disconnecting || disconnectBusy) return;
+    setDisconnectBusy(true);
+    setDisconnectError("");
+    try {
+      const response = await fetch("/api/account/installations/disconnect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          installation_id: disconnecting.id,
+          confirmed: true,
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
+      });
+      const value = await readJSONResponse(
+        response,
+        "Disconnecting this installation could not be confirmed.",
+        validInstallations,
+      );
+      setItems(value.installations);
+      onChange?.(value.installations);
+      setDisconnecting(null);
+      onNotice?.(
+        "Installation disconnected. Reconnect anytime from its AWS dashboard.",
+      );
+    } catch (failure) {
+      const reason =
+        failure instanceof Error
+          ? failure.message
+          : "Disconnecting this installation could not be confirmed.";
+      try {
+        const saved = await readInstallations();
+        setItems(saved);
+        onChange?.(saved);
+        const current = saved.find((item) => item.id === disconnecting.id);
+        if (!current) {
+          setDisconnectError(
+            `${reason} This installation is no longer listed for your account. Close this dialog to review your installations.`,
+          );
+        } else if (current.status === "disconnected") {
+          setDisconnecting(null);
+          onNotice?.(
+            "Installation disconnected. Reconnect anytime from its AWS dashboard.",
+          );
+        } else {
+          setDisconnecting(current);
+          setDisconnectError(
+            `${reason} We checked your saved installation: its status is still ${installationStatus(current.status, current.aws_stage)}. Try disconnecting again.`,
+          );
+        }
+      } catch {
+        setDisconnectError(
+          `${reason} We also couldn’t check the saved installation status. Try disconnecting again shortly.`,
+        );
+      }
+    } finally {
+      setDisconnectBusy(false);
+    }
+  }
   async function save() {
     if (!selected || busy) return;
     setBusy(true);
@@ -454,6 +529,23 @@ export default function Installations({
                               Clean up setup
                             </a>
                           )}
+                        {(item.status === "connected" ||
+                          (!item.cleanup_available &&
+                            ["pending", "connection_incomplete"].includes(
+                              item.status,
+                            ))) && (
+                          <button
+                            type="button"
+                            className="installation-remove installation-disconnect"
+                            aria-label={`Disconnect ${installationIdentity(item)}`}
+                            onClick={() => {
+                              setDisconnectError("");
+                              setDisconnecting(item);
+                            }}
+                          >
+                            Disconnect
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -468,9 +560,11 @@ export default function Installations({
               </strong>{" "}
               {selectedSeats} GitHub{" "}
               {selectedSeats === 1 ? "account" : "accounts"} selected.{" "}
-              <a href="#accounts">
-                Manage licensed accounts <span aria-hidden="true">→</span>
-              </a>
+              {commercialRelevant && (
+                <a href="#accounts">
+                  Manage licensed accounts <span aria-hidden="true">→</span>
+                </a>
+              )}
             </p>
           )}
         </section>
@@ -616,19 +710,21 @@ export default function Installations({
               This changes only this installation. Other installations, selected
               GitHub accounts and the original commercial trial are retained.
             </p>
-            <p className="installation-seat-management">
-              Commercial seats are shared across your installations.{" "}
-              <a
-                href="/account#accounts"
-                onClick={(event) => {
-                  if (busy) event.preventDefault();
-                  else setSelected(null);
-                }}
-                aria-disabled={busy || undefined}
-              >
-                Manage licensed accounts →
-              </a>
-            </p>
+            {commercialRelevant && (
+              <p className="installation-seat-management">
+                Commercial seats are shared across your installations.{" "}
+                <a
+                  href="/account#accounts"
+                  onClick={(event) => {
+                    if (busy) event.preventDefault();
+                    else setSelected(null);
+                  }}
+                  aria-disabled={busy || undefined}
+                >
+                  Manage licensed accounts →
+                </a>
+              </p>
+            )}
             <fieldset disabled={busy}>
               <legend>License type</legend>
               <label className="checkbox">
@@ -682,6 +778,79 @@ export default function Installations({
                 onClick={() => void save()}
               >
                 {busy ? "Saving…" : "Save license type"}
+              </button>
+            </div>
+          </>
+        )}
+      </dialog>
+      <dialog
+        ref={disconnectModal}
+        aria-labelledby="installation-disconnect-title"
+        onClose={() => {
+          if (!disconnectBusy) setDisconnecting(null);
+        }}
+        onClick={(event) => {
+          if (disconnectBusy || event.target !== event.currentTarget) return;
+          const bounds = event.currentTarget.getBoundingClientRect();
+          if (
+            event.clientX < bounds.left ||
+            event.clientX > bounds.right ||
+            event.clientY < bounds.top ||
+            event.clientY > bounds.bottom
+          )
+            setDisconnecting(null);
+        }}
+        onCancel={(event) => {
+          if (disconnectBusy) event.preventDefault();
+          else setDisconnecting(null);
+        }}
+      >
+        {disconnecting && (
+          <>
+            <div className="dialog-header">
+              <h2 id="installation-disconnect-title">
+                Disconnect{" "}
+                {disconnecting.selection?.awsAccountId
+                  ? `AWS account ${disconnecting.selection.awsAccountId}`
+                  : disconnecting.label}
+                ?
+              </h2>
+              <button
+                className="close"
+                aria-label="Close disconnect dialog"
+                disabled={disconnectBusy}
+                onClick={() => setDisconnecting(null)}
+              >
+                ×
+              </button>
+            </div>
+            <p className="muted">
+              This revokes the MAR account key for this installation so it can
+              no longer authenticate licensing checks until reconnected from its
+              AWS dashboard.
+            </p>
+            <p className="muted">
+              Your AWS resources, review history, selected GitHub accounts, and
+              original commercial trial dates are retained.
+            </p>
+            {disconnectError && (
+              <div className="field-error" role="alert">
+                {disconnectError}
+              </div>
+            )}
+            <div className="dialog-actions">
+              <button
+                disabled={disconnectBusy}
+                onClick={() => setDisconnecting(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="danger-button"
+                disabled={disconnectBusy}
+                onClick={() => void disconnect()}
+              >
+                {disconnectBusy ? "Disconnecting…" : "Disconnect installation"}
               </button>
             </div>
           </>

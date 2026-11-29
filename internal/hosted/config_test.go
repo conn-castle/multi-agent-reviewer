@@ -68,13 +68,13 @@ func (f *fakeSSM) DeleteParameter(context.Context, *ssm.DeleteParameterInput, ..
 }
 
 func TestLoadOutputsValid(t *testing.T) {
-	jsonVal := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket"}`
+	jsonVal := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","bucket":"test-bucket"}`
 	api := &fakeSSM{val: aws.String(jsonVal)}
 	outputs, err := LoadOutputs(context.Background(), api)
 	if err != nil {
 		t.Fatalf("LoadOutputs err=%v", err)
 	}
-	if outputs.StateMachineArn != "arn:sm" || outputs.FixtureStateMachineArn != "arn:fix" || outputs.Bucket != "test-bucket" {
+	if outputs.StateMachineArn != "arn:sm" || outputs.FixtureStateMachineArn != "" || outputs.Bucket != "test-bucket" {
 		t.Fatalf("unexpected outputs: %+v", outputs)
 	}
 	if outputs.LifecycleTable != "mar-lifecycle" {

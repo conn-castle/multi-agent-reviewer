@@ -27,12 +27,37 @@ import (
 )
 
 const (
-	Version    = 1
-	Group      = "review-status"
-	Prefix     = "status-queue/"
-	MaxBytes   = 256 * 1024
-	WorkBudget = 70 * time.Second
+	Version     = 1
+	Group       = maintenance.StatusGroup
+	GroupPrefix = maintenance.StatusGroupPrefix
+	Prefix      = "status-queue/"
+	MaxBytes    = 256 * 1024
+	WorkBudget  = 70 * time.Second
 )
+
+// ValidGroup reports whether group is the legacy shared group or a valid
+// scoped SQS FIFO MessageGroupId for statusqueue deliveries.
+func ValidGroup(group string) bool {
+	return maintenance.ValidStatusGroup(group)
+}
+
+// MessageGroupID scopes SQS FIFO ordering per run or execution when identifiers
+// are present, falling back to Group otherwise. Every returned ID is <= 83
+// characters and uses only SQS FIFO safe characters.
+func MessageGroupID(e Envelope) string {
+	if e.Event.CheckAction != nil && e.Event.CheckAction.RunID != "" {
+		if artifacts.ValidID(e.Event.CheckAction.RunID) {
+			return GroupPrefix + "run/" + e.Event.CheckAction.RunID
+		}
+		sum := sha256.Sum256([]byte("run\n" + e.Event.CheckAction.RunID))
+		return GroupPrefix + "run/" + hex.EncodeToString(sum[:])
+	}
+	if e.Event.ExecutionARN != "" {
+		sum := sha256.Sum256([]byte("exec\n" + e.Event.ExecutionARN))
+		return GroupPrefix + "exec/" + hex.EncodeToString(sum[:])
+	}
+	return Group
+}
 
 // Envelope is private transport. Tokens and signed actions must never be logged
 // or copied to receipts. RequestID is fresh per ingress attempt, stable on send retry.
@@ -63,7 +88,7 @@ func Send(ctx context.Context, client Sender, url string, e Envelope) (string, e
 	if err != nil || len(raw) > MaxBytes || validate(e) != nil {
 		return "", errors.New("status queue envelope invalid")
 	}
-	out, err := client.SendMessage(ctx, &sqs.SendMessageInput{QueueUrl: aws.String(url), MessageGroupId: aws.String(Group), MessageBody: aws.String(string(raw))})
+	out, err := client.SendMessage(ctx, &sqs.SendMessageInput{QueueUrl: aws.String(url), MessageGroupId: aws.String(MessageGroupID(e)), MessageBody: aws.String(string(raw))})
 	if err != nil {
 		return "", artifacts.ServiceFailure(ctx, "SQS", "SendMessage", "status-queue", err)
 	}
@@ -154,8 +179,9 @@ func (r Receipt) Matches(messageID, digest, requestID string) bool {
 	return r.Digest == digest && r.RequestID == requestID && (requestID != "" || r.MessageID == messageID)
 }
 
-// Worker must run with batch size one on the one shared FIFO group. Resolve
-// runs Resume's existing durable controller before the report mutation claim.
+// Worker must run with batch size one per FIFO group (scoped per run/execution
+// or the legacy shared group). Resolve runs Resume's existing durable
+// controller before the report mutation claim.
 type Worker struct {
 	Store            Store
 	Bucket, QueueARN string
@@ -224,7 +250,7 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 	}
 	m := batch.Records[0]
 	messageID = m.MessageId
-	if m.EventSource != "aws:sqs" || m.EventSourceARN != w.QueueARN || m.Attributes["MessageGroupId"] != Group || m.MessageId == "" {
+	if m.EventSource != "aws:sqs" || m.EventSourceARN != w.QueueARN || !ValidGroup(m.Attributes["MessageGroupId"]) || m.MessageId == "" {
 		slog.ErrorContext(ctx, "status_queue_rejected", "reason", "source_or_group_invalid")
 		return nil
 	}

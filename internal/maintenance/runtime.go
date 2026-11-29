@@ -86,12 +86,16 @@ func wrap(handler any, cfg aws.Config, table string, eager, useDeadline bool) la
 			return nil, fmt.Errorf("Lambda writer attempt identity unavailable: %w", e)
 		}
 		sc := &scope{id: invocation.AwsRequestID + "-" + hex.EncodeToString(attempt[:]), store: store}
-		if useDeadline {
-			deadline, ok := ctx.Deadline()
-			if !ok {
-				return nil, errors.New("bounded Lambda invocation deadline is required")
+		if deadline, ok := ctx.Deadline(); ok {
+			now := time.Now()
+			lease := deadline.Add(2 * time.Minute)
+			maxLease := now.Add(maxLambdaWriterLease)
+			if lease.After(maxLease) {
+				lease = maxLease
 			}
-			sc.notBefore = deadline.Add(2 * time.Minute).Unix()
+			sc.notBefore = lease.Unix()
+		} else if useDeadline {
+			return nil, errors.New("bounded Lambda invocation deadline is required")
 		}
 		ctx = context.WithValue(ctx, scopeKey{}, sc)
 		if eager && statusDLQ(payload) {
@@ -102,7 +106,11 @@ func wrap(handler any, cfg aws.Config, table string, eager, useDeadline bool) la
 			return nil, nil
 		}
 		if eager {
-			if e := store.Register(ctx, LambdaWriter(sc.id, time.Now()), false); e != nil {
+			writer := LambdaWriter(sc.id, time.Now())
+			if sc.notBefore != 0 {
+				writer.NotBefore = sc.notBefore
+			}
+			if e := store.Register(ctx, writer, false); e != nil {
 				if errors.Is(e, ErrPaused) {
 					saved, saveErr := store.DeferStatus(ctx, payload)
 					if saved {
@@ -200,7 +208,7 @@ func (s Store) AuthorizeWrite(ctx context.Context) error {
 			writer.NotBefore = sc.notBefore
 		}
 		if e := s.Register(ctx, writer, false); e != nil {
-			if sc.notBefore != 0 && registrationUnknown(e) {
+			if registrationUnknown(e) {
 				sc.cleanupRegistration = true
 			}
 			return e
@@ -382,28 +390,32 @@ func hashValue(v any) string {
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
 }
-func (s Store) Ensure(ctx context.Context, w Writer, admission bool) error {
-	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), ConsistentRead: aws.Bool(true)})
-	if e != nil {
-		return e
-	}
-	if out != nil && len(out.Item) > 0 {
-		native, _ := out.Item["native"].(*types.AttributeValueMemberS)
-		pin, _ := out.Item["pin"].(*types.AttributeValueMemberS)
-		if native == nil || pin == nil || native.Value != w.Native {
-			return errors.New("native writer identity was reused with different work")
-		}
-		if w.Pin != "" && pin.Value != w.Pin {
-			return errors.New("native writer identity was reused with different work")
-		}
 
-		return nil
+const maxEnsureAttempts = 4
+
+func (s Store) Ensure(ctx context.Context, w Writer, admission bool) error {
+	for attempt := 0; attempt < maxEnsureAttempts; attempt++ {
+		_, item, e := s.getWriterOrFinished(ctx, w.ID)
+		if e != nil {
+			return e
+		}
+		if len(item) > 0 {
+			native, _ := item["native"].(*types.AttributeValueMemberS)
+			pin, _ := item["pin"].(*types.AttributeValueMemberS)
+			if native == nil || pin == nil || native.Value != w.Native {
+				return errors.New("native writer identity was reused with different work")
+			}
+			if w.Pin != "" && pin.Value != w.Pin {
+				return errors.New("native writer identity was reused with different work")
+			}
+			return nil
+		}
+		e = s.Register(ctx, w, admission)
+		if !errors.Is(e, ErrConflict) {
+			return e
+		}
 	}
-	e = s.Register(ctx, w, admission)
-	if errors.Is(e, ErrConflict) {
-		return s.Ensure(ctx, w, admission)
-	}
-	return e
+	return ErrConflict
 }
 func (s Store) VerifyParent(ctx context.Context, parent string) error {
 	sum := sha256.Sum256([]byte(parent))
@@ -495,6 +507,6 @@ func (s Store) TaskLaunched(ctx context.Context, id, arn string) error {
 	if id == "" || arn == "" {
 		return errors.New("native launch identity is missing")
 	}
-	_, e := s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Update: &types.Update{TableName: aws.String(s.Table), Key: Key("writer/" + id), UpdateExpression: aws.String("SET task_arn=:arn, launched_at=:now"), ConditionExpression: aws.String("attribute_exists(pk) AND (attribute_not_exists(task_arn) OR task_arn=:empty OR task_arn=:arn)"), ExpressionAttributeValues: map[string]types.AttributeValue{":arn": S(arn), ":empty": S(""), ":now": N(time.Now().Unix())}}}}})
+	_, e := transactWithRetry(ctx, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Update: &types.Update{TableName: aws.String(s.Table), Key: Key("writer/" + id), UpdateExpression: aws.String("SET task_arn=:arn, launched_at=:now"), ConditionExpression: aws.String("attribute_exists(pk) AND (attribute_not_exists(task_arn) OR task_arn=:empty OR task_arn=:arn)"), ExpressionAttributeValues: map[string]types.AttributeValue{":arn": S(arn), ":empty": S(""), ":now": N(time.Now().Unix())}}}}})
 	return e
 }

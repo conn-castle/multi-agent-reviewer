@@ -1,13 +1,16 @@
-import {test} from 'node:test';
+import {after, test} from 'node:test';
 import {createRequire} from 'node:module';
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
-import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const root=resolve(import.meta.dirname,'..');
+const scratch=mkdtempSync(join(tmpdir(),'mar-qualify-images-test-'));
+after(()=>rmSync(scratch,{recursive:true,force:true}));
 const real=process.env.MAR_DOCKER_LIFECYCLE_TEST==='1';
 const ownerLabel='org.conn-castle.mar.qualification-run';
 const binaryFixture='#!/bin/sh\nprintf "fixture binary"\n';
@@ -22,17 +25,17 @@ const option=n=>a[a.indexOf(n)+1];
 const done=(code=0)=>{writeFileSync(file,JSON.stringify(s));process.exit(code)};
 const byRef=ref=>s.images[ref] ?? Object.values(s.images).find(i=>i.Id===ref);
 if(a[0]==='build') {
-  const ref=option('--tag'),target=option('--target');
-  (s.builds ??=[]).push({target,args:a});
-  if(process.env.FAIL_BUILD===target && !process.env.EXPORT_FAILED_BUILD) done(19);
+  const ref=option('--tag'),target=option('--target'),tagTarget=ref.split(':').pop();
+  (s.builds ??=[]).push({target,tagTarget,args:a});
+  if(process.env.FAIL_BUILD===tagTarget && !process.env.EXPORT_FAILED_BUILD) done(19);
   const [key,value]=option('--label').split('=');
   const image={Id:'sha256:'+createHash('sha256').update(ref).digest('hex'),Config:{Labels:{[key]:value}}};
   s.images[ref]=image;
   writeFileSync(option('--iidfile'),image.Id);
-  if(process.env.HOLD_BUILD===target) {
+  if(process.env.HOLD_BUILD===tagTarget) {
     writeFileSync(file,JSON.stringify(s));writeFileSync(process.env.BUILD_READY,'ready');
     process.on('SIGTERM',()=>done(19));setInterval(()=>{},1000);
-  } else done(process.env.FAIL_BUILD===target?19:0);
+  } else done(process.env.FAIL_BUILD===tagTarget?19:0);
 }
 else if(a[1]==='inspect') {
   const value=a[0]==='image'?byRef(a[2]):s.containers[a[2]];
@@ -64,8 +67,9 @@ else throw Error('Unexpected Docker call '+JSON.stringify(a));
 `;
 
 function fixture(useReal=false) {
-  mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
-  const repo=mkdtempSync(join(root,'.agent-layer/tmp/qualification-input-test-'));
+  const repo=mkdtempSync(join(scratch,'qualification-input-test-'));
+  const artifacts=join(repo,'.tmp');
+  mkdirSync(artifacts);
   mkdirSync(join(repo,'scripts')); mkdirSync(join(repo,'docker')); mkdirSync(join(repo,'bin'));
   copyFileSync(join(root,'scripts/qualify-images.mjs'),join(repo,'scripts/qualify-images.mjs'));
   // Lifecycle boundary stub: actual fresh HTTP behavior is tested in check-rds-ca.test.mjs.
@@ -74,16 +78,12 @@ writeFileSync('rds-checked','checked');
 if(process.env.FAIL_RDS_CHECK) {console.error('injected RDS mismatch');process.exit(17);}
 `);
   // No downloads, service ports, native accounts or shared image inputs.
-  writeFileSync(join(repo,'docker/Dockerfile'),`FROM scratch AS grok
+  writeFileSync(join(repo,'docker/Dockerfile'),`FROM scratch AS runtime-base
 COPY data.txt /fixture.txt
 COPY fixture.txt /opt/providers/codex/vendor/bin/codex
 COPY fixture.txt /opt/providers/muse/muse
 CMD ["/unused"]
-FROM grok AS trusted
-FROM grok AS codex
-FROM grok AS claude
-FROM grok AS antigravity
-FROM grok AS muse
+FROM runtime-base AS trusted
 `);
   writeFileSync(join(repo,'fixture.txt'),binaryFixture,{mode:0o755});
   writeFileSync(join(repo,'data.txt'),'consumer output evidence\n');
@@ -105,7 +105,8 @@ if(${useReal}) {cp.execFileSync('docker',['tag',base,tag]);config=JSON.parse(cp.
 else {const f=process.env.FAKE_DOCKER_STATE,s=JSON.parse(fs.readFileSync(f));const img=structuredClone(s.images[base]);img.Id='sha256:'+crypto.createHash('sha256').update(tag).digest('hex');s.images[tag]=img;fs.writeFileSync(f,JSON.stringify(s));config=img.Id}
 fs.writeFileSync(arg('--out'),JSON.stringify({config,local_id:config,manifest:'sha256:'+'d'.repeat(64),layers:[]}));
 `,{mode:0o755});
-  const env={...process.env,FAKE_DOCKER_STATE:state,PATH:join(repo,'bin')+':'+process.env.PATH};
+  const env={...process.env,FAKE_DOCKER_STATE:state,PATH:join(repo,'bin')+':'+process.env.PATH,TMPDIR:artifacts,RUNNER_TEMP:artifacts};
+  delete env.MAR_QUALIFICATION_ARTIFACT_ROOT;
   return {repo,env,state,runs:[],script:join(repo,'scripts/qualify-images.mjs')};
 }
 function invoke(f,body,{targets='grok',env={}}={}) {
@@ -529,7 +530,7 @@ execFileSync('docker',['container','rm',name]);
         assert.equal(run.result.status,0,run.result.stderr);
         assert.equal(readFileSync(join(run.directory,'report.json.copied'),'utf8'),'consumer output evidence\n');
         assert.ok(run.report.inputs.every(input=>!existsSync(input.path)),'native executable inputs must retire');
-        assert.ok(readdirSync(run.directory).every(name=>statSync(join(run.directory,name)).isDirectory() || !(statSync(join(run.directory,name)).mode & 0o111)),'native ordinary runs must retain no executable files');
+        assert.ok(readdirSync(run.directory).every(name=>name==='worker' || statSync(join(run.directory,name)).isDirectory() || !(statSync(join(run.directory,name)).mode & 0o111)),'only the exact preparation worker may remain executable');
         assert.ok(run.report.cleanup.every(item=>item.status==='removed'));
       }
       const alias='mar-test-retained-'+Date.now()+':alias';
@@ -552,6 +553,7 @@ execFileSync('docker',['create','--name','mar-test-held-'+image.Config.Labels[${
       assert.equal(held.result.status,1,held.result.stderr);
       assert.match(held.report.cleanup[0].error,/Containers still use/);
       docker(['container','rm',heldName]);
+      for(const base of held.report.bases) retire.push({reference:base.reference,id:base.id});
       retire.push({reference:heldImage.reference,id:heldImage.id});
       const partial=invoke(f,'throw Error("must not run")',{targets:'grok,claude'}); // absent second target
       assert.notEqual(partial.result.status,0);
@@ -561,10 +563,8 @@ execFileSync('docker',['create','--name','mar-test-held-'+image.Config.Labels[${
       assert.ok(failedConsumer.report.cleanup.every(item=>item.status==='removed'));
       assert.ok(failedConsumer.report.inputs.every(input=>!existsSync(input.path)));
       const incomplete=fixture(true);
-      writeFileSync(join(incomplete.repo,'docker/Dockerfile'),`FROM scratch AS codex
+      writeFileSync(join(incomplete.repo,'docker/Dockerfile'),`FROM scratch AS runtime-base
 COPY fixture.txt /opt/providers/codex/vendor/bin/codex
-CMD ["/unused"]
-FROM scratch AS muse
 CMD ["/unused"]
 `);
       const missing=invoke(incomplete,'throw Error("must not run")',{targets:'codex,muse'});
@@ -611,8 +611,7 @@ test('the plan step runs every part for main, release tags and unknown refs and 
   const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
   const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
   const plan=workflow.jobs.changes.steps.find(step=>step.id==='plan').run;
-  mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
-  const directory=mkdtempSync(join(root,'.agent-layer/tmp/plan-step-'));
+  const directory=mkdtempSync(join(scratch,'plan-step-'));
   const bin=join(directory,'bin');
   mkdirSync(bin);
   writeFileSync(join(bin,'node'),'#!/bin/sh\necho "$*" >> "$PLAN_CALLS"\necho \'{"parts":["go"]}\'\n',{mode:0o755});
@@ -657,7 +656,7 @@ test('hosted image jobs verify RDS first, retire build cache after their builds,
     assert.equal(check.run,'timeout -k 5s 45s node scripts/check-rds-ca.mjs');
     assert.ok(builds.every(build=>steps.indexOf(check)<steps.indexOf(build)),'fresh verification must precede every image build');
     const builder=steps.find(step=>step.uses?.startsWith('docker/setup-buildx-action@'));
-    const codex=builds.find(step=>step.with.target==='codex');
+    const codex=builds.find(step=>step.with.tags==='${{ env.MAR_NORMALIZATION_IMAGE }}');
     // Targets share the build and runtime stages: later builds reuse the
     // builder cache, which is reclaimed once after the last build.
     const retirements=steps.filter(step=>step.run?.includes('docker buildx prune'));
@@ -672,16 +671,18 @@ test('hosted image jobs verify RDS first, retire build cache after their builds,
       assert.equal(build.if,undefined);
       assert.equal(build.uses,codex.uses);
       for(const key of ['context','file','platforms']) assert.equal(build.with[key],codex.with[key]);
+      const cacheScope=(build.with['cache-from'].match(/scope=qualification-([a-z-]+)/) ?? [])[1];
       if(build.with.target!=='trusted') {
+        assert.equal(build.with.target,'runtime-base');
         assert.equal(build.with.load,true);
         assert.equal(build.with.outputs,undefined,'a loaded build sets no separate outputs');
       }
       assert.equal(build.with['no-cache'],undefined,'global cache bypass is not required');
       assert.equal(build.with['no-cache-filters'],undefined,'all builds retain caching');
-      assert.ok(build.with['cache-from'].includes('type=gha,scope=qualification-'+build.with.target));
+      assert.ok(build.with['cache-from'].includes('type=gha,scope=qualification-'+cacheScope));
       if(build.with['cache-to']) {
-        assert.equal(exporters[build.with.target],undefined,'one job exports each cache scope');
-        exporters[build.with.target]=build.with['cache-to'];
+        assert.equal(exporters[cacheScope],undefined,'one job exports each cache scope');
+        exporters[cacheScope]=build.with['cache-to'];
       }
       if(build.with.target==='trusted') { trusted=build;trustedJob=job; }
     }
@@ -772,24 +773,23 @@ test('service log capture after a failure runs only once services started and su
     const steps=workflow.jobs[job].steps;
     assert.ok(steps.indexOf(other)<steps.findIndex(s=>s.name==='Retain qualification part reports and logs'),'capture precedes the upload');
   }
-  mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
-  const work=mkdtempSync(join(root,'.agent-layer/tmp/service-log-capture-test-'));
+  const work=mkdtempSync(join(scratch,'service-log-capture-test-'));
   const bin=join(work,'bin'), calls=join(work,'calls');
   mkdirSync(bin);
   for(const tool of ['docker','sudo']) writeFileSync(join(bin,tool),'#!/bin/sh\necho "'+tool+' $*" >> "'+calls+'"\necho "'+tool+' unavailable" >&2\nexit 7\n',{mode:0o755});
-  const capture=cwd=>spawnSync('bash',['--noprofile','--norc','-eo','pipefail','-c',step.run],{cwd,encoding:'utf8',env:{...process.env,PATH:bin+':'+process.env.PATH}});
+  const capture=cwd=>spawnSync('bash',['--noprofile','--norc','-eo','pipefail','-c',step.run],{cwd,encoding:'utf8',env:{...process.env,RUNNER_TEMP:cwd,PATH:bin+':'+process.env.PATH}});
   const unstarted=join(work,'unstarted');
-  mkdirSync(join(unstarted,'.agent-layer/tmp/qualification-abc123'),{recursive:true});
+  mkdirSync(join(unstarted,'qualification-abc123'),{recursive:true});
   let result=capture(unstarted);
   assert.equal(result.status,0,result.stderr);
   assert.equal(existsSync(calls),false,'no Docker command runs when services never started');
-  assert.equal(existsSync(join(unstarted,'.agent-layer/tmp/qualification-services')),false);
+  assert.equal(existsSync(join(unstarted,'qualification-services')),false);
   const started=join(work,'started');
-  mkdirSync(join(started,'.agent-layer/tmp/qualification-abc123'),{recursive:true});
-  writeFileSync(join(started,'.agent-layer/tmp/qualification-abc123/services.log'),'');
+  mkdirSync(join(started,'qualification-abc123'),{recursive:true});
+  writeFileSync(join(started,'qualification-abc123/services.log'),'');
   result=capture(started);
   assert.equal(result.status,0,result.stderr);
-  const logs=join(started,'.agent-layer/tmp/qualification-services');
+  const logs=join(started,'qualification-services');
   const state=readFileSync(join(logs,'state.log'),'utf8');
   for(const failure of ['dmesg failed: 7','docker compose ps failed: 7','docker stats failed: 7']) assert.match(state,new RegExp(failure));
   assert.match(readFileSync(join(logs,'compose.log'),'utf8'),/docker compose logs failed: 7/);
@@ -798,4 +798,21 @@ test('service log capture after a failure runs only once services started and su
   for(const command of step.run.split('\n').filter(line=>/\b(docker|dmesg)\b/.test(line) && !line.trim().startsWith('if '))) {
     assert.match(command,/timeout -k \S+ \S+ (sudo -n )?(docker|dmesg)/,'every Docker and kernel-log command is bounded: '+command.trim());
   }
+});
+
+test('empty RUNNER_TEMP and MAR_QUALIFICATION_ARTIFACT_ROOT fall back to os.tmpdir rather than cwd',()=>{
+  const f=fixture();
+  const fallbackTmp=mkdtempSync(join(scratch,'empty-env-images-tmpdir-'));
+  const consumer=join(f.repo,'consumer-empty-env.mjs');
+  writeFileSync(consumer,'');
+  const result=spawnSync(process.execPath,[f.script,'--targets','grok','--',process.execPath,consumer],{
+    cwd:f.repo,
+    env:{...f.env,TMPDIR:fallbackTmp,RUNNER_TEMP:'',MAR_QUALIFICATION_ARTIFACT_ROOT:''},
+    encoding:'utf8',
+    timeout:120000,
+  });
+  assert.equal(result.status,0,result.stderr);
+  const {directory}=evidence(result);
+  assert.ok(directory.startsWith(fallbackTmp+'/'),'empty overrides must write to TMPDIR, not cwd');
+  assert.equal(readdirSync(f.repo).some(name=>name.startsWith('qualification-images-')),false);
 });

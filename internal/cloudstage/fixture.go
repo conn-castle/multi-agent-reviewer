@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,128 +22,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
-
-// FixturePrepare builds and uploads a deterministic one-commit snapshot for
-// the fixture workflow. It reports failures through the same stage_failure
-// record and phase timing as Prepare; a failure is never a Publish task failure.
-func FixturePrepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
-	defer func() { describeStage(ctx, "fixture-prepare", raw, &outcome, &retErr) }()
-	ctx, outerCancel, err := preparationContext(ctx)
-	defer outerCancel()
-	if err != nil {
-		return preparationFailed("original_budget", err)
-	}
-	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
-	defer cancel()
-	defer func() {
-		if retErr != nil {
-			if ctx.Err() == nil || errors.Is(reviewer.PrimaryFailure(retErr), context.Cause(ctx)) {
-				logEndedDeadline(ctx, slog.LevelError, "run_id", StageRunID(raw), "phase", outcome.Phase)
-			}
-		}
-	}()
-	host = host.defaults()
-	ctx, trace := telemetry.Collect(ctx, "fixture-prepare", StageRunID(raw))
-	defer func() {
-		if retErr != nil {
-			logPreparationMeasurements(ctx, outcome.Phase)
-		}
-	}()
-	if err := trace.CaptureTask(ctx); err != nil {
-		out, err := preparationFailed("initialize_timing", preparationOperationError(ctx, err))
-		out.DiagnosticsIncomplete = true
-		return out, err
-	}
-	phase := telemetry.StartStage(ctx, "decode_request")
-	req, err := DecodePrepare(raw)
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("decode_request", err)
-	}
-	fromStoredInput := req.StoredInput != nil
-	phase = telemetry.StartStage(ctx, "validate_repository")
-	owner, name, err := prepare.ParseRepository(req.Repository)
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("validate_repository", err)
-	}
-	phase = telemetry.StartStage(ctx, "load_artifact_store")
-	store, err := host.loadStore(ctx)
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("load_artifact_store", err)
-	}
-	phase = telemetry.StartStage(ctx, "load_execution_input")
-	err = req.hydrate(ctx, store)
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("load_execution_input", err)
-	}
-	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
-	phase = telemetry.StartStage(ctx, "verify_preparation_replay")
-	replayed, err := replayPreparation(ctx, store, req, nil)
-	phase(err)
-	if err != nil {
-		return preparationFailed("verify_preparation_replay", preparationOperationError(ctx, err))
-	}
-	if replayed {
-		return Outcome{Status: StatusRecorded, Classification: "success"}, nil
-	}
-	phase = telemetry.StartStage(ctx, "create_workspace")
-	root := host.PrepareRoot
-	workDir, err := createPrepareWorkDir(root)
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
-	}
-	logctx.Phase(ctx, "checkout_snapshot")
-	phase = telemetry.StartStage(ctx, "init_fixture_repo")
-	runner := githubcli.Run
-	if host.TokenRunner != nil {
-		// Fixtures need no GitHub token, but retain invocation-local Git state.
-		runner = host.TokenRunner("")
-	}
-	head, err := initFixtureRepoWithRunner(ctx, filepath.Join(workDir, "git"), runner)
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("init_fixture_repo", preparationCapacity(ctx, host, store, req, workDir, err))
-	}
-	phase = telemetry.StartStage(ctx, "pack_checkout")
-	err = prepare.PackCheckoutContext(ctx, filepath.Join(workDir, "git"), filepath.Join(workDir, "checkout.tar.gz"))
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("pack_checkout", preparationCapacity(ctx, host, store, req, workDir, err))
-	}
-	phase = telemetry.StartStage(ctx, "write_diff")
-	err = os.WriteFile(filepath.Join(workDir, "diff.patch"), []byte(fixtureDiff), 0o600)
-	if err != nil {
-		err = failure.Wrap("fixture diff could not be written", err)
-	}
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("write_diff", preparationCapacity(ctx, host, store, req, workDir, err))
-	}
-	phase = telemetry.StartStage(ctx, "build_manifest")
-	prepared, err := fixturePrepared(req, workDir, owner, name, head, host.Now())
-	err = preparationOperationError(ctx, err)
-	phase(err)
-	if err != nil {
-		return preparationFailed("build_manifest", preparationCapacity(ctx, host, store, req, workDir, err))
-	}
-	if commitPhase, err := commitPreparation(ctx, host, store, req.Bucket, prepared, workDir); err != nil {
-		return preparationFailed(commitPhase, err)
-	}
-	out := Outcome{Status: StatusRecorded, Classification: "success"}
-	return out, nil
-}
 
 const fixtureDiff = "diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+repo fixture\n"
 
@@ -384,12 +261,6 @@ func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now 
 		ManifestSHA256: sum,
 		ManifestSize:   size,
 	}, nil
-}
-
-// initFixtureRepo commits the fixture README. Git output is never copied into
-// the error: failures carry a MAR message naming the git operation.
-func initFixtureRepo(ctx context.Context, dir string) (string, error) {
-	return initFixtureRepoWithRunner(ctx, dir, githubcli.Run)
 }
 
 func initFixtureRepoWithRunner(ctx context.Context, dir string, runner githubcli.Runner) (string, error) {

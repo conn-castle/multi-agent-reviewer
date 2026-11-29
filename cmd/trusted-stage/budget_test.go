@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -22,7 +21,7 @@ import (
 // Use the actual handlers; this local fixture observes work before product effects.
 func invokeBudgetHandler(t *testing.T, mode string, ctx context.Context, input preparationInput, check func(context.Context) error, inspect func(context.Context, time.Time)) error {
 	t.Helper()
-	if mode == "prepare" || mode == "fixture-prepare" {
+	if mode == "prepare" {
 		_, err := handlePreparation(ctx, input, mode, t.TempDir(), nil, func(ctx context.Context) error {
 			if inspect != nil {
 				d, _ := ctx.Deadline()
@@ -52,10 +51,7 @@ func TestTrustedHandlerStageReserveMatrix(t *testing.T) {
 		{"physical_runtime", 0, time.Hour, 295 * time.Second, 290 * time.Second},
 		{"forward_stage", -5 * time.Second, time.Hour + 5*time.Second, 2 * time.Hour, 895 * time.Second},
 	} {
-		for _, mode := range []string{"prepare", "fixture-prepare"} {
-			if strings.HasPrefix(mode, "fixture-") && tc.name != "fresh" {
-				continue
-			}
+		for _, mode := range []string{"prepare"} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				now := time.Now()
 				input := inputFor("abcdefghijklmnop")
@@ -88,7 +84,7 @@ func TestTrustedHandlerStageReserveMatrix(t *testing.T) {
 }
 
 func TestTrustedExecutionContractWiring(t *testing.T) {
-	for _, mode := range []string{"prepare", "fixture-prepare"} {
+	for _, mode := range []string{"prepare"} {
 		for _, tc := range []struct {
 			name, deadline string
 			stage          time.Time

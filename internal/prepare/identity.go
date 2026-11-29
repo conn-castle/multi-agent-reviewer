@@ -13,16 +13,38 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
+const maxSafeGitHubID int64 = 9007199254740991
+
+// PullAuthor is the GitHub account that opened the pull request.
+type PullAuthor struct {
+	ID    int64  `json:"id"`
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+
+// Valid reports whether the author carries a positive safe-integer GitHub ID.
+func (a PullAuthor) Valid() bool {
+	return a.ID >= 1 && a.ID <= maxSafeGitHubID
+}
+
+// IsGenuineDependabot reports whether a GitHub PR author matches GitHub's
+// canonical Dependabot bot account.
+func IsGenuineDependabot(authorID int64, authorType, authorLogin string) bool {
+	return licensing.IsGenuineDependabot(authorID, authorType, authorLogin)
+}
+
 // PullIdentity is the small canonical GitHub identity needed before allocating
 // a preparation container. Checkout and diff creation remain preparation work.
 type PullIdentity struct {
-	RepositoryID int64  `json:"repository_id"`
-	Head         string `json:"head"`
-	Base         string `json:"base"`
+	RepositoryID int64       `json:"repository_id"`
+	Head         string      `json:"head"`
+	Base         string      `json:"base"`
+	Author       *PullAuthor `json:"author,omitempty"`
 }
 
 // identityReadLimit bounds the whole read, attempts and waits together, so
@@ -107,6 +129,11 @@ func resolveIdentityOnce(ctx context.Context, client *http.Client, apiURL, token
 		Head struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
+		User *struct {
+			ID    *int64 `json:"id"`
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"user"`
 	}
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&pull); err != nil {
 		return PullIdentity{}, failure.New("invalid GitHub pull request response")
@@ -114,5 +141,16 @@ func resolveIdentityOnce(ctx context.Context, client *http.Client, apiURL, token
 	if pull.Number != number || pull.Base.Repo.ID < 1 || !strings.EqualFold(pull.Base.Repo.FullName, owner+"/"+name) || !validCommit(pull.Head.SHA) || !validCommit(pull.Base.SHA) || pull.Head.SHA == pull.Base.SHA {
 		return PullIdentity{}, failure.New("GitHub pull request identity or commits are invalid")
 	}
-	return PullIdentity{RepositoryID: pull.Base.Repo.ID, Head: pull.Head.SHA, Base: pull.Base.SHA}, nil
+	var author *PullAuthor
+	if pull.User != nil {
+		if pull.User.ID == nil || *pull.User.ID < 1 || *pull.User.ID > maxSafeGitHubID {
+			return PullIdentity{}, failure.New("GitHub pull request author identity is invalid")
+		}
+		author = &PullAuthor{
+			ID:    *pull.User.ID,
+			Login: strings.TrimSpace(pull.User.Login),
+			Type:  strings.TrimSpace(pull.User.Type),
+		}
+	}
+	return PullIdentity{RepositoryID: pull.Base.Repo.ID, Head: pull.Head.SHA, Base: pull.Base.SHA, Author: author}, nil
 }

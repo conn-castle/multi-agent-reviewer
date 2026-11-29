@@ -458,7 +458,7 @@ func TestRecordRollsBackWhenLaterRowConflicts(t *testing.T) {
 	now := time.Date(2026, 9, 4, 4, 0, 0, 0, time.UTC)
 	runID := uniqueRunID(t)
 	rec := successfulRecord(runID, "codexattempt0001", "codexnormal00001", uniqueReviewID(), now)
-	rec.Attempts[1].Scope = "codex"
+	rec.Attempts[1].ReviewerID = "codex"
 	_, err := db.Record(ctx, rec, nil)
 	if err == nil || !strings.Contains(err.Error(), "constraint") || !strings.Contains(err.Error(), "stage_attempts") {
 		t.Fatalf("err=%v", err)

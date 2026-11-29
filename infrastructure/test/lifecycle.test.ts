@@ -1,6 +1,7 @@
 import * as cdk from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
 import { releaseStacks } from "../lib/release";
+import platformLogging from "../lib/platform-logging.json";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
@@ -83,6 +84,7 @@ test("release catalog defaults stay in CloudFormation and every deployed consume
     expect(t.Parameters.CatalogURL).toEqual({
       Type: "String",
       MinLength: 1,
+      MaxLength: 160,
       Default: "https://multiagentreviewer.com/api/releases",
     });
   const controllers = Object.values(lifecycle.Resources).filter(
@@ -206,7 +208,7 @@ test("every update stack log group retains 30 days", () => {
   const groups = Template.fromJSON(release().lifecycle).findResources(
     "AWS::Logs::LogGroup",
   );
-  expect(Object.keys(groups)).toHaveLength(4);
+  expect(Object.keys(groups)).toHaveLength(5);
   for (const [id, group] of Object.entries(groups)) {
     expect({ id, retention: group.Properties?.RetentionInDays }).toEqual({
       id,
@@ -219,7 +221,7 @@ test("the update stack pins function and state machine logging", () => {
   const { assets, lifecycle } = release();
   const update = Template.fromJSON(lifecycle);
   update.resourceCountIs("AWS::ECS::TaskDefinition", 0);
-  update.resourceCountIs("AWS::Logs::LogGroup", 4);
+  update.resourceCountIs("AWS::Logs::LogGroup", 5);
 
   const groups = Object.keys(update.findResources("AWS::Logs::LogGroup"));
   const functions = update.findResources("AWS::Lambda::Function");
@@ -290,10 +292,29 @@ test("update resources retain data and the update page has one URL", () => {
     )
       expect(r.DeletionPolicy).toBe("Retain");
     if (r.Type === "AWS::DynamoDB::Table")
-      expect(r.Properties.TimeToLiveSpecification).toBeUndefined();
+      expect(r.Properties.TimeToLiveSpecification).toEqual({
+        AttributeName: "expires",
+        Enabled: true,
+      });
     if (r.Type === "AWS::S3::Bucket") {
       expect(r.Properties.VersioningConfiguration.Status).toBe("Enabled");
-      expect(r.Properties.LifecycleConfiguration).toBeUndefined();
+      expect(r.Properties.LifecycleConfiguration).toEqual({
+        Rules: [
+          {
+            Id: "ExpireOperationsCache",
+            Status: "Enabled",
+            Prefix: "operations/",
+            ExpirationInDays: 30,
+            NoncurrentVersionExpiration: { NoncurrentDays: 7 },
+          },
+          {
+            Id: "RemoveExpiredOperationsDeleteMarkers",
+            Status: "Enabled",
+            Prefix: "operations/",
+            ExpiredObjectDeleteMarker: true,
+          },
+        ],
+      });
     }
   }
   const functions = Object.entries(t.Resources).filter(
@@ -646,7 +667,13 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
   expect(permits(statements, "s3:PutBucketPolicy", bucket)).toBe(false);
   for (const action of ["s3:GetBucketPolicy", "s3:PutBucketPolicy"]) {
     expect(
-      permits([...deployment, ...policy], action, bucket, secure, refs),
+      permits(
+        [...deployment, ...policy],
+        action,
+        bucket,
+        { ...secure, "aws:ResourceAccount": owner },
+        refs,
+      ),
     ).toBe(true);
   }
   // The starter grants s3:* to the installer. Check how the actual bucket
@@ -673,19 +700,32 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
       refs,
     ),
   ).toBe(true);
-  for (const context of [installerContext, assetContext]) {
-    for (const key of [
-      "releases/fixture/application.json",
-      "runs/fixture/result.json",
-      "snapshots/fixture/sha.tar.gz",
-      "status-queue/fixture/claim.json",
+  const adminContext = {
+    ...secure,
+    "aws:PrincipalArn": `arn:aws:iam::${owner}:role/CustomerAdmin`,
+  };
+  for (const action of ["s3:DeleteObject", "s3:DeleteObjectVersion"]) {
+    expect(
+      permits(
+        [installerGrant, ...policy],
+        action,
+        `${bucket}/runs/fixture/result.json`,
+        adminContext,
+        refs,
+      ),
+    ).toBe(true);
+    for (const marRole of [
+      physicalRole,
+      `arn:aws:iam::${owner}:role/MultiAgentReviewer-ReviewTask-abcd`,
+      `arn:aws:iam::${owner}:role/MultiAgentReviewerLifecycle-ReplayRole-abcd`,
+      `arn:aws:iam::${owner}:role/MultiAgentReviewerLifecyc-PhaseWorkerRole-abcd`,
     ]) {
       expect(
         permits(
-          [installerGrant, ...policy],
-          "s3:PutObjectRetention",
-          `${bucket}/${key}`,
-          context,
+          [{ Effect: "Allow", Action: "s3:*", Resource: "*" }, ...policy],
+          action,
+          `${bucket}/runs/fixture/result.json`,
+          { ...secure, "aws:PrincipalArn": marRole },
           refs,
         ),
       ).toBe(false);
@@ -1080,12 +1120,17 @@ test.each([
 test("application deployment can manage the imported bucket policy and Lambda image policy", () => {
   const deployment = deploymentStatements();
   const bucket = "arn:aws:s3:::marassets-artifacts82dd59a1-4ukiglzx4ptw";
+  const sameAccount = { "aws:ResourceAccount": "111122223333" };
+  const otherAccount = { "aws:ResourceAccount": "444455556666" };
   for (const action of [
     "s3:GetBucketPolicy",
     "s3:PutBucketPolicy",
     "s3:DeleteBucketPolicy",
-  ])
-    expect(permits(deployment, action, bucket)).toBe(true);
+  ]) {
+    expect(permits(deployment, action, bucket, sameAccount)).toBe(true);
+    expect(permits(deployment, action, bucket)).toBe(false);
+    expect(permits(deployment, action, bucket, otherAccount)).toBe(false);
+  }
   for (const action of [
     "s3:PutBucketNotification",
     "s3:PutBucketTagging",
@@ -1111,8 +1156,23 @@ test.each([
     type: "AWS::EC2::SecurityGroup",
     logicalId: "AuroraSgFE0A4948",
     arn: "arn:aws:ec2:us-east-1:111122223333:security-group/sg-0765673bb16c1325c",
-    required: ["ec2:CreateTags", "ec2:DeleteTags"],
-    restricted: ["ec2:DeleteTags"],
+    required: [
+      "ec2:CreateTags",
+      "ec2:DeleteTags",
+      "ec2:AuthorizeSecurityGroupIngress",
+      "ec2:RevokeSecurityGroupIngress",
+      "ec2:AuthorizeSecurityGroupEgress",
+      "ec2:RevokeSecurityGroupEgress",
+      "ec2:DeleteSecurityGroup",
+    ],
+    restricted: [
+      "ec2:DeleteTags",
+      "ec2:AuthorizeSecurityGroupIngress",
+      "ec2:RevokeSecurityGroupIngress",
+      "ec2:AuthorizeSecurityGroupEgress",
+      "ec2:RevokeSecurityGroupEgress",
+      "ec2:DeleteSecurityGroup",
+    ],
     forbidden: ["ec2:DeleteVpc"],
   },
   {
@@ -1151,9 +1211,15 @@ test.each([
       "elasticfilesystem:TagResource",
       "elasticfilesystem:ListTagsForResource",
       "elasticfilesystem:UntagResource",
+      "elasticfilesystem:PutFileSystemPolicy",
       "elasticfilesystem:DeleteTags",
     ],
-    restricted: ["elasticfilesystem:DeleteTags"],
+    restricted: [
+      "elasticfilesystem:TagResource",
+      "elasticfilesystem:UntagResource",
+      "elasticfilesystem:PutFileSystemPolicy",
+      "elasticfilesystem:DeleteTags",
+    ],
     forbidden: [
       "elasticfilesystem:DeleteFileSystem",
       "elasticfilesystem:ClientMount",
@@ -1208,12 +1274,6 @@ test.each([
           }),
         ).toBe(false);
     }
-    if (type === "AWS::EFS::FileSystem")
-      for (const action of [
-        "elasticfilesystem:TagResource",
-        "elasticfilesystem:UntagResource",
-      ])
-        expect(permits(deployment, action, arn)).toBe(true); // Pre-existing grants stay unchanged.
     for (const action of forbidden)
       expect(permits(deployment, action, arn, owned)).toBe(false);
     if (type === "AWS::EC2::SecurityGroup") {
@@ -1325,7 +1385,7 @@ test("every actual application machine is covered by native observers, receipt e
   const machines = Object.entries(application.Resources).filter(
     ([, r]: any) => r.Type === "AWS::StepFunctions::StateMachine",
   );
-  expect(machines.length).toBeGreaterThanOrEqual(8);
+  expect(machines.length).toBeGreaterThanOrEqual(7);
   for (const [id, r] of machines as [string, any][]) {
     expect(r.Properties.StateMachineName).toBeUndefined();
     const name = `${id}-native`,
@@ -2023,6 +2083,26 @@ test("image preparation runs the release worker only after checking its SHA-256"
       .flatMap(actions)
       .filter((a: string) => /^(s3|dynamodb|cloudformation):/.test(a)),
   ).toEqual([]);
+  const applyBuildLogs = Object.entries(resources).filter(
+    ([id, r]: [string, any]) =>
+      id.startsWith("ApplyBuildLogs") && r.Type === "AWS::Logs::LogGroup",
+  );
+  expect(applyBuildLogs).toHaveLength(1);
+  const [buildLogsId, buildLogs] = applyBuildLogs[0] as [string, any];
+  expect(buildLogs.DeletionPolicy).toBe("Retain");
+  expect(buildLogs.Properties.RetentionInDays).toBe(30);
+  expect(build.LogsConfig).toEqual({
+    CloudWatchLogs: {
+      Status: "ENABLED",
+      GroupName: { Ref: buildLogsId },
+    },
+  });
+  const logPolicy = statements.find((s: any) =>
+    actions(s).includes("logs:PutLogEvents"),
+  );
+  expect(logPolicy.Resource).toEqual({
+    "Fn::GetAtt": [buildLogsId, "Arn"],
+  });
 });
 
 test("each controller image publishes a new version and moves the active alias to it", () => {
@@ -2048,7 +2128,10 @@ test("each controller image publishes a new version and moves the active alias t
 // So every logging setting in the description publishes a new version when it
 // changes, even at an unchanged image digest, and the alias moves to it.
 test("every controller's logging settings are part of its active version's description", () => {
-  const resources = template().Resources;
+  const tpl = template();
+  const resources = tpl.Resources;
+  const maxCatalogLength = tpl.Parameters.CatalogURL.MaxLength as number;
+  expect(maxCatalogLength).toBe(160);
   const functions = Object.entries<any>(resources).filter(
     ([, r]) => r.Type === "AWS::Lambda::Function",
   );
@@ -2072,11 +2155,171 @@ test("every controller's logging settings are part of its active version's descr
     expect(LogGroup).toBeDefined();
     expect(Object.keys(settings).length).toBeGreaterThan(0);
     const description = JSON.stringify(version.Properties.Description);
-    for (const [name, value] of Object.entries(settings))
-      expect({ id, description }).toEqual({
-        id,
-        description: expect.stringContaining(`${name}=${value}`),
-      });
+    expect(description).toContain('{"Ref":"ControllerDigest"}');
+    expect(description).toContain('{"Ref":"LogLevel"}');
+    expect(description).toContain('{"Ref":"CatalogURL"}');
+    expect(description).toMatch(/[a-f0-9]{12}/);
+    // Resolved description with worst-case LogLevel and maxLength CatalogURL fits within Lambda Version's 256-char limit.
+    const parts = version.Properties.Description["Fn::Join"][1] as unknown[];
+    const worstCaseCatalog =
+      "https://" + "a".repeat(maxCatalogLength - "https://".length);
+    const resolved = parts
+      .map((part) => {
+        if (typeof part === "string") return part;
+        const ref = (part as { Ref?: string }).Ref;
+        if (ref === "ControllerDigest") return `sha256:${"a".repeat(64)}`;
+        if (ref === "LogLevel") return "DEBUG";
+        if (ref === "CatalogURL") return worstCaseCatalog;
+        return String(part);
+      })
+      .join("");
+    expect(resolved.length).toBeLessThanOrEqual(256);
+  }
+});
+
+test("controller version description hash changes when config, env overrides, or log group changes", () => {
+  const base = template().Resources;
+  const desc = (res: Record<string, any>, id: string) =>
+    JSON.stringify(res[`${id}InitialVersion`].Properties.Description);
+
+  // Sanity: PhaseWorker has MAR_LIFECYCLE_REPLAY, MAR_BACKUP_ROLE, MAR_DEPLOYMENT_ROLE,
+  // and ReplaySchedule runs once per day.
+  expect(
+    base.PhaseWorker.Properties.Environment.Variables.MAR_LIFECYCLE_REPLAY,
+  ).toBeDefined();
+  const replayRule = Object.values<any>(base).find(
+    (r) => r.Type === "AWS::Events::Rule" && r.Properties.ScheduleExpression,
+  );
+  expect(replayRule.Properties.ScheduleExpression).toBe("rate(1 day)");
+
+  // PhaseWorkerRole has ecs:RunTask, iam:PassRole for LifecycleSQL, s3:GetObject on initialization/*,
+  // and lambda:InvokeFunction on Replay:active; ReplayRole can self-requeue.
+  const workerStatements = policiesFor(
+    base,
+    base.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
+  );
+  expect(
+    permits(
+      workerStatements,
+      "ecs:RunTask",
+      "arn:aws:ecs:us-east-1:111122223333:task-definition/multi-agent-reviewer-lifecycle-sql:1",
+      {
+        "ecs:cluster":
+          "arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-c",
+      },
+    ),
+  ).toBe(true);
+  expect(
+    permits(
+      workerStatements,
+      "ecs:RunTask",
+      "arn:aws:ecs:us-east-1:111122223333:task-definition/multi-agent-reviewer-review:1",
+      {
+        "ecs:cluster":
+          "arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-c",
+      },
+    ),
+  ).toBe(false);
+  expect(
+    permits(
+      workerStatements,
+      "iam:PassRole",
+      "arn:aws:iam::111122223333:role/MultiAgentReviewer-LifecycleSQLTaskRole1234-abc",
+      { "iam:PassedToService": "ecs-tasks.amazonaws.com" },
+    ),
+  ).toBe(true);
+  expect(
+    permits(
+      workerStatements,
+      "iam:PassRole",
+      "arn:aws:iam::111122223333:role/MultiAgentReviewer-LifecycleSQLExecutionRole1234-abc",
+      { "iam:PassedToService": "ecs-tasks.amazonaws.com" },
+    ),
+  ).toBe(true);
+  const cacheBucketId = Object.keys(base).find(
+    (id) =>
+      id.startsWith("RecoveryCache") && base[id].Type === "AWS::S3::Bucket",
+  )!;
+  expect(
+    permits(
+      workerStatements,
+      "s3:GetObject",
+      `reference:${cacheBucketId}:Arn/initialization/migration-1.json`,
+    ),
+  ).toBe(true);
+  const replayStatements = policiesFor(
+    base,
+    base.Replay.Properties.Role["Fn::GetAtt"][0],
+  );
+  expect(
+    permits(
+      replayStatements,
+      "lambda:InvokeFunction",
+      "arn:aws:lambda:us-east-1:111122223333:function:MultiAgentReviewerLifecycle-Replay-abc:active",
+    ),
+  ).toBe(true);
+
+  // Verify version descriptions differ across functions with distinct overrides
+  // (e.g. PhaseWorker vs Replay) and contain a 12-hex config hash + CatalogURL.
+  for (const id of ["ControlHTTP", "PhaseWorker", "Failure", "Replay"]) {
+    expect(desc(base, id)).toMatch(/[a-f0-9]{12}/);
+    expect(desc(base, id)).toContain('{"Ref":"CatalogURL"}');
+  }
+  expect(desc(base, "PhaseWorker")).not.toBe(desc(base, "Replay"));
+
+  // Sensitivity: mutating timeout, env override, or logging setting changes the config hash.
+  const synthWithMutation = (
+    mutate: (fn: cdk.aws_lambda.CfnFunction) => void,
+  ) => {
+    const app = new cdk.App({
+      context: JSON.parse(
+        readFileSync(resolve(__dirname, "../cdk.json"), "utf8"),
+      ).context,
+    });
+    releaseStacks(app);
+    const lc = app.node.findChild("MultiAgentReviewerLifecycle") as cdk.Stack;
+    const workerFn = lc.node.findChild(
+      "PhaseWorker",
+    ) as cdk.aws_lambda.CfnFunction;
+    mutate(workerFn);
+    return Template.fromStack(lc).toJSON().Resources;
+  };
+  const baseWorkerDesc = desc(base, "PhaseWorker");
+  expect(
+    desc(
+      synthWithMutation((f) => {
+        f.timeout = 841;
+      }),
+      "PhaseWorker",
+    ),
+  ).not.toBe(baseWorkerDesc);
+  expect(
+    desc(
+      synthWithMutation((f) => {
+        f.addPropertyOverride("Environment.Variables.MAR_BACKUP_ROLE", "other");
+      }),
+      "PhaseWorker",
+    ),
+  ).not.toBe(baseWorkerDesc);
+  expect(
+    desc(
+      synthWithMutation((f) => {
+        f.addPropertyOverride("LoggingConfig.LogGroup", "other-group");
+      }),
+      "PhaseWorker",
+    ),
+  ).not.toBe(baseWorkerDesc);
+  const prevAppLogLevel = platformLogging.lambda.ApplicationLogLevel;
+  platformLogging.lambda.ApplicationLogLevel = "INFO";
+  try {
+    expect(
+      desc(
+        synthWithMutation(() => {}),
+        "PhaseWorker",
+      ),
+    ).not.toBe(baseWorkerDesc);
+  } finally {
+    platformLogging.lambda.ApplicationLogLevel = prevAppLogLevel;
   }
 });
 
@@ -2679,7 +2922,7 @@ test("Pause and the Failure function can list, describe and stop only review-clu
   }
 });
 
-test("the existing artifacts bucket enables Object Lock and expires only code snapshots", () => {
+test("the artifacts bucket keeps Object Lock enabled without default retention and expires transient prefixes", () => {
   const { assets, application } = release();
   expect(assets.Outputs.Bucket.Value).toEqual({ Ref: "Artifacts82DD59A1" });
   expect(assets.Resources.Artifacts82DD59A1).toEqual({
@@ -2693,10 +2936,6 @@ test("the existing artifacts bucket enables Object Lock and expires only code sn
         ],
       },
       ObjectLockEnabled: true,
-      ObjectLockConfiguration: {
-        ObjectLockEnabled: "Enabled",
-        Rule: { DefaultRetention: { Mode: "COMPLIANCE", Days: 90 } },
-      },
       OwnershipControls: {
         Rules: [{ ObjectOwnership: "BucketOwnerEnforced" }],
       },
@@ -2722,9 +2961,64 @@ test("the existing artifacts bucket enables Object Lock and expires only code sn
             Prefix: "snapshots/",
             ExpiredObjectDeleteMarker: true,
           },
+          {
+            Id: "ExpireStatusQueue",
+            Status: "Enabled",
+            Prefix: "status-queue/",
+            ExpirationInDays: 14,
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 },
+          },
+          {
+            Id: "RemoveExpiredStatusQueueDeleteMarkers",
+            Status: "Enabled",
+            Prefix: "status-queue/",
+            ExpiredObjectDeleteMarker: true,
+          },
+          {
+            Id: "ExpireReleaseTemplates",
+            Status: "Enabled",
+            Prefix: "releases/",
+            ExpirationInDays: 30,
+            NoncurrentVersionExpiration: { NoncurrentDays: 7 },
+          },
+          {
+            Id: "RemoveExpiredReleaseDeleteMarkers",
+            Status: "Enabled",
+            Prefix: "releases/",
+            ExpiredObjectDeleteMarker: true,
+          },
         ],
       },
     },
+  });
+  const ecrRepos = Object.values<any>(assets.Resources).filter(
+    (r) => r.Type === "AWS::ECR::Repository",
+  );
+  expect(ecrRepos).toHaveLength(1);
+  expect(
+    JSON.parse(ecrRepos[0].Properties.LifecyclePolicy.LifecyclePolicyText),
+  ).toEqual({
+    rules: [
+      {
+        rulePriority: 1,
+        selection: {
+          tagStatus: "tagged",
+          tagPrefixList: ["v"],
+          countType: "imageCountMoreThan",
+          countNumber: 45,
+        },
+        action: { type: "expire" },
+      },
+      {
+        rulePriority: 2,
+        selection: {
+          tagStatus: "untagged",
+          countType: "imageCountMoreThan",
+          countNumber: 9,
+        },
+        action: { type: "expire" },
+      },
+    ],
   });
   expect(assets.Resources.ArtifactsNotificationsD4332B5E).toMatchObject({
     Type: "Custom::S3BucketNotifications",
@@ -2738,51 +3032,17 @@ test("the existing artifacts bucket enables Object Lock and expires only code sn
   );
 });
 
-test("retention can be set only by the designated writers within their scopes", () => {
+test("ReviewRetention and per-object Object Lock grants are completely removed from the application", () => {
   const { application } = release();
   const resources = application.Resources;
-  const roleID = (prefix: string) => {
-    const roles = Object.keys(resources).filter(
-      (id) => id.startsWith(prefix) && resources[id].Type === "AWS::IAM::Role",
-    );
-    expect(roles).toHaveLength(1);
-    return roles[0];
-  };
-  const renewal = roleID("ReviewRetentionRole");
-  const prepare = [
-    "PrepareTaskTaskRole",
-    "FixturePrepareTaskTaskRole",
-    "PrepareLambdaServiceRole",
-    "FixturePrepareLambdaServiceRole",
-  ].map(roleID);
-  const status = roleID("ReviewStatusServiceRole");
-  const bucket = "arn:aws:s3:::ArtifactsBucket-native";
-  const history = ["runs/", "ecs-stop-reports/", "deployments/"];
-  const scopes = [
-    {
-      roles: [renewal],
-      patterns: history.map((prefix) => prefix + "*"),
-      days: 90,
-      keys: [
-        "runs/fixture/result.json",
-        "ecs-stop-reports/fixture.json",
-        "deployments/fixture.json",
-      ],
-    },
-    {
-      roles: prepare,
-      patterns: ["snapshots/*/*.tar.gz"],
-      days: 1,
-      keys: ["snapshots/fixture/file.tar.gz"],
-    },
-    {
-      roles: [status],
-      patterns: ["status-queue/*"],
-      days: 1,
-      keys: ["status-queue/fixture/claim.json"],
-    },
-  ];
-  const allAllowed = new Set(scopes.flatMap(({ roles }) => roles));
+  expect(
+    Object.keys(resources).filter((id) => id.startsWith("ReviewRetention")),
+  ).toEqual([]);
+  expect(
+    Object.values<any>(resources).filter(
+      (r) => r.Type === "Custom::ReviewRetentionCutoff",
+    ),
+  ).toEqual([]);
   for (const [id, role] of Object.entries<any>(resources)) {
     if (role.Type !== "AWS::IAM::Role") continue;
     const inline = (role.Properties.Policies ?? []).flatMap(
@@ -2791,144 +3051,73 @@ test("retention can be set only by the designated writers within their scopes", 
     const grants = [...inline, ...policiesFor(resources, id)].filter((s) =>
       actions(s).includes("s3:PutObjectRetention"),
     );
-    if (!allAllowed.has(id)) {
-      expect(grants).toEqual([]);
-      continue;
-    }
-    const { patterns, days, keys } = scopes.find(({ roles }) =>
-      roles.includes(id),
-    )!;
-    expect(
-      grants.map((s) => ({
-        ...s,
-        Resource: [literal(s.Resource)].flat().sort(),
-      })),
-    ).toEqual([
-      {
-        Effect: "Allow",
-        Action: "s3:PutObjectRetention",
-        Resource: patterns.map((p) => `${bucket}/${p}`).sort(),
-        Condition: {
-          StringEquals: { "s3:object-lock-mode": "COMPLIANCE" },
-          NumericLessThanEquals: {
-            "s3:object-lock-remaining-retention-days": days + 1,
-          },
-        },
-      },
-    ]);
-    const allowed = (key: string, remainingDays: number) =>
-      permits(grants, "s3:PutObjectRetention", `${bucket}/${key}`, {
-        "s3:object-lock-mode": "COMPLIANCE",
-        "s3:object-lock-remaining-retention-days": String(remainingDays),
-      });
-    // A client one second ahead of S3 can round up one day.
-    for (const key of keys) {
-      expect(allowed(key, Math.ceil((days * 86400 + 1) / 86400))).toBe(true);
-      expect(allowed(key, days + 2)).toBe(false);
-    }
+    expect(grants).toEqual([]);
   }
+  const raw = JSON.stringify(application);
+  expect(raw).not.toContain("MAR_SHORT_RETENTION_PREFIX");
+  expect(raw).not.toContain("MAR_REVIEW_RETENTION_ACTIVATED");
   const [policy] = Object.entries<any>(resources).filter(([id]) =>
     id.startsWith("ArtifactsPolicy"),
   );
   expect(
-    policy[1].Properties.PolicyDocument.Statement.slice(2).map((s: any) => ({
-      ...s,
-      ...(s.Resource ? { Resource: literal(s.Resource) } : {}),
-      ...(s.NotResource ? { NotResource: literal(s.NotResource) } : {}),
-      ...(s.Condition
-        ? {
-            Condition: {
-              ArnNotEquals: {
-                "aws:PrincipalArn": literal(
-                  s.Condition.ArnNotEquals["aws:PrincipalArn"],
-                ),
-              },
-            },
-          }
-        : {}),
-    })),
-  ).toEqual([
-    ...scopes.map(({ roles, patterns }) => ({
-      Effect: "Deny",
-      Principal: "*",
-      Action: "s3:PutObjectRetention",
-      Resource: patterns.map((p) => `${bucket}/${p}`),
-      Condition: {
-        ArnNotEquals: {
-          "aws:PrincipalArn": roles.map((r) => `reference:${r}:Arn`),
-        },
-      },
-    })),
-    {
-      Effect: "Deny",
-      Principal: "*",
-      Action: "s3:PutObjectRetention",
-      NotResource: scopes.flatMap(({ patterns }) =>
-        patterns.map((p) => `${bucket}/${p}`),
-      ),
-    },
-    {
-      Effect: "Deny",
-      Principal: "*",
-      Action: ["s3:BypassGovernanceRetention", "s3:PutObjectLegalHold"],
-      Resource: `${bucket}/*`,
-    },
+    policy[1].Properties.PolicyDocument.Statement.map((s: any) => s.Sid),
+  ).toEqual(["DenyInsecureTransport", "DenyArtifactDeletion"]);
+});
+
+test("lifecycle stack emits baseline CloudWatch alarms without SNS or explicit alarmName", () => {
+  const { lifecycle } = release();
+  const alarms = Object.entries<any>(lifecycle.Resources).filter(
+    ([, r]) => r.Type === "AWS::CloudWatch::Alarm",
+  );
+  expect(alarms.map(([id]) => id.replace(/[A-F0-9]{8}$/, "")).sort()).toEqual([
+    "AlarmFailureErrors",
+    "AlarmPhaseWorkerErrors",
+    "AlarmReplayErrors",
+    "AlarmWorkflowFailed",
+    "AlarmWorkflowTimedOut",
   ]);
-  const fnID = Object.keys(resources).find(
-    (id) =>
-      id.startsWith("ReviewRetention") &&
-      resources[id].Type === "AWS::Lambda::Function",
-  )!;
-  expect(resources[fnID].Properties).toMatchObject({
-    ImageConfig: { EntryPoint: ["/var/runtime/review-retention"] },
-    Timeout: 900,
-    Role: { "Fn::GetAtt": [renewal, "Arn"] },
-  });
+  for (const [, alarm] of alarms) {
+    expect(alarm.Properties.AlarmName).toBeUndefined();
+    expect(alarm.Properties.AlarmActions).toBeUndefined();
+    expect(alarm.Properties.OKActions).toBeUndefined();
+    expect(alarm.Properties.InsufficientDataActions).toBeUndefined();
+    expect(alarm.Properties.EvaluationPeriods).toBe(1);
+    expect(alarm.Properties.Threshold).toBe(1);
+    expect(alarm.Properties.TreatMissingData).toBe("notBreaching");
+  }
   expect(
-    resources[fnID].Properties.ReservedConcurrentExecutions,
+    Object.values<any>(lifecycle.Resources).filter((r) =>
+      r.Type.startsWith("AWS::SNS::"),
+    ),
+  ).toEqual([]);
+});
+
+test("functionUrlConcurrencyCap optionally caps ControlHTTP without setting ReservedConcurrentExecutions by default", () => {
+  const { lifecycle: baseline } = release();
+  expect(
+    baseline.Resources.ControlHTTP.Properties.ReservedConcurrentExecutions,
   ).toBeUndefined();
-  const rules = Object.values<any>(resources).filter(
-    (r) =>
-      r.Type === "AWS::Events::Rule" &&
-      r.Properties.Targets?.some(
-        (t: any) => t.Arn?.["Fn::GetAtt"]?.[0] === fnID,
-      ),
-  );
-  expect(rules.map((r) => r.Properties.ScheduleExpression)).toEqual([
-    "rate(1 day)",
-  ]);
-  const statements =
-    resources[renewal].Properties.Policies[0].PolicyDocument.Statement;
-  expect(statements.flatMap(actions).sort()).toEqual([
-    "dynamodb:UpdateItem",
-    "kms:Decrypt",
-    "kms:DescribeKey",
-    "kms:Encrypt",
-    "kms:GenerateDataKey",
-    "logs:CreateLogStream",
-    "logs:PutLogEvents",
-    "s3:GetObjectRetention",
-    "s3:ListBucketVersions",
-    "s3:PutObjectRetention",
-  ]);
-  expect(
-    statements.find((s: any) => actions(s).includes("s3:ListBucketVersions")),
-  ).toMatchObject({
-    Condition: { StringEquals: { "s3:prefix": history } },
+
+  const cdkContext = JSON.parse(
+    readFileSync(resolve(__dirname, "../cdk.json"), "utf8"),
+  ).context;
+  const app = new cdk.App({
+    context: { ...cdkContext, functionUrlConcurrencyCap: "10" },
   });
-  const retentionRead = statements.find((s: any) =>
-    actions(s).includes("s3:GetObjectRetention"),
-  );
-  expect(literal(retentionRead.Resource).sort()).toEqual(
-    history.map((prefix) => `${bucket}/${prefix}*`).sort(),
-  );
+  releaseStacks(app);
+  const capped = Template.fromStack(
+    app.node.findChild("MultiAgentReviewerLifecycle") as cdk.Stack,
+  ).toJSON();
   expect(
-    statements.find((s: any) => actions(s).includes("dynamodb:UpdateItem")),
-  ).toMatchObject({
-    Condition: {
-      "ForAllValues:StringEquals": {
-        "dynamodb:LeadingKeys": ["review-retention"],
-      },
-    },
-  });
+    capped.Resources.ControlHTTP.Properties.ReservedConcurrentExecutions,
+  ).toBe(10);
+
+  for (const invalid of ["0", "-1", "1.5", "abc", "", true, null]) {
+    const badApp = new cdk.App({
+      context: { ...cdkContext, functionUrlConcurrencyCap: invalid },
+    });
+    expect(() => releaseStacks(badApp)).toThrow(
+      "functionUrlConcurrencyCap must be a positive integer",
+    );
+  }
 });

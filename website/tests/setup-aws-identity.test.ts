@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -152,18 +153,14 @@ test("setup registration proves the selected AWS account and binds its signature
 // do. Only an unavailable go executable (ENOENT) skips: any other failure to
 // run the fixture, and a missing or invalid fixture after it runs, fails.
 test("the real installer AWS SDK signature crosses the website registration boundary", (t) => {
-  const root = resolve(import.meta.dirname, "../.."),
-    scratch = join(root, ".agent-layer/tmp");
-  // Gitignored scratch may not exist in a fresh checkout.
-  mkdirSync(scratch, { recursive: true });
-  const directory = mkdtempSync(join(scratch, "setup-identity-contract-"));
+  const root = resolve(import.meta.dirname, "../..");
+  const directory = mkdtempSync(join(tmpdir(), "setup-identity-contract-"));
   const file = join(directory, "identity.json");
   const binary = join(
     directory,
     process.platform === "win32" ? "signer.test.exe" : "signer.test",
   );
-  // Keep identity.json as evidence, but never accumulate the large binary.
-  t.after(() => rmSync(binary, { force: true }));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   try {
     // A fresh Go cache must compile the installer and AWS SDK dependencies.
     // Give compilation its own bound instead of consuming the fixture's limit.

@@ -48,8 +48,10 @@ func TestAcceptedLifecycleDeliveryLaunchReceiptDoesNotExpireDuringLongRecovery(t
 	for key, record := range f.store.records {
 		if strings.HasPrefix(key, "lifecycle-review:") {
 			receipts++
-			if record.Expires != 0 || record.ReviewStart == nil {
-				t.Fatalf("accepted delivery could expire or lose native identity: %+v", record)
+			wantMin := f.now.Add(29 * 24 * time.Hour).Unix()
+			wantMax := f.now.Add(31 * 24 * time.Hour).Unix()
+			if record.Expires < wantMin || record.Expires > wantMax || record.ReviewStart == nil {
+				t.Fatalf("accepted delivery TTL or native identity wrong: %+v", record)
 			}
 		}
 	}

@@ -134,7 +134,7 @@ func (r ExecutionEnd) validate(run string, generation int64, redrive int32) erro
 	}
 	if r.Admission != nil {
 		switch *r.Admission {
-		case "duplicate_head", "review_limit_reached", "no_changes":
+		case "duplicate_head", "review_limit_reached", "no_changes", "license_blocked":
 			if r.Status != "SUCCEEDED" {
 				return executionEndInvalid
 			}

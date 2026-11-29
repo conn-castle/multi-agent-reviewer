@@ -66,10 +66,7 @@ Do not claim that a particular file was read without emitted evidence.
   `internal/cloudstage/consolidate.go`, `internal/cloudstage/child.go`: hosted
   inputs, identities, permissions, and separate Normalize and Consolidate runtimes.
 - `internal/stage/normalize.go`, `internal/stage/consolidate.go`: shared
-  hosted/local normalization and consolidation loading, validation, and commit.
-- `internal/reviewpr/run.go`, `internal/reviewpr/findings.go`,
-  `internal/containerrun/docker.go`, `internal/containerrun/names.go`: local
-  container invocations, isolation, and model settings.
+  normalization and consolidation loading, validation, and commit.
 - `internal/reviewer/process.go`, `internal/reviewer/runtime.go`,
   `internal/reviewer/authstate.go`, `internal/reviewer/evidence.go`: child
   environment, credential projection, and safe diagnostic capture.

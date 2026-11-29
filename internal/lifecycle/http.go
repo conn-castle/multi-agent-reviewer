@@ -46,23 +46,30 @@ type updatePage struct {
 }
 
 var updateTemplate = template.Must(template.New("update").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Update MAR</title>{{template "brand-head"}}{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css"><style>
-.update-page .installation-summary{grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:14px 18px;margin-bottom:22px}
+main.update-page{max-width:920px}
+.update-page .installation-summary{grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:14px 18px;margin-bottom:18px}
 .update-page .installation-summary .metadata{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px 8px;font-size:13px}
 .update-page .metadata dt{margin:0}.update-page .metadata dd{font-weight:400;margin-right:16px}
-.update-page details{overflow-wrap:anywhere}.update-page .options nav{display:flex;align-items:flex-start;flex-direction:column;gap:12px;margin-top:16px}
-.update-page .options form{margin:0}.update-page .progress{font-size:14px;color:var(--muted)}
-.update-page .guidance>div{padding:12px 0}.update-page #action-feedback:empty{display:none}
-.update-page #update-freshness{margin:18px 0;font-size:13px}
+.update-page .panel{padding:22px 26px}.update-page .milestones{gap:16px 20px;padding:0 0 20px}
+.update-page .current{padding-top:20px}.update-page .current h2{margin:0 0 10px}.update-page .description{margin:0 0 12px}
+.update-page .progress{margin:0 0 14px;font-size:14px;color:var(--muted)}
+.update-page .guidance>div{padding:12px 0}.update-page .notice{margin:16px 0 0}
+.update-page #action-feedback:empty{display:none}.update-page #update-freshness{margin:14px 0 0;font-size:13px}
+.update-page details{overflow-wrap:anywhere;padding-top:14px;margin-top:16px}
+.update-page details .context{margin:12px 0 0;padding:14px 18px}
+.update-page .options nav{display:flex;align-items:flex-start;flex-direction:column;gap:12px;margin-top:16px}
+.update-page .options form{margin:0}
+@media(max-width:700px){.update-page .panel{padding:18px}.update-page .milestones{gap:10px}}
 @media(max-width:600px){.update-page .installation-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.update-page .installation-summary>div:nth-child(3){grid-column:1/-1}.update-page .installation-summary .metadata{display:grid;grid-template-columns:auto 1fr}.update-page .metadata dd{margin:0}}
 @media(max-width:360px){.update-page .installation-summary{grid-template-columns:minmax(0,1fr)}}
 </style>{{if .Actor.ID}}<script src="/assets/update.js" defer></script>{{end}}</head><body>{{template "journey-header"}}<main class="update-page" data-revision="{{.State.Revision}}" data-progress="{{.Progress}}" data-pending="{{.Pending}}" data-unreadable="{{.Unreadable}}"><section aria-labelledby="journey-title"><p class="overline">Your AWS installation</p><h1 id="journey-title">Update MAR.</h1>{{if .Actor.ID}}<dl class="context installation-summary" aria-label="Installation details"><div><dt>AWS account</dt><dd>{{.Installation.Account}}</dd></div><div><dt>Region</dt><dd>{{.Installation.Region}}</dd></div><div><dt>Version</dt><dd>{{.State.Binding.Version}}{{if .Candidate}} → {{.Candidate.Version}}{{end}}</dd></div><div class="metadata"><dt>GitHub administrator</dt><dd>@{{.Installation.Administrator}}</dd><dt>Waiting review requests</dt><dd>{{.Pending}}</dd></div></dl>{{end}}
 <div class="panel">{{template "journey-steps" .Steps}}<section class="current" aria-labelledby="current-title"><h2 id="current-title">{{.Heading}}</h2><p class="description" role="status">{{.Description}}</p>{{if .Progress}}<p class="progress">{{.Progress}}</p>{{end}}<dl class="guidance"><div><dt>Next</dt><dd>{{template "wait-icon"}}<span>{{.Next}}</span></dd></div></dl>
-{{if .Confirmation}}<p role="status">{{.Confirmation}}</p>{{end}}{{if .Paused}}<div class="notice warning" role="status">{{template "alert-icon"}}<span><strong>New reviews are paused.</strong>Waiting requests are saved and run when reviews reopen.</span></div>{{end}}{{if .Blocker}}<div class="notice warning" role="alert">{{template "alert-icon"}}<span>{{.Blocker}}</span></div>{{end}}
+{{if .Confirmation}}<p role="status">{{.Confirmation}}</p>{{end}}{{if .Paused}}<div class="notice warning" role="status">{{template "alert-icon"}}<span><strong>New reviews are paused.</strong> Waiting requests are saved and run when reviews reopen.</span></div>{{end}}{{if .Blocker}}<div class="notice warning" role="alert">{{template "alert-icon"}}<span>{{.Blocker}}</span></div>{{end}}
 {{if not .Actor.ID}}<form action="/auth/login" method="post"><div class="actions"><button>Sign in with GitHub</button></div></form>{{else}}
-{{if .Owner}}{{if .Button}}<form action="/actions/{{.Command}}" method="post" data-busy-label="Starting…"><input type="hidden" name="csrf" value="{{.Actor.CSRF}}"><input type="hidden" name="revision" value="{{.Revision}}"><input type="hidden" name="readiness" value="{{.Readiness}}"><div class="actions"><button>{{.Button}}</button></div></form>{{end}}{{else}}<p>Only the installation owner can start an update. Administrator access permits viewing status.</p>{{end}}<p id="action-feedback" role="status" aria-live="polite"></p>
+{{if .Owner}}{{if .Button}}<form action="/actions/{{.Command}}" method="post" data-busy-label="Starting…"><input type="hidden" name="csrf" value="{{.Actor.CSRF}}"><input type="hidden" name="revision" value="{{.Revision}}"><input type="hidden" name="readiness" value="{{.Readiness}}"><div class="actions"><button>{{.Button}}</button></div></form>{{end}}{{else}}<p>Only the installation owner can start an update. Administrator access permits viewing status.</p>{{end}}<p id="action-feedback" role="status" aria-live="polite"></p><p id="update-freshness" class="muted">{{if .Poll}}Updates automatically. Closing this page does not stop the update.{{else}}Reload to check the latest status.{{end}}</p>
 <details><summary>What the update does</summary><p>MAR prepares the new version while reviews keep running, pauses new reviews and waits for running reviews to finish, backs up review history and settings with AWS Backup, updates the installation with CloudFormation, checks it, then resumes reviews. Requests that arrive while reviews are paused run afterwards.</p><p>AWS Backup deletes the pre-update backups after 30 days. The update refuses to run if it would remove or replace a database, table, bucket, file system, encryption key, backup vault or secret.</p></details>
 {{if .Operation}}<details><summary>Update details</summary><dl class="context"><div><dt>Update</dt><dd>{{.Operation.ID}}</dd></div><div><dt>Last reported</dt><dd>{{.Operation.Updated}}</dd></div><div><dt>AWS diagnostics</dt><dd>{{if .DiagnosticURL}}<a href="{{.DiagnosticURL}}" target="_blank" rel="noopener noreferrer">View the update in Step Functions</a>{{else}}Execution link unavailable{{end}}</dd></div>{{range $kind, $job := .Operation.Backups}}<div><dt>Backup · {{$kind}}</dt><dd>{{$job.State}} {{$job.Job}}</dd></div>{{end}}</dl></details>{{end}}
-<p id="update-freshness" class="muted">{{if .Poll}}Updates automatically. Closing this page does not stop the update.{{else}}Reload to check the latest status.{{end}}</p><details class="options"><summary>More options</summary><nav aria-label="Update options"><a href="/">Refresh status</a>{{if .State.Binding.ManagementOrigin}}<a href="{{.State.Binding.ManagementOrigin}}/">Open review dashboard</a>{{end}}<form action="/auth/logout" method="post"><input type="hidden" name="csrf" value="{{.Actor.CSRF}}"><button class="text-button">Sign out</button></form></nav></details>{{end}}</section></div></section></main>{{template "journey-footer"}}</body></html>` + branding.Journey + branding.Templates))
+<details class="options"><summary>More options</summary><nav aria-label="Update options"><a href="/">Refresh status</a>{{if .State.Binding.ManagementOrigin}}<a href="{{.State.Binding.ManagementOrigin}}/">Open review dashboard</a>{{end}}<form action="/auth/logout" method="post"><input type="hidden" name="csrf" value="{{.Actor.CSRF}}"><button class="text-button">Sign out</button></form></nav></details>{{end}}</section></div></section></main>{{template "journey-footer"}}</body></html>` + branding.Journey + branding.Templates))
 
 const updateScript = `let polling=false,submitting=false;const root=document.querySelector('main');
 document.addEventListener('submit',event=>{const form=event.target;if(!form.matches('form[method="post"]'))return;if(submitting){event.preventDefault();return}submitting=true;form.setAttribute('aria-busy','true');for(const button of document.querySelectorAll('form button')){button.dataset.label=button.textContent;button.disabled=true}const button=form.querySelector('button');if(button)button.textContent=form.dataset.busyLabel||'Submitting…';document.getElementById('action-feedback').textContent='Request sent. Waiting for confirmation…'});
@@ -88,9 +95,9 @@ func progress(o *Operation) string {
 		return "Preparing the new version's images. Reviews keep running."
 	case "pause":
 		if o.Quiesced || o.Reviews != nil {
-			return "Reviews paused." + preparing
+			return "Active reviews finished." + preparing
 		}
-		return "Waiting for running reviews to finish." + preparing
+		return "Checking active reviews." + preparing
 	case "backup":
 		done := 0
 		for _, job := range o.Backups {
@@ -234,7 +241,7 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 		p.Heading = StepLabels[current] + "."
 		p.Description = map[string]string{
 			"prepare": "Preparing the new version. Reviews keep running.",
-			"pause":   "New reviews are paused while running reviews finish. Only tasks left behind by a review that has already ended are stopped.",
+			"pause":   "Active reviews finish before backing up. Only orphaned tasks left behind by ended reviews are stopped.",
 			"backup":  "Backing up review history and settings with AWS Backup.",
 			"apply":   "Updating the installation with CloudFormation. A failed stack update rolls back automatically.",
 			"check":   "Checking that every stack is at the new version, the pages respond and no review history was lost.",

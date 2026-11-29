@@ -10,6 +10,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -39,6 +40,7 @@ type Result struct {
 	BaseCommit     string
 	HeadCommit     string
 	MergeBase      string
+	Author         *PullAuthor
 	PreparedAt     time.Time
 	CheckoutDir    string
 	Manifest       Manifest
@@ -86,10 +88,10 @@ func ParseRepository(value string) (owner, name string, err error) {
 	if !ok || strings.Contains(name, "/") {
 		return "", "", failure.New("repository must be owner/name")
 	}
-	if err := validRepoSegment(owner); err != nil {
+	if !githubapp.ValidOwner(owner) {
 		return "", "", failure.New("repository owner is invalid")
 	}
-	if err := validRepoSegment(name); err != nil {
+	if !githubapp.ValidRepository(name) {
 		return "", "", failure.New("repository name is invalid")
 	}
 	return owner, name, nil
@@ -204,6 +206,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 		BaseCommit:     resolved.BaseCommit,
 		HeadCommit:     resolved.HeadCommit,
 		MergeBase:      resolved.MergeBase,
+		Author:         resolved.Author,
 		PreparedAt:     observed,
 		CheckoutDir:    checkout,
 		Manifest:       manifest,
@@ -217,10 +220,10 @@ func validateRequest(req Request) error {
 	if !artifacts.ValidID(req.RunID) {
 		return failure.New("run id is invalid")
 	}
-	if err := validRepoSegment(req.Owner); err != nil {
+	if !githubapp.ValidOwner(req.Owner) {
 		return failure.New("repository owner is invalid")
 	}
-	if err := validRepoSegment(req.Name); err != nil {
+	if !githubapp.ValidRepository(req.Name) {
 		return failure.New("repository name is invalid")
 	}
 	if req.PullNumber < 1 {
@@ -231,19 +234,6 @@ func validateRequest(req Request) error {
 	}
 	if req.WorkDir == "" || !filepath.IsAbs(req.WorkDir) {
 		return failure.New("preparation directory must be an absolute path")
-	}
-	return nil
-}
-
-func validRepoSegment(value string) error {
-	if value == "" || len(value) > 100 {
-		return failure.New("invalid")
-	}
-	for i, r := range value {
-		ok := r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.'
-		if !ok || (i == 0 && r == '-') || (i == 0 && r == '.' && value != ".github") {
-			return failure.New("invalid")
-		}
 	}
 	return nil
 }

@@ -87,7 +87,7 @@ var allocations = map[Unit]Allocation{
 	WebhookAccepted:   {Target: 1_770, Observed: 1_607, Lambda: true},
 	WebhookIgnored:    {Target: 1_240, Observed: 1_120, Lambda: true},
 	Admission:         {Target: 1_680, Observed: 1_526, Lambda: true},
-	PrepareLambda:     {Target: 1_610, Observed: 1_458, Lambda: true},
+	PrepareLambda:     {Target: 1_980, Observed: 1_793, Lambda: true},
 	PrepareCapacity:   {Target: 1_910, Observed: 1_729, Lambda: true},
 	PrepareTask:       {Target: 1_050, Observed: 946},
 	Review:            {Target: 1_960, Observed: 1_773},

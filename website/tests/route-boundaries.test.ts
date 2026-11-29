@@ -2,7 +2,7 @@ import { SSMClient } from "@aws-sdk/client-ssm";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,84 +23,87 @@ async function boundary(
   realClerk = false,
   decision = owner === undefined ? undefined : "ready",
 ) {
-  const root =
-    process.env.TMPDIR ??
-    fileURLToPath(new URL("../../.agent-layer/tmp/", import.meta.url));
-  mkdirSync(root, { recursive: true });
-  const directory = mkdtempSync(join(root, "website-boundary-"));
+  const directory = mkdtempSync(join(tmpdir(), "website-boundary-"));
   const outfile = join(directory, "boundary.mjs");
-  await build({
-    entryPoints: [fileURLToPath(new URL(`../${entry}`, import.meta.url))],
-    outfile,
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    jsx: "automatic",
-    plugins: [
-      {
-        name: "boundary-dependencies",
-        setup(build) {
-          // Server code loads Clerk with dynamic import(); client components
-          // import it statically and are only client references on the server.
-          // Unready, a server import fails at module init, as Clerk would then
-          // keep an empty secret for the life of the process.
-          build.onResolve(
-            { filter: /^@clerk\/nextjs(?:\/server)?$/ },
-            ({ kind }) =>
-              realClerk
-                ? undefined
-                : {
-                    path:
-                      owner === undefined && kind === "dynamic-import"
-                        ? "clerk-unready-server"
-                        : "clerk",
-                    namespace: "fixture",
-                  },
-          );
-          build.onResolve({ filter: /^next\/navigation$/ }, () => ({
-            path: "navigation",
-            namespace: "fixture",
-          }));
-          build.onResolve({ filter: /^next\/headers$/ }, () => ({
-            path: "headers",
-            namespace: "fixture",
-          }));
-          build.onResolve(
-            { filter: /\/(?:account-store|licensing-aws)$/ },
-            () => ({ path: "storage", namespace: "fixture" }),
-          );
-          build.onResolve({ filter: /\.css$/ }, () => ({
-            path: "css",
-            namespace: "fixture",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "fixture" }, ({ path }) => ({
-            contents:
-              path === "clerk-unready-server"
-                ? 'throw new Error("Clerk server SDK imported before its secret loaded")'
-                : path === "clerk" && owner !== undefined
-                  ? `export async function auth(){return {userId:${JSON.stringify(owner)}}}; export function Show(){return null}; export function SignOutButton(){return null}`
-                  : path === "storage" && owner !== undefined
-                    ? `export function accountStore(){return {limitLookup:async()=>{}}}; export async function licensing(){throw new Error("Unexpected licensing lookup")}`
-                    : path === "clerk"
-                      ? 'export function ClerkProvider(){throw new Error("Unready Clerk provider rendered")}; export function Show(){throw new Error("Unready Clerk UI rendered")}; export function SignOutButton(){throw new Error("Unready account rendered")}; export async function auth(){throw new Error("Unready authentication invoked")}; export async function currentUser(){throw new Error("Unready user lookup")}; export function clerkMiddleware(){throw new Error("Unready Clerk middleware invoked")}'
-                      : path === "headers"
-                        ? `export async function headers(){return new Headers(${JSON.stringify(decision ? { "x-mar-authentication": decision } : {})})}`
-                        : path === "navigation"
-                          ? 'export function usePathname(){return "/"}; export function redirect(){throw new Error("Unexpected redirect")}'
-                          : path === "storage"
-                            ? 'export function accountStore(){throw new Error("Unexpected account storage write")}; export async function licensing(){throw new Error("Unexpected licensing lookup")}'
-                            : "",
-            loader: "js",
-          }));
-          build.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
-            path: require.resolve(path),
-            external: true,
-          }));
+  try {
+    await build({
+      entryPoints: [fileURLToPath(new URL(`../${entry}`, import.meta.url))],
+      outfile,
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      jsx: "automatic",
+      plugins: [
+        {
+          name: "boundary-dependencies",
+          setup(build) {
+            // Server code loads Clerk with dynamic import(); client components
+            // import it statically and are only client references on the server.
+            // Unready, a server import fails at module init, as Clerk would then
+            // keep an empty secret for the life of the process.
+            build.onResolve(
+              { filter: /^@clerk\/nextjs(?:\/server)?$/ },
+              ({ kind }) =>
+                realClerk
+                  ? undefined
+                  : {
+                      path:
+                        owner === undefined && kind === "dynamic-import"
+                          ? "clerk-unready-server"
+                          : "clerk",
+                      namespace: "fixture",
+                    },
+            );
+            build.onResolve({ filter: /^next\/navigation$/ }, () => ({
+              path: "navigation",
+              namespace: "fixture",
+            }));
+            build.onResolve({ filter: /^next\/headers$/ }, () => ({
+              path: "headers",
+              namespace: "fixture",
+            }));
+            build.onResolve(
+              { filter: /\/(?:account-store|licensing-aws)$/ },
+              () => ({ path: "storage", namespace: "fixture" }),
+            );
+            build.onResolve({ filter: /\.css$/ }, () => ({
+              path: "css",
+              namespace: "fixture",
+            }));
+            build.onLoad(
+              { filter: /.*/, namespace: "fixture" },
+              ({ path }) => ({
+                contents:
+                  path === "clerk-unready-server"
+                    ? 'throw new Error("Clerk server SDK imported before its secret loaded")'
+                    : path === "clerk" && owner !== undefined
+                      ? `export function ClerkProvider({children}){return children}; export async function auth(){return {userId:${JSON.stringify(owner)}}}; export async function clerkClient(){return globalThis.__clerkClientMock ?? {users:{deleteUser:async()=>{}}}}; export function Show(){return null}; export function SignOutButton(){return null}`
+                      : path === "storage" && owner !== undefined
+                        ? `export function accountStore(){return globalThis.__accountStoreMock ?? {limitLookup:async()=>{}}}; export async function licensing(){throw new Error("Unexpected licensing lookup")}`
+                        : path === "clerk"
+                          ? 'export function ClerkProvider(){throw new Error("Unready Clerk provider rendered")}; export function Show(){throw new Error("Unready Clerk UI rendered")}; export function SignOutButton(){throw new Error("Unready account rendered")}; export async function auth(){throw new Error("Unready authentication invoked")}; export async function clerkClient(){throw new Error("Unready clerkClient invoked")}; export async function currentUser(){throw new Error("Unready user lookup")}; export function clerkMiddleware(){throw new Error("Unready Clerk middleware invoked")}'
+                          : path === "headers"
+                            ? `export async function headers(){return new Headers(${JSON.stringify(decision ? { "x-mar-authentication": decision } : {})})}`
+                            : path === "navigation"
+                              ? 'export function usePathname(){return "/"}; export function redirect(){throw new Error("Unexpected redirect")}'
+                              : path === "storage"
+                                ? 'export function accountStore(){throw new Error("Unexpected account storage write")}; export async function licensing(){throw new Error("Unexpected licensing lookup")}'
+                                : "",
+                loader: "js",
+              }),
+            );
+            build.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
+              path: require.resolve(path),
+              external: true,
+            }));
+          },
         },
-      },
-    ],
-  });
-  return import(pathToFileURL(outfile).href);
+      ],
+    });
+    return await import(pathToFileURL(outfile).href);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 test("Clerk configuration failure preserves public rendering, unavailable account UI and machine proxy routing", async (t) => {
@@ -160,10 +163,37 @@ test("Clerk configuration failure preserves public rendering, unavailable accoun
     assert.equal(reads, 0, "public/machine proxy requests must not load Clerk");
     const layout = await boundary("app/layout.tsx");
     const html = renderToStaticMarkup(
-      await layout.default({ children: "Public product information" }),
+      layout.default({ children: "Public product information" }),
     );
     assert.match(html, /Public product information/);
     assert.match(html, /Sign in/);
+    const clerkShell = await boundary(
+      "components/ClerkShell.tsx",
+      undefined,
+      false,
+      "unavailable",
+    );
+    assert.equal(
+      renderToStaticMarkup(
+        await clerkShell.default({ children: "Unavailable auth shell" }),
+      ),
+      "Unavailable auth shell",
+    );
+    const accountLayout = await boundary(
+      "app/account/layout.tsx",
+      undefined,
+      false,
+      "unavailable",
+    );
+    const accountLayoutElement = accountLayout.default({
+      children: "Account shell",
+    });
+    assert.equal(
+      renderToStaticMarkup(
+        await accountLayoutElement.type(accountLayoutElement.props),
+      ),
+      "Account shell",
+    );
     for (const page of [
       "app/sign-in/[[...sign-in]]/page.tsx",
       "app/sign-up/[[...sign-up]]/page.tsx",
@@ -335,8 +365,32 @@ test("each request's proxy decision governs server auth, even after a later requ
     const decision = forwarded(failed, "x-mar-authentication")!;
     const layout = await boundary("app/layout.tsx", undefined, false, decision);
     assert.match(
-      renderToStaticMarkup(await layout.default({ children: "Installer" })),
+      renderToStaticMarkup(layout.default({ children: "Installer" })),
       /Installer/,
+    );
+    const clerkShell = await boundary(
+      "components/ClerkShell.tsx",
+      undefined,
+      false,
+      decision,
+    );
+    assert.equal(
+      renderToStaticMarkup(
+        await clerkShell.default({ children: "Installer shell" }),
+      ),
+      "Installer shell",
+    );
+    const readyClerkShell = await boundary(
+      "components/ClerkShell.tsx",
+      "fixture-owner",
+      false,
+      "ready",
+    );
+    assert.equal(
+      renderToStaticMarkup(
+        await readyClerkShell.default({ children: "Ready shell" }),
+      ),
+      "Ready shell",
     );
     for (const entry of [
       "app/sign-in/[[...sign-in]]/page.tsx",
@@ -561,6 +615,351 @@ test("public release catalog passes coming-soon proxy without preview or Clerk w
     assert.equal(ssm.mock.callCount(), 0);
     assert.equal(process.env.CLERK_SECRET_KEY, undefined);
   } finally {
+    for (const key of Object.keys(process.env))
+      if (!(key in original)) delete process.env[key];
+    Object.assign(process.env, original);
+  }
+});
+
+test("proxy routes /api/releases/latest and /api/billing/webhook as machine requests and prevents preview open redirects", async () => {
+  const original = { ...process.env };
+  try {
+    Object.assign(process.env, {
+      MAR_WEBSITE_COMING_SOON: "true",
+      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from("fixture.clerk.accounts.dev$").toString("base64")}`,
+      CLERK_SECRET_KEY: "sk_test_fixture",
+    });
+    delete process.env.MAR_CLERK_SECRET_PARAMETER;
+    const proxy = await boundary("proxy.ts", undefined, true);
+
+    for (const path of ["/api/releases/latest", "/api/billing/webhook"]) {
+      const response = await proxy.default(
+        new NextRequest(`https://multiagentreviewer.com${path}`),
+        { waitUntil() {} },
+      );
+      assert.equal(response.headers.get("x-middleware-next"), "1");
+      assert.equal(
+        response.headers.get("x-middleware-request-x-mar-authentication"),
+        null,
+        `${path} must not invoke Clerk middleware`,
+      );
+      assert.match(response.headers.get("cache-control") ?? "", /no-store/);
+    }
+
+    for (const blocked of [
+      "/api/releases/latest/extra",
+      "/api/billing/webhook/extra",
+      "/api/account/billing/checkout",
+    ]) {
+      const response = await proxy.default(
+        new NextRequest(`https://multiagentreviewer.com${blocked}`),
+        { waitUntil() {} },
+      );
+      assert.equal(response.status, 503);
+    }
+
+    process.env.MAR_WEBSITE_COMING_SOON = "false";
+    const launchedLatest = await proxy.default(
+      new NextRequest("https://multiagentreviewer.com/api/releases/latest"),
+      { waitUntil() {} },
+    );
+    assert.equal(launchedLatest.headers.get("x-middleware-next"), "1");
+    assert.equal(launchedLatest.headers.get("cache-control"), null);
+
+    const billingAccount = await proxy.default(
+      new NextRequest(
+        "https://multiagentreviewer.com/api/account/billing/checkout",
+      ),
+      { waitUntil() {} },
+    );
+    assert.equal(
+      billingAccount.headers.get("x-middleware-request-x-mar-authentication"),
+      "ready",
+    );
+
+    process.env.MAR_WEBSITE_COMING_SOON = "true";
+    for (const [url, hostHeader, expectedOrigin] of [
+      [
+        "https://multiagentreviewer.com//evil.com?preview=1",
+        "multiagentreviewer.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/\\evil.com?preview=1",
+        "multiagentreviewer.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com///evil.com/path?preview=0",
+        "multiagentreviewer.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/account?preview=1",
+        "user@evil.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/account?preview=1",
+        "evil.com/path",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/account?preview=1",
+        "evil.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/account?preview=1",
+        "evil.com:8443",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/account?preview=1",
+        "notmultiagentreviewer.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/account?preview=1",
+        "multiagentreviewer.com.evil.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/account?preview=1",
+        "fakeamplifyapp.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/account?preview=1",
+        "amplifyapp.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://multiagentreviewer.com/account?preview=1",
+        "multiagentreviewer.com:8443",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "http://127.0.0.1:3000/account?preview=1",
+        "evil.com",
+        // NextRequest normalizes loopback 127.0.0.1 in nextUrl to localhost.
+        "http://localhost:3000",
+      ],
+      [
+        "https://internal.example:3000/account?preview=1",
+        "multiagentreviewer.com",
+        "https://multiagentreviewer.com",
+      ],
+      [
+        "https://internal.example:3000/account?preview=1",
+        "www.multiagentreviewer.com",
+        "https://www.multiagentreviewer.com",
+      ],
+      [
+        "https://internal.example:3000/account?preview=1",
+        "main.d1234abcd.amplifyapp.com",
+        "https://main.d1234abcd.amplifyapp.com",
+      ],
+      [
+        "http://127.0.0.1:3000/account?preview=1",
+        "127.0.0.1:3000",
+        "http://127.0.0.1:3000",
+      ],
+      [
+        "http://localhost:3000/account?preview=1",
+        "localhost:3000",
+        "http://localhost:3000",
+      ],
+      [
+        "http://[::1]:3000/account?preview=1",
+        "[::1]:3000",
+        "http://[::1]:3000",
+      ],
+    ] as const) {
+      const redirect = await proxy.default(
+        new NextRequest(url, { headers: { host: hostHeader } }),
+        { waitUntil() {} },
+      );
+      assert.equal(redirect.status, 303);
+      const location = redirect.headers.get("location");
+      assert.ok(location);
+      const parsed = new URL(location);
+      assert.equal(parsed.origin, expectedOrigin);
+      assert.equal(parsed.searchParams.has("preview"), false);
+    }
+
+    Object.assign(process.env, {
+      NODE_ENV: "development",
+      MAR_WEBSITE_DEV_HOST: "review.example",
+    });
+    const devRedirect = await proxy.default(
+      new NextRequest("http://localhost:3000/account?preview=1", {
+        headers: { host: "review.example:8497" },
+      }),
+      { waitUntil() {} },
+    );
+    assert.equal(devRedirect.status, 303);
+    assert.equal(
+      devRedirect.headers.get("location"),
+      "http://review.example:8497/account",
+    );
+
+    Object.assign(process.env, { NODE_ENV: "production" });
+    const prodRejectedDevHost = await proxy.default(
+      new NextRequest("http://localhost:3000/account?preview=1", {
+        headers: { host: "review.example:8497" },
+      }),
+      { waitUntil() {} },
+    );
+    assert.equal(prodRejectedDevHost.status, 303);
+    assert.equal(
+      prodRejectedDevHost.headers.get("location"),
+      "http://localhost:3000/account",
+    );
+  } finally {
+    for (const key of Object.keys(process.env))
+      if (!(key in original)) delete process.env[key];
+    Object.assign(process.env, original);
+  }
+});
+
+test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot marker, and production parameters", async () => {
+  const nextConfigText = readFileSync(
+    fileURLToPath(new URL("../next.config.ts", import.meta.url)),
+    "utf8",
+  );
+  assert.equal(nextConfigText.split("export default config;").length, 2);
+  const nextConfigModule = await import("../next.config.ts");
+  const nextConfig = nextConfigModule.default;
+  assert.equal(nextConfig.agentRules, false);
+  assert.ok(nextConfig.serverExternalPackages?.includes("@aws-sdk/client-s3"));
+  assert.ok(
+    nextConfig.serverExternalPackages?.includes(
+      "@aws-sdk/s3-request-presigner",
+    ),
+  );
+  const headerRules = await nextConfig.headers?.();
+  assert.ok(headerRules && headerRules.length > 0);
+  const headers = new Map(
+    headerRules[0].headers.map((entry) => [entry.key, entry.value]),
+  );
+  assert.equal(
+    headers.get("Strict-Transport-Security"),
+    "max-age=63072000; includeSubDomains",
+  );
+  const csp = headers.get("Content-Security-Policy") ?? "";
+  assert.match(csp, /default-src 'self'/);
+  assert.doesNotMatch(csp, /upgrade-insecure-requests/);
+
+  const cfn = readFileSync(
+    fileURLToPath(new URL("../hosting.cfn.yml", import.meta.url)),
+    "utf8",
+  );
+  assert.match(cfn, /Default:\s*\/mar\/website\/production\/clerk-secret-key/);
+  for (const name of [
+    "MAR_INSTALLATION_BUCKET",
+    "MAR_INSTALLATION_RELEASE_PARAMETER",
+    "MAR_UPGRADE_CATALOG",
+    "MAR_STRIPE_PRICE_ID",
+    "MAR_STRIPE_SECRET_PARAMETER",
+    "MAR_STRIPE_WEBHOOK_SECRET_PARAMETER",
+    "MAR_STRIPE_PORTAL_CONFIGURATION_ID",
+    "MAR_LICENSE_MONITOR_URL",
+    "MAR_SYNTHETIC_LICENSE_KEY_PARAMETER",
+    "MAR_SYNTHETIC_LICENSE_ACCOUNT_ID",
+    "MAR_ALERT_FROM",
+    "MAR_ALERT_TO",
+  ]) {
+    assert.match(cfn, new RegExp(`Name:\\s*${name}|${name}:`));
+  }
+  for (const resource of [
+    "LicenseWorkerDLQ:",
+    "LicenseWorkerDLQPolicy:",
+    "LicenseWorkerInvokeConfig:",
+    "LicenseWorkerErrorsAlarm:",
+    "LicenseWorkerThrottlesAlarm:",
+    "LicenseWorkerDLQMessagesAlarm:",
+    "LicenseWorkerMissingInvocationsAlarm:",
+    "LicenseMonitorSesAlertFailureMetricFilter:",
+    "LicenseMonitorSesAlertFailureAlarm:",
+    "LicenseWorkerDLQName:",
+    "LicenseWorkerDLQArn:",
+  ]) {
+    assert.ok(cfn.includes(resource), `hosting.cfn.yml missing ${resource}`);
+  }
+  assert.match(cfn, /MaximumRetryAttempts:\s*0/);
+  assert.match(cfn, /Timeout:\s*180/);
+  assert.match(cfn, /license_monitor_ses_alert_failed/);
+  assert.match(cfn, /Prefix:\s*www/);
+  assert.match(cfn, /Status:\s*"301"/);
+});
+
+test("POST /api/account/delete wires Clerk user deletion with 404 idempotency", async () => {
+  const original = { ...process.env };
+  const deletedUsers: string[] = [];
+  let deleteUserStatus: number | null = null;
+  let storeDeleted = 0;
+  try {
+    Object.assign(process.env, {
+      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_fixture",
+      CLERK_SECRET_KEY: "sk_test_fixture",
+    });
+    delete process.env.MAR_CLERK_SECRET_PARAMETER;
+    (globalThis as Record<string, unknown>).__clerkClientMock = {
+      users: {
+        deleteUser: async (userId: string) => {
+          deletedUsers.push(userId);
+          if (deleteUserStatus === 404) {
+            throw Object.assign(new Error("Not Found"), { status: 404 });
+          }
+        },
+      },
+    };
+    (globalThis as Record<string, unknown>).__accountStoreMock = {
+      workspace: async (owner: string) => ({
+        account: {
+          id: "acct-1",
+          owner,
+          revision: 0,
+          createdAt: "2026-10-09T00:00:00Z",
+        },
+        github: [],
+      }),
+      deleteAccount: async (
+        _account: unknown,
+        beforeDelete?: () => Promise<void>,
+      ) => {
+        await beforeDelete?.();
+        storeDeleted++;
+      },
+    };
+    const route = await boundary(
+      "app/api/account/[[...action]]/route.ts",
+      "owner-del",
+    );
+    const req = () =>
+      new Request("https://multiagentreviewer.com/api/account/delete", {
+        method: "POST",
+        headers: {
+          origin: "https://multiagentreviewer.com",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ revision: 0, confirmed: true }),
+      });
+
+    const first = await route.POST(req());
+    assert.equal(first.status, 200);
+    assert.deepEqual(await first.json(), { deleted: true });
+    assert.deepEqual(deletedUsers, ["owner-del"]);
+    assert.equal(storeDeleted, 1);
+
+    deleteUserStatus = 404;
+    const idempotent = await route.POST(req());
+    assert.equal(idempotent.status, 200);
+    assert.equal(storeDeleted, 2);
+  } finally {
+    delete (globalThis as Record<string, unknown>).__clerkClientMock;
+    delete (globalThis as Record<string, unknown>).__accountStoreMock;
     for (const key of Object.keys(process.env))
       if (!(key in original)) delete process.env[key];
     Object.assign(process.env, original);

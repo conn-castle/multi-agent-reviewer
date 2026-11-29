@@ -185,7 +185,7 @@ export class DownloadRenewals {
       reject(
         409,
         "unsupported_installer_interface",
-        "This saved setup uses an unsupported installer. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; do not repin this release.",
+        "This saved setup uses an unsupported installer version. Preserve AWS state and contact MAR support for an operator-reviewed restart or migration; do not repin this release.",
       );
     if (
       installation.data.status !== "unlinked" ||

@@ -1,4 +1,5 @@
 import {
+  DeleteItemCommand,
   DynamoDBClient,
   GetItemCommand,
   QueryCommand,
@@ -81,6 +82,60 @@ function creationConflict(error: unknown) {
   if (reasons.some((reason) => reason.Code === "ConditionalCheckFailed"))
     return "ConditionalCheckFailed";
   return undefined;
+}
+
+export type SeatGatingBillingRecord = {
+  stripeSubscriptionId?: string | null;
+  subscriptionStatus?: string | null;
+  hasEverPaid?: boolean | null;
+  endedAt?: number | null;
+  currentPeriodEnd?: number | null;
+  cancelAtPeriodEnd?: boolean | null;
+  staleReason?: string | null;
+};
+
+export function isSubscriptionSeatGated(
+  billing: SeatGatingBillingRecord | null | undefined,
+  now = Date.now(),
+): boolean {
+  if (!billing || !billing.stripeSubscriptionId) return false;
+  if (billing.staleReason) return true;
+  const status = billing.subscriptionStatus;
+  if (status === "none") return false;
+  if (
+    (status === "incomplete" || status === "incomplete_expired") &&
+    !billing.hasEverPaid
+  ) {
+    return false;
+  }
+  if (status === "active" || status === "trialing") {
+    if (
+      billing.cancelAtPeriodEnd &&
+      typeof billing.currentPeriodEnd === "number" &&
+      billing.currentPeriodEnd * 1000 <= now
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (status === "past_due" || status === "unpaid" || status === "paused") {
+    return true;
+  }
+  if (status === "canceled") {
+    if (!billing.hasEverPaid) return false;
+    return (
+      billing.endedAt === null &&
+      typeof billing.currentPeriodEnd === "number" &&
+      billing.currentPeriodEnd * 1000 > now
+    );
+  }
+  if (
+    Boolean(billing.hasEverPaid) &&
+    (status === "incomplete" || status === "incomplete_expired")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export class DynamoAccountStore implements AccountStore {
@@ -233,9 +288,66 @@ export class DynamoAccountStore implements AccountStore {
       throw error;
     }
   }
+  private async billingConditionCheck(
+    accountId: string,
+    now = Date.now(),
+  ): Promise<TransactWriteItem> {
+    const billingItem = await this.get(`account/${accountId}`, "billing");
+    if (billingItem?.data?.S) {
+      const billing = JSON.parse(billingItem.data.S) as SeatGatingBillingRecord;
+      if (isSubscriptionSeatGated(billing, now)) {
+        throw new AccountError(
+          409,
+          "subscription_active",
+          "Manage GitHub seats in Billing while your commercial subscription is active.",
+        );
+      }
+    }
+    if (!billingItem) {
+      return {
+        ConditionCheck: {
+          TableName: this.table,
+          Key: key(`account/${accountId}`, "billing"),
+          ConditionExpression: "attribute_not_exists(pk)",
+        },
+      };
+    }
+    if (billingItem.version?.N !== undefined) {
+      return {
+        ConditionCheck: {
+          TableName: this.table,
+          Key: key(`account/${accountId}`, "billing"),
+          ConditionExpression: "version = :version",
+          ExpressionAttributeValues: {
+            ":version": { N: billingItem.version.N },
+          },
+        },
+      };
+    }
+    return {
+      ConditionCheck: {
+        TableName: this.table,
+        Key: key(`account/${accountId}`, "billing"),
+        ConditionExpression: "attribute_exists(pk)",
+      },
+    };
+  }
+  async hasActiveSubscription(
+    accountId: string,
+    now = Date.now(),
+  ): Promise<boolean> {
+    const billingItem = await this.get(`account/${accountId}`, "billing");
+    if (!billingItem?.data?.S) return false;
+    return isSubscriptionSeatGated(
+      JSON.parse(billingItem.data.S) as SeatGatingBillingRecord,
+      now,
+    );
+  }
   async add(account: AccountRecord, profile: GitHubAccount) {
+    const billingCheck = await this.billingConditionCheck(account.id);
     await this.mutate([
       this.revisionUpdate(account),
+      billingCheck,
       {
         Put: {
           TableName: this.table,
@@ -252,8 +364,10 @@ export class DynamoAccountStore implements AccountStore {
     ]);
   }
   async remove(account: AccountRecord, id: number) {
+    const billingCheck = await this.billingConditionCheck(account.id);
     await this.mutate([
       this.revisionUpdate(account),
+      billingCheck,
       {
         Delete: {
           TableName: this.table,
@@ -262,6 +376,181 @@ export class DynamoAccountStore implements AccountStore {
         },
       },
     ]);
+  }
+  private async queryKeys(pk: string, prefix?: string) {
+    const keys: { pk: string; sk: string }[] = [];
+    let cursor: Item | undefined;
+    do {
+      const page = await this.client.send(
+        new QueryCommand({
+          TableName: this.table,
+          ConsistentRead: true,
+          KeyConditionExpression:
+            "pk = :pk" + (prefix ? " AND begins_with(sk, :prefix)" : ""),
+          ExpressionAttributeValues: {
+            ":pk": { S: pk },
+            ...(prefix ? { ":prefix": { S: prefix } } : {}),
+          },
+          ProjectionExpression: "pk, sk",
+          ExclusiveStartKey: cursor,
+        }),
+      );
+      for (const item of page.Items ?? []) {
+        if (item.pk?.S && item.sk?.S)
+          keys.push({ pk: item.pk.S, sk: item.sk.S });
+      }
+      cursor = page.LastEvaluatedKey;
+    } while (cursor);
+    return keys;
+  }
+  async deleteAccount(
+    account: AccountRecord,
+    beforeDelete?: () => Promise<void>,
+    now = Date.now(),
+  ) {
+    const saved = await this.get(`account/${account.id}`, "account");
+    if (!saved) accountConflict();
+    const current = accountFrom(saved);
+    if (
+      current.owner !== account.owner ||
+      current.revision !== account.revision
+    )
+      accountConflict();
+
+    const installationRefs = await this.queryKeys(
+      `account/${account.id}`,
+      "installation/",
+    );
+    for (const ref of installationRefs) {
+      const instId = ref.sk.slice("installation/".length);
+      const instItem = await this.get(`installation/${instId}`, "value");
+      if (!instItem?.data?.S) continue;
+      const inst = JSON.parse(instItem.data.S) as {
+        status?: string;
+        pending?: unknown;
+      };
+      if (
+        (inst.status !== "disconnected" && inst.status !== "removed") ||
+        Boolean(inst.pending)
+      ) {
+        throw new AccountError(
+          409,
+          "active_installations",
+          "Disconnect connected installations and remove unfinished setups before deleting your MAR account.",
+        );
+      }
+    }
+
+    const billingItem = await this.get(`account/${account.id}`, "billing");
+    let billing: {
+      subscriptionStatus?: string;
+      hasEverPaid?: boolean;
+      endedAt?: number | null;
+      currentPeriodEnd?: number | null;
+      stripeCustomerId?: string | null;
+      stripeSubscriptionId?: string | null;
+    } | null = null;
+    if (billingItem?.data?.S) {
+      billing = JSON.parse(billingItem.data.S);
+      const status = billing?.subscriptionStatus;
+      const activeStatuses = [
+        "active",
+        "trialing",
+        "past_due",
+        "unpaid",
+        "paused",
+      ];
+      const canceledStillPaid =
+        status === "canceled" &&
+        Boolean(billing?.hasEverPaid) &&
+        billing?.endedAt === null &&
+        typeof billing?.currentPeriodEnd === "number" &&
+        billing.currentPeriodEnd * 1000 > now;
+      if ((status && activeStatuses.includes(status)) || canceledStillPaid) {
+        throw new AccountError(
+          409,
+          "active_subscription",
+          "Cancel your commercial subscription and wait for the billing period to end before deleting your MAR account.",
+        );
+      }
+    }
+
+    await beforeDelete?.();
+
+    try {
+      await this.client.send(
+        new TransactWriteItemsCommand({
+          ClientRequestToken: randomUUID(),
+          TransactItems: [
+            {
+              Delete: {
+                TableName: this.table,
+                Key: key(`owner/${account.owner}`, "account"),
+                ConditionExpression: "id = :id",
+                ExpressionAttributeValues: {
+                  ":id": { S: account.id },
+                },
+              },
+            },
+            {
+              Delete: {
+                TableName: this.table,
+                Key: key(`account/${account.id}`, "account"),
+                ConditionExpression: "#owner = :owner AND revision = :revision",
+                ExpressionAttributeNames: { "#owner": "owner" },
+                ExpressionAttributeValues: {
+                  ":owner": { S: account.owner },
+                  ":revision": { N: String(account.revision) },
+                },
+              },
+            },
+          ],
+        }),
+      );
+    } catch (error) {
+      if (conditionalFailure(error)) accountConflict();
+      throw error;
+    }
+
+    const toDelete: { pk: string; sk: string }[] = [];
+    for (const item of await this.queryKeys(`account/${account.id}`)) {
+      if (item.sk !== "account") toDelete.push(item);
+    }
+    for (const prefix of [
+      `billing-pending-seat/${account.id}`,
+      `billing-op/${account.id}`,
+      `billing-quote/${account.id}`,
+    ]) {
+      toDelete.push(...(await this.queryKeys(prefix)));
+    }
+    toDelete.push({ pk: `trial/${account.id}`, sk: "value" });
+    toDelete.push({ pk: "billing-active", sk: account.id });
+    toDelete.push({ pk: `billing-lock/${account.id}`, sk: "value" });
+    if (billing?.stripeCustomerId) {
+      toDelete.push({
+        pk: `stripe-customer/${billing.stripeCustomerId}`,
+        sk: "value",
+      });
+    }
+    if (billing?.stripeSubscriptionId) {
+      toDelete.push({
+        pk: `stripe-subscription/${billing.stripeSubscriptionId}`,
+        sk: "value",
+      });
+    }
+
+    for (let i = 0; i < toDelete.length; i += 10) {
+      await Promise.all(
+        toDelete.slice(i, i + 10).map((item) =>
+          this.client.send(
+            new DeleteItemCommand({
+              TableName: this.table,
+              Key: key(item.pk, item.sk),
+            }),
+          ),
+        ),
+      );
+    }
   }
   async limitLookup(owner: string) {
     const { LicenseStore } = await import("./license-store.ts");

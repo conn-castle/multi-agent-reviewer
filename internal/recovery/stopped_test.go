@@ -396,3 +396,33 @@ func TestStoppedRefusesFullReportServiceFailure(t *testing.T) {
 		})
 	}
 }
+
+type noECSExecutions struct{}
+
+func (noECSExecutions) DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
+	return &sfn.DescribeExecutionOutput{Status: st.ExecutionStatusSucceeded}, nil
+}
+
+func (noECSExecutions) GetExecutionHistory(context.Context, *sfn.GetExecutionHistoryInput, ...func(*sfn.Options)) (*sfn.GetExecutionHistoryOutput, error) {
+	return &sfn.GetExecutionHistoryOutput{Events: []st.HistoryEvent{{}}}, nil
+}
+
+type noECSTasks struct{}
+
+func (noECSTasks) ListTasks(context.Context, *ecs.ListTasksInput, ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
+	return &ecs.ListTasksOutput{}, nil
+}
+
+func (noECSTasks) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
+	return &ecs.DescribeTasksOutput{}, nil
+}
+
+func TestStoppedAllowNoECSRequiresExplicitOptIn(t *testing.T) {
+	store := &memory{objects: map[string][]byte{}}
+	if err := Stopped(t.Context(), noECSExecutions{}, noECSTasks{}, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: bucket}); err == nil {
+		t.Fatal("Stopped succeeded with zero ECS tasks when AllowNoECS=false")
+	}
+	if err := Stopped(t.Context(), noECSExecutions{}, noECSTasks{}, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: bucket, AllowNoECS: true}); err != nil {
+		t.Fatalf("Stopped with AllowNoECS=true failed: %v", err)
+	}
+}

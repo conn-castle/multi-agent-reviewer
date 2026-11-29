@@ -1,20 +1,29 @@
-import {test} from 'node:test';
+import {after, test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {chmodSync, copyFileSync, existsSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, truncateSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {resolve, join} from 'node:path';
 import {captureBuildInputs} from './ci-build-evidence.mjs';
 
 const root=resolve(import.meta.dirname,'..');
 const gitPath=spawnSync('sh',['-c','command -v git'],{encoding:'utf8'}).stdout.trim();
+const scratch=mkdtempSync(join(tmpdir(),'mar-qualify-test-'));
+after(()=>rmSync(scratch,{recursive:true,force:true}));
+
+function childEnv(extra={}) {
+  const env={...process.env,...extra};
+  delete env.MAR_QUALIFICATION_ARTIFACT_ROOT;
+  delete env.MAR_CI_BUILD_EVIDENCE_ROOT;
+  return env;
+}
 
 // Each case runs a copy of qualify.mjs, tracked as in a real checkout, in its
 // own Git repository with a PATH holding only git and the stubs it names, so
 // steps never touch this checkout and an absent stub is a real spawn failure.
 function candidate(stubs) {
-  mkdirSync(join(root,'.agent-layer/tmp'),{recursive:true});
-  const work=mkdtempSync(join(root,'.agent-layer/tmp/qualification-script-test-'));
-  const repo=join(work,'repo'), bin=join(work,'bin');
+  const work=mkdtempSync(join(scratch,'qualification-script-test-'));
+  const repo=join(work,'repo'), bin=join(work,'bin'), evidence=join(work,'evidence');
   mkdirSync(join(repo,'scripts'),{recursive:true});
   mkdirSync(bin);
   copyFileSync(join(root,'scripts/qualify.mjs'),join(repo,'scripts/qualify.mjs'));
@@ -22,11 +31,11 @@ function candidate(stubs) {
   assert.equal(spawnSync(gitPath,['add','scripts/qualify.mjs'],{cwd:repo}).status,0);
   symlinkSync(gitPath,join(bin,'git'));
   for(const [name,body] of Object.entries(stubs)) writeFileSync(join(bin,name),'#!/bin/sh\n'+body+'\n',{mode:0o755});
-  return {repo,bin};
+  return {repo,bin,evidence};
 }
 
-function qualify({repo,bin},mode,env={}) {
-  const result=spawnSync(process.execPath,[join(repo,'scripts/qualify.mjs'),...[mode].flat()],{cwd:repo,encoding:'utf8',env:{...process.env,PATH:bin,...env}});
+function qualify({repo,bin,evidence},mode,env={}) {
+  const result=spawnSync(process.execPath,[join(repo,'scripts/qualify.mjs'),...[mode].flat()],{cwd:repo,encoding:'utf8',env:childEnv({PATH:bin,RUNNER_TEMP:evidence,...env})});
   const directory=result.stdout.match(/^Qualification evidence: (.+)$/m)?.[1];
   assert.ok(directory,'must print the retained report directory');
   return {result,directory,report:JSON.parse(readFileSync(join(directory,'report.json'),'utf8'))};
@@ -35,18 +44,19 @@ function qualify({repo,bin},mode,env={}) {
 test('candidate inspection reports the same identity as qualification without running steps',()=>{
   const repo=candidate({});
   const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{
-    cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+    cwd:repo.repo,encoding:'utf8',env:childEnv({PATH:repo.bin,RUNNER_TEMP:repo.evidence})});
   assert.equal(result.status,0,result.stderr);
   assert.match(result.stdout,/^[a-f0-9]{64}\n$/);
-  assert.equal(existsSync(join(repo.repo,'.agent-layer/tmp')),false,'inspection must not create reports or start services');
-  const {report}=qualify(repo,'native-e2e',{MAR_QUALIFICATION_REPOSITORY:''});
+  assert.equal(existsSync(repo.evidence),false,'inspection must not create reports or start services');
+  assert.equal(existsSync(join(repo.repo,'.agent-layer')),false,'inspection must not create reports or start services');
+  const {report}=qualify(repo,'native-corpus',{MAR_QUALIFICATION_MODEL:''});
   assert.equal(report.candidate,result.stdout.trim());
 });
 
 test('candidate identity includes configuration, native recipe inputs and shipped notices',()=>{
   const repo=candidate({});
   const identity=()=>{
-    const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+    const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{cwd:repo.repo,encoding:'utf8',env:childEnv({PATH:repo.bin,RUNNER_TEMP:repo.evidence})});
     assert.equal(result.status,0,result.stderr);return result.stdout.trim();
   };
   const before=identity();
@@ -66,7 +76,7 @@ test('candidate identity includes configuration, native recipe inputs and shippe
 test('candidate identity covers untracked files in the tracked tree and Go, but not local state or nested repositories',()=>{
   const repo=candidate({});
   const identity=()=>{
-    const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+    const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'candidate'],{cwd:repo.repo,encoding:'utf8',env:childEnv({PATH:repo.bin,RUNNER_TEMP:repo.evidence})});
     assert.equal(result.status,0,result.stderr);return result.stdout.trim();
   };
   const nested=dir=>{
@@ -99,28 +109,31 @@ test('candidate identity covers untracked files in the tracked tree and Go, but 
 test('candidate inspection outside a Git repository fails by reason without a stack trace',()=>{
   const repo=candidate({});
   const outside=join(repo.repo,'..','outside');
+  const outsideEvidence=join(repo.repo,'..','outside-evidence');
   mkdirSync(join(outside,'scripts'),{recursive:true});
   copyFileSync(join(repo.repo,'scripts/qualify.mjs'),join(outside,'scripts/qualify.mjs'));
   const result=spawnSync(process.execPath,[join(outside,'scripts/qualify.mjs'),'candidate'],{
-    cwd:outside,encoding:'utf8',env:{...process.env,PATH:repo.bin,GIT_CEILING_DIRECTORIES:resolve(outside,'..')}});
+    cwd:outside,encoding:'utf8',env:childEnv({PATH:repo.bin,RUNNER_TEMP:outsideEvidence,GIT_CEILING_DIRECTORIES:resolve(outside,'..')})});
   assert.equal(result.status,1);
   assert.equal(result.stdout,'');
   assert.equal(result.stderr,'candidate_unidentified: Cannot identify candidate files\n');
+  assert.equal(existsSync(outsideEvidence),false);
   assert.equal(existsSync(join(outside,'.agent-layer')),false);
 });
 
 test('an unknown mode prints usage naming every command without creating evidence',()=>{
   const repo=candidate({});
   const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'unknown'],{
-    cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+    cwd:repo.repo,encoding:'utf8',env:childEnv({PATH:repo.bin,RUNNER_TEMP:repo.evidence})});
   assert.equal(result.status,2);
-  assert.equal(result.stderr,'Usage: node scripts/qualify.mjs candidate|local [--part native-cloudstage|native-reviewer|lifecycle-normalize|go|website|scripts|browser]|plan [--base REV]|combine [--base REV] REPORT...|native-corpus|native-containers|native-e2e\n');
+  assert.equal(result.stderr,'Usage: node scripts/qualify.mjs candidate|local [--part native-cloudstage|native-reviewer|lifecycle-normalize|go|website|scripts|browser]|plan [--base REV]|combine [--base REV] REPORT...|native-corpus\n');
+  assert.equal(existsSync(repo.evidence),false);
   assert.equal(existsSync(join(repo.repo,'.agent-layer')),false);
 });
 
 test('unreadable native settings retain a terminal failure report without invoking providers',()=>{
   const repo=candidate({});
-  const {result,report}=qualify(repo,'native-containers',{MAR_QUALIFICATION_SETTINGS:join(repo.repo,'missing.json')});
+  const {result,report}=qualify(repo,'native-corpus',{MAR_QUALIFICATION_SETTINGS:join(repo.repo,'missing.json')});
   assert.equal(result.status,1);
   assert.equal(report.status,'failed');
   assert.ok(report.completed);
@@ -131,10 +144,10 @@ test('unreadable native settings retain a terminal failure report without invoki
 
 test('a missing prerequisite is reported by reason before any step',()=>{
   const repo=candidate({});
-  const {result,report}=qualify(repo,'native-e2e',{MAR_QUALIFICATION_REPOSITORY:''});
+  const {result,report}=qualify(repo,'native-corpus',{MAR_QUALIFICATION_MODEL:''});
   assert.equal(result.status,1);
   assert.deepEqual(report.steps,[]);
-  assert.deepEqual(report.failure,{reason:'missing_prerequisite',message:'Missing MAR_QUALIFICATION_REPOSITORY'});
+  assert.deepEqual(report.failure,{reason:'missing_prerequisite',message:'Missing MAR_QUALIFICATION_MODEL'});
 });
 
 test('a failed local step records its exit and step_failed',()=>{
@@ -326,19 +339,21 @@ test('a Go package without a terminal test event fails coverage even when go tes
 
 test('an unknown part prints usage without creating evidence',()=>{
   const repo=candidate({});
-  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'local','--part','unknown'],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'local','--part','unknown'],{cwd:repo.repo,encoding:'utf8',env:childEnv({PATH:repo.bin,RUNNER_TEMP:repo.evidence})});
   assert.equal(result.status,2);
   assert.match(result.stderr,/^Usage: /);
+  assert.equal(existsSync(repo.evidence),false);
   assert.equal(existsSync(join(repo.repo,'.agent-layer')),false);
 });
 
 test('unrecognized local arguments print usage instead of running the whole suite',()=>{
   const repo=candidate({});
-  for(const args of [['local','--prat','go'],['local','--part=go'],['local','--part','go','extra'],['native-e2e','--base','main'],['candidate','extra'],['candidate','--part','go']]) {
-    const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),...args],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+  for(const args of [['local','--prat','go'],['local','--part=go'],['local','--part','go','extra'],['native-corpus','--base','main'],['candidate','extra'],['candidate','--part','go']]) {
+    const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),...args],{cwd:repo.repo,encoding:'utf8',env:childEnv({PATH:repo.bin,RUNNER_TEMP:repo.evidence})});
     assert.equal(result.status,2,args.join(' '));
     assert.match(result.stderr,/^Usage: /);
   }
+  assert.equal(existsSync(repo.evidence),false);
   assert.equal(existsSync(join(repo.repo,'.agent-layer')),false);
 });
 
@@ -361,7 +376,7 @@ function branch(stubs={}) {
   return {repo,base:gitIn(repo,'rev-parse','HEAD')};
 }
 function plan(repo,...args) {
-  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'plan',...args],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}});
+  const result=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'plan',...args],{cwd:repo.repo,encoding:'utf8',env:childEnv({PATH:repo.bin,RUNNER_TEMP:repo.evidence})});
   return {result,plan:result.status===0 ? JSON.parse(result.stdout) : undefined};
 }
 
@@ -371,6 +386,7 @@ test('without a base, the change plan selects every part',()=>{
   const {result,plan:selected}=plan(repo);
   assert.equal(result.status,0,result.stderr);
   assert.deepEqual(selected,{base:null,parts:partNames});
+  assert.equal(existsSync(repo.evidence),false,'planning creates no evidence');
   assert.equal(existsSync(join(repo.repo,'.agent-layer/tmp')),false,'planning creates no evidence');
 });
 
@@ -510,7 +526,7 @@ test('an unresolvable base fails the plan by reason',()=>{
   const {result}=plan(repo,'--base','missing');
   assert.equal(result.status,1);
   assert.match(result.stderr,/^candidate_unidentified: git merge-base failed/m);
-  assert.equal(spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'plan','--base'],{cwd:repo.repo,encoding:'utf8',env:{...process.env,PATH:repo.bin}}).status,2);
+  assert.equal(spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'plan','--base'],{cwd:repo.repo,encoding:'utf8',env:childEnv({PATH:repo.bin,RUNNER_TEMP:repo.evidence})}).status,2);
 });
 
 test('combine accepts exactly the planned parts for a branch, and every part without a base',()=>{
@@ -552,9 +568,7 @@ test('a branch changing nothing qualification reads passes combine without part 
 });
 
 function buildInputsFixture({omitModule=false}={}) {
-  const parent=join(root,'.agent-layer/tmp/ci-build-evidence');
-  mkdirSync(parent,{recursive:true});
-  const repo=mkdtempSync(join(parent,'inputs-test-'));
+  const repo=mkdtempSync(join(scratch,'inputs-test-'));
   for(const name of ['cmd','internal','schemas','scripts','docker']) mkdirSync(join(repo,name));
   mkdirSync(join(repo,'docs/redistribution'),{recursive:true});
   writeFileSync(join(repo,'docs/redistribution/NOTICE-test.txt'),'Synthetic notice fixture');
@@ -563,7 +577,19 @@ function buildInputsFixture({omitModule=false}={}) {
   writeFileSync(join(repo,'go.sum'),'');
   writeFileSync(join(repo,'internal/main.go'),'package fixture\n');
   mkdirSync(join(repo,'internal/install'));writeFileSync(join(repo,'internal/install/native-tools.json'),'{"schema":1}');
+  gitIn({repo},'init','-q');
+  gitIn({repo},'add','-A');
+  gitIn({repo},'commit','-q','-m','fixture');
   return repo;
+}
+
+function runBuildEvidence(repo, extraEnv={}) {
+  const temp=mkdtempSync(join(scratch,'evidence-out-'));
+  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{
+    cwd:repo,encoding:'utf8',timeout:10000,env:childEnv({RUNNER_TEMP:temp,...extraEnv}),
+  });
+  const raw=readFileSync(join(temp,'ci-build-evidence/build-inputs.json'),'utf8');
+  return {result,raw,report:JSON.parse(raw)};
 }
 
 test('build input evidence is sorted, deterministic and invariant under excluded edits',()=>{
@@ -667,9 +693,8 @@ test('build input evidence rejects local ADD sources before and after their cont
     assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_add_inputs'});
     writeFileSync(join(repo,'fixtures/input'),'after');
     assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_add_inputs'});
-    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8'});
+    const {result,report}=runBuildEvidence(repo);
     assert.equal(result.status,1,result.stderr);
-    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
     assert.equal(report.status,'failed');
     assert.equal(report.failure.reason,'unsupported_add_inputs');
   }
@@ -687,10 +712,8 @@ test('build input evidence CLI rejects oversized sparse inputs with retained fai
   const input=join(repo,'internal/oversized.go');
   writeFileSync(input,'secret-oversized-source-value');
   truncateSync(input,128*1024*1024+1);
-  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+  const {result,raw,report}=runBuildEvidence(repo);
   assert.equal(result.status,1,result.stderr);
-  const raw=readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8');
-  const report=JSON.parse(raw);
   assert.equal(report.status,'failed');
   assert.equal(report.failure.reason,'input_byte_limit');
   assert.equal(report.records,undefined);
@@ -700,10 +723,8 @@ test('build input evidence CLI rejects oversized sparse inputs with retained fai
 
 test('build input evidence CLI retains safe failure evidence and returns nonzero',()=>{
   const repo=buildInputsFixture({omitModule:true});
-  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{
-    cwd:repo,encoding:'utf8',env:{...process.env,GH_TOKEN:'secret-env-value'}});
+  const {result,report}=runBuildEvidence(repo,{GH_TOKEN:'secret-env-value'});
   assert.equal(result.status,1);
-  const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
   assert.equal(report.status,'failed');
   assert.equal(report.failure.reason,'input_read_failed');
   assert.equal(report.failure.path,'go.mod');
@@ -715,11 +736,8 @@ test('build input evidence CLI retains safe failure evidence and returns nonzero
 test('build input evidence CLI retains source identity and hashes, never file contents or credentials',()=>{
   const repo=buildInputsFixture();
   writeFileSync(join(repo,'internal/main.go'),'secret-source-value');
-  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{
-    cwd:repo,encoding:'utf8',env:{...process.env,GH_TOKEN:'secret-env-value',GITHUB_EVENT_NAME:'push',GITHUB_REF:'refs/heads/fixture',GITHUB_SHA:'a'.repeat(40)}});
+  const {result,raw,report}=runBuildEvidence(repo,{GH_TOKEN:'secret-env-value',GITHUB_EVENT_NAME:'push',GITHUB_REF:'refs/heads/fixture',GITHUB_SHA:'a'.repeat(40)});
   assert.equal(result.status,0,result.stderr);
-  const raw=readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8');
-  const report=JSON.parse(raw);
   assert.equal(report.status,'passed');
   assert.match(report.source.sha,/^[a-f0-9]{40}$/);
   assert.match(report.source.tree,/^[a-f0-9]{40}$/);
@@ -740,9 +758,8 @@ test('build input evidence rejects ADD and COPY hidden behind comment-ending bac
       writeFileSync(join(repo,'fixtures/input'),content);
       assert.throws(()=>captureBuildInputs(repo),error=>error.reason===reason);
     }
-    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    const {result,report}=runBuildEvidence(repo);
     assert.equal(result.status,1,result.stderr);
-    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
     assert.equal(report.status,'failed');
     assert.equal(report.failure.reason,reason);
     assert.equal(report.records,undefined);
@@ -756,9 +773,8 @@ test('build input evidence folds ADD continuations through empty and comment lin
     const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
     writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\n'+pinned+' \\\n'+gap+'fixtures /fixtures\n');
     assert.throws(()=>captureBuildInputs(repo),error=>error.reason==='unsupported_add_inputs');
-    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    const {result,report}=runBuildEvidence(repo);
     assert.equal(result.status,1,result.stderr);
-    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
     assert.equal(report.failure.reason,'unsupported_add_inputs');
     assert.equal(report.status,'failed');
     assert.equal(report.records,undefined);
@@ -816,9 +832,8 @@ test('build input evidence CLI records checksum-pinned read-only archive stage m
   const recorded=[];
   for(const [checksum,readonly] of [['a',''],['b',',readonly']]) {
     writeFileSync(join(repo,'docker/Dockerfile'),dockerfile.replace('a'.repeat(64),checksum.repeat(64)).replace('target=/tmp/install.tgz ','target=/tmp/install.tgz'+readonly+' '));
-    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    const {result,report}=runBuildEvidence(repo);
     assert.equal(result.status,0,result.stdout+result.stderr);
-    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
     assert.equal(report.status,'passed');
     assert.deepEqual(report.stage_bind_inputs,[{stage:'runtime',from:'archive',source:'/tmp/native.tgz',target:'/tmp/install.tgz',sha256:checksum.repeat(64),readonly:true}]);
     assert.ok(report.records.some(record=>record.path==='internal/main.go'));
@@ -833,9 +848,8 @@ test('build input evidence CLI rejects inherited archive destinations',()=>{
   const inherited=dockerfile.replace(/FROM (?:build|scratch) AS archive/,'FROM build AS archive')
     .replace('COPY go.mod go.sum ./','WORKDIR /tmp/native.tgz\nCOPY go.mod go.sum ./');
   writeFileSync(join(repo,'docker/Dockerfile'),inherited);
-  const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+  const {result,report}=runBuildEvidence(repo);
   assert.equal(result.status,1,result.stdout+result.stderr);
-  const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
   assert.equal(report.failure.reason,'unsupported_run_inputs');
   assert.equal(report.stage_bind_inputs,undefined);
   assert.equal(report.inputs_sha256,undefined);
@@ -858,9 +872,8 @@ test('build input evidence CLI rejects writable, unproven and modified archive m
   ];
   for(const source of cases) {
     writeFileSync(join(repo,'docker/Dockerfile'),source);
-    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    const {result,report}=runBuildEvidence(repo);
     assert.equal(result.status,1,source);
-    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
     assert.equal(report.status,'failed');
     assert.ok(['unsupported_run_inputs','unsupported_stage_inputs'].includes(report.failure.reason),source);
     assert.equal(report.records,undefined);
@@ -895,9 +908,8 @@ test('build input evidence rejects Unicode whitespace before it can conceal RUN 
     const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
     writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\nRUN --mount=type=cache,target=/tmp'+whitespace+',type=bind,source=fixtures,target=/fx true\n');
     assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerfile_whitespace'});
-    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    const {result,report}=runBuildEvidence(repo);
     assert.equal(result.status,1,result.stderr);
-    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
     assert.equal(report.status,'failed');
     assert.equal(report.failure.reason,'unsupported_dockerfile_whitespace');
     assert.equal(report.records,undefined);
@@ -910,9 +922,8 @@ test('build input evidence rejects alternative frontend syntax before reporting 
     const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
     writeFileSync(dockerfile,readFileSync(dockerfile,'utf8').replace('# syntax=docker/dockerfile:1.7','# syntax='+syntax));
     assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerfile_syntax'});
-    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    const {result,report}=runBuildEvidence(repo);
     assert.equal(result.status,1,result.stderr);
-    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
     assert.equal(report.status,'failed');
     assert.equal(report.failure.reason,'unsupported_dockerfile_syntax');
     assert.equal(report.records,undefined);
@@ -926,9 +937,8 @@ test('build input evidence rejects unknown instruction keywords rather than sile
     const repo=buildInputsFixture(), dockerfile=join(repo,'docker/Dockerfile');
     writeFileSync(dockerfile,readFileSync(dockerfile,'utf8')+'\n'+instruction+'\n');
     assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_dockerfile_instruction'});
-    const result=spawnSync(process.execPath,[join(repo,'scripts/ci-build-evidence.mjs')],{cwd:repo,encoding:'utf8',timeout:10000});
+    const {result,report}=runBuildEvidence(repo);
     assert.equal(result.status,1,result.stderr);
-    const report=JSON.parse(readFileSync(join(repo,'.agent-layer/tmp/ci-build-evidence/build-inputs.json'),'utf8'));
     assert.equal(report.status,'failed');
     assert.equal(report.failure.reason,'unsupported_dockerfile_instruction');
     assert.equal(report.records,undefined);
@@ -958,4 +968,28 @@ test('build input evidence captures repeated provider schema copies once and ret
   assert.notDeepEqual(after.controls,before.controls);
   writeFileSync(join(repo,'docker/Dockerfile'),readFileSync(join(repo,'docker/Dockerfile'),'utf8')+'\nCOPY schemas /different-path\n');
   assert.throws(()=>captureBuildInputs(repo),{reason:'unsupported_copy_roots'});
+});
+
+test('empty RUNNER_TEMP and MAR_* artifact overrides fall back to os.tmpdir rather than cwd',()=>{
+  const fallbackTmp=mkdtempSync(join(scratch,'empty-env-tmpdir-'));
+  const repo=candidate({});
+  const qResult=spawnSync(process.execPath,[join(repo.repo,'scripts/qualify.mjs'),'native-corpus'],{
+    cwd:repo.repo,encoding:'utf8',
+    env:{...process.env,PATH:repo.bin,TMPDIR:fallbackTmp,RUNNER_TEMP:'',MAR_QUALIFICATION_ARTIFACT_ROOT:'',MAR_QUALIFICATION_MODEL:''},
+  });
+  assert.equal(qResult.status,1);
+  const directory=qResult.stdout.match(/^Qualification evidence: (.+)$/m)?.[1];
+  assert.ok(directory,'must print the retained report directory');
+  assert.ok(directory.startsWith(fallbackTmp+'/'),'empty overrides must write to TMPDIR, not cwd');
+  assert.equal(existsSync(join(directory,'report.json')),true);
+  assert.deepEqual(readdirSync(repo.repo).sort(),['.git','scripts']);
+
+  const buildRepo=buildInputsFixture();
+  const evResult=spawnSync(process.execPath,[join(buildRepo,'scripts/ci-build-evidence.mjs')],{
+    cwd:buildRepo,encoding:'utf8',timeout:10000,
+    env:{...process.env,TMPDIR:fallbackTmp,RUNNER_TEMP:'',MAR_CI_BUILD_EVIDENCE_ROOT:''},
+  });
+  assert.equal(evResult.status,0,evResult.stderr);
+  assert.equal(existsSync(join(fallbackTmp,'ci-build-evidence/build-inputs.json')),true);
+  assert.equal(existsSync(join(buildRepo,'ci-build-evidence')),false);
 });

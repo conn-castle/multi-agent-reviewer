@@ -20,7 +20,7 @@ Parameters:
     AllowedPattern: "pk_(live|test)_[A-Za-z0-9=]+"
   ClerkSecretParameter:
     Type: String
-    Default: /mar/website/clerk-secret-key
+    Default: /mar/website/production/clerk-secret-key
     AllowedPattern: "/[A-Za-z0-9_./-]+"
     Description: Existing SSM SecureString containing this website's Clerk secret
   GitHubOAuthClientID:
@@ -58,6 +58,49 @@ Parameters:
   LicenseWorkerKey:
     Type: String
     Description: Immutable S3 object key for the packaged licensing maintenance worker
+  InstallationBucket:
+    Type: String
+    Default: ""
+    AllowedPattern: "(^$|[a-z0-9][a-z0-9.-]{1,61}[a-z0-9])"
+    Description: Optional private S3 bucket holding qualified installation artifacts
+  InstallationReleaseParameter:
+    Type: String
+    Default: ""
+    AllowedPattern: "(^$|/[A-Za-z0-9_./-]+)"
+    Description: Optional SSM parameter path holding the active installation release manifest
+  UpgradeCatalog:
+    Type: String
+    Default: ""
+    Description: Optional mar-lifecycle/2 JSON release catalog for /api/releases and /api/releases/latest
+  StripePriceId:
+    Type: String
+    AllowedPattern: "price_[A-Za-z0-9]+"
+    Description: Stripe recurring monthly Price ID for Commercial v1 seat licensing
+  StripeSecretParameter:
+    Type: String
+    Default: /mar/website/production/stripe-secret-key
+    AllowedPattern: "/[A-Za-z0-9_./-]+"
+    Description: Existing vendor SSM SecureString holding the Stripe API secret key
+  StripeWebhookSecretParameter:
+    Type: String
+    Default: /mar/website/production/stripe-webhook-secret
+    AllowedPattern: "/[A-Za-z0-9_./-]+"
+    Description: Existing vendor SSM SecureString holding the Stripe webhook signing secret
+  StripePortalConfigurationId:
+    Type: String
+    Default: ""
+    AllowedPattern: "(^$|bpc_[A-Za-z0-9]+)"
+    Description: Optional Stripe Billing Portal configuration ID
+  SyntheticLicenseKeyParameter:
+    Type: String
+    Default: /mar/website/production/synthetic-license-key
+    AllowedPattern: "/[A-Za-z0-9_./-]+"
+    Description: Existing vendor SSM SecureString holding the synthetic commercial installation key for LicenseWorker monitoring
+  SyntheticLicenseAccountId:
+    Type: String
+    Default: ""
+    AllowedPattern: "(^$|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})"
+    Description: Optional expected MAR account UUID returned by the synthetic license probe
 
 Conditions:
   HasWebsiteDomain: !Equals [!Ref ConnectDomain, "true"]
@@ -78,6 +121,13 @@ Resources:
               AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
             Action: "kms:*"
             Resource: "*"
+  LicenseWorkerDLQ:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
   LicenseWorkerRole:
     Type: AWS::IAM::Role
     Properties:
@@ -106,13 +156,30 @@ Resources:
                 Resource: !GetAtt Accounts.Arn
               - Effect: Allow
                 Action: ssm:GetParameter
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClerkSecretParameter}"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClerkSecretParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${StripeSecretParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SyntheticLicenseKeyParameter}"
               - Effect: Allow
                 Action: [kms:Encrypt, kms:Decrypt]
                 Resource: !GetAtt LicenseDeliveryKey.Arn
                 Condition:
                   StringEquals:
                     kms:EncryptionContext:purpose: mar-installation-delivery
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${MailDomain}"
+                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${ContactTo}"
+                Condition:
+                  StringEquals:
+                    ses:FromAddress: !Ref ContactFrom
+                  ForAllValues:StringEquals:
+                    ses:Recipients:
+                      - !Ref ContactTo
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt LicenseWorkerDLQ.Arn
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !GetAtt LicenseWorkerLogs.Arn
@@ -126,7 +193,7 @@ Resources:
       Runtime: nodejs24.x
       Handler: index.handler
       MemorySize: 256
-      Timeout: 60
+      Timeout: 180
       ReservedConcurrentExecutions: 1
       Role: !GetAtt LicenseWorkerRole.Arn
       Code:
@@ -141,6 +208,26 @@ Resources:
           MAR_CLERK_SECRET_PARAMETER: !Ref ClerkSecretParameter
           MAR_ACCOUNT_TABLE: !Ref Accounts
           MAR_LICENSE_DELIVERY_KEY: !GetAtt LicenseDeliveryKey.Arn
+          MAR_STRIPE_PRICE_ID: !Ref StripePriceId
+          MAR_STRIPE_SECRET_PARAMETER: !Ref StripeSecretParameter
+          MAR_LICENSE_MONITOR_URL: !If
+            - HasWebsiteDomain
+            - !Sub "https://${MailDomain}"
+            - !Sub "https://${SourceBranch}.${WebsiteApp.DefaultDomain}"
+          MAR_SYNTHETIC_LICENSE_KEY_PARAMETER: !Ref SyntheticLicenseKeyParameter
+          MAR_SYNTHETIC_LICENSE_ACCOUNT_ID: !Ref SyntheticLicenseAccountId
+          MAR_ALERT_FROM: !Ref ContactFrom
+          MAR_ALERT_TO: !Ref ContactTo
+  LicenseWorkerInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref LicenseWorker
+      Qualifier: "$LATEST"
+      MaximumEventAgeInSeconds: 300
+      MaximumRetryAttempts: 0
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt LicenseWorkerDLQ.Arn
   LicenseMaintenanceSchedule:
     Type: AWS::Events::Rule
     Properties:
@@ -149,6 +236,34 @@ Resources:
       Targets:
         - Arn: !GetAtt LicenseWorker.Arn
           Id: LicenseMaintenance
+          DeadLetterConfig:
+            Arn: !GetAtt LicenseWorkerDLQ.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 300
+            MaximumRetryAttempts: 1
+  LicenseWorkerDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref LicenseWorkerDLQ
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt LicenseWorkerDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt LicenseMaintenanceSchedule.Arn
+          - Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt LicenseWorkerDLQ.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
   LicenseMaintenancePermission:
     Type: AWS::Lambda::Permission
     Properties:
@@ -156,6 +271,88 @@ Resources:
       FunctionName: !Ref LicenseWorker
       Principal: events.amazonaws.com
       SourceArn: !GetAtt LicenseMaintenanceSchedule.Arn
+  LicenseWorkerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: LicenseWorker invocation errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LicenseWorker
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  LicenseWorkerThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: LicenseWorker throttles
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LicenseWorker
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  LicenseWorkerDLQMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Messages present in LicenseWorkerDLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt LicenseWorkerDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  LicenseWorkerMissingInvocationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: LicenseWorker missed scheduled invocations
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LicenseWorker
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+  LicenseMonitorSesAlertFailureMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LicenseWorkerLogs
+      FilterPattern: '{ $.event = "license_monitor_ses_alert_failed" }'
+      MetricTransformations:
+        - MetricName: LicenseMonitorSesAlertFailures
+          MetricNamespace: MAR/Website
+          MetricValue: "1"
+          DefaultValue: 0
+  LicenseMonitorSesAlertFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: LicenseWorker failed to deliver an SES owner outage alert
+      Namespace: MAR/Website
+      MetricName: LicenseMonitorSesAlertFailures
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
   Accounts:
     Type: AWS::DynamoDB::Table
     DeletionPolicy: RetainExceptOnCreate
@@ -261,10 +458,11 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: ssm:GetParameter
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClerkSecretParameter}"
-              - Effect: Allow
-                Action: ssm:GetParameter
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GitHubOAuthSecretParameter}"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ClerkSecretParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GitHubOAuthSecretParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${StripeSecretParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${StripeWebhookSecretParameter}"
               - Effect: Allow
                 Action: dynamodb:UpdateItem
                 Resource: !GetAtt ContactRateLimits.Arn
@@ -335,6 +533,26 @@ Resources:
           Value: !Ref ContactTo
         - Name: MAR_WEBSITE_COMING_SOON
           Value: !Ref ComingSoon
+        - Name: MAR_INSTALLATION_BUCKET
+          Value: !Ref InstallationBucket
+        - Name: MAR_INSTALLATION_RELEASE_PARAMETER
+          Value: !Ref InstallationReleaseParameter
+        - Name: MAR_UPGRADE_CATALOG
+          Value: !Ref UpgradeCatalog
+        - Name: MAR_STRIPE_PRICE_ID
+          Value: !Ref StripePriceId
+        - Name: MAR_STRIPE_SECRET_PARAMETER
+          Value: !Ref StripeSecretParameter
+        - Name: MAR_STRIPE_WEBHOOK_SECRET_PARAMETER
+          Value: !Ref StripeWebhookSecretParameter
+        - Name: MAR_STRIPE_PORTAL_CONFIGURATION_ID
+          Value: !Ref StripePortalConfigurationId
+      CustomRules: !If
+        - HasWebsiteDomain
+        - - Source: !Sub "https://www.${MailDomain}"
+            Target: !Sub "https://${MailDomain}"
+            Status: "301"
+        - !Ref "AWS::NoValue"
 
   HostingRuntimeLogs:
     Type: AWS::Logs::LogGroup
@@ -366,6 +584,8 @@ Resources:
       SubDomainSettings:
         - BranchName: !Ref SourceBranch
           Prefix: ""
+        - BranchName: !Ref SourceBranch
+          Prefix: www
 
 Outputs:
   AppId:
@@ -388,6 +608,10 @@ Outputs:
     Value: !GetAtt LicenseDeliveryKey.Arn
   LicenseMaintenanceFunction:
     Value: !Ref LicenseWorker
+  LicenseWorkerDLQName:
+    Value: !GetAtt LicenseWorkerDLQ.QueueName
+  LicenseWorkerDLQArn:
+    Value: !GetAtt LicenseWorkerDLQ.Arn
   MailDkimName1:
     Value: !GetAtt MailIdentity.DkimDNSTokenName1
   MailDkimValue1:

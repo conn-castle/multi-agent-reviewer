@@ -410,3 +410,32 @@ func TestReportingMintTimeoutIsNotRetried(t *testing.T) {
 		t.Fatalf("calls=%d error=%v", calls.Load(), err)
 	}
 }
+
+func TestValidOwnerAndRepository(t *testing.T) {
+	for _, owner := range []string{"a", "acme", "conn-castle", strings.Repeat("a", 39)} {
+		if !ValidOwner(owner) {
+			t.Errorf("ValidOwner(%q) = false, want true", owner)
+		}
+	}
+	for _, owner := range []string{"", "-acme", "my_org", "my.org", ".github", strings.Repeat("a", 40), "acme/repo"} {
+		if ValidOwner(owner) {
+			t.Errorf("ValidOwner(%q) = true, want false", owner)
+		}
+	}
+	for _, repo := range []string{"a", "widget", ".github", ".dotfiles", "_tools", "my.repo-1_2", strings.Repeat("r", 100)} {
+		if !ValidRepository(repo) {
+			t.Errorf("ValidRepository(%q) = false, want true", repo)
+		}
+		if err := (Config{Owner: "acme", AppID: 1, InstallationID: 2}).Validate(repo); err != nil {
+			t.Errorf("Config.Validate(%q) unexpected error: %v", repo, err)
+		}
+	}
+	for _, repo := range []string{"", ".", "..", "-repo", strings.Repeat("r", 101), "a/b", "repo name"} {
+		if ValidRepository(repo) {
+			t.Errorf("ValidRepository(%q) = true, want false", repo)
+		}
+		if err := (Config{Owner: "acme", AppID: 1, InstallationID: 2}).Validate(repo); !errors.Is(err, ErrMintConfiguration) {
+			t.Errorf("Config.Validate(%q) = %v, want ErrMintConfiguration", repo, err)
+		}
+	}
+}

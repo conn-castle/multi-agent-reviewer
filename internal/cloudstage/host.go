@@ -15,7 +15,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
@@ -23,12 +22,14 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 type Host struct {
 	ResolveIdentity func(context.Context, string, string, int) (prepare.PullIdentity, error)
 	CompareChanges  func(context.Context, string, string, string, string) (bool, error)
+	EvaluateLicense func(context.Context, LicenseCheckRequest) (LicenseCheckResult, error)
 	Progress        reviewprogress.Store
 	Schemas         func() (findings.OperationSchemas, error)
 	Store           artifacts.Store
@@ -167,34 +168,34 @@ func parseIntEnv(lookup func(string) (string, bool), name string) (int64, error)
 	return n, nil
 }
 
-func selectionFor(provider string) containerrun.Selection {
-	if sel, ok := containerrun.Defaults[provider]; ok {
+func selectionFor(provider string) stage.Selection {
+	if sel, ok := stage.DefaultSelections[provider]; ok {
 		return sel
 	}
-	return containerrun.Defaults[reviewer.Codex]
+	return stage.DefaultSelections[reviewer.Codex]
 }
 
-func runSelection(manifest prepare.Manifest, provider string, expectedProvider ...string) (containerrun.Selection, error) {
+func runSelection(manifest prepare.Manifest, provider string, expectedProvider ...string) (stage.Selection, error) {
 	return RunSelection(manifest, provider, expectedProvider...)
 }
 
 // RunSelection verifies and returns the reviewer's frozen selection.
-func RunSelection(manifest prepare.Manifest, provider string, expectedProvider ...string) (containerrun.Selection, error) {
+func RunSelection(manifest prepare.Manifest, provider string, expectedProvider ...string) (stage.Selection, error) {
 	if !slices.Contains(manifest.ReviewerIDs(), provider) {
-		return containerrun.Selection{}, failure.New("reviewer is not selected for this run")
+		return stage.Selection{}, failure.New("reviewer is not selected for this run")
 	}
 	if manifest.Settings == nil {
 		if len(expectedProvider) > 0 && expectedProvider[0] != provider {
-			return containerrun.Selection{}, failure.New("reviewer provider does not match run settings")
+			return stage.Selection{}, failure.New("reviewer provider does not match run settings")
 		}
 		return selectionFor(provider), nil
 	}
 	item, ok := manifest.Settings.Settings.FindInstance(provider)
 	if !ok || !item.Enabled {
-		return containerrun.Selection{}, failure.New("reviewer is disabled in run settings")
+		return stage.Selection{}, failure.New("reviewer is disabled in run settings")
 	}
 	if len(expectedProvider) > 0 && item.Provider != expectedProvider[0] {
-		return containerrun.Selection{}, failure.New("reviewer provider does not match run settings")
+		return stage.Selection{}, failure.New("reviewer provider does not match run settings")
 	}
 	return item.Selection, nil
 }

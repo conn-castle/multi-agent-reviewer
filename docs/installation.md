@@ -1,6 +1,8 @@
 # Installing and maintaining MAR on AWS
 
-Install MAR through the [browser installation journey](browser-installation.md).
+Install MAR from your account at [multiagentreviewer.com](https://multiagentreviewer.com)
+through the [online documentation](https://multiagentreviewer.com/docs) and the
+[browser installation architecture](browser-installation.md).
 There is no public MAR CLI or platform archive. The internal installation engine,
 browser worker, developer reviewer tools and native provider CLIs remain separate.
 Published availability still depends on the release and distribution qualification
@@ -41,12 +43,13 @@ account and use the same GitHub user as the administrator for both.
    **Installations** list and AWS CloudFormation for an existing setup in
    this account. If you find one, continue the saved setup in its original
    Region.
-4. **Start browser setup.** In your MAR website account, open **Installations
-   → Install MAR**. Enter the new AWS account ID and a supported Region, choose
-   IAM Identity Center sign-in, and use your existing AWS access portal.
-   Confirm the account ID and Region in AWS before approving the CloudFormation
-   setup stack. In **Connect GitHub**, choose the GitHub personal account or
-   organization that owns the repositories you want MAR to review.
+4. **Start browser setup.** In your
+   [MAR website account](https://multiagentreviewer.com/account), open
+   **Installations → Install MAR**. Enter the new AWS account ID and a supported
+   Region, choose IAM Identity Center sign-in, and use your existing AWS access
+   portal. Confirm the account ID and Region in AWS before approving the
+   CloudFormation setup stack. In **Connect GitHub**, choose the GitHub personal
+   account or organization that owns the repositories you want MAR to review.
    [Browser setup and sign-in](#browser-setup-and-sign-in)
 
 You can bring an existing dedicated MAR account into this naming scheme by
@@ -130,7 +133,45 @@ Use **Manage repositories** in GitHub, then reload when access cannot be checked
 Once setup is complete, open a PR or push reviewable changes in an authorized
 repository. Follow the **Multi-Agent Review** Check and read its published review.
 This first real run validates subscriptions, webhook delivery, execution, and
-publication; setup receipts and the deterministic fixture do not establish that.
+publication; setup receipts alone do not establish end-to-end review behavior.
+
+## Licensing, billing, and account lifecycle
+
+Review [multiagentreviewer.com](https://multiagentreviewer.com), the
+[Terms of Service](https://multiagentreviewer.com/terms), and the
+[Privacy Policy](https://multiagentreviewer.com/privacy) before deploying:
+
+- **Non-commercial use (free):** Personal, educational, open-source, or
+  non-profit projects with no commercial purpose. Eligibility is evaluated per
+  installation: any installation that reviews any commercial repository is
+  commercial use in its entirety.
+- **Commercial trial (14 days, no card required):** Commercial installations
+  receive one 14-day free trial starting upon the first qualifying commercial
+  review (shared earliest start date across linked commercial installations).
+  There is no automatic charge when the trial ends; new commercial reviews pause
+  while running reviews finish and your AWS dashboard and history remain
+  available.
+- **Commercial seats & Stripe billing:** Paid commercial licenses cost **$5 USD
+  per licensed GitHub PR-author account per month** with no minimum seat count
+  through Stripe Checkout and the Stripe Billing Portal. Each GitHub account
+  that authors commercial PRs reviewed by MAR (human, agent, or automation) is
+  counted once across repositories and linked AWS installations. Read-only
+  viewers and genuine GitHub Dependabot PRs do not require a paid seat.
+- **Seat changes & payment recovery:** Adding capacity mid-cycle shows a
+  prorated quote (**Preview seat**) before charging. Removing a seat frees that
+  already-paid capacity immediately for `$0` reassignment until the end of the
+  billing period; quantity reductions take effect at the next renewal with no
+  partial-period credit or refund. Failed renewals enter a **14-day payment
+  recovery** window while keeping covered access active before pausing new
+  commercial reviews.
+- **Disconnect & account deletion:** In
+  [multiagentreviewer.com/account](https://multiagentreviewer.com/account),
+  **Disconnect** revokes an installation's MAR account key while preserving AWS
+  resources, history, GitHub selections, and trial dates. **Account settings →
+  Delete MAR account** permanently deletes your website account, saved GitHub
+  selections, and sign-in profile once all connected installations are
+  disconnected, unfinished setups are removed, and any active subscription is
+  ended (leaving AWS resources intact).
 
 ## Configure reviews
 
@@ -187,30 +228,40 @@ Normalize, Consolidate, or Publish fails. Failed or newly added reviewers do not
 catch-up coverage. Operator starts bypass automatic limits and deduplication and
 run the selected reviewers afresh; they are not Resume review.
 
-## Recover an eligible usage-limit failure
+<a id="recover-an-eligible-usage-limit-failure"></a>
 
-An eligible failed Check offers **Resume review**. GitHub's generic **Re-run**
-button is not this action. Restore provider capacity by reconnecting/switching
-accounts or waiting for reset, then choose Resume on the **latest** failed Check.
-Only the MAR owner or a current management administrator can start it.
+## Recover a paused or failed review
+
+An eligible failed or licensing-paused Check offers **Resume review**. GitHub's
+generic **Re-run** button is not this action. For provider usage-limit failures,
+restore provider capacity by reconnecting/switching accounts or waiting for
+reset; for commercial trial, billing, or seat-assignment pauses, resolve access
+in [multiagentreviewer.com/account](https://multiagentreviewer.com/account). Then
+choose **Resume review** on the **latest** Check. Only the MAR owner or a
+current management administrator can start it.
 
 Recovery pins the original commits/settings, reuses successful native reviews,
-reruns failed native reviewers, and reruns Normalize in a new generation. It
-uses the deployed release and incurs usage. Missing evidence, a different failure,
-or unproven predecessor termination requires investigation instead. Each attempt
-gets a new Check; the failed predecessor remains linked and truthful. Stale
-controls do not create another generation. Reconnecting alone does not retry an
-already claimed head. See the [hosted canary](review-qualification.md#hosted-resume-canary).
+reruns failed or unstarted native reviewers, and reruns Normalize in a new
+generation. It uses the deployed release and incurs usage. Missing evidence, a
+different failure, or unproven predecessor termination requires investigation
+instead. Each attempt gets a new Check; the failed predecessor remains linked
+and truthful. Stale controls do not create another generation. Reconnecting
+alone does not retry an already claimed head. See the
+[hosted resume canary](review-qualification.md#hosted-resume-canary).
 
 ## Updates
 
 Updates are customer-owned and run from the update page, linked from both
 dashboards. The numeric installation owner alone starts an update; dashboard
-administrators can view status. Choose **Start update** once: MAR prepares the
-newest release with the installed database schema, pauses reviews and lets
+administrators can view status. Choose **Start update** once: MAR checks
+`/api/releases/latest` (and daily metadata / dashboard checks), selects the
+oldest non-withdrawn stepping-stone release newer than the installed release so
+updates never skip intermediate steps, prepares images, pauses reviews and lets
 running reviews finish, backs up review history and settings, updates the three
-stacks with CloudFormation, checks the result, and reopens reviews. Requests
-that arrive while paused are stored durably and replayed afterward.
+stacks with CloudFormation (refusing any change set that would remove or replace
+a stateful data store), runs forward-only backward-compatible database migrations
+(`LifecycleSQL`) and health checks, and reopens reviews. Requests that arrive
+while paused are stored durably and replayed afterward.
 
 A failure before the stack update reopens reviews; start again. A failed stack
 update rolls back automatically and reopens reviews if the installation is
@@ -233,45 +284,69 @@ are not cross-account disaster recovery.
 
 ### Review-file protection
 
-The versioned artifacts bucket in `MarAssets` uses S3 Object Lock with a
-90-day COMPLIANCE default. A daily `ReviewRetention` Lambda renews eligible
-versions under `runs/`, `ecs-stop-reports/`, and `deployments/` roughly every
-60 days. The next cycle is due before the previous cycle's earliest lock date
-has fewer than 30 days remaining. A checkpoint lease serializes invocations.
-Older versions predating the installation's cutoff stay in place. Check the
-management dashboard for a renewal warning. If one appears, inspect the
-Lambda logs, the daily EventBridge rule, and the Lambda's access to the bucket
-and lifecycle table.
+The versioned artifacts bucket in `MarAssets` enables S3 Object Lock
+(`objectLockEnabled: true`) **without** any default `COMPLIANCE` retention, MAR
+writes objects without per-object `COMPLIANCE` retention headers, and no
+scheduled object-lock renewal exists.
 
-Code snapshots and status queue claims and receipts specify one day of
-COMPLIANCE retention. S3 lifecycle expires current versions under
-`snapshots/` after 14 days, noncurrent versions after one day, and expired
-delete markers. Processing is asynchronous. A review whose pinned snapshot
-has expired needs a new review of the current pull request. Review findings
-and evidence remain available.
+At the bucket level, `ArtifactsPolicy` (`DenyArtifactDeletion`) denies
+`s3:DeleteObject` and `s3:DeleteObjectVersion` to MAR's own IAM roles
+(`${stackName}-*`, `MultiAgentReviewer-*`, `MultiAgentReviewerLifecycle-*`, and
+`MultiAgentReviewerLifecyc-*`), while customer AWS account administrators retain
+authority to delete objects or buckets.
 
-`ReviewBackupVaultName` identifies the retained review-file backup vault.
-Any recovery points already in the vault remain available according to their
-retention settings.
+S3 lifecycle rules automatically expire temporary prefixes in `MarAssets/Artifacts`:
+- `snapshots/` and `status-queue/`: current versions expire after 14 days,
+  noncurrent versions after 1 day, and expired delete markers are removed.
+- `releases/`: current versions expire after 30 days, noncurrent versions after
+  7 days, and expired delete markers are removed.
+
+In `MultiAgentReviewerLifecycle`, the `RecoveryCache` bucket expires
+`operations/` objects after 30 days (noncurrent after 7 days) while preserving
+`initialization/`. `MarAssets/Images` ECR retains up to 45 `v*`-tagged images
+and up to 9 untagged images, and `ApplyBuildLogs` retains CodeBuild logs for 30
+days.
+
+Review findings and evidence under `runs/`, `ecs-stop-reports/`, and
+`deployments/` have no automatic S3 expiration rule. If a pinned snapshot expires
+before **Resume review**, start a new review on the pull request; review
+findings and evidence remain available. `ReviewBackupVaultName` identifies the
+retained review-file backup vault.
 
 ## Data retention and removal
 
-There is no uninstall command or implicit wipe. Artifacts/images, EFS credentials,
-Aurora/history, secrets, and management state can be retained after stack removal.
-Aurora deletion protection and seven-day backups are separate from indefinite
-resource retention. Removing the application stack removes its S3 deletion-deny
-policy but does not delete the retained bucket. Storage remains billable.
+Artifacts, ECR images, EFS credentials, Aurora history, secrets, and management
+state are retained across stack updates and manual CloudFormation deletions so
+ordinary stack removals cannot accidentally destroy history. Retained storage
+remains billable until deleted.
 
-Record `Bucket` and `ReviewBackupVaultName` from `MarAssets` before removing
-it. Keep the lifecycle deployment role available until the application and
-assets stacks are removed. Removing `MultiAgentReviewer` stops renewal.
-Individual locks continue until their retain-until dates. Removing
-`MarAssets` retains the source bucket and backup vault. Any existing recovery
-points remain subject to AWS Backup retention and storage charges.
+To perform a clean, supported teardown from an authorized AWS session, use
+`scripts/uninstall.mjs`:
 
-Removal of retained data is a separate deliberate operation, not an update or
-troubleshooting shortcut. Inspect resource ownership and the data you need to
-preserve before authorizing deletion. See [architecture](architecture.md#runtime-installation-and-retention).
+```bash
+# Dry-run plan (default; inspects stacks, Aurora, retained buckets/repos/vaults, and SSM parameters)
+node scripts/uninstall.mjs --plan --region <aws-region>
+
+# Full teardown (requires --final-snapshot-id <id> or --skip-final-snapshot when Aurora exists)
+node scripts/uninstall.mjs --execute --region <aws-region> --final-snapshot-id <snapshot-id>
+
+# Abandoned or incomplete setup cleanup only (leaves /multi-agent-reviewer/setup/* and license/* SSM params if present)
+node scripts/uninstall.mjs --execute --cleanup-setup-only --region <aws-region>
+```
+
+You can also pass `--account <12-digit-id>` and `--profile <aws-profile>`.
+Full teardown stops active Step Functions executions, CodeBuild builds, and ECS
+tasks; deletes `MultiAgentReviewerSetup` and retained setup controls; clears
+Aurora deletion protection and removes VPC ENIs; deletes `MultiAgentReviewer`,
+`MultiAgentReviewerLifecycle`, and `MarAssets` along with their retained S3
+buckets, ECR repositories, EFS/KMS resources, and backup vaults; and deletes
+`/multi-agent-reviewer/*` SSM parameters. The script fails loudly if preexisting
+S3 object versions still carry `COMPLIANCE` Object Lock retention.
+
+Also **Disconnect** (or remove an unfinished setup) in
+[multiagentreviewer.com/account](https://multiagentreviewer.com/account) and
+delete the private GitHub App in GitHub developer settings if it is no longer
+needed. See [architecture](architecture.md#runtime-installation-and-retention).
 
 ## Further reference
 

@@ -1,6 +1,7 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import https from "node:https";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -15,12 +16,12 @@ import {
   validateArtifactDestination,
 } from "./publish-public-artifacts.mjs";
 const scratchRoot =
-  process.env.MAR_PUBLIC_ARTIFACT_TEST_TMPDIR ??
-  path.resolve(".agent-layer/tmp");
+  process.env.MAR_PUBLIC_ARTIFACT_TEST_TMPDIR ?? os.tmpdir();
 fs.mkdirSync(scratchRoot, { recursive: true });
 const scratch = fs.mkdtempSync(
   path.join(scratchRoot, "public-artifacts-test-"),
 );
+after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 const env = {
   ...process.env,
   TAG: "v1.2.3",
@@ -833,13 +834,13 @@ test("workflow isolates the environment reader session and preserves immutable a
   assert.ok(originals.uses.startsWith("actions/upload-artifact@"));
   // A second upload path in originals changes the archive's common ancestor
   // and breaks the fixed extraction consumed by the public publisher.
-  assert.equal(originals.with.path, ".agent-layer/tmp/public-release");
+  assert.equal(originals.with.path, "${{ runner.temp }}/public-release");
   assert.equal(download.with.path, originals.with.path);
   assert.equal(download.with["merge-multiple"], true);
   const provenanceUploads = packageSteps.filter(
     (s) =>
       s.uses?.startsWith("actions/upload-artifact@") &&
-      s.with.path === ".agent-layer/tmp/release/native-pins.json",
+      s.with.path === "${{ runner.temp }}/release/native-pins.json",
   );
   assert.equal(
     provenanceUploads.length,

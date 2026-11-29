@@ -407,3 +407,8 @@ func uploadCheckout(ctx context.Context, store artifacts.Store, bucket string, r
 	}
 	return artifacts.PutVerified(ctx, store, bucket, key, file, pin.SizeBytes, pin.SHA256, "application/gzip")
 }
+
+// HasChanges reports whether the verified prepared diff contains any non-whitespace bytes.
+func (run LoadedRun) HasChanges() bool {
+	return len(bytes.TrimSpace(run.diff)) > 0
+}

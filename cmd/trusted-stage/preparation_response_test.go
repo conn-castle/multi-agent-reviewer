@@ -168,7 +168,7 @@ func TestLivePreparationDescriptionResponse(t *testing.T) {
 
 	full := bare()
 	full["title"] = "  Fork <change> ü  "
-	full["user"] = map[string]any{"id": int64(1 << 53), "login": "octocat"}
+	full["user"] = map[string]any{"id": int64((1 << 53) - 1), "login": "octocat"}
 	full["head"].(map[string]any)["ref"] = "topic/fork"
 	full["head"].(map[string]any)["repo"] = map[string]any{"full_name": "other/fork"}
 	full["base"].(map[string]any)["ref"] = "main"
@@ -178,7 +178,7 @@ func TestLivePreparationDescriptionResponse(t *testing.T) {
 	input := admittedPreparation(t, store, "aaaaaaaaaaaaaaaa", base, head)
 	_, fields := run(input)
 	d, err := reviewrecord.DecodeDescription(fields["review_description"])
-	if err != nil || d.Title == nil || *d.Title != full["title"] || d.AuthorID == nil || *d.AuthorID != 1<<53 ||
+	if err != nil || d.Title == nil || *d.Title != full["title"] || d.AuthorID == nil || *d.AuthorID != (1<<53)-1 ||
 		d.AuthorLogin == nil || *d.AuthorLogin != "octocat" || d.HeadRef == nil || *d.HeadRef != "topic/fork" ||
 		d.HeadRepository == nil || *d.HeadRepository != "other/fork" || d.BaseRef == nil || *d.BaseRef != "main" ||
 		d.BaseRepository == nil || *d.BaseRepository != "acme/widget" || len(d.Unavailable) != 0 {
@@ -258,7 +258,7 @@ func TestLivePreparationDescriptionResponse(t *testing.T) {
 	gitFailure = false
 	pull = bare()
 	pull["title"] = strings.Repeat("<", 1024)
-	pull["user"] = map[string]any{"id": float64(1 << 53), "login": strings.Repeat("&", 100)}
+	pull["user"] = map[string]any{"id": float64((1 << 53) - 1), "login": strings.Repeat("&", 100)}
 	for _, side := range []string{"head", "base"} {
 		pull[side].(map[string]any)["ref"] = strings.Repeat(">", 1024)
 		pull[side].(map[string]any)["repo"] = map[string]any{"full_name": strings.Repeat("<", 250)}
@@ -277,21 +277,5 @@ func TestLivePreparationDescriptionResponse(t *testing.T) {
 	if len(store.objects["runs/ffffffffffffffff/"+artifacts.PrepareResultPath]) == 0 ||
 		!errors.As(err, &failure) || failure.Type != "PreparationFailed" || len(raw) != 0 {
 		t.Fatalf("final liveness failure after commit returned a response: %q (%v)", raw, err)
-	}
-}
-
-func TestFixturePreparationDescriptionResponseIsBare(t *testing.T) {
-	store := &memoryStore{objects: map[string][]byte{}}
-	scratch := t.TempDir()
-	handler := logctx.Lambda(maintenance.Wrap(func(ctx context.Context, input preparationInput) (preparationResponse, error) {
-		return preparationInvocation(ctx, input, "fixture-prepare", scratch, store,
-			func(ctx context.Context) error { return ctx.Err() },
-			func(root string) cloudstage.Host { return cloudstage.Host{PrepareRoot: root} })
-	}, aws.Config{}, ""))
-	input := inputFor("abcdefghijklmnop")
-	raw, err := invokePreparation(t, handler, input)
-	want := `{"run_id":"abcdefghijklmnop","stage":"fixture-prepare","status":"recorded","classification":"success"}`
-	if err != nil || string(raw) != want {
-		t.Fatalf("fixture response %q, want %q (%v)", raw, want, err)
 	}
 }

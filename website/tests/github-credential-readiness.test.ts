@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import {
@@ -57,7 +59,7 @@ function fixture(t: TestContext) {
   let readError: Error | undefined;
   let response = () =>
     Response.json(
-      { id: 350756, login: "conncastle", type: "User" },
+      { id: 583231, login: "octocat", type: "User" },
       {
         headers: {
           "x-ratelimit-limit": "5000",
@@ -114,7 +116,7 @@ function fixture(t: TestContext) {
     "fetch",
     async (url: string | URL | Request, init?: RequestInit) => {
       calls.push("probe");
-      assert.equal(url, "https://api.github.com/user/350756");
+      assert.equal(url, "https://api.github.com/user/583231");
       assert.equal(init?.redirect, "error");
       assert.equal(init?.cache, "no-store");
       assert.ok(init?.signal);
@@ -187,7 +189,7 @@ test("readiness freshly decrypts exact SSM binding and probes canonical persiste
     clientID: config.MAR_GITHUB_OAUTH_CLIENT_ID,
     appID: 1000000,
     probe: {
-      id: 350756,
+      id: 583231,
       type: "User",
       authenticated: true,
       quota: 5000,
@@ -484,31 +486,31 @@ test("GitHub rejected/denied/transient/rate/malformed/wrong identities and anony
     [
       200,
       {},
-      { id: 350757, login: "wrong", type: "User" },
+      { id: 583232, login: "wrong", type: "User" },
       "github_response_invalid",
     ],
     [
       200,
       {},
-      { id: 350756, login: "bot", type: "Bot" },
+      { id: 583231, login: "bot", type: "Bot" },
       "github_response_invalid",
     ],
     [
       200,
       { "x-ratelimit-limit": "60", "x-ratelimit-resource": "core" },
-      { id: 350756, login: "valid", type: "User" },
+      { id: 583231, login: "valid", type: "User" },
       "github_authentication_unproven",
     ],
     [
       200,
       {},
-      { id: 350756, login: "valid", type: "User" },
+      { id: 583231, login: "valid", type: "User" },
       "github_authentication_unproven",
     ],
     [
       200,
       { "x-ratelimit-limit": "5000", "x-ratelimit-resource": "search" },
-      { id: 350756, login: "valid", type: "User" },
+      { id: 583231, login: "valid", type: "User" },
       "github_authentication_unproven",
     ],
   ] as const;
@@ -627,16 +629,12 @@ test("ambiguous create outcomes stop after exactly one non-overwriting write and
 // Execute the real CLI/build command in a child process. Only the AWS/HTTP SDK
 // boundaries are replaced; no live credentials, config files or network access.
 const website = fileURLToPath(new URL("../", import.meta.url));
-const artifactRoot = fileURLToPath(
-  new URL("../../.agent-layer/tmp/credential-readiness-", import.meta.url),
-);
-mkdirSync(fileURLToPath(new URL("../../.agent-layer/tmp/", import.meta.url)), {
-  recursive: true,
-});
 function cliFixture(
+  t: TestContext,
   mode: "missing" | "success" | "error" | "create" | "transient" | "unsafe",
 ) {
-  const dir = mkdtempSync(artifactRoot);
+  const dir = mkdtempSync(join(tmpdir(), "credential-readiness-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const marker = dir + "/build-invoked";
   const preload = dir + "/preload.mjs";
   const ssm = new URL(
@@ -666,7 +664,7 @@ SSMClient.prototype.send = async command => {
  persisted = true;
  return {Version: 3};
 };
-globalThis.fetch = async () => Response.json({id:350756,login:'conncastle',type:'User'}, {headers:{'x-ratelimit-limit':'5000','x-ratelimit-resource':'core'}});
+globalThis.fetch = async () => Response.json({id:583231,login:'octocat',type:'User'}, {headers:{'x-ratelimit-limit':'5000','x-ratelimit-resource':'core'}});
 if(process.argv.some(arg => arg.endsWith('runtime-env.mjs') || /(?:next\\/dist\\/bin\\/next|node_modules\\/\\.bin\\/next)$/.test(arg))) { writeFileSync(${JSON.stringify(marker)}, 'started'); process.exit(77); }
 `,
   );
@@ -680,12 +678,12 @@ if(process.argv.some(arg => arg.endsWith('runtime-env.mjs') || /(?:next\\/dist\\
   };
   return { dir, marker, env };
 }
-test("CLI emits safe metadata receipt and stdin provision works without secret arguments or files", () => {
+test("CLI emits safe metadata receipt and stdin provision works without secret arguments or files", (t) => {
   for (const [mode, action, input] of [
     ["success", "check", undefined],
     ["create", "provision", secret + "\n"],
   ] as const) {
-    const f = cliFixture(mode);
+    const f = cliFixture(t, mode);
     const result = spawnSync(
       process.execPath,
       ["--experimental-strip-types", "scripts/github-credentials.ts", action],
@@ -702,8 +700,8 @@ test("CLI emits safe metadata receipt and stdin provision works without secret a
       assert.equal((result.stdout + result.stderr).includes(value), false);
   }
 });
-test("CLI refuses secret argv and unexpected raw SDK errors remain sanitized", () => {
-  const f = cliFixture("error");
+test("CLI refuses secret argv and unexpected raw SDK errors remain sanitized", (t) => {
+  const f = cliFixture(t, "error");
   for (const args of [["check"], ["provision", sentinel]]) {
     const result = spawnSync(
       process.execPath,
@@ -716,13 +714,13 @@ test("CLI refuses secret argv and unexpected raw SDK errors remain sanitized", (
     assert.match(result.stderr, /aws_unclassified|usage/);
   }
 });
-test("CLI includes safe AWS diagnostics and only transient failures get retryAfter", () => {
+test("CLI includes safe AWS diagnostics and only transient failures get retryAfter", (t) => {
   for (const [mode, code, errorType, expectedRequestId, retryAfter] of [
     ["error", "aws_unclassified", "Error", requestId, undefined],
     ["transient", "aws_unavailable", "ThrottlingException", requestId, 60],
     ["unsafe", "aws_unclassified", "UnknownError", undefined, undefined],
   ] as const) {
-    const f = cliFixture(mode);
+    const f = cliFixture(t, mode);
     const result = spawnSync(
       process.execPath,
       ["--experimental-strip-types", "scripts/github-credentials.ts", "check"],
@@ -739,8 +737,8 @@ test("CLI includes safe AWS diagnostics and only transient failures get retryAft
     assert.equal(result.stderr.includes(secret), false);
   }
 });
-test("actual Amplify build command stops missing credentials before env generation or website build", () => {
-  const f = cliFixture("missing");
+test("actual Amplify build command stops missing credentials before env generation or website build", (t) => {
+  const f = cliFixture(t, "missing");
   const yaml = readFileSync(
     new URL("../../amplify.yml", import.meta.url),
     "utf8",
@@ -770,4 +768,42 @@ test("actual Amplify build command stops missing credentials before env generati
   assert.equal(existsSync(f.dir + "/.env.production"), false);
   assert.equal((result.stdout + result.stderr).includes(secret), false);
   assert.equal((result.stdout + result.stderr).includes(sentinel), false);
+});
+
+test("MAR_GITHUB_PROBE_USER_ID accepts valid overrides and rejects invalid probe IDs before AWS access", async (t) => {
+  const f = fixture(t);
+  for (const invalid of [
+    "0",
+    "-5",
+    "octocat",
+    "1.5",
+    "0123",
+    "9007199254740992",
+    " 583231",
+  ]) {
+    await rejects(
+      checkGitHubCredentials({ ...config, MAR_GITHUB_PROBE_USER_ID: invalid }),
+      "probe_user_configuration",
+    );
+  }
+  assert.deepEqual(f.calls, []);
+
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request) => {
+    f.calls.push("probe");
+    assert.equal(url, "https://api.github.com/user/100001");
+    return Response.json(
+      { id: 100001, login: "custom-probe", type: "User" },
+      {
+        headers: {
+          "x-ratelimit-limit": "5000",
+          "x-ratelimit-resource": "core",
+        },
+      },
+    );
+  });
+  const overridden = await checkGitHubCredentials({
+    ...config,
+    MAR_GITHUB_PROBE_USER_ID: "100001",
+  });
+  assert.equal(overridden.probe.id, 100001);
 });

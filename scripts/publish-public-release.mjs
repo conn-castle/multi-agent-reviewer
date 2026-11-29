@@ -1,5 +1,7 @@
 // Official ECR Public publisher. No repository creation, policy changes or deletes.
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -14,6 +16,7 @@ const dockerManifest = 'application/vnd.docker.distribution.manifest.v2+json';
 // five seconds, 13 reads in all, before reporting the tag as not visible.
 const tagReadbackReads = 13;
 const tagReadbackIntervalSeconds = 5;
+const releaseImagesRoot = env => path.resolve(env.MAR_RELEASE_IMAGES_DIR || path.join(env.RUNNER_TEMP || os.tmpdir(), 'release-images'));
 const sha256 = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const isDigest = digest => typeof digest === 'string' && digest.length === 71 && /^sha256:[a-f0-9]{64}$/.test(digest);
 function run(command, args, { seconds = 120, ...options } = {}) {
@@ -33,7 +36,7 @@ function aws(args, receipt) {
 // push. Keep raw CLI observations, including empty inventories, for review.
 export function recordPublisherInventory(env = process.env) {
   if (!/^refs\/tags\/v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(env.GITHUB_REF ?? '') || !/^[a-f0-9]{40}$/.test(env.GITHUB_SHA ?? '') || !/^\d+$/.test(env.GITHUB_RUN_ID ?? '') || !/^\d+$/.test(env.GITHUB_RUN_ATTEMPT ?? '')) throw new Error('Inventory probe requires the exact tagged workflow revision and run identity');
-  const directory = '.agent-layer/tmp/release-images/publisher-inventory';
+  const directory = path.join(releaseImagesRoot(env), 'publisher-inventory');
   fs.mkdirSync(directory, { recursive: true });
   const version = run('aws', ['--version']);
   if (!version.trim()) throw new Error('AWS CLI version output is unavailable');
@@ -97,6 +100,7 @@ function verifyImage(alias, target, digest, labels) {
   for (const [key, value] of Object.entries(labels)) if (config.config?.Labels?.[key] !== value) throw new Error(`${target}: candidate source label mismatch: ${key}; preserve the candidate and investigate`);
   return raw;
 }
+const stageForTarget = target => ['codex', 'claude', 'antigravity', 'grok', 'muse'].includes(target) ? 'runtime-base' : target;
 // Mechanical source checks complement the exact image layer scan; ordinary
 // notices remain inherited by every shipped target, with no clearance ledger.
 export function checkBaseInstructions(text) {
@@ -110,7 +114,7 @@ export function checkBaseInstructions(text) {
   if(/^ADD /.test(line) && !/^ADD --checksum=sha256:[a-f0-9]{64}\s/.test(line))throw Error('ADD requires an exact checksum');
   if(/^(?:ADD|RUN) /.test(line) && /(?:codex|claude-code-releases|antigravity-public|x.ai\/cli|lookaside.facebook.com)/.test(line))throw Error('Public bases must not acquire provider payloads');
  }
- for(const target of targets)if(!stages.get(target)?.notice)throw Error('Notice lineage: '+target+' must receive ordinary third-party notices');
+ for(const target of targets)if(!stages.get(stageForTarget(target))?.notice)throw Error('Notice lineage: '+target+' must receive ordinary third-party notices');
 }
 
 export function main(env = process.env) {
@@ -123,7 +127,8 @@ export function main(env = process.env) {
   if (!password) throw new Error('ECR Public returned no login password');
   run('docker', ['login', 'public.ecr.aws', '--username', 'AWS', '--password-stdin'], { input: password, stdio: ['pipe', 'ignore', 'pipe'] });
   const candidate = candidateTag(tag, revision);
-  const out = `.agent-layer/tmp/release-images/${candidate}`;
+  const imagesRoot = releaseImagesRoot(env);
+  const out = path.join(imagesRoot, candidate);
   fs.mkdirSync(out, { recursive: true });
   const worker=`${out}/worker`;
   if(!fs.existsSync(worker))run('go',['build','-trimpath','-buildvcs=false','-o',worker,'./cmd/browser-install'],{seconds:240,stdio:'inherit',env:{...process.env,CGO_ENABLED:'0',GOOS:'linux',GOARCH:'amd64'}});
@@ -138,7 +143,7 @@ export function main(env = process.env) {
     if (saved && digest !== saved.digest) throw new Error(`${target}: saved candidate pin is missing or changed in the registry; refusing rebuild or repin`);
     if (!digest) {
       const local=`mar-publication-${candidate}:${target}`;
-      run('docker',['buildx','build','--platform','linux/amd64','--provenance=false','--sbom=false','--target',target,'--file','docker/Dockerfile','--tag',local,...Object.entries(labels).flatMap(([key,value])=>['--label',`${key}=${value}`]),'--load','.'],{seconds:1800,stdio:'inherit'});
+      run('docker',['buildx','build','--platform','linux/amd64','--provenance=false','--sbom=false','--target',stageForTarget(target),'--file','docker/Dockerfile','--tag',local,...Object.entries(labels).flatMap(([key,value])=>['--label',`${key}=${value}`]),'--load','.'],{seconds:1800,stdio:'inherit'});
       run(worker,['internal-native','publish-base','--base',local,'--destination',`public.ecr.aws/${alias}/mar/${target}:${candidate}`,'--out',`${out}/${target}.build.json`],{seconds:1800,stdio:'inherit'});
       const built=JSON.parse(fs.readFileSync(`${out}/${target}.build.json`)).manifest;
       const mismatch = `${target}: candidate push digest differs from build metadata; preserve state and investigate`;
@@ -166,7 +171,7 @@ export function main(env = process.env) {
     if (confirmed !== digests[target]) throw new Error(`${target}: promoted release tag differs from verified candidate`);
     verifyImage(alias, target, digests[target], labelsFor(target, tag, revision));
   }
-  fs.writeFileSync('.agent-layer/tmp/release-images/images.json', JSON.stringify(Object.fromEntries(targets.map(target => [target, `public.ecr.aws/${alias}/mar/${target}@${digests[target]}`]))));
+  fs.writeFileSync(path.join(imagesRoot, 'images.json'), JSON.stringify(Object.fromEntries(targets.map(target => [target, `public.ecr.aws/${alias}/mar/${target}@${digests[target]}`]))));
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {

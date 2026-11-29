@@ -1,133 +1,18 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { targets, parseImages, validPublicAlias } from './package-release.mjs';
-import { main as lookupQualification } from './find-release-qualification.mjs';
 import { validatePublisher, refuseTagConflict, validatePublished, candidateTag, checkBaseInstructions } from './publish-public-release.mjs';
 const digest = 'sha256:' + 'a'.repeat(64);
 const hash = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const source = fs.readFileSync('docker/Dockerfile', 'utf8');
 const revision = 'c'.repeat(40), release = 'v1.2.3';
-fs.mkdirSync('.agent-layer/tmp', { recursive: true });
-
-const qualificationJobs = ['changes', 'native-cloudstage', 'native-reviewer', 'lifecycle-normalize',
-  'go', 'website', 'scripts', 'browser', 'local-integration'];
-
-function qualificationLookupFixture(t) {
-  const directory = fs.mkdtempSync('.agent-layer/tmp/release-qualification-test-');
-  t.after(() => fs.rmSync(directory, { recursive: true }));
-  const env = {
-    GH_TOKEN: 'test-token',
-    GITHUB_REPOSITORY: 'owner/repo',
-    GITHUB_API_URL: 'https://api.github.com',
-    GITHUB_SERVER_URL: 'https://github.com',
-    GITHUB_OUTPUT: path.join(directory, 'output'),
-    RUNNER_TEMP: directory,
-  };
-  const receipt = path.join(directory, 'qualification-reuse.json');
-  const lines = [];
-  const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim();
-  const head = 'b'.repeat(40);
-  const releaseSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  assert.notEqual(head, releaseSha);
-  const run = {
-    id: 401, run_attempt: 2, head_branch: 'feature/nested', event: 'push', status: 'completed', conclusion: 'success',
-    head_sha: head, head_commit: { id: head, tree_id: tree },
-  };
-  const jobs = (source = run) => qualificationJobs.map((name, i) => ({
-    id: 501 + i, run_id: source.id, run_attempt: source.run_attempt, head_sha: source.head_sha,
-    name, status: 'completed', conclusion: 'success',
-  }));
-  return { env, lines, run, receipt, jobs, releaseSha, tree,
-    lookup: fetchImpl => lookupQualification({ env, fetchImpl, log: line => lines.push(line) }) };
-}
-
-test('release lookup skips a matching scoped push and reuses a later full attempt for the same tree', async t => {
-  const f = qualificationLookupFixture(t);
-  const scoped = { ...f.run, id: 406, run_attempt: 1 };
-  const pages = [];
-  const checkedAttempts = [];
-  await f.lookup(async (url, request) => {
-    assert.equal(url.origin, 'https://api.github.com');
-    assert.equal(request.headers.Authorization, 'Bearer test-token');
-    if (url.pathname.endsWith('/jobs')) {
-      assert.equal(url.search, '?per_page=100');
-      checkedAttempts.push(url.pathname);
-      const jobs = url.pathname.includes('/406/') ? f.jobs(scoped).map(job =>
-        job.name === 'browser' ? { ...job, conclusion: 'skipped' } : job) : f.jobs();
-      return Response.json({ total_count: jobs.length, jobs });
-    }
-    assert.equal(url.pathname, '/repos/owner/repo/actions/workflows/test.yml/runs');
-    const page = Number(url.searchParams.get('page'));
-    assert.deepEqual(Object.fromEntries(url.searchParams), { event: 'push', status: 'success', per_page: '100', page: String(page) });
-    pages.push(page);
-    if (page === 1) {
-      return Response.json({ workflow_runs: [
-        { ...f.run, id: 402, head_commit: { ...f.run.head_commit, tree_id: 'd'.repeat(40) } },
-        { ...f.run, id: 403, event: 'pull_request' },
-        { ...f.run, id: 404, conclusion: 'failure' },
-        { ...f.run, id: 405, status: 'in_progress' },
-        scoped,
-      ] }, { headers: { Link: '<https://api.github.com/runs?page=2>; rel="next"' } });
-    }
-    assert.equal(page, 2);
-    return Response.json({ workflow_runs: [f.run] });
-  });
-  assert.deepEqual(pages, [1, 2]);
-  assert.deepEqual(checkedAttempts, [
-    '/repos/owner/repo/actions/runs/406/attempts/1/jobs',
-    '/repos/owner/repo/actions/runs/401/attempts/2/jobs',
-  ]);
-  const url = 'https://github.com/owner/repo/actions/runs/401';
-  assert.equal(fs.readFileSync(f.env.GITHUB_OUTPUT, 'utf8'), `run-id=401\nrun-url=${url}\n`);
-  const receipt = JSON.parse(fs.readFileSync(f.receipt, 'utf8'));
-  assert.deepEqual(receipt.source, { run_id: 401, run_attempt: 2, run_url: url, head_sha: f.run.head_sha });
-  assert.equal(receipt.release_sha, f.releaseSha);
-  assert.equal(receipt.tree_sha, f.tree);
-  assert.deepEqual(receipt.jobs, f.jobs().map(({ id, name, conclusion }) => ({ id, name, conclusion })));
-});
-
-test('release lookup requires all parts and the coverage proof to pass in the matching attempt', async t => {
-  const f = qualificationLookupFixture(t);
-  const jobs = f.jobs();
-  for (const evidence of [
-    jobs.map(job => ['changes', 'local-integration'].includes(job.name) ? job : { ...job, conclusion: 'skipped' }),
-    jobs.filter(job => job.name !== 'local-integration'),
-    jobs.map(job => job.name === 'go' ? { ...job, run_attempt: 1 } : job),
-    jobs.map(job => job.name === 'go' ? { ...job, head_sha: f.releaseSha } : job),
-    jobs.map(job => job.name === 'go' ? { ...job, status: 'in_progress' } : job),
-    [...jobs, jobs[0]],
-  ]) {
-    await f.lookup(url => url.pathname.endsWith('/jobs')
-      ? Response.json({ total_count: evidence.length, jobs: evidence })
-      : Response.json({ workflow_runs: [f.run] }));
-    assert.equal(fs.existsSync(f.env.GITHUB_OUTPUT), false);
-    assert.equal(fs.existsSync(f.receipt), false);
-  }
-  assert.match(f.lines.join('\n'), /No fully qualified Tests push run matched tree .* Running full qualification/);
-});
-
-test('release lookup leaves reuse unset for no match or lookup errors', async t => {
-  const f = qualificationLookupFixture(t);
-  await f.lookup(() => Response.json({ workflow_runs: [
-    { ...f.run, head_commit: { id: f.run.head_sha } },
-    { ...f.run, head_commit: { ...f.run.head_commit, id: 'c'.repeat(40) } },
-  ] }));
-  await assert.rejects(f.lookup(() => new Response(null, { status: 403 })), /HTTP 403/);
-  await assert.rejects(f.lookup(() => Response.json({ message: 'unexpected structure' })), /Missing Tests runs/);
-  for (const response of [
-    () => new Response(null, { status: 503 }),
-    () => Response.json({ total_count: f.jobs().length + 1, jobs: f.jobs() }),
-  ]) {
-    await assert.rejects(f.lookup(url => url.pathname.endsWith('/jobs')
-      ? response() : Response.json({ workflow_runs: [f.run] })), /Tests jobs.*HTTP 503|Incomplete Tests job list/);
-  }
-  assert.equal(fs.existsSync(f.env.GITHUB_OUTPUT), false);
-  assert.equal(fs.existsSync(f.receipt), false);
-});
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mar-public-release-test-'));
+after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 test('canonical aliases use AWS RegistryAlias grammar across publisher and packaging', () => {
   for (const alias of ['ab', 'verifiedalias', 'conn-castle', 'conn.castle', 'conn_castle', 'a'.repeat(50), 'ab-1.c_d']) {
@@ -321,9 +206,10 @@ test('package reader trusts only the immutable environment subject and grants re
 test('read-only publisher probe retains complete actual-role inventories and rejects unknown identity or incomplete reads', () => {
   const entry = path.resolve('scripts/publish-public-release.mjs');
   for (const mode of ['empty', 'existing', 'wrong-account', 'wrong-role', 'missing-outputs', 'missing-list', 'incomplete', 'api-error']) {
-    const root = fs.mkdtempSync(path.resolve('.agent-layer/tmp/publisher-probe-'));
-    fs.mkdirSync(`${root}/bin`);
-    fs.writeFileSync(`${root}/bin/aws`, `#!${process.execPath}
+    const root = fs.mkdtempSync(path.join(scratch, 'publisher-probe-'));
+    try {
+      fs.mkdirSync(`${root}/bin`);
+      fs.writeFileSync(`${root}/bin/aws`, `#!${process.execPath}
 const fs = require('node:fs');
 const args = process.argv.slice(2), mode = process.env.PROBE_TEST_MODE;
 fs.appendFileSync('calls.jsonl', JSON.stringify(args) + '\\n');
@@ -337,26 +223,31 @@ if (args[0] === 'sts') {
   console.log(JSON.stringify(mode === 'missing-list' ? {} : {imageDetails:mode === 'existing' ? [{imageDigest:'${digest}'}] : [], ...(mode === 'incomplete' ? {nextToken:'unconsumed-page'} : {})}));
 } else { console.error('Unexpected or mutating command'); process.exit(90); }
 `, { mode: 0o755 });
-    const result = spawnSync(process.execPath, [entry, '--probe'], { cwd: root, encoding: 'utf8', timeout: 15000, env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, PROBE_TEST_MODE: mode, GITHUB_REF: 'refs/tags/v1.2.3', GITHUB_SHA: revision, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' } });
-    const directory = `${root}/.agent-layer/tmp/release-images/publisher-inventory`;
-    const calls = fs.readFileSync(`${root}/calls.jsonl`, 'utf8').trim().split('\n').map(JSON.parse);
-    assert.ok(calls.every(args => args[0] === '--version' || args[0] === 'sts' || args[0] === 'cloudformation' && args[1] === 'describe-stacks' || args[0] === 'ecr-public' && args[1] === 'describe-images'));
-    if (mode === 'empty' || mode === 'existing') {
-      assert.equal(result.status, 0, result.stderr);
-      const context = JSON.parse(fs.readFileSync(`${directory}/context.json`));
-      assert.equal(context.ref, 'refs/tags/v1.2.3');
-      assert.equal(context.sha, revision);
-      assert.deepEqual(context.inventories, targets.map(target => ({ target, count: mode === 'existing' ? 1 : 0 })));
-      assert.equal(fs.readFileSync(`${directory}/aws-version.txt`, 'utf8'), 'aws-cli/fixture\n');
-      for (const target of targets) assert.ok(Array.isArray(JSON.parse(fs.readFileSync(`${directory}/${target}.json`)).imageDetails));
-      const inventories = calls.filter(args => args[0] === 'ecr-public');
-      assert.equal(inventories.length, targets.length);
-      assert.ok(inventories.every(args => !args.includes('--image-ids') && !args.includes('--no-paginate') && !args.includes('--max-items')));
-    } else {
-      assert.equal(result.status, 1, `${mode}: ${result.stderr}`);
-      assert.equal(fs.existsSync(`${directory}/context.json`), false);
-      if (mode.startsWith('wrong-')) assert.equal(calls.filter(args => args[0] === 'ecr-public').length, 0);
-      if (mode === 'missing-outputs') assert.equal(calls.filter(args => args[0] === 'ecr-public').length, 0);
+      const env = { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, RUNNER_TEMP: root, PROBE_TEST_MODE: mode, GITHUB_REF: 'refs/tags/v1.2.3', GITHUB_SHA: revision, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' };
+      delete env.MAR_RELEASE_IMAGES_DIR;
+      const result = spawnSync(process.execPath, [entry, '--probe'], { cwd: root, encoding: 'utf8', timeout: 180_000, env });
+      const directory = `${root}/release-images/publisher-inventory`;
+      const calls = fs.readFileSync(`${root}/calls.jsonl`, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.ok(calls.every(args => args[0] === '--version' || args[0] === 'sts' || args[0] === 'cloudformation' && args[1] === 'describe-stacks' || args[0] === 'ecr-public' && args[1] === 'describe-images'));
+      if (mode === 'empty' || mode === 'existing') {
+        assert.equal(result.status, 0, result.stderr);
+        const context = JSON.parse(fs.readFileSync(`${directory}/context.json`));
+        assert.equal(context.ref, 'refs/tags/v1.2.3');
+        assert.equal(context.sha, revision);
+        assert.deepEqual(context.inventories, targets.map(target => ({ target, count: mode === 'existing' ? 1 : 0 })));
+        assert.equal(fs.readFileSync(`${directory}/aws-version.txt`, 'utf8'), 'aws-cli/fixture\n');
+        for (const target of targets) assert.ok(Array.isArray(JSON.parse(fs.readFileSync(`${directory}/${target}.json`)).imageDetails));
+        const inventories = calls.filter(args => args[0] === 'ecr-public');
+        assert.equal(inventories.length, targets.length);
+        assert.ok(inventories.every(args => !args.includes('--image-ids') && !args.includes('--no-paginate') && !args.includes('--max-items')));
+      } else {
+        assert.equal(result.status, 1, `${mode}: ${result.stderr}`);
+        assert.equal(fs.existsSync(`${directory}/context.json`), false);
+        if (mode.startsWith('wrong-')) assert.equal(calls.filter(args => args[0] === 'ecr-public').length, 0);
+        if (mode === 'missing-outputs') assert.equal(calls.filter(args => args[0] === 'ecr-public').length, 0);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   }
 });
@@ -364,7 +255,7 @@ if (args[0] === 'sts') {
 // Isolated real publisher entry point with fake AWS/Docker executables. State
 // survives invocations so tests observe interrupted pushes and promotion retries.
 function publisherFixture(mode, { dockerfile = source, readback } = {}) {
-  const root = fs.mkdtempSync(path.resolve('.agent-layer/tmp/issue98-publisher-cli-'));
+  const root = fs.mkdtempSync(path.join(scratch, 'issue98-publisher-cli-'));
   for (const dir of ['bin', 'docker', 'config']) fs.mkdirSync(`${root}/${dir}`, { recursive: true });
   fs.writeFileSync(`${root}/docker/Dockerfile`, dockerfile);
   fs.writeFileSync(`${root}/state.json`, JSON.stringify({ events: [], images: {}, mode, failed: false, readback }));
@@ -415,7 +306,8 @@ if(name==='aws') {
  }
 } else if(name==='docker') {
  if(a[0]==='login'){}else if(a[0]==='buildx'&&a[1]==='build') {
-  const t=arg('--target'),r=repo(t),tag=arg('--tag').split(':').pop();
+  const stage=arg('--target'),t=arg('--tag').split(':').pop(),r=repo(t);
+  if(stage!==(['codex','claude','antigravity','grok','muse'].includes(t)?'runtime-base':t))throw Error('unexpected stage '+stage+' for '+t);
   if(!arg('--tag').startsWith('mar-publication-candidate-'))throw Error('owned local base required');
   if(!a.includes('--load')||!a.includes('--provenance=false')||!a.includes('--sbom=false')||arg('--platform')!=='linux/amd64')throw Error('invalid exporter');
   const labels={};for(let i=0;i<a.length;i++)if(a[i]==='--label'){const [key,...value]=a[i+1].split('=');labels[key]=value.join('=');}
@@ -445,7 +337,11 @@ if(name==='aws') {
 save();
 `;
   for (const name of ['aws', 'docker', 'timeout', 'go']) fs.writeFileSync(`${root}/bin/${name}`, driver, { mode: 0o755 });
-  const invoke = () => spawnSync(process.execPath, [path.resolve('scripts/publish-public-release.mjs')], { cwd: root, encoding: 'utf8', timeout: 60000, env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, MAR_ECR_PUBLIC_ALIAS: 'test-alias', TAG: release, GITHUB_SHA: revision } });
+  const invoke = () => {
+    const env = { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, RUNNER_TEMP: root, MAR_ECR_PUBLIC_ALIAS: 'test-alias', TAG: release, GITHUB_SHA: revision };
+    delete env.MAR_RELEASE_IMAGES_DIR;
+    return spawnSync(process.execPath, [path.resolve('scripts/publish-public-release.mjs')], { cwd: root, encoding: 'utf8', timeout: 180_000, env });
+  };
   return { root, invoke, read: () => JSON.parse(fs.readFileSync(`${root}/state.json`)) };
 }
 test('publisher single-build immutable candidates promote exact bytes and reuse all pins on unchanged retry', () => {
@@ -465,10 +361,10 @@ test('publisher single-build immutable candidates promote exact bytes and reuse 
   assert.deepEqual(state.images, pins);
   assert.equal(state.events.filter(e => e.kind === 'build').length, 9);
   assert.equal(state.events.filter(e => e.kind === 'promote').length, 9);
-  const images = JSON.parse(fs.readFileSync(`${f.root}/.agent-layer/tmp/release-images/images.json`));
+  const images = JSON.parse(fs.readFileSync(`${f.root}/release-images/images.json`));
   assert.deepEqual(Object.keys(images), targets);
   for (const target of targets) {
-    const record = JSON.parse(fs.readFileSync(`${f.root}/.agent-layer/tmp/release-images/${candidateTag(release, revision)}/${target}.json`));
+    const record = JSON.parse(fs.readFileSync(`${f.root}/release-images/${candidateTag(release, revision)}/${target}.json`));
     assert.equal(record.digest, state.images[target].tags[release]);
     assert.equal(record.revision, revision);
     assert.equal(record.labels['com.multiagentreviewer.target'], target);
@@ -492,7 +388,7 @@ test('publisher stops promotion when the written release tag never appears', () 
   const { events } = f.read();
   assert.equal(events.filter(e => e.kind === 'readback').length, 13);
   assert.deepEqual(events.filter(e => e.kind === 'promote').map(e => e.target), [target]);
-  assert.equal(fs.existsSync(`${f.root}/.agent-layer/tmp/release-images/images.json`), false);
+  assert.equal(fs.existsSync(`${f.root}/release-images/images.json`), false);
 });
 test('publisher stops immediately when a promoted release tag appears with a different digest', () => {
   const target = targets[0];
@@ -525,14 +421,14 @@ test('publisher preserves candidate push metadata and stops when the candidate t
   const candidate = candidateTag(release, revision);
   assert.deepEqual(events.filter(e => e.kind === 'build').map(e => e.target), [target]);
   assert.equal(events.filter(e => e.kind === 'promote').length, 0);
-  const metadata = JSON.parse(fs.readFileSync(`${f.root}/.agent-layer/tmp/release-images/${candidate}/${target}.build.json`));
+  const metadata = JSON.parse(fs.readFileSync(`${f.root}/release-images/${candidate}/${target}.build.json`));
   assert.equal(metadata.manifest, events.find(e => e.kind === 'build').digest);
 });
 test('saved candidate records refuse remote tag drift or disappearance without rebuilding or repinning', () => {
   const f = publisherFixture('valid');
   const first = f.invoke(); assert.equal(first.status, 0, first.stderr);
   const state = f.read(), before = state.events.length;
-  const recordPath = `${f.root}/.agent-layer/tmp/release-images/${candidateTag(release, revision)}/trusted.json`;
+  const recordPath = `${f.root}/release-images/${candidateTag(release, revision)}/trusted.json`;
   const saved = fs.readFileSync(recordPath, 'utf8');
   const pins = structuredClone(state.images);
   for (const value of [null, 'sha256:' + 'b'.repeat(64)]) {
@@ -581,4 +477,27 @@ test('notice removal blocks actual publisher before cloud authentication or any 
     assert.equal(result.status, 1); assert.match(result.stderr, /Notice lineage/);
     assert.deepEqual(f.read().events, []);
   }
+});
+
+test('empty RUNNER_TEMP and MAR_RELEASE_IMAGES_DIR fall back to os.tmpdir rather than cwd', () => {
+  const entry = path.resolve('scripts/publish-public-release.mjs');
+  const root = fs.mkdtempSync(path.join(scratch, 'publisher-empty-env-'));
+  const cwd = path.join(root, 'cwd');
+  const fallbackTmp = path.join(root, 'tmpdir');
+  fs.mkdirSync(`${root}/bin`);
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(fallbackTmp);
+  fs.writeFileSync(`${root}/bin/aws`, `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('aws-cli/fixture'); process.exit(0); }
+if (args[0] === 'sts') { console.log(JSON.stringify({ Account: '555566667777', Arn: 'arn:aws:sts::555566667777:assumed-role/MarECRPublicPublisher/mar-release-123' })); }
+else if (args[0] === 'cloudformation') { console.log(JSON.stringify({ Stacks: [{ StackName: 'mar-ecr-public-publisher', StackId: 'arn:aws:cloudformation:us-east-1:555566667777:stack/mar-ecr-public-publisher/fixture-123', StackStatus: 'UPDATE_COMPLETE', Outputs: [{ OutputKey: 'ArtifactBucketName', OutputValue: 'fixture-artifact-bucket' }, { OutputKey: 'ArtifactDistributionDomainName', OutputValue: 'd123fixture.cloudfront.net' }, { OutputKey: 'ArtifactDistributionId', OutputValue: 'E123FIXTURE' }] }] })); }
+else if (args[0] === 'ecr-public' && args[1] === 'describe-images') { console.log(JSON.stringify({ imageDetails: [] })); }
+else { process.exit(90); }
+`, { mode: 0o755 });
+  const env = { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, TMPDIR: fallbackTmp, RUNNER_TEMP: '', MAR_RELEASE_IMAGES_DIR: '', GITHUB_REF: 'refs/tags/v1.2.3', GITHUB_SHA: revision, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' };
+  const result = spawnSync(process.execPath, [entry, '--probe'], { cwd, encoding: 'utf8', timeout: 180_000, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(path.join(fallbackTmp, 'release-images/publisher-inventory/context.json')), true);
+  assert.equal(fs.existsSync(path.join(cwd, 'release-images')), false);
 });

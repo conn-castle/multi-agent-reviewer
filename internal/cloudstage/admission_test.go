@@ -556,3 +556,44 @@ func TestDecodeAdmissionV2RejectsInvalidCheckpointAndDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestAdmissionHandoffPersistsAndValidatesPullAuthor(t *testing.T) {
+	ctx := context.Background()
+	store := &admissionStore{}
+	progress := &admissionProgress{}
+	wantAuthor := prepare.PullAuthor{ID: 49699333, Login: "dependabot[bot]", Type: "Bot"}
+	host := Host{
+		Store:    store,
+		Progress: progress,
+		Mint:     func(context.Context, string, string, bool) (string, error) { return "synthetic", nil },
+		ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
+			return prepare.PullIdentity{
+				RepositoryID: 42,
+				Head:         strings.Repeat("a", 40),
+				Base:         strings.Repeat("b", 40),
+				Author:       &wantAuthor,
+			}, nil
+		},
+	}
+	req := admissionRequest()
+	raw, _ := json.Marshal(req)
+	res, err := Admit(ctx, raw, host)
+	if err != nil || res.Decision != "accepted" {
+		t.Fatalf("Admit = %+v, %v", res, err)
+	}
+	req.Admission = &res.Handoff
+	handoff, err := loadAdmission(ctx, store, req)
+	if err != nil || handoff.Author == nil || *handoff.Author != wantAuthor {
+		t.Fatalf("loaded handoff author = %+v, err=%v, want %+v", handoff.Author, err, wantAuthor)
+	}
+
+	// Reject invalid author IDs during DecodeAdmissionRecord.
+	for _, badID := range []int64{0, -5, 9007199254740992} {
+		bad := handoff
+		bad.Author = &prepare.PullAuthor{ID: badID, Login: "alice", Type: "User"}
+		badRaw, _ := json.Marshal(bad)
+		if _, err := DecodeAdmissionRecord(badRaw, req.RunID); err == nil || err.Error() != "admission record author is invalid" {
+			t.Fatalf("accepted invalid author id %d: %v", badID, err)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 )
 
 var ErrMissing = errors.New("record not found")
@@ -72,6 +73,9 @@ func (s DynamoStore) Replace(ctx context.Context, pk, sk string, before, after R
 	}
 	item := key(pk, sk)
 	item["data"] = &types.AttributeValueMemberS{Value: string(raw)}
+	if after.Expires > 0 {
+		item["expires"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(after.Expires, 10)}
+	}
 	_, err = s.API.PutItem(ctx, &dynamodb.PutItemInput{
 		TableName: aws.String(s.Table), Item: item,
 		ConditionExpression:       aws.String("#data = :before"),
@@ -141,6 +145,120 @@ func (s DynamoStore) Take(ctx context.Context, pk, sk string) (Record, error) {
 		return Record{}, failure.Wrap("auth record removal failed", err)
 	}
 	return decodeRecord(out.Attributes)
+}
+
+type LicenseDenial struct {
+	HTTPStatus int    `json:"http_status"`
+	Code       string `json:"code"`
+	RecordedAt string `json:"recorded_at"`
+}
+
+type PendingTrialStart struct {
+	OperationID string `json:"operation_id"`
+	StartedAt   string `json:"started_at"`
+}
+
+// LicenseCache is stored in MAR_AUTH_TABLE under pk="licensing", sk="cache" as
+// a raw JSON string in "data" with no DynamoDB TTL ("expires") attribute.
+type LicenseCache struct {
+	InstallationID    string             `json:"installation_id"`
+	KeyAttempt        string             `json:"key_attempt"`
+	Outcome           string             `json:"outcome"`
+	License           *licensing.License `json:"license,omitempty"`
+	Denial            *LicenseDenial     `json:"denial,omitempty"`
+	PendingTrialStart *PendingTrialStart `json:"pending_trial_start,omitempty"`
+	UpdatedAt         string             `json:"updated_at"`
+	LastOutageAt      string             `json:"last_outage_at,omitempty"`
+}
+
+type LicenseCacheStore interface {
+	GetLicenseCache(ctx context.Context) (LicenseCache, string, error)
+	PutLicenseCache(ctx context.Context, beforeRaw string, after LicenseCache) error
+	DeleteLicenseCache(ctx context.Context) error
+}
+
+func (s DynamoStore) GetLicenseCache(ctx context.Context) (LicenseCache, string, error) {
+	out, err := s.API.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName:      aws.String(s.Table),
+		Key:            key("licensing", "cache"),
+		ConsistentRead: aws.Bool(true),
+	})
+	if err != nil {
+		return LicenseCache{}, "", failure.Wrap("license cache read failed", err)
+	}
+	if len(out.Item) == 0 {
+		return LicenseCache{}, "", ErrMissing
+	}
+	raw, ok := out.Item["data"].(*types.AttributeValueMemberS)
+	var c LicenseCache
+	if !ok || json.Unmarshal([]byte(raw.Value), &c) != nil {
+		return LicenseCache{}, "", failure.New("invalid license cache record")
+	}
+	return c, raw.Value, nil
+}
+
+func (s DynamoStore) PutLicenseCache(ctx context.Context, beforeRaw string, after LicenseCache) error {
+	normalized, err := normalizeLicenseCache(after)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return failure.New("license cache encoding failed")
+	}
+	item := key("licensing", "cache")
+	item["data"] = &types.AttributeValueMemberS{Value: string(raw)}
+	input := &dynamodb.PutItemInput{
+		TableName: aws.String(s.Table),
+		Item:      item,
+	}
+	if beforeRaw == "" {
+		input.ConditionExpression = aws.String("attribute_not_exists(pk)")
+	} else {
+		input.ConditionExpression = aws.String("#data = :before")
+		input.ExpressionAttributeNames = map[string]string{"#data": "data"}
+		input.ExpressionAttributeValues = map[string]types.AttributeValue{
+			":before": &types.AttributeValueMemberS{Value: beforeRaw},
+		}
+	}
+	_, err = s.API.PutItem(ctx, input)
+	var conflict *types.ConditionalCheckFailedException
+	if errors.As(err, &conflict) {
+		return ErrExists
+	}
+	if err != nil {
+		return failure.Wrap("license cache write failed", err)
+	}
+	return nil
+}
+
+func (s DynamoStore) DeleteLicenseCache(ctx context.Context) error {
+	_, err := s.API.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName: aws.String(s.Table),
+		Key:       key("licensing", "cache"),
+	})
+	if err != nil {
+		return failure.Wrap("license cache removal failed", err)
+	}
+	return nil
+}
+
+func normalizeLicenseCache(c LicenseCache) (LicenseCache, error) {
+	switch c.Outcome {
+	case "license":
+		if c.License == nil || !c.License.Valid() {
+			return LicenseCache{}, failure.New("license cache outcome requires a valid license")
+		}
+		c.Denial = nil
+	case "denied":
+		if c.Denial == nil || c.Denial.Code == "" || c.Denial.HTTPStatus == 0 {
+			return LicenseCache{}, failure.New("denied license cache requires denial metadata")
+		}
+		c.License = nil
+	default:
+		return LicenseCache{}, failure.New("license cache outcome is invalid")
+	}
+	return c, nil
 }
 
 func (s DynamoStore) List(ctx context.Context, pk string) ([]Record, error) {

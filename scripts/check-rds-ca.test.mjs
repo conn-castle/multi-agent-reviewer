@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -7,10 +7,12 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, get } from "node:https";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { rdsBundlePin, verifyRdsBundle } from "./check-rds-ca.mjs";
 
@@ -18,8 +20,8 @@ const root = resolve(import.meta.dirname, "..");
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const original = readFileSync(join(root, "docker/Dockerfile"), "utf8");
 const declared = rdsBundlePin(original);
-mkdirSync(join(root, ".agent-layer/tmp"), { recursive: true });
-const directory = mkdtempSync(join(root, ".agent-layer/tmp/rds-ca-test-"));
+const directory = mkdtempSync(join(tmpdir(), "mar-rds-ca-test-"));
+after(() => rmSync(directory, { recursive: true, force: true }));
 const key = join(directory, "key.pem"),
   cert = join(directory, "cert.pem");
 const generated = spawnSync(

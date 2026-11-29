@@ -69,6 +69,20 @@ func TestUpdatePageShowsSixStepsAndCurrentStep(t *testing.T) {
 		t.Fatal(e)
 	}
 	h.through(t, "pause")
+	pauseBody := h.get(t, page, "/")
+	if !strings.Contains(pauseBody, `<h2 id="current-title">Pause reviews.</h2>`) ||
+		!strings.Contains(pauseBody, `<strong>New reviews are paused.</strong> Waiting requests are saved and run when reviews reopen.`) ||
+		strings.Contains(pauseBody, `<p class="description" role="status">New reviews are paused`) {
+		t.Fatalf("pause step layout/copy is wrong: %s", pauseBody)
+	}
+	freshnessIdx := strings.Index(pauseBody, `id="update-freshness"`)
+	whatIdx := strings.Index(pauseBody, `<summary>What the update does</summary>`)
+	detailsIdx := strings.Index(pauseBody, `<summary>Update details</summary>`)
+	optionsIdx := strings.Index(pauseBody, `<summary>More options</summary>`)
+	if freshnessIdx < 0 || whatIdx < 0 || detailsIdx < 0 || optionsIdx < 0 ||
+		!(freshnessIdx < whatIdx && whatIdx < detailsIdx && detailsIdx < optionsIdx) {
+		t.Fatalf("#update-freshness must precede all <details> sections: %s", pauseBody)
+	}
 	if _, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil {
 		t.Fatal(e)
 	}
@@ -108,6 +122,11 @@ func TestUpdatePageOffersRunChecksAgainAfterCheckFailure(t *testing.T) {
 	body := h.get(t, page, "/")
 	if !strings.Contains(body, "Run checks again") || !strings.Contains(body, "Check failed: https://webhook.test/health did not respond") || strings.Contains(body, "Start update") {
 		t.Fatalf("check failure page is wrong: %s", body)
+	}
+	descStatusIdx := strings.Index(body, `<p class="description" role="status">`)
+	noticeStatusIdx := strings.Index(body, `<div class="notice warning" role="status">`)
+	if descStatusIdx < 0 || noticeStatusIdx < 0 || descStatusIdx >= noticeStatusIdx {
+		t.Fatalf("description role=status must precede paused notice role=status: %s", body)
 	}
 	if n := strings.Count(strings.ToLower(body), "check failed:"); n != 1 {
 		t.Fatalf("check failure page labels the failure %d times: %s", n, body)

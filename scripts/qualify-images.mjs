@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync, writeSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {createHash, randomUUID} from 'node:crypto';
-import {constants} from 'node:os';
+import {constants, tmpdir} from 'node:os';
 import {constants as fileConstants} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 
@@ -20,7 +20,7 @@ if(args.length && args[0]!=='--' || targets.some(target=>!Object.hasOwn(variable
 }
 if(args[0]==='--') args.shift();
 if(!args.length) args.push(process.execPath,join(root,'scripts/qualify.mjs'),'local');
-const artifactRoot=resolve(process.env.MAR_QUALIFICATION_ARTIFACT_ROOT ?? join(root,'.agent-layer/tmp'));
+const artifactRoot=resolve(process.env.MAR_QUALIFICATION_ARTIFACT_ROOT || process.env.RUNNER_TEMP || tmpdir());
 mkdirSync(artifactRoot,{recursive:true});
 const directory=mkdtempSync(join(artifactRoot,'qualification-images-'));
 const temporary=join(directory,'tmp');
@@ -122,7 +122,8 @@ try {
     // fails before returning or writing its iidfile.
     const image={target,reference}; report.images.push(image); save();
     const iidfile=join(directory,target+'.iid');
-    await docker('build-'+target,['build','--platform','linux/amd64','--target',target,'--tag',reference,
+    const stage=['codex','claude','grok','antigravity','muse'].includes(target)?'runtime-base':target;
+    await docker('build-'+target,['build','--platform','linux/amd64','--target',stage,'--tag',reference,
       '--label',ownerLabel+'='+owner,'--iidfile',iidfile,'--file','docker/Dockerfile','.'],{timeout:30*60*1000});
     const built=await inspect('image',reference);
     if(!built || built.Config.Labels?.[ownerLabel]!==owner || built.Id!==readFileSync(iidfile,'utf8').trim()) {

@@ -1,7 +1,6 @@
 import { defineConfig } from '@playwright/test';
-import { join, resolve } from 'node:path';
-
-const root = resolve(import.meta.dirname, '..');
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 export default defineConfig({
   testDir: import.meta.dirname,
@@ -9,6 +8,6 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: 'list',
-  outputDir: join(root, '.agent-layer/tmp/management-browser-results'),
+  outputDir: join(tmpdir(), 'mar-management-browser-results'),
   use: { browserName: 'chromium', headless: true, trace: 'retain-on-failure' },
 });

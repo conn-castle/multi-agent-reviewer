@@ -184,7 +184,7 @@ func (a *AWS) settleExecution(ctx context.Context, w maintenance.Writer, stopped
 	if e != nil {
 		return false, statusUnreadable(execution, e)
 	}
-	if !exists && (w.LaunchState == "pending" || w.LaunchState == "uncertain") {
+	if !exists && (w.LaunchState == "pending" || w.LaunchState == "uncertain") && (w.Started <= 0 || recent(w)) {
 		return false, fmt.Errorf("Step Functions reports no execution %s, and the reply to its launch was lost, so MAR cannot tell whether it started; registration %s stays open. Inspect that registration and its saved launch_request in the lifecycle table", execution, w.ID)
 	}
 	if !exists && recent(w) {
@@ -354,7 +354,7 @@ func (a *AWS) settleTask(ctx context.Context, w maintenance.Writer, stopped *et.
 	if open {
 		return false, nil
 	}
-	if len(found) == 0 && (w.LaunchState == "pending" || w.LaunchState == "uncertain") {
+	if len(found) == 0 && (w.LaunchState == "pending" || w.LaunchState == "uncertain") && (w.Started <= 0 || recent(w)) {
 		return false, fmt.Errorf("ECS shows no task launched by registration %s (cluster %s, task definition %s), and the reply to its launch was lost, so MAR cannot tell whether it started; the registration stays open. Inspect it and its saved launch_request in the lifecycle table", w.ID, cluster, w.Definition)
 	}
 	if len(found) == 0 && recent(w) {

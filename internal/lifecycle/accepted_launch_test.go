@@ -76,6 +76,15 @@ func (r *closeRig) launchedAt(t *testing.T, id string) bool {
 	if e != nil {
 		t.Fatal(e)
 	}
+	if out == nil || len(out.Item) == 0 {
+		out, e = r.store.API.GetItem(r.ctx, &dynamodb.GetItemInput{TableName: aws.String(r.store.Table), Key: maintenance.Key("finished/" + id), ConsistentRead: aws.Bool(true)})
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	if out == nil {
+		return false
+	}
 	_, ok := out.Item["launched_at"].(*dt.AttributeValueMemberN)
 	return ok
 }

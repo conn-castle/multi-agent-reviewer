@@ -30,7 +30,16 @@ import (
 func readWriter(t *testing.T, store Store, id string) map[string]string {
 	t.Helper()
 	out, e := store.API.GetItem(context.Background(), &dynamodb.GetItemInput{TableName: aws.String(store.Table), Key: maintenance.Key("writer/" + id), ConsistentRead: aws.Bool(true)})
-	if e != nil || out == nil || len(out.Item) == 0 {
+	if e != nil {
+		t.Fatalf("retained launch row read failed: %v", e)
+	}
+	if out == nil || len(out.Item) == 0 {
+		out, e = store.API.GetItem(context.Background(), &dynamodb.GetItemInput{TableName: aws.String(store.Table), Key: maintenance.Key("finished/" + id), ConsistentRead: aws.Bool(true)})
+		if e != nil {
+			t.Fatalf("retained launch row read failed: %v", e)
+		}
+	}
+	if out == nil || len(out.Item) == 0 {
 		t.Fatalf("retained launch row missing: %v", e)
 	}
 	row := map[string]string{}

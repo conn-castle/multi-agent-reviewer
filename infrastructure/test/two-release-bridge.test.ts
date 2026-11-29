@@ -213,25 +213,26 @@ test("two-release bridge: AssetsDeploymentRole and DeploymentRole allow every R2
       `arn:aws:logs:${region}:${account}:log-group:/aws/lambda/MultiAgentReviewer-ReviewRetention-a1b2`,
     ),
   ).toBe(true);
-  const fixtureMachineId = Object.keys(application.Resources).find(
-    (id) =>
-      id.startsWith("FixtureMachine") &&
-      application.Resources[id].Type === "AWS::StepFunctions::StateMachine",
-  )!;
   expect(
     permits(
       deployment,
       "states:DeleteStateMachine",
-      `arn:aws:states:${region}:${account}:stateMachine:${fixtureMachineId}-a1b2`,
+      `arn:aws:states:${region}:${account}:stateMachine:FixtureMachine12345678-a1b2`,
     ),
   ).toBe(true);
+  const appStackId = `arn:aws:cloudformation:${region}:${account}:stack/MultiAgentReviewer/a1b2`;
+  const testSgArn = `arn:aws:ec2:${region}:${account}:security-group/sg-0123456789abcdef0`;
   expect(
-    permits(
-      deployment,
-      "ec2:DeleteSecurityGroup",
-      `arn:aws:ec2:${region}:${account}:security-group/sg-0123456789abcdef0`,
-    ),
+    permits(deployment, "ec2:DeleteSecurityGroup", testSgArn, {
+      "aws:cloudformation:stack-id": appStackId,
+    }),
   ).toBe(true);
+  expect(permits(deployment, "ec2:DeleteSecurityGroup", testSgArn)).toBe(false);
+  expect(
+    permits(deployment, "ec2:DeleteSecurityGroup", testSgArn, {
+      "aws:cloudformation:stack-id": `arn:aws:cloudformation:${region}:${account}:stack/OtherApplication/a1b2`,
+    }),
+  ).toBe(false);
   expect(
     permits(
       deployment,

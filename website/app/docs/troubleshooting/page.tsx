@@ -103,18 +103,27 @@ export default function TroubleshootingGuide() {
           <strong>Resume installation</strong> if offered. If the initial setup
           stack shows <code>ROLLBACK_COMPLETE</code> and you can verify no
           installation work or application resources exist, remove only that
-          failed setup stack and choose <strong>Retry installation</strong> from
-          the saved installation. If any setup ran or you cannot verify what was
-          created, preserve the stacks and request help.
+          failed setup stack, open the saved installation, and use{" "}
+          <strong>Retry this saved setup</strong>. If any setup ran or you want
+          to abandon an incomplete setup cleanly, use{" "}
+          <strong>Clean up setup</strong> in{" "}
+          <a href="/account#installations">Installations</a> or run{" "}
+          <code>
+            node scripts/uninstall.mjs --execute --cleanup-setup-only --region
+            &lt;aws-region&gt;
+          </code>
+          .
         </dd>
         <dt>Explicitly reinstall</dt>
         <dd>
           To create an independent installation, choose an unused AWS account. A
-          deliberate reinstall in a previously used account requires a
-          separately planned retirement of the old installation. Before
-          proceeding, inventory the resources and preserve verified backups of
-          history, artifacts, and configuration. The installer refuses to
-          overwrite an existing installation.
+          deliberate reinstall in a previously used account requires a clean
+          teardown of the old installation first: inventory the resources,
+          preserve verified backups of history, artifacts, and configuration,
+          and follow the{" "}
+          <a href="/docs/manage#uninstall">uninstall procedure</a> using{" "}
+          <code>scripts/uninstall.mjs</code>. The installer refuses to overwrite
+          an existing installation.
         </dd>
       </dl>
       <p className="docs-callout">
@@ -136,10 +145,13 @@ export default function TroubleshootingGuide() {
           account to approve the request, then return to progress.
         </li>
         <li>
-          <strong>Setup access expired.</strong> Use the renewal instructions on
-          the existing installation progress page. If you cannot open it or AWS
-          shows an installation run already active, ask your AWS operator to
-          inspect the saved setup before initiating anything.
+          <strong>Setup access expired.</strong> Confirm no setup execution is
+          already active via <code>MultiAgentReviewerSetup</code>{" "}
+          <strong>Outputs → Workflow</strong>, then follow the renewal
+          instructions on the existing installation progress page to extend
+          setup access—or use <strong>Clean up setup</strong> in{" "}
+          <a href="/account#installations">Installations</a> to abandon the
+          unfinished setup and start fresh.
         </li>
         <li>
           <strong>AWS opened the wrong account or Region.</strong> Switch to the
@@ -160,7 +172,7 @@ export default function TroubleshootingGuide() {
         and the{" "}
         <a href="/docs/reviews#no-check">review troubleshooting steps</a>. Keep
         installation links, token parameters, and credentials private when you{" "}
-        <a href="/contact">contact MAR support</a>.
+        <a href="/contact">contact us</a>.
       </p>
     </Guide>
   );

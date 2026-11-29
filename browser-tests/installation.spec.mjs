@@ -1,11 +1,13 @@
 import { test, expect } from "@playwright/test";
 import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 const root = resolve(import.meta.dirname, "..");
 let server,
   origin,
+  dir,
   views,
   script,
   styles,
@@ -18,8 +20,7 @@ let server,
   serverTime,
   submittedOrigin;
 test.beforeAll(async () => {
-  mkdirSync(join(root, ".agent-layer/tmp"), { recursive: true });
-  const dir = mkdtempSync(join(root, ".agent-layer/tmp/installation-browser-"));
+  dir = mkdtempSync(join(tmpdir(), "installation-browser-"));
   const generated = spawnSync(
     "go",
     [
@@ -165,6 +166,7 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => {
   if (server) await new Promise((done) => server.close(done));
+  if (dir) rmSync(dir, { recursive: true, force: true });
 });
 for (const width of [1280, 390])
   test(

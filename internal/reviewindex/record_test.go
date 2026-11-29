@@ -61,9 +61,7 @@ func TestBundledRunManifestRejectsAmbiguousMembers(t *testing.T) {
 			s := fixtureStore{t.TempDir()}
 			input := start(t, s, "fixture", reviewer.Codex)
 			h := host(t, s)
-			if _, err := cloudstage.FixturePrepare(t.Context(), encode(t, input), h); err != nil {
-				t.Fatal(err)
-			}
+			uploadPreparedRun(t, s, input, filepath.Join(h.PrepareRoot, "prepare"))
 			loaded, err := stage.LoadPreparedRun(t.Context(), s, testBucket, input.RunID)
 			if err != nil {
 				t.Fatal(err)

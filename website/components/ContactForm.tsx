@@ -105,6 +105,29 @@ export default function ContactForm() {
           disabled={sending || sent}
         />
       </label>
+      <div
+        aria-hidden="true"
+        style={{
+          position: "absolute",
+          left: "-10000px",
+          width: "1px",
+          height: "1px",
+          overflow: "hidden",
+          opacity: 0,
+          pointerEvents: "none",
+        }}
+      >
+        <label htmlFor="contact-website">Website</label>
+        <input
+          id="contact-website"
+          type="text"
+          name="website"
+          tabIndex={-1}
+          autoComplete="off"
+          defaultValue=""
+          disabled={sending || sent}
+        />
+      </div>
       <div className="contact-submit-row">
         <button className="button" type="submit" disabled={sending || sent}>
           {sending ? "Sending…" : sent ? "Message sent" : "Send message"}

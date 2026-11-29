@@ -31,8 +31,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
-func TestNativeReplayAttemptsIntentStatusAndMetadataIndependently(t *testing.T) {
-	for _, failures := range []string{"intent", "intent-status", "intent-metadata", "intent-status-metadata"} {
+func TestNativeReplayAttemptsIntentAndStatusIndependently(t *testing.T) {
+	for _, failures := range []string{"intent", "intent-status"} {
 		t.Run(failures, func(t *testing.T) {
 			store, api := localStore(t)
 			ctx := context.Background()
@@ -70,21 +70,16 @@ func TestNativeReplayAttemptsIntentStatusAndMetadataIndependently(t *testing.T) 
 			if e == nil || !strings.Contains(e.Error(), "eligibility/start failed") {
 				t.Fatalf("intent failure omitted: %v", e)
 			}
-			for _, stage := range []string{"replay", "status", "metadata"} {
+			for _, stage := range []string{"replay", "status"} {
 				if visited[stage] != 1 {
 					t.Fatalf("%s skipped/starved: %+v", stage, visited)
 				}
 			}
-			for _, stage := range []string{"status", "metadata"} {
-				if strings.Contains(failures, stage) {
-					want := "saved status replay failed"
-					if stage == "metadata" {
-						want = "version reporting failed"
-					}
-					if !strings.Contains(e.Error(), want) {
-						t.Fatalf("independent failure omitted: %s", e)
-					}
-				}
+			if visited["metadata"] != 0 {
+				t.Fatalf("Replay should no longer invoke lifecycle_metadata: %+v", visited)
+			}
+			if strings.Contains(failures, "status") && !strings.Contains(e.Error(), "saved status replay failed") {
+				t.Fatalf("independent status failure omitted: %s", e)
 			}
 			pending, _ := store.Pending(ctx)
 			if len(pending) != 1 {
@@ -457,7 +452,7 @@ func TestSDKCancellationImmediatelyBeforeTransportRetainsNoSendProof(t *testing.
 }
 
 func TestIdleReplayLogVolume(t *testing.T) {
-	var queries, checks, metadata atomic.Int32
+	var queries, checks, ssmGets, invokes atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch target := r.Header.Get("X-Amz-Target"); {
 		case strings.HasSuffix(target, ".GetItem"):
@@ -475,16 +470,12 @@ func TestIdleReplayLogVolume(t *testing.T) {
 			queries.Add(1)
 			fmt.Fprint(w, `{"Items":[]}`)
 		case strings.HasSuffix(target, ".GetParameter"):
+			ssmGets.Add(1)
 			fmt.Fprint(w, `{"Parameter":{"Value":"{\"lifecycleReplayFunction\":\"replay\",\"lifecycleStatusFunction\":\"status\",\"settingsTable\":\"app\"}"}}`)
 		default:
-			var body map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["operation"] != "lifecycle_metadata" {
-				t.Errorf("unexpected idle invocation: %v, %v", body, err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			metadata.Add(1)
-			fmt.Fprint(w, `{}`)
+			invokes.Add(1)
+			t.Errorf("unexpected idle invocation: %s", target)
+			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
 	defer server.Close()
@@ -492,10 +483,201 @@ func TestIdleReplayLogVolume(t *testing.T) {
 	a := &AWS{Store: Store{API: dynamodb.NewFromConfig(cfg), Table: "fixture"}, SSM: ssm.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg)}
 	logs := logbudgettest.Capture(t, "lifecycle-replay")
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
-	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(a.Replay), nil); err != nil || queries.Load() != 2 || checks.Load() < 2 || metadata.Load() != 1 {
-		t.Fatalf("Replay: intent and status queries=%d gate reads=%d metadata invocations=%d err=%v", queries.Load(), checks.Load(), metadata.Load(), err)
+	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(a.Replay), nil); err != nil || queries.Load() != 2 || checks.Load() < 2 || ssmGets.Load() != 0 || invokes.Load() != 0 {
+		t.Fatalf("Replay: intent and status queries=%d gate reads=%d ssm=%d invokes=%d err=%v", queries.Load(), checks.Load(), ssmGets.Load(), invokes.Load(), err)
 	}
-	// ReplaySchedule runs every minute. The metadata handler's MAR bytes
-	// remain an installation measurement; its invocation consumes a reserve.
-	logbudgettest.Shared(t, "idle Replay timer", 24*60, 1+int(metadata.Load()), logs.Bytes())
+	// ReplaySchedule runs once per day and idle Replay makes zero SSM or Lambda calls.
+	logbudgettest.Shared(t, "idle Replay timer", 1, 1, logs.Bytes())
+}
+
+func TestDeliveryReceiptSetsThirtyDayTTLWithoutExpiringIntents(t *testing.T) {
+	store, api := localStore(t)
+	ctx := context.Background()
+	i := Intent{RepositoryID: 1, Repository: "owner/repo", Pull: 2, InstallationID: 3, SenderID: 4, Delivery: "ttl-check-delivery", Kind: "manual"}
+	if e := store.Accept(ctx, i); e != nil {
+		t.Fatal(e)
+	}
+	deliv, e := api.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(store.Table), Key: maintenance.Key("delivery/" + fingerprint(i.Delivery)), ConsistentRead: aws.Bool(true)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	ttlAttr, ok := deliv.Item["expires"].(*dt.AttributeValueMemberN)
+	if !ok {
+		t.Fatalf("delivery/ missing expires attribute: %+v", deliv.Item)
+	}
+	var expires int64
+	fmt.Sscan(ttlAttr.Value, &expires)
+	wantMin := time.Now().Add(29 * 24 * time.Hour).Unix()
+	wantMax := time.Now().Add(31 * 24 * time.Hour).Unix()
+	if expires < wantMin || expires > wantMax {
+		t.Fatalf("delivery/ expires = %d, want in [%d, %d]", expires, wantMin, wantMax)
+	}
+	intentItem, e := api.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(store.Table), Key: maintenance.Key(i.key()), ConsistentRead: aws.Bool(true)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, hasTTL := intentItem.Item["expires"]; hasTTL {
+		t.Fatalf("intent/ must not have expires attribute: %+v", intentItem.Item)
+	}
+}
+
+func TestReplayCursorsTolerateConcurrentErrStaleAndStatusConflict(t *testing.T) {
+	store, api := localStore(t)
+	ctx := context.Background()
+	for n := 1; n <= 3; n++ {
+		if e := store.Accept(ctx, Intent{RepositoryID: int64(n), Repository: "owner/repo", Pull: 1, InstallationID: 3, Delivery: fmt.Sprintf("stale-%d", n), Kind: "automatic"}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var visited []int64
+	raced := false
+	err := store.Replay(ctx, func(ctx context.Context, i Intent) error {
+		visited = append(visited, i.RepositoryID)
+		if !raced {
+			raced = true
+			// Concurrent invocation advances replay-cursor while this loop runs.
+			if e := store.Record(ctx, "replay-cursor", struct{ Key string }{Key: "intent/2/1"}, struct{ Key string }{Key: i.key()}); e != nil {
+				t.Errorf("concurrent cursor advance: %v", e)
+			}
+		}
+		return nil
+	})
+	if err != nil || len(visited) != 3 {
+		t.Fatalf("Replay aborted on ErrStale: visited=%v err=%v", visited, err)
+	}
+	if pending, e := store.Pending(ctx); e != nil || len(pending) != 0 {
+		t.Fatalf("pending remained after ErrStale recovery: %+v %v", pending, e)
+	}
+
+	// Status replay tolerates status-replay-cursor ErrStale and concurrent status/ deletion when writers_open.
+	for n := 1; n <= 2; n++ {
+		batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: fmt.Sprint(n), Body: `{"kind":"refresh"}`}}}
+		if e := store.Record(ctx, fmt.Sprintf("status/%d", n), batch, nil); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var statusInvokes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "GetParameter") {
+			fmt.Fprint(w, `{"Parameter":{"Value":"{\"lifecycleStatusFunction\":\"status\"}"}}`)
+			return
+		}
+		n := statusInvokes.Add(1)
+		if n == 1 {
+			// Concurrent replay advances status-replay-cursor and deletes status/1 before we delete it.
+			_ = store.Record(ctx, "status-replay-cursor", struct{ Key string }{Key: "status/2"}, struct{ Key string }{Key: "status/1"})
+			_, _ = api.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: aws.String(store.Table), Key: maintenance.Key("status/1")})
+		}
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+	cfg := syntheticConfig(server.URL)
+	a := &AWS{Store: store, Dynamo: api, SSM: ssm.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg)}
+	if e := a.replayStatus(ctx); e != nil {
+		t.Fatalf("replayStatus failed on concurrent ErrStale/delete: %v", e)
+	}
+	if statusInvokes.Load() != 2 {
+		t.Fatalf("statusInvokes = %d, want 2", statusInvokes.Load())
+	}
+	if rows, e := store.query(ctx, "status/"); e != nil || len(rows) != 0 {
+		t.Fatalf("status rows remaining: %d %v", len(rows), e)
+	}
+}
+
+func TestReplayClaimPollingAndDelayedSelfRequeueCap(t *testing.T) {
+	oldBackoff := replayClaimBackoff
+	oldDelay := pendingRequeueDelay
+	replayClaimBackoff = []time.Duration{time.Millisecond, time.Millisecond}
+	pendingRequeueDelay = func(int) time.Duration { return time.Millisecond }
+	t.Cleanup(func() {
+		replayClaimBackoff = oldBackoff
+		pendingRequeueDelay = oldDelay
+	})
+
+	t.Run("claim-appears-during-polling", func(t *testing.T) {
+		store, _ := localStore(t)
+		ctx := context.Background()
+		if e := store.Accept(ctx, Intent{RepositoryID: 7, Repository: "owner/repo", Pull: 3, InstallationID: 3, Delivery: "claim-poll", Kind: "automatic"}); e != nil {
+			t.Fatal(e)
+		}
+		var claimReads, requeues atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch target := r.Header.Get("X-Amz-Target"); {
+			case strings.HasSuffix(target, ".GetItem"):
+				var in struct{ TableName string }
+				_ = json.NewDecoder(r.Body).Decode(&in)
+				if in.TableName == "app" {
+					if claimReads.Add(1) >= 2 {
+						fmt.Fprint(w, `{"Item":{"pk":{"S":"review-progress"}}}`)
+						return
+					}
+					fmt.Fprint(w, `{}`)
+					return
+				}
+				// Forward lifecycle table reads to local DynamoDB? Not needed here if we use separate Dynamo clients.
+			case strings.HasSuffix(target, ".GetParameter"):
+				fmt.Fprint(w, `{"Parameter":{"Value":"{\"lifecycleReplayFunction\":\"app-replay\",\"lifecycleStatusFunction\":\"status\",\"settingsTable\":\"app\"}"}}`)
+			default:
+				if strings.Contains(r.URL.Path, "app-replay") {
+					fmt.Fprint(w, `{"skipped":false,"run_id":"run1234567890123","repository_id":7,"pull":3}`)
+					return
+				}
+				requeues.Add(1)
+				fmt.Fprint(w, `{}`)
+			}
+		}))
+		defer server.Close()
+		cfg := syntheticConfig(server.URL)
+		appDynamo := dynamodb.NewFromConfig(cfg)
+		// Wait: a.Dynamo is used for BOTH claim GetItem AND replayStatus Delete! When status/ is empty, replayStatus skips Dynamo TransactWriteItems.
+		a := &AWS{Store: store, Dynamo: appDynamo, SSM: ssm.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), ReplayFunction: "arn:aws:lambda:us-east-1:111122223333:function:MultiAgentReviewerLifecycle-Replay:active"}
+		if e := a.ReplayEvent(ctx, json.RawMessage(`{}`)); e != nil {
+			t.Fatalf("claim polling did not succeed on pass 1: %v", e)
+		}
+		if claimReads.Load() != 2 || requeues.Load() != 0 {
+			t.Fatalf("claimReads=%d requeues=%d, want 2 and 0", claimReads.Load(), requeues.Load())
+		}
+		if pending, e := store.Pending(ctx); e != nil || len(pending) != 0 {
+			t.Fatalf("claimed intent was not acknowledged: %+v %v", pending, e)
+		}
+	})
+
+	t.Run("delayed-requeue-and-attempt-cap", func(t *testing.T) {
+		store, _ := localStore(t)
+		ctx := context.Background()
+		if e := store.Accept(ctx, Intent{RepositoryID: 8, Repository: "owner/repo", Pull: 4, InstallationID: 3, Delivery: "pending-cap", Kind: "automatic"}); e != nil {
+			t.Fatal(e)
+		}
+		var requeueAttempts []int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch target := r.Header.Get("X-Amz-Target"); {
+			case strings.HasSuffix(target, ".GetItem"):
+				fmt.Fprint(w, `{}`)
+			case strings.HasSuffix(target, ".GetParameter"):
+				fmt.Fprint(w, `{"Parameter":{"Value":"{\"lifecycleReplayFunction\":\"app-replay\",\"lifecycleStatusFunction\":\"status\",\"settingsTable\":\"app\"}"}}`)
+			default:
+				if strings.Contains(r.URL.Path, "app-replay") {
+					fmt.Fprint(w, `{"skipped":false,"run_id":"run1234567890123","repository_id":8,"pull":4}`)
+					return
+				}
+				var payload struct {
+					Attempt int `json:"attempt"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				requeueAttempts = append(requeueAttempts, payload.Attempt)
+				fmt.Fprint(w, `{}`)
+			}
+		}))
+		defer server.Close()
+		cfg := syntheticConfig(server.URL)
+		a := &AWS{Store: store, Dynamo: dynamodb.NewFromConfig(cfg), SSM: ssm.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg), ReplayFunction: "arn:aws:lambda:us-east-1:111122223333:function:MultiAgentReviewerLifecycle-Replay:active"}
+		for attempt := 0; attempt <= maxPendingRequeueAttempts; attempt++ {
+			if e := a.ReplayEvent(ctx, mustJSON(map[string]int{"attempt": attempt})); e != nil {
+				t.Fatalf("attempt %d failed: %v", attempt, e)
+			}
+		}
+		if len(requeueAttempts) != 3 || requeueAttempts[0] != 1 || requeueAttempts[1] != 2 || requeueAttempts[2] != 3 {
+			t.Fatalf("requeueAttempts = %v, want [1 2 3] (capped at attempt 3)", requeueAttempts)
+		}
+	})
 }

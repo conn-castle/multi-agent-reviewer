@@ -255,8 +255,18 @@ test("packages browser metadata and matching checksums without public CLI archiv
   const bucket = assets.Resources[assets.Outputs.Bucket.Value.Ref];
   assert.equal(bucket.Type, "AWS::S3::Bucket");
   assert.equal(bucket.Properties.ObjectLockEnabled, true);
-  assert.deepEqual(bucket.Properties.ObjectLockConfiguration.Rule.DefaultRetention, { Mode: "COMPLIANCE", Days: 90 });
-  assert.deepEqual(bucket.Properties.LifecycleConfiguration.Rules.map(rule => rule.Prefix), ["snapshots/", "snapshots/"]);
+  assert.equal(bucket.Properties.ObjectLockConfiguration, undefined);
+  assert.deepEqual(
+    bucket.Properties.LifecycleConfiguration.Rules.map((rule) => rule.Prefix),
+    ["snapshots/", "snapshots/", "status-queue/", "status-queue/", "releases/", "releases/"],
+  );
+  assert.deepEqual(starter.Resources.InstallerCache.Properties.LifecycleConfiguration, {
+    Rules: [{ Id: "ExpireInstallerCache", Prefix: "", Status: "Enabled", ExpirationInDays: 30 }],
+  });
+  const installerRoleArn = "arn:aws:iam::111122223333:role/MultiAgentReviewerInstallation";
+  assert.equal(installerAllows(starter, "iam:DeleteRolePolicy", installerRoleArn), true);
+  assert.equal(installerAllows(starter, "iam:DeleteRole", installerRoleArn), false);
+  assert.equal(installerAllows(starter, "iam:PutRolePolicy", installerRoleArn), false);
   const [vaultId, vaultAttribute] = assets.Outputs.ReviewBackupVaultName.Value["Fn::GetAtt"];
   assert.equal(vaultAttribute, "BackupVaultName");
   assert.equal(assets.Resources[vaultId].Type, "AWS::Backup::BackupVault");

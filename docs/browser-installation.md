@@ -1,6 +1,6 @@
 # Browser installation implementation
 
-The browser installer uses interface5 with customer-owned AWS controls, protected setup progress and automatic account linking. Local UI and handler qualification does not establish a deployed or authenticated AWS/GitHub end-to-end result; deployment and live qualification are separate gates.
+The browser installer uses the current installer flow (`installer_interface: 5`) with customer-owned AWS controls, protected setup progress and automatic account linking. Local UI and handler qualification does not establish a deployed or authenticated AWS/GitHub end-to-end result; deployment and live qualification are separate gates.
 
 ## User journey
 
@@ -31,7 +31,7 @@ The browser installer uses interface5 with customer-owned AWS controls, protecte
    connection is confirmed. The completed page offers **Continue to your
    workspace**; it does not call entering this workspace opening another MAR.
 
-Installation ends at this completed page. The working application and its first-launch experience are separate design work; their current UI is not approved. Entering the workspace is a deliberate installer-to-application transition, although both are already hosted in the customer’s AWS account.
+Installation ends at this completed page. Entering the workspace is a deliberate installer-to-application transition, although both are already hosted in the customer’s AWS account. Once setup completes, the installer automatically removes the broad `CustomerInstallation` inline policy from the `MultiAgentReviewerInstallation` role (`iam:DeleteRolePolicy` in `internal/browserinstall/run.go`).
 
 Current application behavior, outside installation: in that same AWS-hosted workspace, connect the providers marked Required for
 the selected agents. The original MAR account already shows Connected.
@@ -45,7 +45,7 @@ steps after workspace entry. The screenshot gallery groups them accordingly.
 
 The setup form uses friendly parameter labels, grouped prefilled details and
 explanations for each verification or temporary authorization value. Download
-authorization expires eight hours after issuance. For interface5, open
+authorization expires eight hours after issuance. Open
 **ContinueSetup → Renew download access** if it expires, approve the existing
 installation and pinned release with normal MAR sign-in, and return to progress.
 The customer backend privately claims and persists the fresh eight-hour grant;
@@ -93,8 +93,11 @@ Validation happens before installation reservation/download authorization.
 Browser tests intercept the external handoff; live SSO role selection and
 destination preservation still require qualification with real AWS sign-in.
 
-The PR page and its **Try a review** destination remain deferred. The installer
-does not add a placeholder review action, billing or licensing admission.
+Commercial licensing, trials, and Stripe billing are managed separately in your
+MAR account at [multiagentreviewer.com/account](https://multiagentreviewer.com/account)
+(see the [Terms of Service](https://multiagentreviewer.com/terms) and
+[Privacy Policy](https://multiagentreviewer.com/privacy)). The setup wizard
+does not prompt for payment details or consume trial time.
 
 The installation list identifies the installed GitHub personal account or
 organization separately from the setup administrator. After AWS reports its
@@ -139,7 +142,7 @@ no separate identity service or lasting vendor download credential in customer A
 | `GET /api/installation-downloads/release`  | Same limited bearer                                                                                                                                             | Pinned original release.json object-version download URL, checksum and size                                                                                   |
 | `POST /api/installation-downloads/profile` | Unexpired download bearer; original admin ID or public organization login. Initial preflight also supplies `connection_hash` and signed `aws_identity` headers. | Verified public profile and grant binding/expiry; optional private proof registration as described below.                                                     |
 | `POST /api/installation-downloads/connect` | Private AWS-generated setup secret and bound signed AWS identity; installation/release/private attempt IDs.                                                     | Initial-only approval for the canonical original MAR account; no credential returned.                                                                         |
-| `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (interface5); later private claim secret                         | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry                                     |
+| `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (`installer_interface: 5`); later private claim secret | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry |
 | `GET/POST /api/account/download-renewal`   | Normal MAR session; same-origin explicit owner approval with request/installation revisions                                                                     | Safe preview/status only; atomically saves one encrypted grant delivery and download ledger entry                                                             |
 
 The durable download ledger contains **MAR account, release, request time**.
@@ -255,13 +258,15 @@ bootstrap builds) and saved execution/request identities for progress, so stoppe
 or timed-out work cannot look indefinitely active based on a stale progress row.
 
 The verified worker and original manifest are cached in a private retained control
-bucket before endpoint deployment. Cache resume works before application Outputs
-exist. Cache does not bypass first administrator verification. Later phases use
-customer caches and customer ECR and do not require vendor downloads or public
-ECR authorization. Bootstrap alone authenticates with customer AWS credentials
-against ECR Public in us-east-1 and directly copies all nine images into regional
-customer ECR. There is no archive or OCI staging transport. Application/data resources,
-App conversion checkpoints and settings remain separate and retained.
+bucket (`InstallerCache`, whose objects expire automatically after 30 days via
+`ExpireInstallerCache`) before endpoint deployment. Cache resume works before
+application Outputs exist. Cache does not bypass first administrator
+verification. Later phases use customer caches and customer ECR and do not
+require vendor downloads or public ECR authorization. Bootstrap alone
+authenticates with customer AWS credentials against ECR Public in us-east-1 and
+directly copies all nine images into regional customer ECR. There is no archive
+or OCI staging transport. Application/data resources, App conversion checkpoints
+and settings remain separate and retained.
 
 The endpoint-only application template is derived from the canonical full
 template. It retains the same function, URL, role, log, auth-table and Outputs
@@ -286,7 +291,7 @@ returns no arbitrary environment or callback forwarding. Missing progress or a
 CREATE_COMPLETE stack never proves installed status. Only verified endpoint
 readiness permits a validated link to the existing AWS `/setup` surface.
 
-For a retained interface5 stack, use **ContinueSetup** to inspect safe progress and
+For a retained setup stack, use **ContinueSetup** to inspect safe progress and
 **Resume installation** after correcting a failure. If download access expired,
 choose **Renew download access**, open the fixed MAR approval URL, confirm once
 using the existing MAR sign-in (Google remains supported), then return to progress.
@@ -326,14 +331,18 @@ Only this AWS-authorized workflow operation extends the 24-hour setup authority.
 For initial control-stack provisioning failure with `ROLLBACK_COMPLETE`, inspect
 the failure and obtain explicit authorization before deleting only that rolled-back
 setup stack. Never automatically delete the separate application/storage stacks.
-A retained CREATE_COMPLETE control stack should be resumed, not recreated. Explicit
-abandonment is a manual customer AWS procedure: stop and confirm termination of
-all executions/builds, inventory retained resources and application/data ownership,
-then separately authorize removal of named `MultiAgentReviewerInstaller` workflow,
-CodeBuild project, retained control Lambdas/roles/URL, control cache bucket/objects
-and `/multi-agent-reviewer/setup/*` records. Deleting the stack alone retains these
-controls and can block recreation with fixed names. No progress endpoint has a
-cleanup/delete action. An abandoned installation uses the guided AWS cleanup instructions before a fresh installation. MAR does not migrate installation state.
+A retained `CREATE_COMPLETE` control stack should be resumed, not recreated.
+For explicit abandonment or setup cleanup, use **Clean up setup** in
+`/account#installations` to remove the MAR entry, or run
+`node scripts/uninstall.mjs --execute --cleanup-setup-only --region <aws-region>`
+to stop active setup executions/builds and delete `MultiAgentReviewerSetup` and
+its retained setup resources (`MultiAgentReviewerInstaller` workflow and CodeBuild
+project, control Lambdas/roles/URL, `InstallerCache` bucket, and
+`MultiAgentReviewerInstallationStatus` rule) while preserving `/multi-agent-reviewer/setup/*`
+and `/multi-agent-reviewer/license/*` SSM parameters if present. Deleting the
+CloudFormation stack alone retains these controls and can block recreation with
+fixed names. No progress endpoint has a cleanup/delete action. MAR does not
+migrate installation state.
 
 Once GitHub is configured, sign in as the approved owner to confirm/retry
 completion. Do not create another App to bypass an unknown conversion outcome.
@@ -346,11 +355,11 @@ Do not publish or call a fresh installation qualified from local tests alone.
 - Run the existing release packaging with candidate digest-pinned images; it
   now includes the derived bootstrap template in `release.json`.
 - Prepare private material with `go run ./cmd/package-browser-release --release
-<packaged-release.json> --out <new-directory-under-.agent-layer/tmp>`.
+  <packaged-release.json> --out <output-directory>`.
   It produces only the worker, original release.json (at most 2 MiB), and
-  interface5 manifest/checksums; it performs no registry access or image export.
+  installer interface 5 manifest/checksums; it performs no registry access or image export.
 - Generate the non-secret starter with `node scripts/browser-starter.mjs
-<new-starter.json-under-.agent-layer/tmp>`.
+  <starter.json>`.
 - Deploy `infrastructure/installation-distribution.yaml` in the website account
   with the existing Amplify compute role. Keep its manifest unqualified initially.
   Only `bootstrap/*/starter.json` is publicly readable. Runtime object versions
@@ -364,14 +373,14 @@ Do not publish or call a fresh installation qualified from local tests alone.
   deployed SSM release and verify that a new installation response reports
   `installer_interface: 5` before calling the new handoff deployed. Existing
   saved releases must retain their exact original records physically. Current
-  installer actions support only interface5 and reject unsupported saved setup
+  installer actions support only `installer_interface: 5` and reject unsupported saved setup
   records. Ordinary account, licensing and connection management remain available
   for completed installations regardless of installer provenance; complete
   the operator inventory and individual migration/restart decisions before live
   cutover. Never silently repin them.
 - Perform live qualification only after separate authorization in an explicitly
-  inspected destination. Accounts 111122223333 and 333344445555 contain protected
-  installations/history and must remain untouched by this implementation.
+  inspected destination. Existing protected installations and review history must
+  remain untouched by candidate qualification.
 - In a separately authorized destination, capture actual AWS approval and Outputs,
   new App creation and owner sign-in, URL preservation, insufficient quota,
   denied permissions, retries, interrupted/lost browser sessions and setup
@@ -390,7 +399,7 @@ The AWS handoff follows the [documented quick-create URL and parameter rules](ht
 
 ### Guarded recreation after rollback
 
-A new interface5 CloudFormation Create may replace only unused starter controls
+A new CloudFormation Create may replace only unused starter controls
 for the same installation/release/numeric administrator and unchanged stored
 worker/release-metadata pins. It must prove the exact prior execution absent, no identity,
 cache, build/selection/checkpoint evidence, and no `MultiAgentReviewer` or
@@ -400,23 +409,26 @@ download marker; it does not infer a fresh grant expiry. The vendor still enforc
 the new token's actual eight-hour deadline. Stack Update cannot change approval.
 
 If any work or uncertain state remains, do not repeat deletion/recreation or
-remove `/multi-agent-reviewer/setup/*`. Ask MAR support to inspect the exact ARN
-in `/multi-agent-reviewer/setup/control.execution`, those two application stacks,
-and these exact setup keys: `control`, `attempt`, `progress`, `workflow`,
-`download-authorization`, `identity`, `cache`, `execution`, `build`, `selection`,
-`bootstrap-outcome`, `github-connected`, `complete`, `setup-renewal-execution`.
-Preserve App credentials/configuration, cache and data. Resume existing controls
-where available; support determines a recovery from that inventory. Automatic
+remove `/multi-agent-reviewer/setup/*`. Follow the
+[troubleshooting guide](https://multiagentreviewer.com/docs/troubleshooting) to
+inspect the exact ARN in `/multi-agent-reviewer/setup/control.execution`, those
+two application stacks, and these exact setup keys: `control`, `attempt`,
+`progress`, `workflow`, `download-authorization`, `identity`, `cache`,
+`execution`, `build`, `selection`, `bootstrap-outcome`, `github-connected`,
+`complete`, `setup-renewal-execution`. Preserve App credentials/configuration,
+cache and data, and resume existing controls where available; if abandoning an
+unfinished setup, use **Clean up setup** in `/account#installations` and
+`node scripts/uninstall.mjs --execute --cleanup-setup-only --region <aws-region>`
+(or reach out via `/contact` if an unrecoverable state remains). Automatic
 replacement never adopts an existing application or erases prior work.
 
-## Automatic status and one installation per AWS account (interface5)
+## Automatic status and one installation per AWS account
 
-Approved 2026-10-18; implemented locally, not deployed or live-qualified. New
-interface5 releases add a required `ExpectedAWSAccount` parameter to the seven
-existing prefilled values. The website requires the selected 12-digit account
-for either console or SSO sign-in. A CloudFormation Rule compares it with the
-actual account before resource creation; the worker independently uses this
-expected account. The form and public documentation must state **one MAR
+New releases include a required `ExpectedAWSAccount` parameter alongside the
+seven existing prefilled values. The website requires the selected 12-digit
+account for either console or SSO sign-in. A CloudFormation Rule compares it
+with the actual account before resource creation; the worker independently uses
+this expected account. The form and public documentation state **one MAR
 installation per AWS account across all regions**. One MAR website account can
 manage installations in multiple separate AWS accounts.
 
@@ -430,13 +442,13 @@ installation in another region or under another MAR account. The named role
 requires acknowledging `CAPABILITY_NAMED_IAM`. Retain the successful setup and
 its role when repairing. A saved declaration is not proof that AWS resources
 exist.
-The new private starter also queries actual MAR stacks across all enabled AWS
+The private starter also queries actual MAR stacks across all enabled AWS
 regions before writing controls, with bounded parallel read-only requests. An
 MAR installation in another region blocks new setup with its stack/region and
 Continue/repair guidance; failed or incomplete inspection fails explicitly.
 
-Each interface5 download authorization atomically provisions a separate hashed
-status-only credential, derived with a domain-separated SHA-256 calculation.
+Each download authorization atomically provisions a separate hashed status-only
+credential, derived with a domain-separated SHA-256 calculation.
 The derived value cannot download artifacts, look up profiles, renew downloads,
 link accounts, check licensing or start a trial. Download expiry does not expire
 status authority; owner-approved download renewals provision the same narrow
@@ -471,8 +483,10 @@ independently of deployment. The reporter records only accepted deliveries
 privately, never moving that receipt backward. A report MAR declines because it
 already holds a newer sequence (for example, from an overlapping invocation) is
 superseded: nothing is recorded and the next sample reports the newest canonical
-state. The schedule is disabled only after this exact completion sequence was
-accepted and is still the newest canonical progress.
+state. The schedule (`StatusSchedule` / `MultiAgentReviewerInstallationStatus`) is
+disabled automatically after this exact completion sequence is accepted and is
+still the newest canonical progress, or automatically after 48 hours of
+incomplete/stale progress so an abandoned setup does not keep polling.
 Unknown, unavailable and stale progress never proves completion or failure.
 When bootstrap verifies the dashboard, the worker seals its URL for the launching
 browser (`internal/browserinstall/handoff.go`, `website/lib/setup-handoff.ts`):

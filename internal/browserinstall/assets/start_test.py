@@ -243,13 +243,17 @@ class Controls(unittest.TestCase):
 
     def test_controls_before_start_and_lost_response_replays_success(self):
         self.aws.lost = True
-        with self.assertRaises(OSError): self.create()
+        with patch.object(self.starter.time, "time", return_value=1700000000):
+            with self.assertRaises(OSError): self.create()
         self.http.assert_not_called()
         for name in ["control","attempt","progress","workflow"]: self.assertIn(self.starter.PREFIX+name,self.aws.parameters)
+        self.assertEqual(self.starter.read("control")["created"], 1700000000)
         first = copy.deepcopy(self.aws.parameters)
         self.aws.lost = False
-        self.create()
+        with patch.object(self.starter.time, "time", return_value=1700000025):
+            self.create()
         self.assertEqual(self.aws.parameters,first)
+        self.assertEqual(self.starter.read("control")["created"], 1700000000)
         self.assertEqual(len(self.aws.starts),1)
         response = json.loads(self.http.call_args.args[0].data)
         self.assertEqual(response["Status"],"SUCCESS")

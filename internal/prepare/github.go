@@ -18,6 +18,7 @@ type resolvedPR struct {
 	BaseCommit   string
 	HeadCommit   string
 	MergeBase    string
+	Author       *PullAuthor
 }
 
 // githubReadFailure authors message and appends the request's allowlisted
@@ -81,6 +82,32 @@ func resolvePullRequest(ctx context.Context, hub githubcli.Client, owner, name s
 	if err != nil {
 		return resolvedPR{}, invalidRepo("GitHub repository response did not contain a canonical identity")
 	}
+	var author *PullAuthor
+	if rawUser, present := pull["user"]; present && rawUser != nil {
+		userObj, ok := rawUser.(map[string]any)
+		if !ok {
+			return resolvedPR{}, invalidPull("pull request author is invalid")
+		}
+		authorID, ok := asSafeGitHubID(userObj["id"])
+		if !ok {
+			return resolvedPR{}, invalidPull("pull request author identity is invalid")
+		}
+		if loginVal, has := userObj["login"]; has && loginVal != nil {
+			if _, isStr := loginVal.(string); !isStr {
+				return resolvedPR{}, invalidPull("pull request author is invalid")
+			}
+		}
+		if typeVal, has := userObj["type"]; has && typeVal != nil {
+			if _, isStr := typeVal.(string); !isStr {
+				return resolvedPR{}, invalidPull("pull request author is invalid")
+			}
+		}
+		author = &PullAuthor{
+			ID:    authorID,
+			Login: jsonString(userObj["login"]),
+			Type:  jsonString(userObj["type"]),
+		}
+	}
 	observePullDescription(ctx, pull)
 	return resolvedPR{
 		Owner:        canonicalOwner,
@@ -88,12 +115,33 @@ func resolvePullRequest(ctx context.Context, hub githubcli.Client, owner, name s
 		RepositoryID: id,
 		BaseCommit:   baseSHA,
 		HeadCommit:   headSHA,
+		Author:       author,
 	}, nil
 }
 
 func jsonString(v any) string {
 	s, _ := v.(string)
 	return strings.TrimSpace(s)
+}
+
+func asSafeGitHubID(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n < 1 || n > float64(maxSafeGitHubID) || float64(int64(n)) != n {
+			return 0, false
+		}
+		return int64(n), true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil && i >= 1 && i <= maxSafeGitHubID
+	case int64:
+		return n, n >= 1 && n <= maxSafeGitHubID
+	case int:
+		i := int64(n)
+		return i, i >= 1 && i <= maxSafeGitHubID
+	default:
+		return 0, false
+	}
 }
 
 func asInt64(v any) (int64, bool) {

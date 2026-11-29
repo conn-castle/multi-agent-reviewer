@@ -7,6 +7,23 @@ import { LifecycleStack } from "./lifecycle";
 import { reviewBackupVaultName } from "./review-backup";
 import { IMAGE_TARGETS, ImageTarget, ReviewerStack } from "./stack";
 
+export function parseFunctionUrlConcurrencyCap(
+  raw: unknown,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw <= 0) {
+      throw new Error("functionUrlConcurrencyCap must be a positive integer");
+    }
+    return raw;
+  }
+  if (typeof raw === "string" && /^[1-9][0-9]*$/.test(raw)) {
+    const value = Number(raw);
+    if (Number.isSafeInteger(value) && value > 0) return value;
+  }
+  throw new Error("functionUrlConcurrencyCap must be a positive integer");
+}
+
 export function releaseStacks(app: cdk.App): {
   assets: cdk.Stack;
   reviewer: ReviewerStack;
@@ -18,9 +35,6 @@ export function releaseStacks(app: cdk.App): {
   const bucket = new s3.Bucket(assets, "Artifacts", {
     versioned: true,
     objectLockEnabled: true,
-    objectLockDefaultRetention: s3.ObjectLockRetention.compliance(
-      cdk.Duration.days(90),
-    ),
     lifecycleRules: [
       {
         id: "ExpireCodeSnapshots",
@@ -31,6 +45,28 @@ export function releaseStacks(app: cdk.App): {
       {
         id: "RemoveExpiredSnapshotDeleteMarkers",
         prefix: "snapshots/",
+        expiredObjectDeleteMarker: true,
+      },
+      {
+        id: "ExpireStatusQueue",
+        prefix: "status-queue/",
+        expiration: cdk.Duration.days(14),
+        noncurrentVersionExpiration: cdk.Duration.days(1),
+      },
+      {
+        id: "RemoveExpiredStatusQueueDeleteMarkers",
+        prefix: "status-queue/",
+        expiredObjectDeleteMarker: true,
+      },
+      {
+        id: "ExpireReleaseTemplates",
+        prefix: "releases/",
+        expiration: cdk.Duration.days(30),
+        noncurrentVersionExpiration: cdk.Duration.days(7),
+      },
+      {
+        id: "RemoveExpiredReleaseDeleteMarkers",
+        prefix: "releases/",
         expiredObjectDeleteMarker: true,
       },
     ],
@@ -57,6 +93,19 @@ export function releaseStacks(app: cdk.App): {
     imageTagMutability: ecr.TagMutability.IMMUTABLE,
     imageScanOnPush: true,
     removalPolicy: cdk.RemovalPolicy.RETAIN,
+    lifecycleRules: [
+      {
+        rulePriority: 1,
+        tagStatus: ecr.TagStatus.TAGGED,
+        tagPrefixList: ["v"],
+        maxImageCount: 45,
+      },
+      {
+        rulePriority: 2,
+        tagStatus: ecr.TagStatus.UNTAGGED,
+        maxImageCount: 9,
+      },
+    ],
   });
   // The application imports this repository and cannot modify its policy.
   // Declare Lambda pull access here instead of relying on automatic policy edits.
@@ -86,6 +135,9 @@ export function releaseStacks(app: cdk.App): {
     cdk.Lazy.string({ produce: () => strings.get(name)!.valueAsString });
   const number = (name: string): number =>
     cdk.Lazy.number({ produce: () => numbers.get(name)!.valueAsNumber });
+  const functionUrlConcurrencyCap = parseFunctionUrlConcurrencyCap(
+    app.node.tryGetContext("functionUrlConcurrencyCap"),
+  );
   const reviewer = new ReviewerStack(app, "MultiAgentReviewer", {
     synthesizer: new cdk.BootstraplessSynthesizer(),
     suppressTemplateIndentation: true,
@@ -101,8 +153,11 @@ export function releaseStacks(app: cdk.App): {
     // Opt-in for development: `cdk synth -c resumeCanaryRepository=owner/name`.
     // scripts/package-release.mjs passes no context, so releases omit it.
     resumeCanaryRepository: app.node.tryGetContext("resumeCanaryRepository"),
+    functionUrlConcurrencyCap,
   });
-  const lifecycle = new LifecycleStack(app, reviewer);
+  const lifecycle = new LifecycleStack(app, reviewer, {
+    functionUrlConcurrencyCap,
+  });
   for (const stack of [assets, reviewer, lifecycle]) {
     const release = new cdk.CfnParameter(stack, "ReleaseID", {
       type: "String",

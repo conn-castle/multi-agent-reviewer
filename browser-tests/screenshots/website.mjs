@@ -52,7 +52,9 @@ export async function websiteCases() {
       await capture('default', heading(page, 'Coming soon.'));
     }, { preview: false }),
     scenario('marketing/signed-in', '/', async ({ page, capture }) => {
-      await expect(page.locator('nav a[href="/account"]')).toHaveCount(1);
+      // RootLayout is static so the marketing header always renders Sign in.
+      await expect(page.locator('nav a[href="/sign-in"]')).toHaveCount(1);
+      await expect(page.locator('nav a[href="/account"]')).toHaveCount(0);
       const menu = button(page, 'Open menu');
       if (await menu.isVisible()) await expect(menu).toHaveAttribute('aria-expanded', 'false');
       await capture('default', page.getByRole('heading', { level: 1 }));

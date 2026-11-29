@@ -7,10 +7,10 @@ import Footer from "./Footer";
 
 export default function SiteFrame({
   children,
-  authenticationReady,
+  authenticationReady = false,
 }: {
   children: ReactNode;
-  authenticationReady: boolean;
+  authenticationReady?: boolean;
 }) {
   const pathname = usePathname();
   // Account pages beneath /account, such as download renewal, are standalone
@@ -35,10 +35,10 @@ export default function SiteFrame({
 
 export function PublicFrame({
   children,
-  authenticationReady,
+  authenticationReady = false,
 }: {
   children: ReactNode;
-  authenticationReady: boolean;
+  authenticationReady?: boolean;
 }) {
   return (
     <div className="shell">

@@ -431,3 +431,200 @@ func TestDescribedNativeFailureShowsCauseWithoutResume(t *testing.T) {
 		t.Fatalf("check=%+v", check)
 	}
 }
+
+func TestOfferResumeReceivesKnownCheckIDWithoutClobberingExistingActions(t *testing.T) {
+	h := newHarness(t)
+	h.prepared()
+	h.provider(0, "usage_limit")
+	h.provider(1, "usage_limit")
+	h.execution.description.Status = types.ExecutionStatusSucceeded
+	h.checks = []Check{{
+		Name:       CheckName,
+		RunID:      runID,
+		Head:       strings.Repeat("a", 40),
+		Status:     "completed",
+		Conclusion: "action_required",
+		Actions:    []Action{{Label: "Resume review", Identifier: ResumeAction}},
+	}}
+	var sawKnownID int64
+	h.r.OfferResume = func(ctx context.Context, _ cloudstage.PrepareRequest, _ string) (bool, error) {
+		sawKnownID = KnownCheckID(ctx)
+		if len(h.checks[0].Actions) != 1 {
+			t.Fatalf("existing Check Actions were clobbered before OfferResume: %+v", h.checks[0].Actions)
+		}
+		return true, nil
+	}
+	check := h.report(t)
+	if sawKnownID != 1 || len(h.checks) != 1 || len(check.Actions) != 1 {
+		t.Fatalf("sawKnownID=%d checks=%+v", sawKnownID, h.checks)
+	}
+}
+
+func TestExistingActionsPreservedWhenOfferResumeFails(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		withRecovery bool
+		offerErr     error
+		wantActions  int
+	}{
+		{name: "preserves actions on OfferResume error via FindCheck", offerErr: reviewprogress.ErrStorage, wantActions: 1},
+		{name: "preserves actions on OfferResume error via knownCheckID", withRecovery: true, offerErr: reviewprogress.ErrStorage, wantActions: 1},
+		{name: "clears actions when OfferResume returns ineligible without error", wantActions: 0},
+		{name: "clears actions when snapshot is unavailable", offerErr: stage.ErrSnapshotUnavailable, wantActions: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			h.provider(0, "usage_limit")
+			h.provider(1, "usage_limit")
+			h.execution.description.Status = types.ExecutionStatusSucceeded
+			h.checks = []Check{{
+				Name:       CheckName,
+				RunID:      runID,
+				Head:       strings.Repeat("a", 40),
+				Status:     "completed",
+				Conclusion: "action_required",
+				Actions:    []Action{{Label: "Resume review", Identifier: ResumeAction}},
+			}}
+			if tc.withRecovery {
+				h.r.Recovery = func(context.Context, string) (reviewprogress.Recovery, error) {
+					return reviewprogress.Recovery{Execution: executionARN, OriginalExecution: executionARN, CheckID: 1, Generation: 0}, nil
+				}
+			}
+			var sawKnownID int64
+			h.r.OfferResume = func(ctx context.Context, _ cloudstage.PrepareRequest, _ string) (bool, error) {
+				sawKnownID = KnownCheckID(ctx)
+				return false, tc.offerErr
+			}
+			err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN})
+			if tc.offerErr != nil && !errors.Is(tc.offerErr, stage.ErrSnapshotUnavailable) {
+				if !errors.Is(err, tc.offerErr) {
+					t.Fatalf("err = %v, want %v", err, tc.offerErr)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected err = %v", err)
+			}
+			if sawKnownID != 1 {
+				t.Fatalf("KnownCheckID = %d, want 1", sawKnownID)
+			}
+			if len(h.checks) != 1 || len(h.checks[0].Actions) != tc.wantActions {
+				t.Fatalf("checks=%+v, want %d actions", h.checks, tc.wantActions)
+			}
+			if tc.wantActions == 1 && h.checks[0].Actions[0].Identifier != ResumeAction {
+				t.Fatalf("lost ResumeAction: %+v", h.checks[0].Actions)
+			}
+		})
+	}
+}
+
+func TestPreAgentNoChangesAndLicenseBlockedAndPaymentWarning(t *testing.T) {
+	t.Run("post-prepare no_changes", func(t *testing.T) {
+		h := newHarness(t)
+		h.prepared()
+		h.execution.description.Status = types.ExecutionStatusSucceeded
+		h.execution.description.Output = aws.String(`"no_changes"`)
+		h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {
+			t.Fatal("no_changes should not offer resume")
+			return false, nil
+		}
+		c := h.report(t)
+		if c.Status != "completed" || c.Conclusion != "skipped" || len(c.Actions) != 0 {
+			t.Fatalf("no_changes check = %+v", c)
+		}
+	})
+
+	for _, reason := range []string{
+		"never_connected",
+		"disconnected",
+		"use_required",
+		"trial_expired",
+		"payment_paused",
+		"subscription_expired",
+		"author_not_licensed",
+		"outage_no_cache",
+		"author_unavailable",
+	} {
+		t.Run("license_blocked/"+reason, func(t *testing.T) {
+			h := newHarness(t)
+			h.prepared()
+			h.execution.description.Status = types.ExecutionStatusSucceeded
+			h.execution.description.Output = aws.String(`"license_blocked"`)
+			h.r.ManagementURL = "https://mgmt.example.com"
+			h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) { return true, nil }
+			blockBody, err := json.Marshal(cloudstage.LicenseBlock{
+				SchemaVersion:  cloudstage.LicenseBlockSchema,
+				RunID:          runID,
+				Generation:     0,
+				Reason:         reason,
+				AuthorID:       101,
+				AuthorLogin:    "alice",
+				TrialEndsAt:    "2026-11-01T00:00:00Z",
+				PaidThrough:    "2026-11-15T00:00:00Z",
+				RecoveryEndsAt: "2026-11-20T00:00:00Z",
+				RecordedAt:     "2026-11-28T12:00:00Z",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.objects[cloudstage.LicenseBlockPath(0)] = blockBody
+			c := h.report(t)
+			if c.Status != "completed" || c.Conclusion != "action_required" {
+				t.Fatalf("license_blocked check = %+v", c)
+			}
+			if len(c.Actions) != 1 || c.Actions[0].Identifier != ResumeAction || len(c.Actions[0].Description) > 40 {
+				t.Fatalf("license_blocked actions = %+v", c.Actions)
+			}
+			switch reason {
+			case "never_connected", "disconnected", "use_required", "outage_no_cache":
+				if !strings.Contains(c.Output.Summary, "https://mgmt.example.com") {
+					t.Fatalf("expected ManagementURL in summary for %s: %s", reason, c.Output.Summary)
+				}
+			default:
+				if !strings.Contains(c.Output.Summary, "multiagentreviewer.com/account") {
+					t.Fatalf("expected account link in summary for %s: %s", reason, c.Output.Summary)
+				}
+			}
+		})
+	}
+
+	t.Run("payment_recovery warning and clearing", func(t *testing.T) {
+		h := newHarness(t)
+		h.prepared()
+		h.provider(0, "success")
+		h.provider(1, "success")
+		h.normalization(0, nil)
+		h.normalization(1, nil)
+		h.normalized("success")
+		h.execution.description.Status = types.ExecutionStatusSucceeded
+		statusBody, err := json.Marshal(cloudstage.LicenseStatus{
+			SchemaVersion:  cloudstage.LicenseStatusSchema,
+			RunID:          runID,
+			Generation:     0,
+			Status:         "payment_recovery",
+			RecoveryEndsAt: "2026-12-05T00:00:00Z",
+			RecordedAt:     "2026-11-28T12:00:00Z",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.objects[cloudstage.LicenseStatusPath] = statusBody
+		c := h.report(t)
+		if !strings.Contains(strings.ToLower(c.Output.Summary), "payment recovery") && !strings.Contains(strings.ToLower(c.Output.Summary), "payment") {
+			t.Fatalf("expected payment_recovery warning in summary: %s", c.Output.Summary)
+		}
+
+		// Clearing payment_recovery -> paid removes warning.
+		paidBody, _ := json.Marshal(cloudstage.LicenseStatus{
+			SchemaVersion: cloudstage.LicenseStatusSchema,
+			RunID:         runID,
+			Generation:    1,
+			Status:        "paid",
+			RecordedAt:    "2026-11-28T12:05:00Z",
+		})
+		h.objects[cloudstage.LicenseStatusPath] = paidBody
+		c2 := h.report(t)
+		if strings.Contains(strings.ToLower(c2.Output.Summary), "payment recovery") {
+			t.Fatalf("stale payment_recovery warning remained: %s", c2.Output.Summary)
+		}
+	})
+}

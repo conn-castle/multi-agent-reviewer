@@ -15,12 +15,12 @@ type SQLReceipt struct {
 	Baseline  postgres.InstalledSchema `json:"baseline"`
 }
 
-// RunSQL initializes the history schema and the read-only history login. A
-// fresh installation creates the schema; later releases run the same schema
-// again, which only succeeds while the database already has this release's
-// schema (updates never migrate the database).
+// RunSQL initializes or forward-migrates the history schema and the read-only
+// history login. A fresh installation runs MAR_SQL_MODE=initialize; updates
+// run MAR_SQL_MODE=migrate during Check after Apply succeeds.
 func RunSQL(ctx context.Context, a *AWS, getenv func(string) string) error {
-	if getenv("MAR_SQL_MODE") != "initialize" {
+	mode := getenv("MAR_SQL_MODE")
+	if mode != "initialize" && mode != "migrate" {
 		return errors.New("unsupported SQL mode")
 	}
 	st, e := a.Store.Read(ctx)
@@ -38,24 +38,35 @@ func RunSQL(ctx context.Context, a *AWS, getenv func(string) string) error {
 		return e
 	}
 	logctx.Phase(ctx, "connect_history_database")
-	fresh := st.Binding.Setup
-	source, catalog := "", ""
-	if !fresh {
-		current, e := postgres.ReadLifecycleSchema(ctx, url)
-		if e != nil {
+	switch mode {
+	case "initialize":
+		fresh := st.Binding.Setup
+		source, catalog := "", ""
+		if !fresh {
+			current, e := postgres.ReadLifecycleSchema(ctx, url)
+			if e != nil {
+				return e
+			}
+			source, catalog = current.Schema, current.Catalog
+		}
+		var reader struct {
+			Password string `json:"password"`
+		}
+		if json.Unmarshal([]byte(getenv("MAR_HISTORY_READER_SECRET")), &reader) != nil {
+			return errors.New("history reader secret is invalid")
+		}
+		logctx.Phase(ctx, "apply_schema_transaction")
+		if e = postgres.ProvisionLifecycleReader(ctx, url, reader.Password, source, catalog, fresh); e != nil {
 			return e
 		}
-		source, catalog = current.Schema, current.Catalog
-	}
-	var reader struct {
-		Password string `json:"password"`
-	}
-	if json.Unmarshal([]byte(getenv("MAR_HISTORY_READER_SECRET")), &reader) != nil {
-		return errors.New("history reader secret is invalid")
-	}
-	logctx.Phase(ctx, "apply_schema_transaction")
-	if e = postgres.ProvisionLifecycleReader(ctx, url, reader.Password, source, catalog, fresh); e != nil {
-		return e
+	case "migrate":
+		if st.Binding.Setup {
+			return errors.New("schema migration requires a completed installation")
+		}
+		logctx.Phase(ctx, "apply_schema_migration")
+		if e = postgres.MigrateLifecycleSchema(ctx, url); e != nil {
+			return e
+		}
 	}
 	baseline, e := postgres.ReadLifecycleSchema(ctx, url)
 	if e != nil {

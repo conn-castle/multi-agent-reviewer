@@ -15,6 +15,8 @@ import (
 )
 
 const resumeInstructions = "No review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action."
+const licenseResumeInstructions = "No review was published. Resolve licensing or seat access, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action."
+const licenseResumeDescription = "Retry after resolving licensing access"
 const checkSummaryLimit = 65535
 
 const ResumeAction = "resume_review"
@@ -78,6 +80,7 @@ func (g GitHub) MarkSnapshotUnavailable(ctx context.Context, repo string, check 
 	message := stage.ErrSnapshotUnavailable.Error()
 	output := check.Output
 	output.Summary = strings.ReplaceAll(output.Summary, resumeInstructions+"\n", "")
+	output.Summary = strings.ReplaceAll(output.Summary, licenseResumeInstructions+"\n", "")
 	if !strings.Contains(output.Summary, message) {
 		budget := checkSummaryLimit - len(message) - 2
 		if len(output.Summary) > budget {
@@ -155,4 +158,21 @@ type CheckActionRequest struct {
 	RunID          string `json:"run_id"`
 	Repository     string `json:"repository"`
 	Head           string `json:"head"`
+}
+
+type knownCheckIDKey struct{}
+
+// WithKnownCheckID carries an already-created or discovered GitHub Check ID
+// across OfferResume without changing its function signature.
+func WithKnownCheckID(ctx context.Context, id int64) context.Context {
+	if id <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, knownCheckIDKey{}, id)
+}
+
+// KnownCheckID returns the Check ID attached by WithKnownCheckID, or 0 if unset.
+func KnownCheckID(ctx context.Context) int64 {
+	id, _ := ctx.Value(knownCheckIDKey{}).(int64)
+	return id
 }

@@ -32,6 +32,8 @@ func (i Intent) key() string { return fmt.Sprintf("intent/%d/%d", i.RepositoryID
 
 var ErrDeliveryConflict = errors.New("delivery already belongs to another request")
 
+const deliveryReceiptTTL = 30 * 24 * time.Hour
+
 // Accepted verifies the durable delivery receipt even after its pending intent
 // has been replayed/deleted. A receipt cannot be rebound to another request.
 func (s Store) Accepted(ctx context.Context, i Intent) (bool, error) {
@@ -93,6 +95,7 @@ func (s Store) accept(ctx context.Context, i Intent, pausedEpoch *int64) error {
 		}
 		d := maintenance.Key(deliveryKey)
 		d["data"] = maintenance.S(string(mustJSON(original)))
+		d["expires"] = maintenance.N(time.Now().Add(deliveryReceiptTTL).Unix())
 		items := []types.TransactWriteItem{{Put: p}, {Put: &types.Put{TableName: aws.String(s.Table), Item: d, ConditionExpression: aws.String("attribute_not_exists(pk)")}}}
 		if pausedEpoch != nil {
 			items = append(items, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: aws.String(s.Table), Key: maintenance.Key(maintenance.Control), ConditionExpression: aws.String("admission_open=:closed AND admission_epoch=:epoch"), ExpressionAttributeValues: map[string]types.AttributeValue{":closed": &types.AttributeValueMemberBOOL{Value: false}, ":epoch": maintenance.N(*pausedEpoch)}}})
@@ -196,10 +199,20 @@ func (s Store) Replay(ctx context.Context, run func(context.Context, Intent) err
 	})
 	for _, i := range pending {
 		cursor.Key = i.key()
-		if e := s.Record(ctx, "replay-cursor", cursor, previous); e != nil {
+		if e := s.Record(ctx, "replay-cursor", cursor, previous); errors.Is(e, ErrStale) {
+			var current struct{ Key string }
+			if read := s.get(ctx, "replay-cursor", &current); read == nil {
+				previous = current
+			} else if errors.Is(read, ErrMissing) {
+				previous = nil
+			} else {
+				failures = append(failures, read)
+			}
+		} else if e != nil {
 			return errors.Join(errors.Join(failures...), e)
+		} else {
+			previous = cursor
 		}
-		previous = cursor
 		attempt, cancel := context.WithTimeout(ctx, 45*time.Second)
 		err := run(attempt, i)
 		cancel()

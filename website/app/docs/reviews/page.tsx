@@ -20,8 +20,10 @@ export default function ReviewsGuide() {
           Open the MAR dashboard in your AWS account and finish configuring the
           reviewers. In <strong>Connections</strong>, connect the providers for
           the enabled reviewers and the agents selected to normalize and
-          consolidate their findings. Those two stages also need connected
-          accounts when their providers are disabled as reviewers.
+          consolidate their findings (Codex is the default for Normalize and
+          Consolidate, or you can choose any other connected provider). Those
+          two stages also need connected accounts when their providers are
+          disabled as reviewers.
         </li>
         <li>
           Make sure the GitHub App can access the repository. Open or update a
@@ -64,21 +66,44 @@ export default function ReviewsGuide() {
         do not start a fresh MAR review.
       </p>
 
+      <h2 id="licensing-and-trials">Commercial trials, seats, and pauses</h2>
+      <p>
+        Non-commercial installations are free and require no seat assignments
+        (any installation that reviews any commercial repository is commercial
+        in its entirety). Commercial installations include a{" "}
+        <strong>14-day free trial with no card required</strong> that starts on
+        your first qualifying commercial review and shares its earliest start
+        date across linked commercial installations.
+      </p>
+      <p>
+        After the trial, commercial reviews require a paid subscription ($5 USD
+        per licensed GitHub account per month) with an assigned seat for each
+        GitHub PR author (whether human, agent, or automation). Read-only
+        viewers and genuine GitHub Dependabot pull requests do not require a
+        seat. If a trial ends, a renewal fails beyond the 14-day payment
+        recovery window, or a PR author lacks an assigned seat, new commercial
+        reviews pause with a recoverable GitHub check—update billing or seat
+        assignments in <a href="/account">your MAR account</a> and choose{" "}
+        <strong>Resume review</strong> on the check.
+      </p>
+
       <h2 id="resume-a-failed-review">
-        Resume an eligible failed review in GitHub
+        Resume a paused or failed review in GitHub
       </h2>
       <p>
-        Restore provider capacity by reconnecting or switching to an eligible
-        account, or by waiting for its allowance to reset. On the PR, open{" "}
-        <strong>Checks → Multi-Agent Review</strong>, select the latest eligible
-        failed check, and choose <strong>Resume review</strong>. A MAR
+        For eligible provider usage-limit failures, restore provider capacity by
+        reconnecting or switching to an eligible account, or by waiting for its
+        allowance to reset. For licensing, trial, or seat-assignment pauses,
+        resolve access in <a href="/account">your MAR account</a>. On the PR,
+        open <strong>Checks → Multi-Agent Review</strong>, select the latest
+        eligible check, and choose <strong>Resume review</strong>. A MAR
         administrator can take this action when the check offers it.
       </p>
       <p>
         Resume uses the original commits and settings, reuses successful native
-        reviews, and retries the unfinished work. If the button is missing, read
-        the check to see what failed. To start over on the current head, use the{" "}
-        <a href="#start-a-fresh-review">dashboard action</a>.
+        reviews, and retries the unfinished or paused work. If the button is
+        missing, read the check to see what failed. To start over on the current
+        head, use the <a href="#start-a-fresh-review">dashboard action</a>.
       </p>
 
       <h2 id="github-actions">GitHub Actions minutes</h2>
@@ -103,8 +128,10 @@ export default function ReviewsGuide() {
       <h2 id="no-check">If no MAR check appears</h2>
       <p>
         Confirm the App is installed on the repository owner’s GitHub account
-        and has access to this repository. Check whether the update had
-        reviewable changes and whether the repository has enabled reviewers. If
+        and has access to this repository. Check whether an installation update
+        is currently pausing admission (waiting requests are stored and replay
+        automatically once the update finishes), whether the update had
+        reviewable changes, and whether the repository has enabled reviewers. If
         an eligible event still produces no check, inspect webhook delivery in
         the GitHub App’s settings. For setup problems, see{" "}
         <a href="/docs/troubleshooting">Troubleshoot setup</a>.

@@ -3,6 +3,7 @@ package install
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -422,4 +423,224 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 	}
 	slog.InfoContext(ctx, "stack_update_started", "stack", label, "stack_id", aws.ToString(stack.StackId), "change_set", name, "release_id", id)
 	return nil
+}
+
+func templateHasParameter(raw []byte, name string) bool {
+	var parsed struct {
+		Parameters map[string]json.RawMessage
+	}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return false
+	}
+	_, ok := parsed.Parameters[name]
+	return ok
+}
+
+func stackParameterValue(stack *types.Stack, name string) string {
+	for _, p := range stack.Parameters {
+		if aws.ToString(p.ParameterKey) == name {
+			return aws.ToString(p.ParameterValue)
+		}
+	}
+	return ""
+}
+
+func safeHistoryProtectionChanges(changes []types.Change) error {
+	for _, change := range changes {
+		r := change.ResourceChange
+		if r == nil || aws.ToString(r.ResourceType) != "AWS::RDS::DBCluster" || r.Action != types.ChangeActionModify || r.Replacement != types.ReplacementFalse {
+			return fail("change_set_unsafe", "enabling history deletion protection may only modify the Aurora cluster in place; inspect the change set before retrying", nil)
+		}
+	}
+	return nil
+}
+
+func ensureHistoryDeletionProtection(ctx context.Context, api cloudFormationAPI, applicationTemplate []byte, bundleID string) error {
+	if !templateHasParameter(applicationTemplate, "HistoryDeletionProtection") {
+		return nil
+	}
+	stack, err := findStack(ctx, api, "MultiAgentReviewer")
+	if err != nil {
+		return err
+	}
+	if stack == nil {
+		return fail("stack_disappeared", "application stack disappeared before enabling history deletion protection", nil)
+	}
+	if err = checkStack(stack, bundleID); err != nil {
+		return err
+	}
+	if updating(stack) {
+		if err = checkPendingUpdate(ctx, api, stack, bundleID); err != nil {
+			return withStack(err, aws.ToString(stack.StackId), aws.ToString(stack.ChangeSetId))
+		}
+		if stack, err = waitForProtectionUpdate(ctx, api, stack, bundleID, false); err != nil {
+			return err
+		}
+	}
+	if isBootstrap(stack) {
+		return fail("bootstrap_incomplete", "bootstrap has not completed its full application template", nil)
+	}
+	if stackParameterValue(stack, "HistoryDeletionProtection") != "false" {
+		return nil
+	}
+	u, ok := api.(updateAPI)
+	if !ok {
+		return fail("update_template_missing", "enabling history deletion protection requires CloudFormation change-set support", nil)
+	}
+	stamp := aws.ToTime(stack.CreationTime)
+	if stack.LastUpdatedTime != nil {
+		stamp = *stack.LastUpdatedTime
+	}
+	sum := sha256.Sum256([]byte("protect-history" + bundleID + aws.ToString(stack.StackId) + stamp.UTC().Format(time.RFC3339Nano)))
+	name := fmt.Sprintf("mar-%x", sum)
+	planFailure := func(err error) error {
+		return withStack(err, aws.ToString(stack.StackId), name)
+	}
+	_, err = u.CreateChangeSet(ctx, &cloudformation.CreateChangeSetInput{
+		StackName:           stack.StackId,
+		ChangeSetName:       aws.String(name),
+		ChangeSetType:       types.ChangeSetTypeUpdate,
+		Description:         aws.String("mar history deletion protection " + bundleID),
+		UsePreviousTemplate: aws.Bool(true),
+		Capabilities:        []types.Capability{types.CapabilityCapabilityIam},
+		Parameters: updateParameters(stack.Parameters, []types.Parameter{
+			{ParameterKey: aws.String("HistoryDeletionProtection"), ParameterValue: aws.String("true")},
+			releaseParameter(bundleID),
+		}),
+		Tags: stack.Tags,
+	})
+	var exists *types.AlreadyExistsException
+	if err != nil && !errors.As(err, &exists) {
+		return planFailure(awsFailure(ctx, "change_set_create_failed", "prepare history deletion protection update (rerun to resume an uncertain request)", "CloudFormation", "CreateChangeSet", name, err))
+	}
+	var change *cloudformation.DescribeChangeSetOutput
+	for {
+		change, err = u.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(name)})
+		if err != nil {
+			return planFailure(awsFailure(ctx, "change_set_inspect_failed", "inspect history deletion protection plan", "CloudFormation", "DescribeChangeSet", name, err))
+		}
+		if change == nil {
+			return planFailure(fail("change_set_invalid", "CloudFormation returned no history deletion protection plan", nil))
+		}
+		if change.Status != types.ChangeSetStatusCreatePending && change.Status != types.ChangeSetStatusCreateInProgress {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return planFailure(fail("local_wait_interrupted", "local plan wait interrupted; rerun this release to resume", ctx.Err()))
+		case <-time.After(5 * time.Second):
+		}
+	}
+	if aws.ToString(change.ChangeSetId) == "" || aws.ToString(change.StackId) != aws.ToString(stack.StackId) {
+		return planFailure(fail("change_set_mismatch", "history deletion protection plan does not match the application stack", nil))
+	}
+	executed := executionObserved(change.ExecutionStatus)
+	changes := append([]types.Change(nil), change.Changes...)
+	executionStatus := change.ExecutionStatus
+	tokens := map[string]bool{}
+	rejectPlan := func(reason error) error {
+		if executed || (change.ExecutionStatus != types.ExecutionStatusAvailable && change.ExecutionStatus != types.ExecutionStatusUnavailable) {
+			return planFailure(reason)
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if _, err := u.DeleteChangeSet(cleanupCtx, &cloudformation.DeleteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId}); err != nil {
+			cleanup := awsFailure(cleanupCtx, "change_set_delete_failed", "delete rejected history deletion protection plan", "CloudFormation", "DeleteChangeSet", name, err)
+			return planFailure(fail("change_set_cleanup_failed", "history deletion protection plan was refused, and its unexecuted change set could not be deleted", errors.Join(reason, cleanup)))
+		}
+		return planFailure(reason)
+	}
+	for token := change.NextToken; token != nil && *token != ""; {
+		if tokens[*token] {
+			return rejectPlan(fail("change_set_invalid", "history deletion protection plan repeated a page token", nil))
+		}
+		tokens[*token] = true
+		page, err := u.DescribeChangeSet(ctx, &cloudformation.DescribeChangeSetInput{StackName: stack.StackId, ChangeSetName: aws.String(name), NextToken: token})
+		if err != nil {
+			return rejectPlan(awsFailure(ctx, "change_set_inspect_failed", "could not read the complete history deletion protection plan", "CloudFormation", "DescribeChangeSet", name, err))
+		}
+		if page != nil && executionObserved(page.ExecutionStatus) {
+			executed = true
+		}
+		if page == nil || aws.ToString(page.ChangeSetId) != aws.ToString(change.ChangeSetId) || aws.ToString(page.StackId) != aws.ToString(stack.StackId) || page.Status != change.Status || !executionProgresses(executionStatus, page.ExecutionStatus) {
+			return rejectPlan(fail("change_set_invalid", "CloudFormation returned a mismatched history deletion protection page", nil))
+		}
+		executionStatus = page.ExecutionStatus
+		changes = append(changes, page.Changes...)
+		token = page.NextToken
+	}
+	change.ExecutionStatus = executionStatus
+	if change.Status == types.ChangeSetStatusFailed && change.ExecutionStatus == types.ExecutionStatusUnavailable {
+		if _, err := u.DeleteChangeSet(ctx, &cloudformation.DeleteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId}); err != nil {
+			return planFailure(awsFailure(ctx, "change_set_delete_failed", "failed history deletion protection plan could not be cleared", "CloudFormation", "DeleteChangeSet", name, err))
+		}
+		if noChanges(aws.ToString(change.StatusReason)) && len(changes) == 0 {
+			current, err := findStack(ctx, api, aws.ToString(stack.StackId))
+			if err != nil {
+				return planFailure(err)
+			}
+			if current != nil && stackParameterValue(current, "HistoryDeletionProtection") == "true" {
+				return nil
+			}
+		}
+		return planFailure(fail("change_set_failed", "history deletion protection update failed; inspect CloudFormation events before retrying", nil))
+	}
+	if err = safeSetupChanges(changes, false); err != nil {
+		return rejectPlan(err)
+	}
+	if err = safeHistoryProtectionChanges(changes); err != nil {
+		return rejectPlan(err)
+	}
+	if !executionObserved(change.ExecutionStatus) {
+		if change.Status != types.ChangeSetStatusCreateComplete || change.ExecutionStatus != types.ExecutionStatusAvailable {
+			return planFailure(fail("change_set_not_executable", "history deletion protection plan is not executable; inspect CloudFormation", nil))
+		}
+		if _, err = u.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId, ClientRequestToken: aws.String(name), DisableRollback: aws.Bool(false)}); err != nil {
+			return planFailure(awsFailure(ctx, "change_set_execute_unconfirmed", "history deletion protection update start was not confirmed; rerun to inspect", "CloudFormation", "ExecuteChangeSet", name, err))
+		}
+	}
+	updated, err := waitForProtectionUpdate(ctx, api, stack, bundleID, true)
+	if err != nil {
+		return err
+	}
+	if stackParameterValue(updated, "HistoryDeletionProtection") == "false" {
+		return planFailure(fail("history_deletion_protection_not_enabled", "history deletion protection remained disabled after updating the application stack", nil))
+	}
+	return nil
+}
+
+func waitForProtectionUpdate(ctx context.Context, api cloudFormationAPI, initial *types.Stack, bundleID string, started bool) (*types.Stack, error) {
+	identity := aws.ToString(initial.StackId)
+	for {
+		current, err := findStack(ctx, api, identity)
+		if err != nil {
+			return nil, err
+		}
+		if current == nil {
+			return nil, &Error{Reason: "stack_disappeared", Message: "application stack disappeared during history deletion protection update", StackID: identity}
+		}
+		if err = checkStack(current, bundleID); err != nil {
+			return nil, withStack(err, identity, aws.ToString(current.ChangeSetId))
+		}
+		if updating(current) {
+			if err = checkPendingUpdate(ctx, api, current, bundleID); err != nil {
+				return nil, withStack(err, identity, aws.ToString(current.ChangeSetId))
+			}
+		} else {
+			stale := started && current.StackStatus == initial.StackStatus && aws.ToTime(current.LastUpdatedTime).Equal(aws.ToTime(initial.LastUpdatedTime)) && aws.ToString(current.ChangeSetId) == aws.ToString(initial.ChangeSetId) && stackParameterValue(current, "HistoryDeletionProtection") == stackParameterValue(initial, "HistoryDeletionProtection")
+			if !stale {
+				if current.StackStatus == types.StackStatusUpdateRollbackComplete {
+					return nil, withStack(fail("stack_rolled_back", "history deletion protection update rolled back; inspect CloudFormation events before retrying", nil), identity, aws.ToString(current.ChangeSetId))
+				}
+				if current.StackStatus == types.StackStatusCreateComplete || current.StackStatus == types.StackStatusUpdateComplete {
+					return current, nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, &Error{Reason: "local_wait_interrupted", Message: "local wait interrupted; AWS deployment continues", StackID: identity, Cause: ctx.Err()}
+		case <-time.After(stackPollInterval):
+		}
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -157,18 +158,22 @@ func TestGrokRuntimeRepositoryDiscovery(t *testing.T) {
 	}
 }
 
+const runtimeDepsHeader = "FROM --platform=linux/amd64 debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-deps"
+
 func TestRuntimeBaseCopiesSchemasForFindingsAgentImage(t *testing.T) {
 	data, err := os.ReadFile(dockerfilePath(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(data)
-	runtimeIdx := strings.Index(text, "FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps")
+	runtimeIdx := strings.Index(text, runtimeDepsHeader)
 	aliasIdx := strings.Index(text, "FROM runtime-deps AS runtime-base\n")
 	trustedIdx := strings.Index(text, "FROM runtime-deps AS trusted")
-	codexIdx := strings.Index(text, "FROM runtime-base AS codex")
-	if runtimeIdx < 0 || aliasIdx < runtimeIdx || trustedIdx < aliasIdx || codexIdx < trustedIdx {
+	if runtimeIdx < 0 || aliasIdx < runtimeIdx || trustedIdx < aliasIdx {
 		t.Fatalf("dockerfile stage order is unexpected")
+	}
+	if strings.Contains(text, "FROM runtime-base AS ") {
+		t.Fatalf("provider targets must build from runtime-base directly without empty alias stages")
 	}
 	runtime := text[runtimeIdx:aliasIdx]
 	// Each runnable target needs schemas, but native installers should remain
@@ -198,7 +203,7 @@ func TestRuntimeTargetsContainReviewerEntrypoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(data)
-	depsStart := strings.Index(text, "\nFROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps\n")
+	depsStart := strings.Index(text, "\n"+runtimeDepsHeader+"\n")
 	aliasStart := strings.Index(text, "\nFROM runtime-deps AS runtime-base\n")
 	if depsStart < 0 || aliasStart < depsStart {
 		t.Fatal("runtime dependency and runnable alias stages are missing or out of order")
@@ -245,23 +250,36 @@ func TestRuntimeTargetsContainReviewerEntrypoint(t *testing.T) {
 	}
 }
 
-// Hosted qualification and releases run the Claude fixture against the Codex
-// base instead of building the claude target. That is sound only while the two
-// stages are the same image.
-func TestClaudeStageIsTheCodexBase(t *testing.T) {
+// All five provider bases build directly from the shared runtime-base stage,
+// and every external base image in docker/Dockerfile is pinned by @sha256:.
+func TestProviderBasesShareRuntimeBaseAndPinDigests(t *testing.T) {
 	data, err := os.ReadFile(dockerfilePath(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	stages := map[string]string{}
+	pinnedDigest := regexp.MustCompile(`@sha256:[a-f0-9]{64}$`)
 	for _, stage := range strings.Split("\n"+string(data), "\nFROM ")[1:] {
 		head, body, _ := strings.Cut(stage, "\n")
-		if from, name, ok := strings.Cut(head, " AS "); ok {
-			stages[strings.TrimSpace(name)] = from + "\n" + strings.TrimSpace(body)
+		from, name, ok := strings.Cut(head, " AS ")
+		if !ok {
+			t.Fatalf("expected named stage in FROM %q", head)
 		}
+		stageName := strings.TrimSpace(name)
+		fields := strings.Fields(from)
+		image := fields[len(fields)-1]
+		if image != "scratch" && stages[image] == "" && !pinnedDigest.MatchString(image) {
+			t.Fatalf("base image %q in stage %s must pin an immutable @sha256: digest", image, stageName)
+		}
+		stages[stageName] = from + "\n" + strings.TrimSpace(body)
 	}
-	if stages["codex"] == "" || stages["claude"] != stages["codex"] {
-		t.Fatalf("the claude stage no longer equals the codex stage (codex %q, claude %q): build and load the claude target in .github/workflows/test.yml and point MAR_CLAUDE_IMAGE at it", stages["codex"], stages["claude"])
+	if stages["runtime-base"] == "" {
+		t.Fatal("runtime-base stage is missing")
+	}
+	for _, provider := range []string{"codex", "claude", "antigravity", "grok", "muse"} {
+		if stages[provider] != "" {
+			t.Fatalf("provider %s must not declare a separate Dockerfile stage", provider)
+		}
 	}
 }
 

@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
 # Provider-specific native review images and a trusted stage image.
-# Final targets: trusted, codex, claude, antigravity, grok, muse.
+# Final targets: management, webhook, review-status, runtime-base (shared by codex/claude/antigravity/grok/muse), trusted.
 # The trusted parent runs as root so it can hand off work to uid 65532.
 
-FROM --platform=linux/amd64 golang:1.26-bookworm AS build
+FROM --platform=linux/amd64 golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -13,28 +13,26 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/bootstrap ./cmd/webhook
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/review-status ./cmd/review-status
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/review-recorder ./cmd/review-recorder
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/review-retention ./cmd/review-retention
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/management ./cmd/management
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags lambda.norpc -ldflags='-s -w' -o /out/trusted-stage ./cmd/trusted-stage
 
-FROM public.ecr.aws/lambda/provided:al2023 AS management
+FROM public.ecr.aws/lambda/provided:al2023@sha256:22bf663c42c601e43a2bbf21f0f73710494e23447c391fa695908296dc6c9f54 AS management
 COPY docs/redistribution /usr/share/doc/mar/third-party
 COPY --from=build --chmod=0555 /out/management /var/runtime/bootstrap
 CMD ["bootstrap"]
 
-FROM public.ecr.aws/lambda/provided:al2023 AS webhook
+FROM public.ecr.aws/lambda/provided:al2023@sha256:22bf663c42c601e43a2bbf21f0f73710494e23447c391fa695908296dc6c9f54 AS webhook
 COPY docs/redistribution /usr/share/doc/mar/third-party
 COPY --from=build --chmod=0555 /out/bootstrap /var/runtime/bootstrap
 CMD ["bootstrap"]
 
-FROM public.ecr.aws/lambda/provided:al2023 AS review-status
+FROM public.ecr.aws/lambda/provided:al2023@sha256:22bf663c42c601e43a2bbf21f0f73710494e23447c391fa695908296dc6c9f54 AS review-status
 COPY docs/redistribution /usr/share/doc/mar/third-party
 COPY --from=build --chmod=0555 /out/review-status /var/runtime/bootstrap
 COPY --from=build --chmod=0555 /out/review-recorder /var/runtime/review-recorder
-COPY --from=build --chmod=0555 /out/review-retention /var/runtime/review-retention
 CMD ["bootstrap"]
 
-FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps
+FROM --platform=linux/amd64 debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-deps
 COPY docs/redistribution /usr/share/doc/mar/third-party
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
 RUN apt-get update \
@@ -57,30 +55,23 @@ FROM runtime-deps AS runtime-base
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
+FROM scratch AS gh-archive
+ADD --checksum=sha256:a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033 \
+    https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz \
+    /gh.tgz
+
 FROM runtime-deps AS trusted
 COPY --from=build --chmod=0555 /out/trusted-stage /opt/mar/trusted-stage
 ADD --checksum=sha256:90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b \
     --chmod=0444 \
     https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
     /etc/ssl/certs/rds-ca-bundle.pem
-ADD --checksum=sha256:a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033 \
-    https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz \
-    /tmp/gh.tgz
-RUN set -eux; \
+RUN --mount=type=bind,from=gh-archive,source=/gh.tgz,target=/tmp/gh.tgz,readonly \
+    set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
     install -m 0555 /tmp/gh_2.106.0_linux_amd64/bin/gh /usr/local/bin/gh; \
-    rm -rf /tmp/gh.tgz /tmp/gh_2.106.0_linux_amd64
+    rm -rf /tmp/gh_2.106.0_linux_amd64
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 # Native provider payloads are acquired in customer AWS by the pinned worker.
-
-FROM runtime-base AS codex
-
-FROM runtime-base AS claude
-
-FROM runtime-base AS antigravity
-
-FROM runtime-base AS grok
-
-FROM runtime-base AS muse

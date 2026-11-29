@@ -18,7 +18,19 @@ import (
 	"unicode/utf8"
 )
 
-const Origin = "https://multiagentreviewer.com"
+const (
+	Origin                = "https://multiagentreviewer.com"
+	maxSafeGitHubID int64 = 9007199254740991
+	DependabotID    int64 = 49699333
+	DependabotLogin       = "dependabot[bot]"
+	DependabotType        = "Bot"
+)
+
+// IsGenuineDependabot reports whether a PR author matches GitHub's canonical
+// Dependabot bot user (numeric ID 49699333, type Bot, login dependabot[bot]).
+func IsGenuineDependabot(authorID int64, authorType, authorLogin string) bool {
+	return authorID == DependabotID && authorType == DependabotType && strings.EqualFold(authorLogin, DependabotLogin)
+}
 
 var uuidPattern = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
 var credentialPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{20,512}$`)
@@ -33,6 +45,61 @@ type Error struct {
 }
 
 func (e *Error) Error() string { return e.Message }
+
+func (e *Error) IsPermanentRevocation() bool {
+	if e == nil {
+		return false
+	}
+	return (e.Status == 401 && (e.Code == "invalid_installation_key" || e.Code == "invalid_credentials")) ||
+		(e.Status == 403 && (e.Code == "installation_disconnected" || e.Code == "installation_scope_required"))
+}
+
+func (e *Error) IsUseRequired() bool {
+	return e != nil && e.Status == 409 && e.Code == "use_required"
+}
+
+func (e *Error) IsCommercialUseRequired() bool {
+	return e != nil && e.Status == 409 && e.Code == "commercial_use_required"
+}
+
+func (e *Error) IsTransient() bool {
+	return e != nil && (e.Status == 429 || e.Status >= 500)
+}
+
+func IsPermanentRevocation(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.IsPermanentRevocation()
+}
+
+func IsUseRequired(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.IsUseRequired()
+}
+
+func IsCommercialUseRequired(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.IsCommercialUseRequired()
+}
+
+func IsIdempotencyConflict(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Status == 409 && e.Code == "idempotency_conflict"
+}
+
+func IsTransient(err error) bool {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.IsTransient()
+	}
+	var ce *ClientError
+	if errors.As(err, &ce) {
+		switch ce.Category {
+		case "transport", "response_read", "invalid_error_response", "cache_policy", "response_json", "response_schema", "invalid_response":
+			return true
+		}
+	}
+	return errors.Is(err, context.DeadlineExceeded)
+}
 
 // explanations are MAR's own fixed explanations of every error code the MAR
 // account service returns on the routes this client calls, so logs never need
@@ -141,12 +208,68 @@ func (l License) Valid() bool {
 	}
 	seen := map[int64]bool{}
 	for _, id := range l.GitHubIDs {
-		if id <= 0 || seen[id] {
+		if id <= 0 || id > maxSafeGitHubID || seen[id] {
 			return false
 		}
 		seen[id] = true
 	}
 	return true
+}
+
+// EvaluationInput provides the locally verified PR author identity for license evaluation.
+type EvaluationInput struct {
+	AuthorID    int64
+	AuthorType  string
+	AuthorLogin string
+}
+
+// Evaluation is the deterministic commercial admission outcome for one License state.
+type Evaluation struct {
+	Allowed           bool
+	NeedsTrialStart   bool
+	PaymentWarning    bool
+	GenuineDependabot bool
+	Reason            string
+}
+
+// Evaluate applies the frozen Commercial v1 rules for all eight License statuses.
+func (l License) Evaluate(in EvaluationInput) Evaluation {
+	if !l.Valid() {
+		return Evaluation{Reason: "license_invalid"}
+	}
+	dependabot := IsGenuineDependabot(in.AuthorID, in.AuthorType, in.AuthorLogin)
+	switch l.Status {
+	case "noncommercial", "trial_active":
+		return Evaluation{Allowed: true, GenuineDependabot: dependabot, Reason: "allowed"}
+	case "trial_not_started":
+		return Evaluation{NeedsTrialStart: true, GenuineDependabot: dependabot, Reason: "trial_not_started"}
+	case "paid":
+		if dependabot || hasLicensedAuthor(l.GitHubIDs, in.AuthorID) {
+			return Evaluation{Allowed: true, GenuineDependabot: dependabot, Reason: "allowed"}
+		}
+		return Evaluation{Reason: "author_not_licensed"}
+	case "payment_recovery":
+		if dependabot || hasLicensedAuthor(l.GitHubIDs, in.AuthorID) {
+			return Evaluation{Allowed: true, PaymentWarning: true, GenuineDependabot: dependabot, Reason: "allowed"}
+		}
+		return Evaluation{PaymentWarning: true, Reason: "author_not_licensed"}
+	case "trial_expired", "payment_paused", "subscription_expired":
+		return Evaluation{GenuineDependabot: dependabot, Reason: l.Status}
+	default:
+		return Evaluation{Reason: "license_invalid"}
+	}
+}
+
+func hasLicensedAuthor(ids []int64, authorID int64) bool {
+	if authorID <= 0 || authorID > maxSafeGitHubID {
+		return false
+	}
+	for _, id := range ids {
+		if id == authorID {
+			return true
+		}
+	}
+	return false
 }
 
 type Attempt struct {
@@ -266,10 +389,13 @@ func (c *Client) call(ctx context.Context, method, path, credential, operation s
 		if json.Unmarshal(raw, &value) != nil || value.Code == "" || value.Message == "" {
 			return response.StatusCode, clientFailure(action, "invalid_error_response", response.StatusCode, "the MAR licensing service returned an invalid error", nil)
 		}
+		if !hasNoStore(response.Header.Values("Cache-Control")) {
+			return response.StatusCode, clientFailure(action, "cache_policy", response.StatusCode, "the MAR licensing response is missing its cache policy", nil)
+		}
 		retry, _ := strconv.Atoi(response.Header.Get("Retry-After"))
 		return response.StatusCode, &Error{Status: response.StatusCode, Code: value.Code, Message: value.Message, RequestID: value.RequestID, RetryAfter: retry}
 	}
-	if !strings.Contains(strings.ToLower(response.Header.Get("Cache-Control")), "no-store") {
+	if !hasNoStore(response.Header.Values("Cache-Control")) {
 		return response.StatusCode, clientFailure(action, "cache_policy", response.StatusCode, "the MAR licensing response is missing its cache policy", nil)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -345,14 +471,28 @@ func (c *Client) License(ctx context.Context, key string) (License, error) {
 	}
 	return value, nil
 }
+func hasNoStore(headers []string) bool {
+	for _, value := range headers {
+		for _, directive := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(directive), "no-store") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Client) StartTrial(ctx context.Context, key, operation string, started time.Time) (License, error) {
-	if started.IsZero() || started.After(time.Now()) {
+	if !uuidPattern.MatchString(operation) {
+		return License{}, clientFailure("trial_start", "invalid_request", 0, "the saved trial operation is invalid", nil)
+	}
+	if started.IsZero() || started.After(time.Now().Add(5*time.Minute)) {
 		return License{}, clientFailure("trial_start", "invalid_request", 0, "the original commercial review start is invalid", nil)
 	}
 	var value License
 	status, e := c.call(ctx, "POST", "/api/license/trial-start", key, operation, struct {
 		Started string `json:"started_at"`
-	}{started.UTC().Format(time.RFC3339)}, &value)
+	}{started.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)}, &value)
 	if e != nil {
 		return License{}, e
 	}

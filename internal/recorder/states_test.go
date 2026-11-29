@@ -86,8 +86,8 @@ func TestRecorderExecutionEnd(t *testing.T) {
 		generation             int64
 	}{
 		{"review", "SUCCEEDED", "ExecutionSucceeded", review, runID, 0},
-		{"fixture", "FAILED", "ExecutionFailed", fixture, runID, 0},
-		{"fixture timeout", "TIMED_OUT", "ExecutionTimedOut", fixture, runID, 0},
+		{"review failed", "FAILED", "ExecutionFailed", review, runID, 0},
+		{"canary timeout", "TIMED_OUT", "ExecutionTimedOut", canary, runID, 0},
 		{"resume canary", "ABORTED", "ExecutionAborted", canary, "resume-" + runID + "-2", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

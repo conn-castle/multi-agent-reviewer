@@ -13,6 +13,7 @@ import {
 } from "./github-public.ts";
 
 type Environment = Record<string, string | undefined>;
+const defaultProbeUserId = 583231;
 export class CredentialReadinessError extends Error {
   readonly code: string;
   readonly retryAfter: number | undefined;
@@ -66,6 +67,20 @@ export function githubCredentialConfig(env: Environment = process.env) {
       "parameter_configuration",
       "Set the exact Hosting CloudFormation OAuth SecureString parameter path.",
     );
+  const rawProbeUserId = env.MAR_GITHUB_PROBE_USER_ID;
+  let probeUserId = defaultProbeUserId;
+  if (rawProbeUserId !== undefined && rawProbeUserId !== "") {
+    if (
+      !/^[1-9]\d{0,15}$/.test(rawProbeUserId) ||
+      !Number.isSafeInteger(Number(rawProbeUserId)) ||
+      Number(rawProbeUserId) <= 0
+    )
+      return fail(
+        "probe_user_configuration",
+        "Set MAR_GITHUB_PROBE_USER_ID to a positive integer GitHub user ID when overriding the default probe user.",
+      );
+    probeUserId = Number(rawProbeUserId);
+  }
   const partition = region.startsWith("cn-")
     ? "aws-cn"
     : region.startsWith("us-gov-")
@@ -75,6 +90,7 @@ export function githubCredentialConfig(env: Environment = process.env) {
     account,
     region,
     parameter,
+    probeUserId,
     client: githubOAuthClientID,
     arn: `arn:${partition}:ssm:${region}:${account}:parameter${parameter}`,
   };
@@ -266,7 +282,7 @@ async function probe(config: Config, secret: string) {
   let quota: string | null = null;
   let resource: string | null = null;
   try {
-    await authenticatedPublicProfile(350756, true, {
+    await authenticatedPublicProfile(config.probeUserId, true, {
       credentials: async () => ({ client: config.client, secret }),
       now: Date.now,
       fetch: async (...args) => {
@@ -301,7 +317,7 @@ async function probe(config: Config, secret: string) {
     }
     return fail(
       "github_response_invalid",
-      "GitHub did not return the exact public User 350756. Retry or investigate the provider response; deployment remains blocked.",
+      `GitHub did not return the exact public User ${config.probeUserId}. Retry or investigate the provider response; deployment remains blocked.`,
     );
   }
   if (
@@ -316,7 +332,7 @@ async function probe(config: Config, secret: string) {
       "GitHub returned no authenticated app core quota of at least 5000. Anonymous HTTP 200 does not establish readiness; verify the same-app secret and retry.",
     );
   return {
-    id: 350756,
+    id: config.probeUserId,
     type: "User",
     authenticated: true,
     quota: Number(quota),

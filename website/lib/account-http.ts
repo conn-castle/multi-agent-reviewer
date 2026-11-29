@@ -24,6 +24,8 @@ export type AccountDependencies = {
   owner(): Promise<string | null>;
   store(): AccountStore;
   lookup(login: string): Promise<GitHubAccount>;
+  deleteOwner?(owner: string): Promise<void>;
+  hasActiveSubscription?(accountId: string): Promise<boolean>;
 };
 function reply(
   status: number,
@@ -152,9 +154,13 @@ export async function handleAccount(
         ? "workspace"
         : path.slice("/api/account/".length);
     if (
-      !["workspace", "github/lookup", "github/add", "github/remove"].includes(
-        action,
-      )
+      ![
+        "workspace",
+        "github/lookup",
+        "github/add",
+        "github/remove",
+        "delete",
+      ].includes(action)
     )
       throw new AccountError(
         404,
@@ -194,7 +200,9 @@ export async function handleAccount(
       value,
       action === "github/add"
         ? ["revision", "login", "id"]
-        : ["revision", "id"],
+        : action === "delete"
+          ? ["revision", "confirmed"]
+          : ["revision", "id"],
     );
     if (!Number.isSafeInteger(value.revision) || (value.revision as number) < 0)
       throw new AccountError(
@@ -205,6 +213,35 @@ export async function handleAccount(
     operation = "storage";
     const current = await store.workspace(owner);
     if (current.account.revision !== value.revision) accountConflict();
+    if (action === "delete") {
+      if (value.confirmed !== true)
+        throw new AccountError(
+          400,
+          "confirmation_required",
+          "Confirm permanent deletion of your MAR account before continuing.",
+        );
+      if (!store.deleteAccount || !deps.deleteOwner)
+        throw new Error("Account deletion is unavailable.");
+      operation = "delete_account";
+      await store.deleteAccount(current.account, () =>
+        deps.deleteOwner!(owner),
+      );
+      return reply(200, { deleted: true });
+    }
+    const storeWithBilling = store as AccountStore & {
+      hasActiveSubscription?: (accountId: string) => Promise<boolean>;
+    };
+    const gated =
+      (await deps.hasActiveSubscription?.(current.account.id)) ??
+      (await storeWithBilling.hasActiveSubscription?.(current.account.id)) ??
+      false;
+    if (gated) {
+      throw new AccountError(
+        409,
+        "subscription_active",
+        "Manage GitHub seats in Billing while your commercial subscription is active.",
+      );
+    }
     if (action === "github/add") {
       const login = username(value.login);
       const id = githubID(value.id);
@@ -232,9 +269,9 @@ export async function handleAccount(
       return reply(
         error.status,
         {
-          code: error.code,
+          error: error.code,
           message: error.message,
-          requestId,
+          request_id: requestId,
         },
         error.retryAfter ? { "Retry-After": String(error.retryAfter) } : {},
       );
@@ -253,10 +290,10 @@ export async function handleAccount(
       }),
     );
     return reply(503, {
-      code: "account_unavailable",
+      error: "account_unavailable",
       message:
         "We couldn't confirm the saved account state. Refresh before retrying; your trial and billing have not been started by this page.",
-      requestId,
+      request_id: requestId,
     });
   }
 }

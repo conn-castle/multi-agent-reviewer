@@ -1,7 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
@@ -9,11 +10,10 @@ let server;
 let baseURL;
 let pages;
 let headers;
+let fixtures;
 
 test.beforeAll(async () => {
-  const scratch = join(root, '.agent-layer/tmp');
-  mkdirSync(scratch, { recursive: true });
-  const fixtures = mkdtempSync(join(scratch, 'management-browser-'));
+  fixtures = mkdtempSync(join(tmpdir(), 'management-browser-'));
   const generated = spawnSync('go', ['test', '-tags=browserfixture', './internal/management', '-run', '^TestWriteBrowserFixtures$', '-count=1'], {
     cwd: root,
     env: { ...process.env, MAR_BROWSER_FIXTURE_DIR: fixtures },
@@ -61,6 +61,7 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   if (server) await new Promise(resolveClose => server.close(resolveClose));
+  if (fixtures) rmSync(fixtures, { recursive: true, force: true });
 });
 
 test('license connection forms preserve browser Origin and approval links disclose no referrer', async ({ page, context }) => {

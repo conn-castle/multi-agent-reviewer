@@ -865,43 +865,33 @@ func TestReadObjectPrefixDistinguishesBodyAndParserFailures(t *testing.T) {
 	}
 }
 
-func TestShortRetentionAppliesOnlyToScopedWrites(t *testing.T) {
+func TestPutImmutableNeverEmitsObjectLockHeaders(t *testing.T) {
 	cases := []struct {
-		name, prefix, key string
-		retained          bool
+		name, key string
 	}{
-		{"snapshot", "snapshots/", "snapshots/abcdefghijklmnop/" + strings.Repeat("f", 64) + ".tar.gz", true},
-		{"queue claim", "status-queue/", "status-queue/item/claim.json", true},
-		{"queue receipt", "status-queue/", "status-queue/item/result.json", true},
-		{"Prepare commit", "snapshots/", "runs/abcdefghijklmnop/prepare/result.json.gz", false},
-		{"adjacent prefix", "status-queue/", "status-queue-other/item/claim.json", false},
-		{"unconfigured writer", "", "snapshots/abcdefghijklmnop/" + strings.Repeat("f", 64) + ".tar.gz", false},
+		{"snapshot", "snapshots/abcdefghijklmnop/" + strings.Repeat("f", 64) + ".tar.gz"},
+		{"queue claim", "status-queue/item/claim.json"},
+		{"queue receipt", "status-queue/item/result.json"},
+		{"Prepare commit", "runs/abcdefghijklmnop/prepare/result.json.gz"},
+		{"adjacent prefix", "status-queue-other/item/claim.json"},
 	}
 	for _, row := range cases {
 		t.Run(row.name, func(t *testing.T) {
-			before := time.Now().UTC().Truncate(time.Second)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				mode := req.Header.Get("X-Amz-Object-Lock-Mode")
-				date := req.Header.Get("X-Amz-Object-Lock-Retain-Until-Date")
-				if !row.retained {
-					if mode != "" || date != "" {
-						t.Errorf("unexpected retention %q until %q", mode, date)
-					}
-					return
+				if mode := req.Header.Get("X-Amz-Object-Lock-Mode"); mode != "" {
+					t.Errorf("unexpected X-Amz-Object-Lock-Mode %q", mode)
 				}
-				until, err := time.Parse(time.RFC3339, date)
-				// The request uses whole seconds so it cannot round up beyond 24 hours.
-				if mode != "COMPLIANCE" || err != nil || until.Before(before.Add(24*time.Hour)) || until.After(time.Now().UTC().Add(24*time.Hour)) {
-					t.Errorf("retention %q until %q, parse error %v", mode, date, err)
+				if date := req.Header.Get("X-Amz-Object-Lock-Retain-Until-Date"); date != "" {
+					t.Errorf("unexpected X-Amz-Object-Lock-Retain-Until-Date %q", date)
 				}
-				for _, name := range []string{"x-amz-object-lock-mode", "x-amz-object-lock-retain-until-date", "x-amz-sdk-checksum-algorithm", "if-none-match"} {
+				for _, name := range []string{"x-amz-sdk-checksum-algorithm", "if-none-match"} {
 					if !strings.Contains(req.Header.Get("Authorization"), name) {
 						t.Errorf("%s was not signed", name)
 					}
 				}
 			}))
 			defer server.Close()
-			store := &S3{ShortRetentionPrefix: row.prefix, Client: s3.New(s3.Options{
+			store := &S3{Client: s3.New(s3.Options{
 				Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
 				BaseEndpoint: aws.String(server.URL), UsePathStyle: true,
 			})}

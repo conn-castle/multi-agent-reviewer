@@ -47,10 +47,10 @@ These are the owner's decisions. Do not reopen them without the owner.
 10. The work ships as multiple coherent pull requests. A release reaches the
     owner's installation only after it is proven on the development
     installation.
-11. The index lives in its own database schema, created outside the update's
-    schema rule. This narrows the `simple-update` tradeoff to what `schema.sql`
-    and the catalog fingerprint cover. Teaching updates to change tables was
-    rejected because it reopens the update system.
+11. The index lives in its own `mar_index` database schema, separate from
+    `public` (`internal/postgres/schema.sql`) and forward-only
+    `public.mar_schema_migrations` transitions applied by `LifecycleSQL` during
+    updates.
 12. If file storage is unavailable for the whole time a stop MAR causes has
     reserved, the output cannot be saved. That is a failure: logged as an error
     and recorded in the step record or end record with its reason.
@@ -171,12 +171,14 @@ permission to create `mar_index` on a fresh load. The production history reader
 remains scoped to the application tables in `public`. Any future hosted index
 query or separate reader role needs its own grant design.
 
-The update still checks the source hash for `internal/postgres/schema.sql`
-and the installed catalog fingerprint. The fingerprint covers `public` and
-the referenced database privileges. Index setup uses a separate schema without
-changing those privileges. PostgreSQL tests exercise the fingerprint boundary.
-Publish continues to write `public.review_runs` and `public.stage_attempts` for
-history and publication idempotency. Updates use the history run count in their
+The update records the applied source hash of `internal/postgres/schema.sql` in
+`public.mar_schema_migrations`, checks schema compatibility, and runs
+`LifecycleSQL` (`MAR_SQL_MODE=migrate`) during **Check** when a stepping-stone
+release advances the forward-only `public` schema. Index setup uses a separate
+`mar_index` schema without changing those privileges. PostgreSQL tests exercise
+both schema compatibility and forward-migration tolerance. Publish continues to
+write `public.review_runs` and `public.stage_attempts` for history and
+publication idempotency. Updates use the history run count in their
 preservation check.
 
 ## Logging standard
@@ -232,23 +234,38 @@ Where AWS reports too little, the cause is recorded as unknown.
 
 ## Temporary data
 
-- **Code snapshots** use `snapshots/` and one day of explicit COMPLIANCE
-  retention. S3 lifecycle expires current versions after 14 days, noncurrent
-  versions after one day, and expired delete markers. The rule covers existing
-  versions under that prefix. If Resume confirms the pinned bundle is missing,
-  the original Check asks the user to start a new review.
-- **Status queue claims and receipts** specify one day of COMPLIANCE retention.
+S3 lifecycle rules in `MarAssets/Artifacts` and `MultiAgentReviewerLifecycle`
+expire temporary prefixes automatically (with no `COMPLIANCE` retention):
+
+- **Code snapshots** (`snapshots/`): S3 lifecycle expires current versions after
+  14 days, noncurrent versions after 1 day, and expired delete markers. If
+  **Resume** confirms a pinned snapshot has expired, the Check asks the user to
+  start a new review.
+- **Status queue claims and receipts** (`status-queue/`): S3 lifecycle expires
+  current versions after 14 days, noncurrent versions after 1 day, and expired
+  delete markers.
+- **Staged release templates** (`releases/`): S3 lifecycle expires current
+  versions after 30 days, noncurrent versions after 7 days, and expired delete
+  markers.
+- **Update operation cache** (`operations/` in `RecoveryCache`): S3 lifecycle
+  expires current versions after 30 days, noncurrent versions after 7 days, and
+  expired delete markers (preserving `initialization/`).
 
 ## Review-file protection
 
-The artifacts bucket uses a 90-day COMPLIANCE default. A scheduled worker
-renews current and noncurrent versions under `runs/`, `ecs-stop-reports/` and
-`deployments/` whose timestamps are at or after the installation's cutoff.
-A fresh installation uses the fixed first deployment boundary of
-2026-11-25 04:34 UTC as its cutoff. Updates preserve the installation's stored cutoff.
-The dashboard warns if renewal is overdue or repeatedly fails. Existing recovery
-points remain available in the retained review-file backup vault
-(`ReviewBackupVaultName`).
+The versioned `MarAssets/Artifacts` bucket enables S3 Object Lock
+(`objectLockEnabled: true`) without any default `COMPLIANCE` retention, MAR
+writes objects without per-object `COMPLIANCE` retention headers, and no
+scheduled object-lock renewal exists. `ArtifactsPolicy`
+(`DenyArtifactDeletion`) denies `s3:DeleteObject` and `s3:DeleteObjectVersion`
+only to MAR's own IAM roles (`${stackName}-*`, `MultiAgentReviewer-*`,
+`MultiAgentReviewerLifecycle-*`, and `MultiAgentReviewerLifecyc-*`), while
+customer AWS account administrators retain delete authority and
+`scripts/uninstall.mjs` provides clean teardown.
+
+Review records under `runs/`, `ecs-stop-reports/`, and `deployments/` have no
+automatic S3 expiration rule. Existing recovery points remain available in the
+retained review-file backup vault (`ReviewBackupVaultName`).
 
 ## Delivery rules
 
@@ -306,8 +323,9 @@ that expiry designed into the application is outside that rule and needs no
 separate approval. The 14-day snapshot rule is such expiry: snapshots are
 reproducible from Git, and the rule covers snapshots already stored under
 `snapshots/` as well as future snapshots. It never covers review history.
-Agent output is kept indefinitely. Renewal excludes versions predating the
-cutoff, and updates still never change the `public` schema.
+Agent output under `runs/` has no automatic S3 expiration rule, and updates
+apply only backward-compatible, forward-only migrations to `public` via
+`LifecycleSQL` (`public.mar_schema_migrations`).
 
 [Protected historical review data](historical-review-data.md) says loading the
 recovered corpus into AWS is not authorized. The owner authorized loading it

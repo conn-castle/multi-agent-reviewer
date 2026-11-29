@@ -41,13 +41,53 @@ type licenseState struct {
 type LicenseConnection struct {
 	SignSetup  func(context.Context, string) (map[string]string, error)
 	Store      ConnectionStore
+	CacheStore LicenseCacheStore
 	Parameters licenseParameters
 	Client     *licensing.Client
+	Now        func() time.Time
 }
 type licenseView struct {
 	State, Message, URL, Use, Status string
 	Poll                             bool
 	RetryAfter                       int
+}
+
+type ReviewAdmissionRequest struct {
+	AuthorID        int64
+	AuthorType      string
+	AuthorLogin     string
+	AllowTrialStart bool
+	Now             time.Time
+}
+
+type ReviewAdmissionDecision struct {
+	Allowed           bool
+	Reason            string
+	Use               string
+	Status            string
+	PaymentWarning    bool
+	UsedOutageGrace   bool
+	TrialStarted      bool
+	PendingTrialStart bool
+	GenuineDependabot bool
+	Denial            *LicenseDenial
+}
+
+func (p *LicenseConnection) now() time.Time {
+	if p != nil && p.Now != nil {
+		return p.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (p *LicenseConnection) cacheStore() (LicenseCacheStore, error) {
+	if p.CacheStore != nil {
+		return p.CacheStore, nil
+	}
+	if cs, ok := p.Store.(LicenseCacheStore); ok {
+		return cs, nil
+	}
+	return nil, fail("license_cache_unavailable", "Licensing cache storage is not configured.", nil)
 }
 
 func uuid() string {
@@ -194,6 +234,12 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 	if p.Store == nil || p.Parameters == nil || p.Client == nil {
 		return view, fail("license_connection_unavailable", "MAR account linking is not configured for this deployment.", nil)
 	}
+	if !start {
+		r, err := p.Store.Get(ctx, "licensing", "state")
+		if err == nil && r.License != nil && r.License.Pending == nil && len(r.License.Cleanup) == 0 && r.License.KeyAttempt != "" {
+			return p.viewActive(ctx, r)
+		}
+	}
 	e := p.locked(ctx, func(ctx context.Context) error {
 		r, e := p.initial(ctx)
 		if e != nil {
@@ -302,7 +348,7 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 			license, e := p.Client.License(ctx, key)
 			if e != nil {
 				var failure *licensing.Error
-				if errors.As(e, &failure) && (failure.Code == "link_expired" || failure.Code == "invalid_installation_key" || failure.Code == "installation_disconnected") {
+				if (errors.As(e, &failure) && failure.Code == "link_expired") || licensing.IsPermanentRevocation(e) {
 					state.Pending = nil
 					state.Cleanup = append(state.Cleanup, licensePrefix+"claim/"+attempt.ID, licensePrefix+"key/"+attempt.ID)
 					if _, e = p.update(ctx, r, state); e != nil {
@@ -336,39 +382,17 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 			if e != nil {
 				return e
 			}
+			if _, e = p.syncCacheReconnect(ctx, state, license, p.now()); e != nil {
+				return e
+			}
 			if _, e = p.cleanup(ctx, r); e != nil {
 				view = licenseView{State: "Connected", Message: "The connection is confirmed. Obsolete private credential cleanup needs another refresh.", Use: state.Use, Status: state.Status}
 				return e
 			}
 		} else if state.KeyAttempt != "" {
-			key, e := p.read(ctx, licensePrefix+"key/"+state.KeyAttempt)
-			if e != nil {
-				return e
-			}
-			license, e := p.Client.License(ctx, key)
-			if e != nil {
-				var failure *licensing.Error
-				if errors.As(e, &failure) && (failure.Code == "installation_disconnected" || failure.Code == "invalid_installation_key") {
-					state.Connection = "disconnected"
-					if _, e = p.update(ctx, r, state); e != nil {
-						return e
-					}
-					view = licenseView{State: "Disconnected", Message: "Choose Reconnect and approve this same MAR account. Billing, setup and original trial are retained."}
-					return nil
-				}
-				return e
-			}
-			if license.AccountID != state.AccountID {
-				return fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
-			}
-			if state.Use != license.Use || state.Status != license.Status || state.Connection != "connected" {
-				state.Use = license.Use
-				state.Status = license.Status
-				state.Connection = "connected"
-				if _, e = p.update(ctx, r, state); e != nil {
-					return e
-				}
-			}
+			v, e := p.viewActive(ctx, r)
+			view = v
+			return e
 		}
 		if state.Connection == "connected" {
 			view = licenseView{State: "Connected", Message: "Licensing is connected to your MAR account. Linking starts no review, purchase or trial.", Use: state.Use, Status: state.Status}
@@ -378,6 +402,716 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 		return nil
 	})
 	return view, e
+}
+
+func (p *LicenseConnection) viewActive(ctx context.Context, r Record) (licenseView, error) {
+	if r.License == nil {
+		return licenseView{}, fail("license_state_invalid", "The saved connection metadata is invalid.", nil)
+	}
+	state := *r.License
+	key, err := p.read(ctx, licensePrefix+"key/"+state.KeyAttempt)
+	if err != nil {
+		return licenseView{}, err
+	}
+	now := p.now()
+	license, err := p.Client.License(ctx, key)
+	if err != nil {
+		return p.handleActiveCheckError(ctx, r, state, err, now)
+	}
+	r, license, err = p.syncConnectedLicense(ctx, r, key, license, now)
+	if err != nil {
+		if licensing.IsPermanentRevocation(err) {
+			return disconnectedView(), nil
+		}
+		if licensing.IsUseRequired(err) {
+			return useRequiredView(), nil
+		}
+		return licenseView{}, err
+	}
+	return licenseView{
+		State:   "Connected",
+		Message: "Licensing is connected to your MAR account. Linking starts no review, purchase or trial.",
+		Use:     license.Use,
+		Status:  license.Status,
+	}, nil
+}
+
+func disconnectedView() licenseView {
+	return licenseView{
+		State:   "Disconnected",
+		Message: "Choose Reconnect and approve this same MAR account. Billing, setup and original trial are retained.",
+	}
+}
+
+func useRequiredView() licenseView {
+	return licenseView{
+		State:   "Installation use required",
+		Message: "Choose commercial or non-commercial use for this installation in your MAR account, then refresh.",
+		Status:  "use_required",
+	}
+}
+
+func (p *LicenseConnection) handleActiveCheckError(ctx context.Context, r Record, state licenseState, err error, now time.Time) (licenseView, error) {
+	if dec, handled, derr := p.persistDenialFromError(ctx, r, state, err, now); handled {
+		if derr != nil {
+			return licenseView{}, derr
+		}
+		if dec.Reason == "use_required" {
+			return useRequiredView(), nil
+		}
+		return disconnectedView(), nil
+	}
+	p.touchCacheOutage(ctx, state.KeyAttempt, now)
+	return licenseView{}, err
+}
+
+// EvaluateReview checks live licensing (lockless) or outage-grace cache per
+// docs/licensing-api.md and activates a commercial trial if AllowTrialStart is
+// true and status is trial_not_started.
+func (p *LicenseConnection) EvaluateReview(ctx context.Context, req ReviewAdmissionRequest) (ReviewAdmissionDecision, error) {
+	if p == nil || p.Store == nil || p.Parameters == nil || p.Client == nil {
+		return ReviewAdmissionDecision{}, fail("license_connection_unavailable", "MAR account linking is not configured for this deployment.", nil)
+	}
+	cs, err := p.cacheStore()
+	if err != nil {
+		return ReviewAdmissionDecision{}, err
+	}
+	now := req.Now.UTC()
+	if req.Now.IsZero() {
+		now = p.now()
+	}
+
+	r, stateErr := p.Store.Get(ctx, "licensing", "state")
+	if errors.Is(stateErr, ErrMissing) {
+		return ReviewAdmissionDecision{Allowed: false, Reason: "never_connected"}, nil
+	}
+	if stateErr != nil {
+		return ReviewAdmissionDecision{}, stateErr
+	}
+	if r.License == nil {
+		return ReviewAdmissionDecision{}, fail("license_state_invalid", "The saved connection metadata is invalid.", nil)
+	}
+	state := *r.License
+	if state.Connection == "" || state.Connection == "unlinked" || state.KeyAttempt == "" {
+		return ReviewAdmissionDecision{Allowed: false, Reason: "never_connected"}, nil
+	}
+	if state.Connection == "disconnected" {
+		cache, _, cacheErr := cs.GetLicenseCache(ctx)
+		if cacheErr != nil && !errors.Is(cacheErr, ErrMissing) {
+			return ReviewAdmissionDecision{}, cacheErr
+		}
+		return ReviewAdmissionDecision{Allowed: false, Reason: "disconnected", Denial: cache.Denial}, nil
+	}
+
+	key, err := p.read(ctx, licensePrefix+"key/"+state.KeyAttempt)
+	if err != nil {
+		return ReviewAdmissionDecision{}, err
+	}
+
+	lic, err := p.Client.License(ctx, key)
+	if err != nil {
+		if dec, handled, derr := p.persistDenialFromError(ctx, r, state, err, now); handled {
+			return dec, derr
+		}
+		if licensing.IsTransient(err) {
+			return p.evaluateCachedOutage(ctx, cs, state, req, now)
+		}
+		return ReviewAdmissionDecision{}, err
+	}
+
+	r, lic, err = p.syncConnectedLicense(ctx, r, key, lic, now)
+	if err != nil {
+		return p.mapSyncConnectedLicenseError(ctx, cs, r, req, err, now)
+	}
+
+	return p.evaluateLiveLicense(ctx, r, key, lic, req, now)
+}
+
+func (p *LicenseConnection) persistDenialFromError(ctx context.Context, r Record, state licenseState, err error, now time.Time) (ReviewAdmissionDecision, bool, error) {
+	switch {
+	case licensing.IsPermanentRevocation(err):
+		var remote *licensing.Error
+		_ = errors.As(err, &remote)
+		cache, cacheErr := p.recordCacheDenial(ctx, state, remote.Status, remote.Code, now)
+		if cacheErr != nil {
+			return ReviewAdmissionDecision{}, true, cacheErr
+		}
+		if _, stateErr := p.markDisconnected(ctx, r, state.KeyAttempt); stateErr != nil {
+			return ReviewAdmissionDecision{}, true, stateErr
+		}
+		return ReviewAdmissionDecision{Allowed: false, Reason: "disconnected", Denial: cache.Denial}, true, nil
+	case licensing.IsUseRequired(err):
+		var remote *licensing.Error
+		_ = errors.As(err, &remote)
+		cache, cacheErr := p.recordCacheDenial(ctx, state, remote.Status, remote.Code, now)
+		if cacheErr != nil {
+			return ReviewAdmissionDecision{}, true, cacheErr
+		}
+		return ReviewAdmissionDecision{Allowed: false, Reason: "use_required", Denial: cache.Denial}, true, nil
+	default:
+		return ReviewAdmissionDecision{}, false, nil
+	}
+}
+
+func (p *LicenseConnection) mapSyncConnectedLicenseError(ctx context.Context, cs LicenseCacheStore, r Record, req ReviewAdmissionRequest, err error, now time.Time) (ReviewAdmissionDecision, error) {
+	switch {
+	case licensing.IsPermanentRevocation(err):
+		cache, _, cacheErr := cs.GetLicenseCache(ctx)
+		if cacheErr != nil && !errors.Is(cacheErr, ErrMissing) {
+			return ReviewAdmissionDecision{}, cacheErr
+		}
+		return ReviewAdmissionDecision{Allowed: false, Reason: "disconnected", Denial: cache.Denial}, nil
+	case licensing.IsUseRequired(err):
+		cache, _, cacheErr := cs.GetLicenseCache(ctx)
+		if cacheErr != nil && !errors.Is(cacheErr, ErrMissing) {
+			return ReviewAdmissionDecision{}, cacheErr
+		}
+		return ReviewAdmissionDecision{Allowed: false, Reason: "use_required", Denial: cache.Denial}, nil
+	case licensing.IsTransient(err):
+		// syncConnectedLicense already persisted the 200 License (and retained
+		// pending_trial_start) before StartTrial failed transiently.
+		return p.evaluateCachedOutage(ctx, cs, *r.License, req, now)
+	default:
+		return ReviewAdmissionDecision{Allowed: false, Reason: "license_error"}, err
+	}
+}
+
+func (p *LicenseConnection) evaluateLiveLicense(ctx context.Context, r Record, key string, lic licensing.License, req ReviewAdmissionRequest, now time.Time) (ReviewAdmissionDecision, error) {
+	return p.evaluateLiveLicenseAttempt(ctx, r, key, lic, req, now, true)
+}
+
+func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Record, key string, lic licensing.License, req ReviewAdmissionRequest, now time.Time, allowCommercialRetry bool) (ReviewAdmissionDecision, error) {
+	eval := lic.Evaluate(licensing.EvaluationInput{
+		AuthorID:    req.AuthorID,
+		AuthorType:  req.AuthorType,
+		AuthorLogin: req.AuthorLogin,
+	})
+	if !eval.NeedsTrialStart {
+		return ReviewAdmissionDecision{
+			Allowed:           eval.Allowed,
+			Reason:            eval.Reason,
+			Use:               lic.Use,
+			Status:            lic.Status,
+			PaymentWarning:    eval.PaymentWarning,
+			GenuineDependabot: eval.GenuineDependabot,
+		}, nil
+	}
+	if !req.AllowTrialStart {
+		return ReviewAdmissionDecision{
+			Allowed:           true,
+			Reason:            "trial_not_started",
+			Use:               lic.Use,
+			Status:            lic.Status,
+			GenuineDependabot: eval.GenuineDependabot,
+		}, nil
+	}
+
+	state := *r.License
+	cache, err := p.ensurePendingTrialStart(ctx, state, now)
+	if err != nil {
+		return ReviewAdmissionDecision{}, err
+	}
+	// If a concurrent caller already activated the trial, evaluate the updated license.
+	if cache.Outcome == "license" && cache.License != nil && cache.License.Status != "trial_not_started" {
+		updatedEval := cache.License.Evaluate(licensing.EvaluationInput{
+			AuthorID:    req.AuthorID,
+			AuthorType:  req.AuthorType,
+			AuthorLogin: req.AuthorLogin,
+		})
+		return ReviewAdmissionDecision{
+			Allowed:           updatedEval.Allowed,
+			Reason:            updatedEval.Reason,
+			Use:               cache.License.Use,
+			Status:            cache.License.Status,
+			PaymentWarning:    updatedEval.PaymentWarning,
+			GenuineDependabot: updatedEval.GenuineDependabot,
+		}, nil
+	}
+	if cache.PendingTrialStart == nil {
+		return ReviewAdmissionDecision{}, fail("license_cache_invalid", "Pending trial start could not be persisted.", nil)
+	}
+	startedAt, parseErr := time.Parse(time.RFC3339Nano, cache.PendingTrialStart.StartedAt)
+	if parseErr != nil {
+		return ReviewAdmissionDecision{}, fail("license_cache_invalid", "Saved pending trial timestamp is invalid.", parseErr)
+	}
+
+	activated, startErr := p.Client.StartTrial(ctx, key, cache.PendingTrialStart.OperationID, startedAt)
+	if startErr != nil {
+		if dec, handled, derr := p.persistDenialFromError(ctx, r, state, startErr, now); handled {
+			return dec, derr
+		}
+		switch {
+		case licensing.IsCommercialUseRequired(startErr):
+			if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
+				return ReviewAdmissionDecision{}, clearErr
+			}
+			refreshed, refErr := p.Client.License(ctx, key)
+			if refErr != nil {
+				if dec, handled, derr := p.persistDenialFromError(ctx, r, state, refErr, now); handled {
+					return dec, derr
+				}
+				if licensing.IsTransient(refErr) {
+					p.touchCacheOutage(ctx, state.KeyAttempt, now)
+				}
+				return ReviewAdmissionDecision{}, refErr
+			}
+			r, refreshed, syncErr := p.syncConnectedLicense(ctx, r, key, refreshed, now)
+			if syncErr != nil {
+				cs, csErr := p.cacheStore()
+				if csErr != nil {
+					return ReviewAdmissionDecision{}, csErr
+				}
+				return p.mapSyncConnectedLicenseError(ctx, cs, r, req, syncErr, now)
+			}
+			if !allowCommercialRetry && refreshed.Use == "commercial" && refreshed.Status == "trial_not_started" {
+				return ReviewAdmissionDecision{}, startErr
+			}
+			return p.evaluateLiveLicenseAttempt(ctx, r, key, refreshed, req, now, false)
+		case licensing.IsTransient(startErr):
+			p.touchCacheOutage(ctx, state.KeyAttempt, now)
+			return ReviewAdmissionDecision{
+				Allowed:           true,
+				Reason:            "allowed",
+				Use:               lic.Use,
+				Status:            lic.Status,
+				UsedOutageGrace:   true,
+				PendingTrialStart: true,
+				GenuineDependabot: eval.GenuineDependabot,
+			}, nil
+		default:
+			if licensing.IsIdempotencyConflict(startErr) {
+				if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
+					return ReviewAdmissionDecision{}, clearErr
+				}
+			}
+			return ReviewAdmissionDecision{}, startErr
+		}
+	}
+
+	if activated.AccountID != state.AccountID {
+		return ReviewAdmissionDecision{Allowed: false, Reason: "license_account_mismatch"}, fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
+	}
+	if state.Use != activated.Use || state.Status != activated.Status {
+		state.Use = activated.Use
+		state.Status = activated.Status
+		if updated, updErr := p.updateAttemptState(ctx, r, state); updErr == nil {
+			r = updated
+			state = *r.License
+		}
+	}
+	if _, err := p.updateCacheForAttempt(ctx, state.KeyAttempt, true, func(*LicenseCache) (LicenseCache, bool, error) {
+		return LicenseCache{
+			InstallationID: state.Installation,
+			KeyAttempt:     state.KeyAttempt,
+			Outcome:        "license",
+			License:        &activated,
+			UpdatedAt:      now.UTC().Format(time.RFC3339),
+		}, true, nil
+	}); err != nil {
+		return ReviewAdmissionDecision{}, err
+	}
+	activatedEval := activated.Evaluate(licensing.EvaluationInput{
+		AuthorID:    req.AuthorID,
+		AuthorType:  req.AuthorType,
+		AuthorLogin: req.AuthorLogin,
+	})
+	return ReviewAdmissionDecision{
+		Allowed:           activatedEval.Allowed,
+		Reason:            activatedEval.Reason,
+		Use:               activated.Use,
+		Status:            activated.Status,
+		PaymentWarning:    activatedEval.PaymentWarning,
+		TrialStarted:      true,
+		GenuineDependabot: activatedEval.GenuineDependabot,
+	}, nil
+}
+
+func (p *LicenseConnection) evaluateCachedOutage(ctx context.Context, cs LicenseCacheStore, state licenseState, req ReviewAdmissionRequest, now time.Time) (ReviewAdmissionDecision, error) {
+	cache, _, err := cs.GetLicenseCache(ctx)
+	if errors.Is(err, ErrMissing) {
+		return ReviewAdmissionDecision{Allowed: false, Reason: "outage_no_cache", UsedOutageGrace: true}, nil
+	}
+	if err != nil {
+		return ReviewAdmissionDecision{}, err
+	}
+	if cache.KeyAttempt != state.KeyAttempt || (state.Installation != "" && cache.InstallationID != state.Installation) {
+		if cache.Outcome == "denied" {
+			return ReviewAdmissionDecision{Allowed: false, Reason: denialReason(cache.Denial), Denial: cache.Denial, UsedOutageGrace: true}, nil
+		}
+		return ReviewAdmissionDecision{Allowed: false, Reason: "outage_no_cache", UsedOutageGrace: true}, nil
+	}
+	p.touchCacheOutage(ctx, state.KeyAttempt, now)
+	if cache.Outcome == "denied" {
+		return ReviewAdmissionDecision{
+			Allowed:         false,
+			Reason:          denialReason(cache.Denial),
+			Denial:          cache.Denial,
+			UsedOutageGrace: true,
+		}, nil
+	}
+	if cache.Outcome != "license" || cache.License == nil || !cache.License.Valid() || cache.License.AccountID != state.AccountID {
+		return ReviewAdmissionDecision{Allowed: false, Reason: "outage_no_cache", UsedOutageGrace: true}, nil
+	}
+	eval := cache.License.Evaluate(licensing.EvaluationInput{
+		AuthorID:    req.AuthorID,
+		AuthorType:  req.AuthorType,
+		AuthorLogin: req.AuthorLogin,
+	})
+	if eval.NeedsTrialStart {
+		if !req.AllowTrialStart {
+			return ReviewAdmissionDecision{
+				Allowed:           true,
+				Reason:            "trial_not_started",
+				Use:               cache.License.Use,
+				Status:            cache.License.Status,
+				UsedOutageGrace:   true,
+				PendingTrialStart: cache.PendingTrialStart != nil,
+				GenuineDependabot: eval.GenuineDependabot,
+			}, nil
+		}
+		updated, err := p.ensurePendingTrialStart(ctx, state, now)
+		if err != nil {
+			return ReviewAdmissionDecision{}, err
+		}
+		if updated.Outcome == "denied" {
+			return ReviewAdmissionDecision{Allowed: false, Reason: denialReason(updated.Denial), Denial: updated.Denial, UsedOutageGrace: true}, nil
+		}
+		if updated.License != nil && updated.License.Status != "trial_not_started" {
+			updatedEval := updated.License.Evaluate(licensing.EvaluationInput{
+				AuthorID:    req.AuthorID,
+				AuthorType:  req.AuthorType,
+				AuthorLogin: req.AuthorLogin,
+			})
+			return ReviewAdmissionDecision{
+				Allowed:           updatedEval.Allowed,
+				Reason:            updatedEval.Reason,
+				Use:               updated.License.Use,
+				Status:            updated.License.Status,
+				PaymentWarning:    updatedEval.PaymentWarning,
+				UsedOutageGrace:   true,
+				GenuineDependabot: updatedEval.GenuineDependabot,
+			}, nil
+		}
+		return ReviewAdmissionDecision{
+			Allowed:           true,
+			Reason:            "allowed",
+			Use:               cache.License.Use,
+			Status:            cache.License.Status,
+			UsedOutageGrace:   true,
+			PendingTrialStart: true,
+			GenuineDependabot: eval.GenuineDependabot,
+		}, nil
+	}
+	return ReviewAdmissionDecision{
+		Allowed:           eval.Allowed,
+		Reason:            eval.Reason,
+		Use:               cache.License.Use,
+		Status:            cache.License.Status,
+		PaymentWarning:    eval.PaymentWarning,
+		UsedOutageGrace:   true,
+		GenuineDependabot: eval.GenuineDependabot,
+	}, nil
+}
+
+func denialReason(denial *LicenseDenial) string {
+	if denial != nil && denial.Code == "use_required" {
+		return "use_required"
+	}
+	return "disconnected"
+}
+
+func (p *LicenseConnection) syncCacheReconnect(ctx context.Context, state licenseState, lic licensing.License, now time.Time) (LicenseCache, error) {
+	return p.updateCacheForAttempt(ctx, state.KeyAttempt, true, func(*LicenseCache) (LicenseCache, bool, error) {
+		return LicenseCache{
+			InstallationID: state.Installation,
+			KeyAttempt:     state.KeyAttempt,
+			Outcome:        "license",
+			License:        &lic,
+			UpdatedAt:      now.UTC().Format(time.RFC3339),
+		}, true, nil
+	})
+}
+
+func (p *LicenseConnection) syncConnectedLicense(ctx context.Context, r Record, key string, lic licensing.License, now time.Time) (Record, licensing.License, error) {
+	return p.syncConnectedLicenseAttempt(ctx, r, key, lic, now, true)
+}
+
+func (p *LicenseConnection) syncConnectedLicenseAttempt(ctx context.Context, r Record, key string, lic licensing.License, now time.Time, allowCommercialRetry bool) (Record, licensing.License, error) {
+	if r.License == nil {
+		return r, licensing.License{}, fail("license_state_invalid", "The saved connection metadata is invalid.", nil)
+	}
+	state := *r.License
+	if lic.AccountID != state.AccountID {
+		return r, licensing.License{}, fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
+	}
+	if state.Use != lic.Use || state.Status != lic.Status || state.Connection != "connected" {
+		state.Use = lic.Use
+		state.Status = lic.Status
+		state.Connection = "connected"
+		updated, err := p.updateAttemptState(ctx, r, state)
+		if err != nil {
+			return r, licensing.License{}, err
+		}
+		r = updated
+		state = *r.License
+	}
+	cache, err := p.updateCacheForAttempt(ctx, state.KeyAttempt, true, func(current *LicenseCache) (LicenseCache, bool, error) {
+		var pending *PendingTrialStart
+		if current != nil && current.KeyAttempt == state.KeyAttempt {
+			pending = current.PendingTrialStart
+		}
+		return LicenseCache{
+			InstallationID:    state.Installation,
+			KeyAttempt:        state.KeyAttempt,
+			Outcome:           "license",
+			License:           &lic,
+			PendingTrialStart: pending,
+			UpdatedAt:         now.UTC().Format(time.RFC3339),
+		}, true, nil
+	})
+	if err != nil {
+		return r, licensing.License{}, err
+	}
+	if cache.PendingTrialStart == nil {
+		return r, lic, nil
+	}
+	if lic.Use == "commercial" && lic.Status == "trial_not_started" {
+		startedAt, parseErr := time.Parse(time.RFC3339Nano, cache.PendingTrialStart.StartedAt)
+		if parseErr != nil {
+			_, _ = p.clearPendingTrialStart(ctx, state.KeyAttempt)
+			return r, lic, nil
+		}
+		activated, startErr := p.Client.StartTrial(ctx, key, cache.PendingTrialStart.OperationID, startedAt)
+		if startErr != nil {
+			if _, handled, derr := p.persistDenialFromError(ctx, r, state, startErr, now); handled {
+				if derr != nil {
+					return r, lic, derr
+				}
+				return r, lic, startErr
+			}
+			switch {
+			case licensing.IsCommercialUseRequired(startErr):
+				if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
+					return r, lic, clearErr
+				}
+				refreshed, refErr := p.Client.License(ctx, key)
+				if refErr != nil {
+					if _, handled, derr := p.persistDenialFromError(ctx, r, state, refErr, now); handled {
+						if derr != nil {
+							return r, lic, derr
+						}
+						return r, lic, refErr
+					}
+					if licensing.IsTransient(refErr) {
+						p.touchCacheOutage(ctx, state.KeyAttempt, now)
+						return r, lic, startErr
+					}
+					return r, lic, refErr
+				}
+				if refreshed.AccountID != state.AccountID {
+					return r, licensing.License{}, fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
+				}
+				if !allowCommercialRetry && refreshed.Use == "commercial" && refreshed.Status == "trial_not_started" {
+					return r, lic, startErr
+				}
+				return p.syncConnectedLicenseAttempt(ctx, r, key, refreshed, now, false)
+			case licensing.IsIdempotencyConflict(startErr):
+				if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
+					return r, lic, clearErr
+				}
+				return r, lic, startErr
+			case licensing.IsTransient(startErr):
+				p.touchCacheOutage(ctx, state.KeyAttempt, now)
+				return r, lic, startErr
+			default:
+				return r, lic, startErr
+			}
+		}
+		if activated.AccountID != state.AccountID {
+			return r, licensing.License{}, fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
+		}
+		lic = activated
+		if state.Use != lic.Use || state.Status != lic.Status {
+			state.Use = lic.Use
+			state.Status = lic.Status
+			if updated, updErr := p.updateAttemptState(ctx, r, state); updErr == nil {
+				r = updated
+				state = *r.License
+			}
+		}
+		if _, err := p.updateCacheForAttempt(ctx, state.KeyAttempt, true, func(*LicenseCache) (LicenseCache, bool, error) {
+			return LicenseCache{
+				InstallationID: state.Installation,
+				KeyAttempt:     state.KeyAttempt,
+				Outcome:        "license",
+				License:        &lic,
+				UpdatedAt:      now.UTC().Format(time.RFC3339),
+			}, true, nil
+		}); err != nil {
+			return r, lic, err
+		}
+		return r, lic, nil
+	}
+	if _, err := p.clearPendingTrialStart(ctx, state.KeyAttempt); err != nil {
+		return r, lic, err
+	}
+	return r, lic, nil
+}
+
+func (p *LicenseConnection) recordCacheDenial(ctx context.Context, state licenseState, status int, code string, now time.Time) (LicenseCache, error) {
+	return p.updateCacheForAttempt(ctx, state.KeyAttempt, false, func(*LicenseCache) (LicenseCache, bool, error) {
+		ts := now.UTC().Format(time.RFC3339)
+		return LicenseCache{
+			InstallationID: state.Installation,
+			KeyAttempt:     state.KeyAttempt,
+			Outcome:        "denied",
+			Denial: &LicenseDenial{
+				HTTPStatus: status,
+				Code:       code,
+				RecordedAt: ts,
+			},
+			UpdatedAt: ts,
+		}, true, nil
+	})
+}
+
+func (p *LicenseConnection) ensurePendingTrialStart(ctx context.Context, state licenseState, now time.Time) (LicenseCache, error) {
+	return p.updateCacheForAttempt(ctx, state.KeyAttempt, true, func(current *LicenseCache) (LicenseCache, bool, error) {
+		if current == nil || current.KeyAttempt != state.KeyAttempt {
+			return LicenseCache{}, false, fail("license_cache_missing", "Cannot record pending trial start without a connected license cache.", nil)
+		}
+		if current.Outcome != "license" || current.License == nil {
+			return *current, false, nil
+		}
+		if current.License.Status != "trial_not_started" || current.PendingTrialStart != nil {
+			return *current, false, nil
+		}
+		next := *current
+		next.PendingTrialStart = &PendingTrialStart{
+			OperationID: uuid(),
+			StartedAt:   now.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano),
+		}
+		next.UpdatedAt = now.UTC().Format(time.RFC3339)
+		return next, true, nil
+	})
+}
+
+func (p *LicenseConnection) clearPendingTrialStart(ctx context.Context, keyAttempt string) (LicenseCache, error) {
+	return p.updateCacheForAttempt(ctx, keyAttempt, false, func(current *LicenseCache) (LicenseCache, bool, error) {
+		if current == nil || current.KeyAttempt != keyAttempt || current.PendingTrialStart == nil {
+			if current == nil {
+				return LicenseCache{}, false, nil
+			}
+			return *current, false, nil
+		}
+		next := *current
+		next.PendingTrialStart = nil
+		next.UpdatedAt = p.now().UTC().Format(time.RFC3339)
+		return next, true, nil
+	})
+}
+
+func (p *LicenseConnection) touchCacheOutage(ctx context.Context, keyAttempt string, now time.Time) {
+	_, _ = p.updateCacheForAttempt(ctx, keyAttempt, false, func(current *LicenseCache) (LicenseCache, bool, error) {
+		if current == nil || current.KeyAttempt != keyAttempt {
+			return LicenseCache{}, false, nil
+		}
+		next := *current
+		next.LastOutageAt = now.UTC().Format(time.RFC3339)
+		return next, true, nil
+	})
+}
+
+func (p *LicenseConnection) updateCacheForAttempt(
+	ctx context.Context,
+	expectedAttempt string,
+	requireConnected bool,
+	mutate func(current *LicenseCache) (LicenseCache, bool, error),
+) (LicenseCache, error) {
+	cs, err := p.cacheStore()
+	if err != nil {
+		return LicenseCache{}, err
+	}
+	for range 4 {
+		stateRec, err := p.Store.Get(ctx, "licensing", "state")
+		if err != nil {
+			return LicenseCache{}, err
+		}
+		if stateRec.License == nil || stateRec.License.KeyAttempt != expectedAttempt || (requireConnected && stateRec.License.Connection != "connected") {
+			return LicenseCache{}, fail("license_connection_changed", "The MAR account connection changed.", nil)
+		}
+		var current *LicenseCache
+		var beforeRaw string
+		got, raw, err := cs.GetLicenseCache(ctx)
+		switch {
+		case err == nil:
+			current = &got
+			beforeRaw = raw
+		case errors.Is(err, ErrMissing):
+		default:
+			return LicenseCache{}, err
+		}
+		next, write, err := mutate(current)
+		if err != nil {
+			return LicenseCache{}, err
+		}
+		if !write {
+			return next, nil
+		}
+		err = cs.PutLicenseCache(ctx, beforeRaw, next)
+		if err == nil {
+			return next, nil
+		}
+		if !errors.Is(err, ErrExists) {
+			return LicenseCache{}, err
+		}
+	}
+	return LicenseCache{}, ErrExists
+}
+
+func (p *LicenseConnection) updateAttemptState(ctx context.Context, before Record, state licenseState) (Record, error) {
+	if before.License != nil && before.License.KeyAttempt == state.KeyAttempt &&
+		before.License.Connection == "disconnected" && state.Connection == "connected" {
+		return Record{}, fail("license_connection_changed", "The MAR account connection changed.", nil)
+	}
+	for range 4 {
+		updated, err := p.update(ctx, before, state)
+		if err == nil {
+			return updated, nil
+		}
+		if !errors.Is(err, ErrExists) {
+			return Record{}, err
+		}
+		current, getErr := p.Store.Get(ctx, "licensing", "state")
+		if getErr != nil {
+			return Record{}, getErr
+		}
+		if current.License == nil || current.License.KeyAttempt != state.KeyAttempt {
+			return Record{}, fail("license_connection_changed", "The MAR account connection changed.", nil)
+		}
+		if current.License.Connection == "disconnected" && state.Connection == "connected" {
+			return Record{}, fail("license_connection_changed", "The MAR account connection changed.", nil)
+		}
+		if current.License.Use == state.Use && current.License.Status == state.Status && current.License.Connection == state.Connection {
+			return current, nil
+		}
+		next := *current.License
+		next.Use = state.Use
+		next.Status = state.Status
+		next.Connection = state.Connection
+		before = current
+		state = next
+	}
+	return Record{}, ErrExists
+}
+
+func (p *LicenseConnection) markDisconnected(ctx context.Context, before Record, expectedAttempt string) (Record, error) {
+	if before.License == nil || before.License.KeyAttempt != expectedAttempt {
+		return before, nil
+	}
+	state := *before.License
+	state.Connection = "disconnected"
+	return p.updateAttemptState(ctx, before, state)
 }
 
 // licenseConnection is the owner-only MAR account connection. The workspace

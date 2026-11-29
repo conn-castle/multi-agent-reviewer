@@ -340,10 +340,9 @@ finally:
     const retiredSetup = (await store.get<Installation>(originalSetup.pk))!;
     const retiredRenewal = await previewOf(id);
     assert.equal(retiredRenewal.status, 409);
-    assert.equal(
-      (await retiredRenewal.json()).error,
-      "unsupported_installer_interface",
-    );
+    const retiredRenewalBody = await retiredRenewal.json();
+    assert.equal(retiredRenewalBody.error, "unsupported_installer_interface");
+    assert.doesNotMatch(retiredRenewalBody.message, /interface5/i);
     assert.deepEqual(await store.get(originalSetup.pk), retiredSetup);
     await store.save([
       change(originalSetup.pk, originalSetup.data, retiredSetup),

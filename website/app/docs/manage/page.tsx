@@ -58,14 +58,52 @@ export default function ManageGuide() {
         </li>
       </ul>
 
-      <h2 id="billing">Billing and usage</h2>
+      <h2 id="billing">Billing, seats, and account lifecycle</h2>
       <p>
-        Manage commercial use and seats from the MAR website account. Commercial
-        seats cover GitHub accounts that author PRs MAR reviews and are shared
-        across linked commercial installations. The commercial trial starts on
-        the first qualifying review, and new commercial reviews pause after the
-        trial if paid access is unavailable.
+        Non-commercial use is free for personal, educational, open-source, or
+        non-profit projects (evaluated per installation). Commercial
+        installations receive a 14-day no-card free trial starting on the first
+        qualifying commercial review (no automatic charge when the trial ends),
+        then cost <strong>$5 USD per licensed GitHub account per month</strong>{" "}
+        with no minimum seat count via Stripe Checkout. Commercial seats cover
+        GitHub accounts that author commercial PRs MAR reviews (human, agent, or
+        automation), counted once across repositories and linked installations;
+        read-only viewers and genuine GitHub Dependabot PRs do not require a
+        seat.
       </p>
+      <ul>
+        <li>
+          <strong>Add or reassign seats:</strong> In{" "}
+          <a href="/account">your MAR account</a>,{" "}
+          <strong>+ Add licensed seat</strong> previews a prorated quote (
+          <strong>Preview seat</strong>) before charging. Removing an assigned
+          GitHub account frees that already-paid seat capacity immediately for{" "}
+          <code>$0</code> reassignment through the end of the current billing
+          period; seat quantity reductions take effect at the next renewal with
+          no partial-period refund or credit.
+        </li>
+        <li>
+          <strong>Portal, cancellation, and recovery:</strong> Use{" "}
+          <strong>Manage payment &amp; invoices</strong> for the Stripe Billing
+          Portal, and <strong>Cancel renewal</strong> or{" "}
+          <strong>Restore renewal</strong> to control renewal at period end.
+          Failed renewals enter a <strong>14-day payment recovery</strong>{" "}
+          window while keeping covered access active; afterward, new commercial
+          reviews pause while running reviews finish and your AWS dashboard and
+          history remain available. Resolve billing or seat limits and choose{" "}
+          <strong>Resume review</strong> on paused GitHub checks.
+        </li>
+        <li>
+          <strong>Disconnect &amp; Delete MAR account:</strong> In{" "}
+          <strong>Installations</strong>, <strong>Disconnect</strong> revokes an
+          installation’s MAR account key while leaving AWS resources, review
+          history, GitHub selections, and trial dates intact. Under{" "}
+          <strong>Account settings</strong>, <strong>Delete MAR account</strong>{" "}
+          permanently deletes your website account, saved GitHub selections, and
+          sign-in profile after all connected installations are disconnected,
+          unfinished setups are removed, and any active subscription is ended.
+        </li>
+      </ul>
       <p>
         AWS resource charges and provider subscription costs are separate from
         MAR licensing. AWS storage and backups can incur charges even when there
@@ -74,13 +112,18 @@ export default function ManageGuide() {
         history in your AWS installation.
       </p>
       <p>
-        <a href="/#pricing">MAR pricing and licensing details</a>
+        <a href="/#pricing">Pricing and licensing</a> ·{" "}
+        <a href="/terms">Terms of Service</a> ·{" "}
+        <a href="/privacy">Privacy Policy</a>
       </p>
 
       <h2 id="updates">Update an existing installation</h2>
       <ol>
         <li>
-          On the MAR website’s <strong>Installations</strong> page, choose{" "}
+          MAR checks for new releases daily and when the dashboard loads,
+          offering the oldest non-withdrawn stepping-stone release newer than
+          your installed release so updates never skip intermediate steps. On
+          the MAR website’s <strong>Installations</strong> page, choose{" "}
           <strong>Open update</strong> for the installation when available. In
           the AWS-hosted dashboard, open{" "}
           <strong>Installation → Update MAR</strong> and choose{" "}
@@ -90,9 +133,13 @@ export default function ManageGuide() {
         </li>
         <li>
           To start an available update, sign in with GitHub as the installation
-          owner and choose <strong>Start update</strong>. MAR prepares a
-          compatible release, pauses new reviews, lets active work finish, and
-          backs up review history and settings before applying stack changes.
+          owner and choose <strong>Start update</strong>. MAR prepares the
+          release images, pauses new reviews, lets active work finish, backs up
+          Aurora review history and <code>ManagementAuth</code> settings for 30
+          days via AWS Backup, refuses any CloudFormation change set that would
+          remove or replace stateful data stores, applies stack changes, and
+          runs any forward-only backward-compatible database schema migration
+          during <strong>Check</strong>.
         </li>
         <li>
           Follow the checks on the update page. If verification fails and the
@@ -102,7 +149,7 @@ export default function ManageGuide() {
         </li>
       </ol>
       <p>
-        Requests that arrive while an update pauses reviews are saved for
+        Requests that arrive while an update pauses reviews are stored for
         replay. Use the update workflow for an existing installation.{" "}
         <a href="/docs/troubleshooting#continue-or-repair">
           Continue setup, repair, or reinstall
@@ -112,10 +159,56 @@ export default function ManageGuide() {
       <h2 id="data">Preserve installation data</h2>
       <p>
         Review artifacts, history, settings, provider credentials, and backups
-        live in your AWS account. Some resources are retained when stacks are
-        removed and can keep accruing charges. Recover backups into separate
-        resources and verify the data before any cutover. An explicit reinstall
-        is a separate operation from restoring or migrating data.
+        live in your AWS account. In <code>MarAssets</code>, MAR does not apply
+        a 90-day S3 Object Lock retention default or renew object locks; its
+        bucket policy blocks MAR’s own runtime roles from deleting artifacts
+        while allowing your AWS account administrators to manage or delete
+        objects. Temporary prefixes (<code>snapshots/</code>,{" "}
+        <code>status-queue/</code>, <code>releases/</code>), update operation
+        caches, CodeBuild logs (30 days), and ECR images (45 <code>v*</code>
+        -tagged, 9 untagged) expire automatically through lifecycle rules.
+        Recover backups into separate resources and verify the data before any
+        cutover.
+      </p>
+
+      <h2 id="uninstall">Uninstall MAR cleanly</h2>
+      <p>
+        Stacks retain stateful storage and backups by default so ordinary
+        CloudFormation operations cannot erase review history. To inspect or run
+        a clean teardown from an authorized AWS session, use{" "}
+        <code>scripts/uninstall.mjs</code> in the repository:
+      </p>
+      <ul>
+        <li>
+          <strong>Dry-run plan (default):</strong>{" "}
+          <code>
+            node scripts/uninstall.mjs --plan --region &lt;aws-region&gt;
+          </code>
+        </li>
+        <li>
+          <strong>Full teardown:</strong>{" "}
+          <code>
+            node scripts/uninstall.mjs --execute --region &lt;aws-region&gt;
+            --final-snapshot-id &lt;snapshot-id&gt;
+          </code>{" "}
+          (or <code>--skip-final-snapshot</code> when Aurora exists)
+        </li>
+        <li>
+          <strong>Abandoned setup cleanup only:</strong>{" "}
+          <code>
+            node scripts/uninstall.mjs --execute --cleanup-setup-only --region
+            &lt;aws-region&gt;
+          </code>{" "}
+          (deletes <code>MultiAgentReviewerSetup</code> and retained setup
+          controls while preserving <code>/multi-agent-reviewer/setup/*</code>{" "}
+          and <code>/multi-agent-reviewer/license/*</code> SSM parameters)
+        </li>
+      </ul>
+      <p>
+        After removing AWS resources, use <strong>Disconnect</strong> (or{" "}
+        <strong>Clean up setup</strong>) in{" "}
+        <a href="/account#installations">Installations</a> and delete the
+        private GitHub App in GitHub settings if it is no longer needed.
       </p>
     </Guide>
   );

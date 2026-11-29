@@ -3,8 +3,11 @@
 MAR reviews GitHub pull requests through independent native subscription agents
 and publishes one consolidated review. The deployed application, repository access,
 provider credentials, review artifacts, and history live in the customer's AWS
-account. AI providers receive the material their agents process. Proposed public
-website and billing behavior is separate: see [user experience design](user-experience.md).
+account. AI providers receive the material their agents process. Account
+onboarding, licensing, Stripe billing, and public documentation live at
+[multiagentreviewer.com](https://multiagentreviewer.com) (`/docs`, `/terms`,
+`/privacy`); see [licensing API](licensing-api.md) for the exact licensing status
+contract.
 
 ## System overview
 
@@ -39,7 +42,7 @@ Step Functions records Normalize, Consolidate, and Publish task names as
 | Normalize           | Turn one successful native review into source-linked comments                            | [findings](../internal/findings/), [stage](../internal/stage/)                    |
 | Consolidate         | Select one existing comment per duplicate group without rewriting it                     | [findings](../internal/findings/)                                                 |
 | Publish             | Revalidate evidence, record history, reconcile and publish                               | [publish](../internal/publish/), [postgres](../internal/postgres/)                |
-| Status and recovery | Report execution health; admit eligible usage-limit recovery                             | [infrastructure](../infrastructure/lib/stack.ts), [recovery](../internal/recovery/) |
+| Status and recovery | Report execution health; admit eligible usage-limit recovery                             | [infrastructure](../infrastructure/lib/stack.ts) (`network.ts`, `storage.ts`, `tasks.ts`, `workflow.ts`, `management.ts`), [recovery](../internal/recovery/) |
 | Management          | GitHub sign-in, access grants, provider connections, effective review settings           | [management](../internal/management/)                                               |
 
 ## Review inputs and native behavior
@@ -207,9 +210,9 @@ agents are disabled as reviewers.
 Connection receipts record saved native login success and available identity
 metadata, not current entitlement or remaining allowance. Codex, Grok, and Muse
 use device approval; Claude and Antigravity accept a provider authorization code.
-Browser Claude login runs native `setup-token`; operator `hosted-auth` imports a
-pre-created Claude token from stdin instead. The dashboard and Check provide
-actionable failures. See [installation](installation.md) for user tasks.
+Browser Claude login runs native `setup-token` inside the provider auth task.
+The dashboard and Check provide actionable failures. See
+[installation](installation.md) for user tasks.
 
 ## Failure, retry, and cancellation
 
@@ -261,14 +264,18 @@ jitter (up to 12 retries, ten-second maximum delay), while other service errors
 retain two retries and 1/2-second maximum delays. Short task timeouts retain the original stage budget and its 5–10 second
 response allowance, capped by the execution hour; no retry renews the work budget.
 Application failures and timeouts are not replayed. Status writes instead use
-one private SQS FIFO group with durable per-delivery claims and receipts. SFN
-waits for its raw typed result outside Lambda, up to 20 minutes within the
-original hour; queue work gets 70 seconds from dequeue with receipt/callback
-headroom. Expired callbacks are discarded before any mutation; uncertain claimed
-writes are never automatically repeated. Resume's durable controller retains
-its own reentry authority before the reporting claim. No default function has a
-positive concurrency reservation. See [review evidence](review-evidence.md)
-for private reporting evidence and failure correlation. Reporting
+SQS FIFO queues (`statusqueue.MessageGroupID`) scoped per run or execution
+(`mar-status/run/<id>` or `mar-status/exec/<sha256>`), falling back to the
+legacy `"review-status"` group when identifiers are absent, with durable
+per-delivery claims and receipts. SFN waits for its raw typed result outside
+Lambda, up to 20 minutes within the original hour; queue work gets 70 seconds
+from dequeue with receipt/callback headroom. Expired callbacks are discarded
+before any mutation; uncertain claimed writes are never automatically repeated.
+Resume's durable controller retains its own reentry authority before the
+reporting claim. No default function has a positive concurrency reservation
+(unless deployed with opt-in `-c functionUrlConcurrencyCap=<N>`). See
+[review evidence](review-evidence.md) for private reporting evidence and failure
+correlation. Reporting
 retries safe GET/PATCH operations and token minting, while Check/reaction POSTs
 remain single attempts with existing external-ID reconciliation on later reports. Native
 process groups receive termination and then hard kill if needed; Normalize and Consolidate
@@ -283,23 +290,26 @@ missing termination proof prevents a successor. Each recovery attempt has its
 own truthful GitHub Check. See [Resume review](installation.md#recover-an-eligible-usage-limit-failure).
 
 Browser updates run six steps from the owner's update page in the lifecycle
-stack: prepare the release's images while reviews run, pause admission and let
-active work finish without force-stopping it, back up review history and
-settings with AWS Backup, apply CloudFormation change sets to the assets,
-application and lifecycle stacks (refusing any that remove or replace a data
-store), check the result, then reopen and replay held requests. See
+stack: check `/api/releases/latest` (or daily metadata / dashboard loads) and
+select the oldest non-withdrawn stepping-stone release newer than installed,
+prepare the release's images while reviews run, pause admission and let active
+work finish without force-stopping it, back up review history and settings with
+AWS Backup, apply CloudFormation change sets to the assets, application and
+lifecycle stacks (refusing any that remove or replace a data store), run any
+forward-only backward-compatible database schema migration (`LifecycleSQL`) and
+check the result, then reopen admission and replay held requests on demand
+(`KickReplay`, backed up by daily `ReplaySchedule`). See
 [updates](browser-upgrades.md).
 
 ## Trust and credentials
 
 Repository and model content are untrusted. The trusted parent owns AWS handoff.
-Hosted stage native children use UID 65532; local containers use the invoking
-user's UID. Both use closed credential environments, private homes, and
-independent inputs. Native reviewers do not inherit GitHub, database, or
-AWS credential environment variables, sibling sessions, or metered API keys.
-Normalizers receive source/findings and do not receive the repository checkout.
-Hosted preparation and the trusted ECS Publish task mint scoped GitHub installation tokens in trusted code;
-local preparation/publication use trusted host GitHub authentication.
+Hosted stage native children use UID 65532 (`NativeUID`), closed credential
+environments, private homes, and independent inputs. Native reviewers do not
+inherit GitHub, database, or AWS credential environment variables, sibling
+sessions, or metered API keys. Normalizers receive source/findings and do not
+receive the repository checkout. Hosted preparation and the trusted ECS Publish
+task mint scoped GitHub installation tokens in trusted code.
 
 Hosted task IAM roles are reusable and authorize matching artifact prefixes
 across runs. They **do not implement request-specific object capabilities**.
@@ -310,9 +320,9 @@ Stronger per-run authority is an existing code gap, not a current security claim
 
 Only required provider credentials are shared across reviews, never native
 sessions, memory, history, or caches. Claude's subscription token is in SSM;
-other native credentials use private provider EFS access points. Local runs use
-ignored credential-only `.mar-auth/<provider>/` stores. Native tools own refresh;
-shared credential files do not prove concurrent remote refresh is race-free.
+other native credentials use private provider EFS access points. Native tools
+own refresh; shared credential files do not prove concurrent remote refresh is
+race-free.
 Dashboard disconnect removes the active credential set immediately; it does not
 wait for reviews to finish or revoke the provider's remote session. Hosted EFS
 invocations pin a real credential generation so older native refreshes cannot
@@ -366,17 +376,31 @@ atomic.
 Persistent resources are retained on removal/replacement, and Aurora has deletion
 protection and seven-day point-in-time backups. The settings table has
 point-in-time recovery, and saved CLI credentials on EFS have daily AWS Backup
-recovery points kept 30 days. The artifacts bucket uses S3 Object Lock with a
-90-day COMPLIANCE default and a scheduled renewal of eligible review versions.
-Code snapshots and status queue receipts specify one day of retention. Only
-the `snapshots/` prefix has an expiration rule. Removing the application stack
-stops renewal and removes the bucket deletion-deny policy. The bucket and
-each version's active Object Lock remain in place.
+recovery points kept 30 days. `MultiAgentReviewer` deploys 9 CloudWatch alarms
+and `MultiAgentReviewerLifecycle` deploys 5 CloudWatch alarms (without SNS
+subscriptions), `MultiAgentReviewerLifecycle` DynamoDB items use an `expires`
+TTL, and `ApplyBuildLogs` keeps CodeBuild logs for 30 days.
 
-Local Docker/Compose execution uses the same Prepare, Review, Normalize, Consolidate, and Publish
-boundaries with real S3 and GitHub. Deterministic hosted fixtures replace native
-model work and do not prove provider login or entitlement. See
-[development](development.md), [container stages](container-stages.md), and
+The `MarAssets/Artifacts` bucket enables S3 Object Lock
+(`objectLockEnabled: true`) without any default `COMPLIANCE` retention, MAR
+writes objects without `COMPLIANCE` retention headers, and no scheduled
+object-lock renewal exists. `ArtifactsPolicy`
+(`DenyArtifactDeletion`) denies `s3:DeleteObject` and `s3:DeleteObjectVersion`
+only to MAR's own IAM roles (`${stackName}-*`, `MultiAgentReviewer-*`,
+`MultiAgentReviewerLifecycle-*`, and `MultiAgentReviewerLifecyc-*`), allowing
+account administrators to delete objects or buckets. Automatic S3 lifecycle
+rules expire `snapshots/` and `status-queue/` (14 days current / 1 day
+noncurrent) and `releases/` (30 days current / 7 days noncurrent), `RecoveryCache`
+expires `operations/` (30 days current / 7 days noncurrent), and `MarAssets/Images`
+ECR retains up to 45 `v*`-tagged images and 9 untagged images. Clean teardown is
+handled by `scripts/uninstall.mjs` (`--plan`, `--execute`,
+`--cleanup-setup-only`).
+
+Hermetic CI and local qualification use LocalStack and PostgreSQL 16 test
+containers alongside unit tests, while an opt-in `-c resumeCanaryRepository=<owner>/<name>`
+context synthesizes a development-only resume-canary workflow (absent in
+packaged releases). See [development](development.md),
+[container stages](container-stages.md), and
 [qualification](review-qualification.md) for commands and their limits.
 
 Native review, normalization and consolidation tasks can finish their existing ECS `.sync`

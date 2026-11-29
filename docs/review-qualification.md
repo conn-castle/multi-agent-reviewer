@@ -30,8 +30,6 @@ every provider-internal failure can be diagnosed.
 | Local integration                               | Output admission; native subprocess JSONL capture/redaction; retained PR24 source through normalization validation, consolidation, placement and publication rendering; AWS SDK over HTTP to S3; trusted absent-container reconciliation, real per-reviewer normalization and consolidation stages with a controlled model, an unchanged selected comment and a nonblocking fidelity warning, PostgreSQL partial publication/exact-once recovery, and DynamoDB admission/checkpoint behavior; offline diagnostics | External model responses are recorded for deterministic replay; S3 and DynamoDB are LocalStack, not AWS; ECR and GitHub are controlled substitutes. These tests do not prove model judgment or live Fargate failure payload compatibility.                                                                 |
 | Connected hermetic pipeline (included in local) | Real git preparation, Grok native adapter and subprocess capture, S3 upload/download verification, Codex findings agent and subprocess, Normalize and Consolidate, real GitHub publisher protocol handling, PostgreSQL history and publication recovery                                                                                                                                                                                                                                          | Native executables emit controlled responses; gh returns strict protocol fixtures and rejects unexpected operations. Adapters execute on the host, not in provider containers. The PR24 corpus has six off-diff findings; this is not all-provider, UI, Docker-isolation or hosted-orchestration coverage. |
 | Native corpus                                   | Real native Codex Normalize and Consolidate with the selected model/effort, on retained incident prose; exact finding inventory and rendered payload assertions                                                                                                                                                                                                                                                                                                                                               | Retained reviewer source, not a newly generated review. Uses the installed host CLI, not the pinned container CLI.                                                                                                                                                                                         |
-| Native containers                               | Current provider images and native tools, configured models/efforts, credential projection, local git fixture, output admission and retained results                                                                                                                                                                                                                                                                                                                                              | Does not exercise Normalize or Consolidate, GitHub or database history. Provider completion alone does not establish review quality.                                                                                                                                                                                  |
-| Native end-to-end                               | Git/gh preparation, provider containers, containerized native normalization, S3 handoffs, publication, PostgreSQL, GitHub publication and readback                                                                                                                                                                                                                                                                                                                          | Local S3 emulator; uses an explicitly designated private test repository. Requires the fixture's known concurrency and negative-pagination defects to appear inline. Does not exercise hosted webhooks, Checks, Step Functions or Fargate.                                                                 |
 | Hosted integration                              | Candidate image digests, IAM, EFS credentials, Fargate, Step Functions, Lambda/Checks and Aurora                                                                                                                                                                                                                                                                                                                                                                                                  | Optional deployment compatibility check. LocalStack cannot prove AWS IAM, scheduling, encryption-at-rest or failure behavior. No release tag is needed to deploy a candidate to dev.                                                                                                                       |
 | Hosted live canary                              | The deployed stack's images, stored native credentials and current subscription allowances through every selected reviewer, normalization, consolidation and GitHub publication on a private canary PR                                                                                                                                                                                                                                                                                                    | Optional targeted qualification (below), not a prerequisite to `ship-pr` or part of the automated suite. Proves allowance only when run; a subscription can be exhausted afterward. Consumes provider usage and writes a real review.                                                                      |
 
@@ -89,14 +87,6 @@ captured, record that limitation rather than inventing an exact replay.
 
 These existing code gaps are not fixed by documentation cleanup:
 
-- **Native containers:** the test requires every current provider (five) but
-  accepts only four completed results. Four entries fail its prerequisite;
-  five successful entries fail its count check. This optional gate is blocked
-  until [qualification_test.go](../internal/demo/qualification_test.go) is fixed.
-- **Native end-to-end:** the test requires exactly four enabled providers and indexes
-  its settings as the default roster. It does not qualify custom reviewer-instance
-  rosters or all five supported providers. See
-  [qualification_test.go](../internal/reviewpr/qualification_test.go).
 - **Local Muse evidence:** native traces can be skipped during S3 mirroring;
   see [the diagnostic limitation](review-evidence.md#retention-and-security).
 
@@ -202,23 +192,23 @@ if every part and the combined check succeeded in one attempt. Otherwise the
 release calls Tests to run every part for the tag. Each job installs what its part
 needs (the checksum-pinned Agent Layer CLI for Go
 tests, infrastructure dependencies for packaging); the `scripts` job also lints
-the workflows with checksum-pinned actionlint v1.7.12. The `native-cloudstage`
-and `native-reviewer` jobs build the five images (`trusted` plus four provider
-bases) between them. Each loads the provider bases its part runs
-(`native-cloudstage`: Codex, Grok and Antigravity, with the identical Codex base
-also used to assemble Claude; `native-reviewer`: Codex and Muse) and supplies them externally, without using `qualify-images.mjs` to retire
-those tags. Hosted CI does not build the separate Dockerfile `claude` target:
-its current payload-free stage is identical to `codex`, so Claude is assembled
-from that shared base. A future Claude-specific Dockerfile stage change would
-need its own hosted target build. These five hosted target builds differ from
-the six targets of the default local wrapper below.
-`native-cloudstage` builds `trusted` cache-only, because no part
-runs it; a release's publishing job then builds all nine production images.
+the workflows with checksum-pinned actionlint v1.7.12. In `docker/Dockerfile`,
+all five provider bases (`codex`, `claude`, `antigravity`, `grok`, and `muse`)
+share the single `--target runtime-base` stage, and each runnable provider
+runtime is assembled locally by `cmd/browser-install` (`internal-native prepare-local`).
+The `native-cloudstage` and `native-reviewer` CI jobs build `--target runtime-base`
+for the provider bases their part runs (`native-cloudstage`: Codex, Grok, and
+Antigravity; `native-reviewer`: Codex and Muse) and assemble Claude from the
+shared Codex base, supplying those images externally without using
+`qualify-images.mjs` to retire those tags.
+`native-cloudstage` builds `--target trusted` cache-only, because no part
+runs it; a release's publishing job then builds all nine production base images.
 On a developer machine the default
-`node scripts/qualify-images.mjs` wrapper builds six images (trusted plus all five provider bases,
-including Claude) and owns their temporary image lifetime. Its
+`node scripts/qualify-images.mjs` wrapper builds six candidate references
+(`--target trusted` plus `--target runtime-base` assembled for all five provider
+targets, including Claude) and owns their temporary image lifetime. Its
 `MAR_CLAUDE_IMAGE` enables the native Claude token fixture, which hosted jobs
-run against the shared Codex base. The additional offline native dispatch launches are explicit
+run against the shared base. The additional offline native dispatch launches are explicit
 hosted-job steps, rather than part of the default local wrapper. Both paths run the shared
 `scripts/check-rds-ca.mjs` before building: it independently downloads the current
 mutable RDS bundle and checks the Dockerfile pin, with bounded transient retries
@@ -275,50 +265,10 @@ Use the candidate's actual Normalize and Consolidate selections and canonical lo
 directory. If only the initial workspace auth store exists, explicitly select
 that directory instead. The script does not log or import credentials.
 
-Container and end-to-end qualification take an administrator settings
-`Snapshot` JSON file: `revision`, `repository_id`, and `settings` containing
-complete effective reviewer-instance, Normalize agent, and Consolidate selections,
-subject to the per-gate [known limitations](#known-gate-limitations).
-The file contains configuration, not credentials.
-Generate qualification input through `Document.Resolve` to capture the complete
-effective reviewer and stage selections and the follow-up limit. The
-`normalization_fields` and `combination_fields` override keys belong only in the
-live settings document. Focused settings regressions run with
+Focused settings regressions run with
 `go test -race ./internal/reviewsettings ./internal/management` and
 `npm test --prefix browser-tests`; the browser fixture uses local rendered pages
 and makes no hosted settings writes or model calls.
-
-```bash
-export MAR_QUALIFICATION_SETTINGS="$PWD/.agent-layer/tmp/qualification-settings.json"
-export MAR_CLAUDE_SETUP_TOKEN_FILE="$PWD/.agent-layer/tmp/private-qualification-credentials/claude-setup-token"
-node scripts/qualify.mjs native-containers
-```
-
-The Claude file must be a private regular file containing the same setup-token
-credential type used by hosted MAR. The operator can provision a local copy
-from the canonical SSM parameter without logging its value. SSM remains the
-source of truth; tests do not refresh or write it. The file is mounted read-only,
-its value is never a Docker command-line argument, and Claude's private state
-is not copied back.
-
-Only for an explicitly requested live publication check, designate a **private** repository named
-`example-integration-tests` and a test PR containing the checked-in
-`fixtures/base` → `fixtures/head` change. The snapshot must identify that
-repository. Use a draft test PR to avoid automatically requesting an unrelated
-hosted review. The configured publisher must be allowed to review that PR;
-GitHub does not allow an author to approve/request changes on their own PR.
-
-```bash
-export MAR_QUALIFICATION_REPOSITORY=your-org/example-integration-tests
-export MAR_QUALIFICATION_PR=1
-node scripts/qualify.mjs native-e2e
-```
-
-This writes a real review. It must not target the MAR shipping PR. It verifies
-configured selections, all retained provider outputs, Normalize and Consolidate completion,
-known fixture findings, pinned commit, PostgreSQL publication identity, and
-exact GitHub body/comment readback. GitHub interaction uses the existing
-credential handling; never place tokens in the settings file.
 
 For development, deploy the current local candidate and verify installation,
 webhook, reviewer configuration and provider connection state before `ship-pr`.
@@ -326,27 +276,8 @@ The shipping PR is normally the first real end-to-end validation. Setup checks
 establish readiness to try that PR; they do not prove provider quota or successful
 review publication. Resolve known account or configuration blockers first.
 
-When the user requests separate qualification or a concrete blocker needs an
-isolated check, run a live canary through the deployed candidate on a private
-canary PR:
-
-```bash
-go run ./cmd/reviewer hosted-start --repo your-org/example-integration-tests --pr 1
-```
-
-It passes only when every selected reviewer and Consolidate commit success; a
-SUCCEEDED execution alone is not a pass (see `docs/agent-layer/COMMANDS.md`).
-`hosted-fixture` is credential-free and cannot prove native authentication or
-subscription allowance. Normalization and consolidation always use the Codex
-subscription, so a Codex `usage_limit` blocks publication even when Codex is
-not a selected reviewer. A `usage_limit` result is not a pass: wait for the
-reported reset or update the subscription. An administrator may explicitly
-reconnect or switch the provider account to restore capacity while keeping the
-selected models, providers and reviewer roster unchanged.
-
-Each invocation retains logs, durations and a candidate-content hash under
-`.agent-layer/tmp/qualification-*/`. Native runs also retain their own
-artifacts. The local `go.log` is raw `go test -json` output, and the `go` step in
+Each `qualify.mjs` invocation retains logs, durations and a candidate-content
+hash. The local `go.log` is raw `go test -json` output, and the `go` step in
 `report.json` lists every skipped test under `skipped`; a skip is not a pass. A
 step that could not be started records its spawn `error` code. A failed run
 records `failure: {reason, message}`, where `reason` is `missing_prerequisite`,
@@ -469,10 +400,11 @@ of those windows, including other reviews and operator polling.
 | Retrying        | Inject a transient first reviewer launch failure and normalization image-pull failure in the fixture, retry dependency calls and redeliver a status operation. Verify a subsequent launch starts, a sibling succeeds and the final result arrives. Count each attempt and verify the redelivery reuses its retained result.                                                                                                                                                                                                                                               |
 | Failing         | In an owned development task induce a reviewer memory kill and a terminal normalization, consolidation, storage or reporting failure. Verify the ECS reason, sibling outcomes, retained artifacts and the actual terminal join/publication result. Include repeated STOPPED delivery if exercised.                                                                                                                                                                                                                                                                             |
 
-The hosted fixture and resume canary can exercise deployed orchestration and
-retained artifacts for controlled reviewer outcomes. Supplement them with an
+The opt-in resume canary (when synthesized with
+`-c resumeCanaryRepository=<owner>/<name>`) can exercise deployed orchestration
+and retained artifacts for controlled reviewer outcomes. Supplement it with an
 actual signed webhook and admission path, queue and Check updates, and
-publication in the canary repository where the fixture bypasses those paths.
+publication in the canary repository where the canary bypasses webhook admission.
 Use test-only controls on the chosen fixture. Keep the deployed timeout,
 retry, reporting and log-delivery settings for each measured case.
 
@@ -517,8 +449,9 @@ retry, reporting and log-delivery settings for each measured case.
    The byte ceiling assumes the plan's prices and 90 days, so compare the
    computed cost with $1 as well. Report a breach of either as a failed
    cost gate.
-5. In separate quiet windows, measure idle Replay including downstream
-   metadata calls, queued Replay, wakes with and without a parked update,
+5. In separate quiet windows, measure daily scheduled `ReplaySchedule` /
+   `LifecycleMetadataDaily` (`rate(1 day)`) activity alongside on-demand
+   `KickReplay` wakes, wakes with and without a parked update,
    management page loads and polling, one scheduled catalog refresh
    including its workers, and one provider sign-in. Also report installer and
    update build logs and any AWS platform failure reports. Count invocations
@@ -534,10 +467,6 @@ corrupt evidence, active predecessor tasks, lost launch responses, and deploymen
 changes. Controlled provider/GitHub responses prove MAR's contracts, not live
 provider allowance or GitHub delivery. Conditional transactions additionally use
 the loopback service integration suite.
-
-`hosted-fixture --usage-limit` injects native review and Normalize usage-limit failures
-without provider credentials or GitHub publication. Its success means injected
-outcomes were retained. The deployed Check/recovery lifecycle is qualified below.
 
 ### Hosted resume canary
 
@@ -565,9 +494,11 @@ other reviewer (the start refuses anything less, because recovery can only
 prove reuse of a sibling that succeeded), a disposable pull request, and a
 signed-in GitHub account that is the MAR owner or a management administrator.
 
-1. `go run ./cmd/reviewer hosted-start --resume-canary --repo <owner>/<name> --pr <number> --providers codex,<sibling>`
-   passes only when the injected outcomes are committed and prints the run
-   ID. It checks retained artifacts only, not GitHub.
+1. Start an execution on the deployed canary Step Functions state machine (using
+   an authorized AWS session with the canary repository `<owner>/<name>`, PR
+   `<number>`, and providers `codex,<sibling>`), wait for it to commit the
+   injected usage-limit outcomes, and record the `run_id`. It checks retained
+   artifacts only, not GitHub.
 2. On the pull request, confirm the **Multi-Agent Review** Check for that run
    shows "Review incomplete — action required" with **Resume review**. If it
    does not, investigate the run's `review_status_update_failed` and
@@ -576,8 +507,8 @@ signed-in GitHub account that is the MAR owner or a management administrator.
    `response_status` `202`
    for that `check_run` delivery.
 3. Confirm exactly one `resume-<run-id>-1` execution on the canary workflow.
-   `--providers` selects provider types, so every enabled instance of them
-   runs. In `runs/<run-id>/recovery/1/execution-input.json`, each successful
+   Selecting provider types in the execution's `providers` input runs every
+   enabled instance of them. In `runs/<run-id>/recovery/1/execution-input.json`, each successful
    sibling instance has `reuse_native: true` and its original
    `provider_attempt_id`, and each failed Codex instance has a new attempt ID;
    that execution's history shows one review task per failed Codex instance,

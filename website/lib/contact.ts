@@ -18,6 +18,7 @@ export type ContactDependencies = {
   send(submission: ContactSubmission): Promise<void>;
 };
 const bodyLimit = 6 * (80 + 254 + 30 + 4000) + 1024;
+const allowedFields = ["name", "email", "topic", "message", "website"] as const;
 
 function reply(status: number, message: string, errorId?: string) {
   return Response.json(
@@ -55,6 +56,7 @@ function parse(value: unknown): ContactSubmission | null {
 export async function handleContact(
   request: Request,
   loadDependencies: () => Promise<ContactDependencies>,
+  options?: { bodyTimeoutMs?: number },
 ) {
   const errorId = crypto.randomUUID();
   const started = Date.now();
@@ -98,12 +100,23 @@ export async function handleContact(
   )
     return reply(415, "Refresh the page and try again.");
   if (!request.body) return reply(400, "Complete every field and try again.");
+  const timeoutMs = options?.bodyTimeoutMs ?? 10_000;
   const reader = request.body.getReader();
   let bytes = 0;
+  let timedOut = false;
   const chunks: Uint8Array[] = [];
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void reader.cancel().catch(() => {});
+  }, timeoutMs);
   try {
     while (true) {
       const { value, done } = await reader.read();
+      if (timedOut)
+        return reply(
+          408,
+          "Your message took too long to send. Please try again.",
+        );
       if (done) break;
       bytes += value.byteLength;
       if (bytes > bodyLimit) {
@@ -116,8 +129,14 @@ export async function handleContact(
       chunks.push(value);
     }
   } catch {
+    if (timedOut)
+      return reply(
+        408,
+        "Your message took too long to send. Please try again.",
+      );
     return reply(400, "Your message could not be read. Please try again.");
   } finally {
+    clearTimeout(timer);
     reader.releaseLock();
   }
   const body = new Uint8Array(bytes);
@@ -126,14 +145,50 @@ export async function handleContact(
     body.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  let submission: ContactSubmission | null;
+  let parsed: unknown;
   try {
-    submission = parse(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)),
-    );
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
   } catch {
     return reply(400, "Your message could not be read. Please try again.");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return reply(
+      400,
+      "Check your name, email, topic, and message. Use between 20 and 4,000 characters for your message.",
+    );
+  const record = parsed as Record<string, unknown>;
+  if (
+    Object.keys(record).some(
+      (key) => !(allowedFields as readonly string[]).includes(key),
+    )
+  )
+    return reply(
+      400,
+      "Check your name, email, topic, and message. Use between 20 and 4,000 characters for your message.",
+    );
+  if (record.website !== undefined) {
+    if (typeof record.website !== "string")
+      return reply(
+        400,
+        "Check your name, email, topic, and message. Use between 20 and 4,000 characters for your message.",
+      );
+    if (record.website.length > 0) {
+      console.info(
+        JSON.stringify({
+          level: "info",
+          event: "contact_honeypot_blocked",
+          request_id: errorId,
+          status: 200,
+          duration_ms: Date.now() - started,
+        }),
+      );
+      return Response.json(
+        { ok: true },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+  }
+  const submission = parse(record);
   if (!submission)
     return reply(
       400,

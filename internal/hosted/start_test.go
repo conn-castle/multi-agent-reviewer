@@ -303,24 +303,6 @@ func TestLaunchFailedFixtureIsExplicitAndControlled(t *testing.T) {
 	}
 }
 
-func TestWaitResultProvedUnreconciledFailure(t *testing.T) {
-	ok := WaitResult{Status: string(types.ExecutionStatusFailed), Error: "provider_reconciliation_failed"}
-	if !ok.ProvedUnreconciledFailure() {
-		t.Fatal("expected unreconciled failure was not recognized")
-	}
-	for _, result := range []WaitResult{
-		// A Publish failure does not prove provider reconciliation failed.
-		{Status: string(types.ExecutionStatusFailed), Error: "finalizer_failed"},
-		{Status: string(types.ExecutionStatusFailed), Error: "States.QueryEvaluationError", Cause: "provider_reconciliation_failed"},
-		{Status: string(types.ExecutionStatusSucceeded), Error: "provider_reconciliation_failed"},
-		{Status: string(types.ExecutionStatusSucceeded)},
-	} {
-		if result.ProvedUnreconciledFailure() {
-			t.Fatalf("%+v was treated as unreconciled-failure proof", result)
-		}
-	}
-}
-
 func TestFailureFixtureRequiresGrokBeforeStarting(t *testing.T) {
 	api := &fakeSFN{}
 	_, err := startWithAdmission(context.Background(), StartOptions{
@@ -337,36 +319,6 @@ func TestStartUsesDiscardWriterWithoutPanic(t *testing.T) {
 	_, err := startWithAdmission(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Fixture: true, Stdout: io.Discard}, Clients{SFN: &fakeSFN{}}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:state", Bucket: "mar-dev-bucket"})
 	if err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestWaitReturnsSuccessResult(t *testing.T) {
-	api := &fakeSFN{describeStatus: types.ExecutionStatusSucceeded}
-	res, err := Wait(context.Background(), api, "arn:execution")
-	if err != nil {
-		t.Fatalf("Wait err=%v", err)
-	}
-	if res.Status != string(types.ExecutionStatusSucceeded) {
-		t.Fatalf("Status=%q", res.Status)
-	}
-}
-
-func TestWaitWrapsDescribeExecutionError(t *testing.T) {
-	cause := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "sensitive SDK text"}
-	api := &fakeSFN{describeErr: cause}
-	_, err := Wait(context.Background(), api, "arn:execution")
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !errors.Is(err, cause) {
-		t.Fatalf("error=%v does not wrap cause=%v", err, cause)
-	}
-	detail, ok := artifacts.ServiceDetails(err)
-	if !ok || detail.Service != "StepFunctions" || detail.Operation != "DescribeExecution" || detail.Code != "AccessDeniedException" {
-		t.Fatalf("detail=%+v", detail)
-	}
-	if !strings.HasPrefix(err.Error(), "hosted execution could not be described: ") || strings.Contains(err.Error(), "sensitive SDK text") {
-		t.Fatalf("unexpected message: %v", err)
 	}
 }
 
@@ -496,16 +448,6 @@ func TestStartLiveRequiresPullRequest(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "pull request number is required") || api.started != 0 {
 		t.Fatalf("err=%v started=%d", err, api.started)
-	}
-}
-
-func TestWaitHonorsCanceledContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	api := &fakeSFN{describeErr: errors.New("network error")}
-	_, err := Wait(ctx, api, "arn:execution")
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err=%v want context.Canceled", err)
 	}
 }
 

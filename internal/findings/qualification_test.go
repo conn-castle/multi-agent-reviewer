@@ -60,13 +60,17 @@ func testPR24Qualification(t *testing.T, native bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scratch := filepath.Join(root, ".agent-layer/tmp")
-	if err := os.MkdirAll(scratch, 0700); err != nil {
-		t.Fatal(err)
-	}
-	work, err := os.MkdirTemp(scratch, "native-qualification-")
-	if err != nil {
-		t.Fatal(err)
+	work := t.TempDir()
+	if native {
+		if artifactRoot := strings.TrimSpace(os.Getenv("MAR_QUALIFICATION_ARTIFACT_ROOT")); artifactRoot != "" {
+			if err := os.MkdirAll(artifactRoot, 0700); err != nil {
+				t.Fatal(err)
+			}
+			work, err = os.MkdirTemp(artifactRoot, "native-qualification-")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	t.Logf("retained qualification evidence: %s", work)
 	binary := filepath.Join(work, "reviewer")

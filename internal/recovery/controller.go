@@ -60,14 +60,15 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 	if described.Status != st.ExecutionStatusSucceeded {
 		return false, nil
 	}
-	if _, err := Inspect(ctx, c.Store, req); err != nil {
+	evidence, err := Inspect(ctx, c.Store, req)
+	if err != nil {
 		// A missing reviewer record after the workflow has finished will not appear later.
 		if errors.Is(err, ErrIneligible) || errors.Is(err, stage.ErrMissing) || artifacts.IsNotFound(err) {
 			return false, nil
 		}
 		return false, err
 	}
-	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, arn, req.RunID, StopEvidence{Store: c.Store, Bucket: c.Bucket}); err != nil {
+	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, arn, req.RunID, StopEvidence{Store: c.Store, Bucket: c.Bucket, AllowNoECS: evidence.LicenseBlocked != nil}); err != nil {
 		return false, err
 	}
 	root, err := c.Progress.Recovery(ctx, req.RunID)
@@ -86,15 +87,25 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 		if e != nil {
 			return false, e
 		}
-		check, e := gh.FindCheck(ctx, req.Repository, run.HeadCommit, req.RunID)
-		if e != nil {
-			return false, e
+		var check *reviewstatus.CheckIdentity
+		if checkID := reviewstatus.KnownCheckID(ctx); checkID > 0 {
+			read, e := gh.ReadCheck(ctx, req.Repository, checkID)
+			if e != nil {
+				return false, e
+			}
+			if read.ID != checkID || read.App.ID != c.AppID || read.RunID != reviewstatus.CheckExternalID(req.RunID, 0) || read.Head != run.HeadCommit {
+				return false, failure.New("recorded Check differs from this run")
+			}
+			check = &read
+		} else {
+			check, e = gh.FindCheck(ctx, req.Repository, run.HeadCommit, req.RunID)
+			if e != nil {
+				return false, e
+			}
 		}
 		if check == nil {
-			// This report creates the Check after Offer returns. The error makes
-			// that invocation retry; the retry finds the Check and can attach
-			// Resume. Success here would publish the Check with no action and
-			// no further attempt.
+			// This report creates the Check after Offer returns when called without
+			// KnownCheckID. The error makes a direct caller retry.
 			return false, failure.New("original Check identity has not been recorded yet")
 		}
 		root = reviewprogress.Recovery{CheckID: check.ID, RunID: req.RunID, OriginalExecution: arn, Execution: arn, Input: manifests.ObjectIdentity{Path: cloudstage.StoredInputPath, SizeBytes: req.StoredInput.SizeBytes, SHA256: req.StoredInput.SHA256}}
@@ -311,7 +322,7 @@ func (r *resume) launchNext(ctx context.Context) (string, error) {
 		}
 		return "", err
 	}
-	if err := Stopped(ctx, r.c.SFN, r.c.Tasks, r.c.Cluster, r.root.Execution, r.a.RunID, StopEvidence{Store: r.c.Store, Bucket: r.c.Bucket}); err != nil {
+	if err := Stopped(ctx, r.c.SFN, r.c.Tasks, r.c.Cluster, r.root.Execution, r.a.RunID, StopEvidence{Store: r.c.Store, Bucket: r.c.Bucket, AllowNoECS: evidence.LicenseBlocked != nil}); err != nil {
 		return "", err
 	}
 	generation := r.root.Generation + 1
@@ -363,7 +374,11 @@ func (r *resume) nextRequest(ctx context.Context, req cloudstage.PrepareRequest,
 	req.ConsolidationAttemptID = attemptID(r.a.RunID, generation, "normalization")
 	for i := range req.Providers {
 		p := &req.Providers[i]
-		p.ReuseNative = evidence.Providers[i].Manifest.Outcome == "success"
+		if evidence.LicenseBlocked != nil {
+			p.ReuseNative = len(evidence.ReuseNative) == len(req.Providers) && evidence.ReuseNative[i]
+		} else {
+			p.ReuseNative = evidence.Providers[i].Manifest.Outcome == "success"
+		}
 		if !p.ReuseNative {
 			p.ProviderAttemptID = attemptID(r.a.RunID, generation, p.ReviewerKey())
 		}
@@ -556,7 +571,13 @@ func (c Controller) predecessorStopped(ctx context.Context, machine string, req 
 	if r.Generation > 1 {
 		previous = resumeExecution(machine, r.RunID, r.Generation-1)
 	}
-	return Stopped(ctx, c.SFN, c.Tasks, c.Cluster, previous, r.RunID, StopEvidence{Store: c.Store, Bucket: c.Bucket})
+	allowNoECS := false
+	if blocked, err := loadLicenseBlockEvidence(ctx, c.Store, c.Bucket, r.RunID, r.Generation-1); err != nil {
+		return err
+	} else if blocked != nil {
+		allowNoECS = true
+	}
+	return Stopped(ctx, c.SFN, c.Tasks, c.Cluster, previous, r.RunID, StopEvidence{Store: c.Store, Bucket: c.Bucket, AllowNoECS: allowNoECS})
 }
 
 func stageRun(ctx context.Context, s artifacts.Store, bucket, run string) (prepare.Manifest, error) {

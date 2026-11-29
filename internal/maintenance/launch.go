@@ -11,6 +11,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -28,6 +29,14 @@ import (
 )
 
 type managedLaunch struct{}
+type launchSendKey struct{}
+
+type launchSendState struct {
+	entered atomic.Bool
+	sent    atomic.Bool
+}
+
+const maxLaunchClaimAttempts = 4
 
 func executionWriter(in *sfn.StartExecutionInput) (Writer, error) {
 	machine, name := aws.ToString(in.StateMachineArn), aws.ToString(in.Name)
@@ -85,80 +94,93 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 	w.LaunchOwner = hex.EncodeToString(nonce[:])
 	w.LaunchState = "prepared"
 	w.Request = string(raw)
-	if e = s.Ensure(ctx, w, true); e != nil {
-		return middleware.InitializeOutput{}, middleware.Metadata{}, e
-	}
-	prior, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), ConsistentRead: aws.Bool(true)})
-	if e != nil {
-		return middleware.InitializeOutput{}, middleware.Metadata{}, e
-	}
+
+	var priorItem map[string]dt.AttributeValue
+	reentry := false
 	read := func(key string) string {
-		if prior != nil {
-			if v, ok := prior.Item[key].(*dt.AttributeValueMemberS); ok {
-				return v.Value
-			}
+		if v, ok := priorItem[key].(*dt.AttributeValueMemberS); ok {
+			return v.Value
 		}
 		return ""
 	}
-	reentry := read("launch_state") == "pending" || read("launch_state") == "uncertain" || read("launch_state") == "launched" || read("launch_state") == "finished"
-	if reentry {
-		if read("launch_request") != w.Request || read("pin") != w.Pin || read("native") != w.Native {
-			return middleware.InitializeOutput{}, middleware.Metadata{}, errors.New("native re-entry differs from the retained exact request")
+	for attempt := 0; attempt < maxLaunchClaimAttempts; attempt++ {
+		if e = s.Ensure(ctx, w, true); e != nil {
+			return middleware.InitializeOutput{}, middleware.Metadata{}, e
 		}
-		w.LaunchOwner = read("launch_owner")
-		// The same admission fence applies even to a retained response. Never
-		// replace the pending owner or let a later rejection erase its evidence.
-		_, e = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{Check(s.Table, "admission_open"), {ConditionCheck: &dt.ConditionCheck{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), ConditionExpression: aws.String("launch_owner=:owner AND launch_state=:state AND pin=:pin AND launch_request=:request"), ExpressionAttributeValues: map[string]dt.AttributeValue{":owner": S(w.LaunchOwner), ":state": S(read("launch_state")), ":pin": S(w.Pin), ":request": S(w.Request)}}}}})
+		var priorKey string
+		priorKey, priorItem, e = s.getWriterOrFinished(ctx, w.ID)
 		if e != nil {
 			return middleware.InitializeOutput{}, middleware.Metadata{}, e
 		}
-		if response := read("launch_response"); response != "" {
-			var result any
-			switch input.(type) {
-			case *sfn.StartExecutionInput:
-				result = &sfn.StartExecutionOutput{}
-			case *ecs.RunTaskInput:
-				result = &ecs.RunTaskOutput{}
+		reentry = read("launch_state") == "pending" || read("launch_state") == "uncertain" || read("launch_state") == "launched" || read("launch_state") == "finished"
+		if reentry {
+			if read("launch_request") != w.Request || read("pin") != w.Pin || read("native") != w.Native {
+				return middleware.InitializeOutput{}, middleware.Metadata{}, errors.New("native re-entry differs from the retained exact request")
 			}
-			if e = json.Unmarshal([]byte(response), result); e != nil {
+			w.LaunchOwner = read("launch_owner")
+			// The same admission fence applies even to a retained response. Never
+			// replace the pending owner or let a later rejection erase its evidence.
+			_, e = transactWithRetry(ctx, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{Check(s.Table, "admission_open"), {ConditionCheck: &dt.ConditionCheck{TableName: aws.String(s.Table), Key: Key(priorKey), ConditionExpression: aws.String("launch_owner=:owner AND launch_state=:state AND pin=:pin AND launch_request=:request"), ExpressionAttributeValues: map[string]dt.AttributeValue{":owner": S(w.LaunchOwner), ":state": S(read("launch_state")), ":pin": S(w.Pin), ":request": S(w.Request)}}}}})
+			if e != nil {
+				if isConditionalCheckFailed(e) {
+					open, readErr := s.Open(ctx, "admission_open")
+					if readErr == nil && !open {
+						return middleware.InitializeOutput{}, middleware.Metadata{}, ErrPaused
+					}
+					if readErr != nil {
+						return middleware.InitializeOutput{}, middleware.Metadata{}, readErr
+					}
+				}
 				return middleware.InitializeOutput{}, middleware.Metadata{}, e
 			}
-			return middleware.InitializeOutput{Result: result}, middleware.Metadata{}, nil
-		}
-		if read("launch_state") == "finished" {
-			// A registration is finished once AWS showed nothing running under
-			// it. Reconstruct only the identity and status that implies.
-			switch input.(type) {
-			case *sfn.StartExecutionInput:
-				return middleware.InitializeOutput{}, middleware.Metadata{}, &st.ExecutionAlreadyExists{Message: aws.String("retained native execution is terminal")}
-			case *ecs.RunTaskInput:
-				if arn := read("task_arn"); arn != "" {
-					return middleware.InitializeOutput{Result: &ecs.RunTaskOutput{Tasks: []et.Task{{TaskArn: aws.String(arn), LastStatus: aws.String("STOPPED")}}}}, middleware.Metadata{}, nil
+			if response := read("launch_response"); response != "" {
+				var result any
+				switch input.(type) {
+				case *sfn.StartExecutionInput:
+					result = &sfn.StartExecutionOutput{}
+				case *ecs.RunTaskInput:
+					result = &ecs.RunTaskOutput{}
 				}
+				if e = json.Unmarshal([]byte(response), result); e != nil {
+					return middleware.InitializeOutput{}, middleware.Metadata{}, e
+				}
+				return middleware.InitializeOutput{Result: result}, middleware.Metadata{}, nil
 			}
-			return middleware.InitializeOutput{}, middleware.Metadata{}, errors.New("native launch already finished; inspect retained native task identity; no request resent")
+			if read("launch_state") == "finished" {
+				// A registration is finished once AWS showed nothing running under
+				// it. Reconstruct only the identity and status that implies.
+				switch input.(type) {
+				case *sfn.StartExecutionInput:
+					return middleware.InitializeOutput{}, middleware.Metadata{}, &st.ExecutionAlreadyExists{Message: aws.String("retained native execution is terminal")}
+				case *ecs.RunTaskInput:
+					if arn := read("task_arn"); arn != "" {
+						return middleware.InitializeOutput{Result: &ecs.RunTaskOutput{Tasks: []et.Task{{TaskArn: aws.String(arn), LastStatus: aws.String("STOPPED")}}}}, middleware.Metadata{}, nil
+					}
+				}
+				return middleware.InitializeOutput{}, middleware.Metadata{}, errors.New("native launch already finished; inspect retained native task identity; no request resent")
+			}
+			started := int64(0)
+			if value, ok := priorItem["started"].(*dt.AttributeValueMemberN); ok {
+				started, _ = strconv.ParseInt(value.Value, 10, 64)
+			}
+			window := 90 * 24 * time.Hour
+			if _, ok := input.(*ecs.RunTaskInput); ok {
+				window = time.Hour
+			}
+			// The request deadline bounds the final send inside the native guarantee,
+			// including SDK retries. Beyond it, only retained native evidence can help.
+			deadline := time.Unix(started, 0).Add(window)
+			if started <= 0 || !time.Now().Before(deadline) {
+				return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native idempotency window elapsed (%s); inspect retained request and authoritative launch/stop evidence; no request resent", w.ID)
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+			break
 		}
-		started := int64(0)
-		if value, ok := prior.Item["started"].(*dt.AttributeValueMemberN); ok {
-			started, _ = strconv.ParseInt(value.Value, 10, 64)
-		}
-		window := 90 * 24 * time.Hour
-		if _, ok := input.(*ecs.RunTaskInput); ok {
-			window = time.Hour
-		}
-		// The request deadline bounds the final send inside the native guarantee,
-		// including SDK retries. Beyond it, only retained native evidence can help.
-		deadline := time.Unix(started, 0).Add(window)
-		if started <= 0 || !time.Now().Before(deadline) {
-			return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native idempotency window elapsed (%s); inspect retained request and authoritative launch/stop evidence; no request resent", w.ID)
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
-	} else {
 		// Only one invocation can move the exact prepared request to pending.
 		// A prior authoritative rejection permits a new attempt of that request.
-		_, e = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{Check(s.Table, "admission_open"), {Update: &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET launch_owner=:owner, launch_state=:pending, launch_request=:request, started=:started"), ConditionExpression: aws.String("pin=:pin AND (#native=:native) AND (launch_state=:prepared OR launch_state=:rejected)"), ExpressionAttributeNames: map[string]string{"#native": "native"}, ExpressionAttributeValues: map[string]dt.AttributeValue{":owner": S(w.LaunchOwner), ":pending": S("pending"), ":request": S(w.Request), ":pin": S(w.Pin), ":native": S(w.Native), ":prepared": S("prepared"), ":rejected": S("rejected"), ":started": N(w.Started)}}}}})
+		_, e = transactWithRetry(ctx, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{Check(s.Table, "admission_open"), {Update: &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET launch_owner=:owner, launch_state=:pending, launch_request=:request, started=:started REMOVE expires"), ConditionExpression: aws.String("pin=:pin AND (#native=:native) AND (launch_state=:prepared OR launch_state=:rejected)"), ExpressionAttributeNames: map[string]string{"#native": "native"}, ExpressionAttributeValues: map[string]dt.AttributeValue{":owner": S(w.LaunchOwner), ":pending": S("pending"), ":request": S(w.Request), ":pin": S(w.Pin), ":native": S(w.Native), ":prepared": S("prepared"), ":rejected": S("rejected"), ":started": N(w.Started)}}}}})
 		if Conflict(e) {
 			open, readErr := s.Open(ctx, "admission_open")
 			if readErr == nil && !open {
@@ -168,13 +190,16 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 			if readErr != nil {
 				return middleware.InitializeOutput{}, middleware.Metadata{}, readErr
 			}
-			winner, readErr := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), ConsistentRead: aws.Bool(true)})
+			_, winnerItem, readErr := s.getWriterOrFinished(ctx, w.ID)
 			if readErr != nil {
 				return middleware.InitializeOutput{}, middleware.Metadata{}, readErr
 			}
-			if winner != nil {
-				if state, ok := winner.Item["launch_state"].(*dt.AttributeValueMemberS); ok && (state.Value == "pending" || state.Value == "uncertain" || state.Value == "launched" || state.Value == "finished") {
-					return s.runLaunch(ctx, input, invoke)
+			if len(winnerItem) > 0 {
+				if state, ok := winnerItem["launch_state"].(*dt.AttributeValueMemberS); ok && (state.Value == "pending" || state.Value == "uncertain" || state.Value == "launched" || state.Value == "finished") {
+					if attempt+1 == maxLaunchClaimAttempts {
+						return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native launch claim conflicted repeatedly (%s); inspect retained registration before retrying: %w", w.ID, ErrConflict)
+					}
+					continue
 				}
 			}
 			return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native launch is already registered or unconfirmed (%s); inspect the retained exact launch request and native identity before retrying", w.ID)
@@ -183,15 +208,18 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 			logRegistrationCancelled(ctx, "claim_native_launch", w.Kind, e)
 			return middleware.InitializeOutput{}, middleware.Metadata{}, e
 		}
+		break
 	}
 	var out middleware.InitializeOutput
 	var metadata middleware.Metadata
 	var launchErr error
+	var sendState launchSendState
 	noSend := ctx.Err() != nil
 	if noSend {
 		launchErr = ctx.Err()
 	} else {
-		out, metadata, launchErr = invoke(context.WithValue(ctx, managedLaunch{}, true))
+		invokeCtx := context.WithValue(context.WithValue(ctx, managedLaunch{}, true), launchSendKey{}, &sendState)
+		out, metadata, launchErr = invoke(invokeCtx)
 	}
 	state, code, nativeID := "uncertain", "", ""
 	if launchErr == nil {
@@ -217,6 +245,19 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 		state, code = "rejected", "ContextCanceledBeforeInvoke"
 	} else if rejection, ok := rejectedLaunch(launchErr, metadata); ok {
 		state, code = "rejected", rejection
+	} else if sendState.entered.Load() && !sendState.sent.Load() {
+		if errors.Is(launchErr, context.Canceled) || errors.Is(launchErr, context.DeadlineExceeded) {
+			state, code = "rejected", "ContextCanceledBeforeSend"
+		} else {
+			state, code = "rejected", "PreSendError"
+		}
+	} else if reentry {
+		if _, isSFN := input.(*sfn.StartExecutionInput); isSFN {
+			var alreadyExists *st.ExecutionAlreadyExists
+			if errors.As(launchErr, &alreadyExists) {
+				state = "launched"
+			}
+		}
 	}
 	// A later rejection says nothing about the predecessor. Keep its original
 	// pending/uncertain registration, even if every attempt of this retry rejects.
@@ -234,13 +275,19 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 	if state == "launched" {
 		// Lifecycle settlement does not believe AWS reporting no such launch
 		// for a while after this moment, as AWS's reads can lag its acceptance.
-		outcome = append(outcome, "launched_at=:launched_at")
+		outcome = append(outcome, "launched_at=if_not_exists(launched_at, :launched_at)")
 		values[":launched_at"] = N(time.Now().Unix())
-		response, marshal := json.Marshal(out.Result)
-		if marshal == nil && len(response) <= 80000 {
-			outcome = append(outcome, "launch_response=:response")
-			values[":response"] = S(string(response))
+		if launchErr == nil {
+			response, marshal := json.Marshal(out.Result)
+			if marshal == nil && len(response) <= 80000 {
+				outcome = append(outcome, "launch_response=:response")
+				values[":response"] = S(string(response))
+			}
 		}
+	}
+	if state == "rejected" {
+		outcome = append(outcome, "expires=:expires")
+		values[":expires"] = N(time.Now().Add(rejectedWriterTTL).Unix())
 	}
 	if nativeID != "" {
 		outcome = append(outcome, "task_arn=:task")
@@ -257,8 +304,8 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 		update.ExpressionAttributeValues[":uncertain"] = S("uncertain")
 		update.ExpressionAttributeValues[":launched"] = S("launched")
 	}
-	_, save := s.API.TransactWriteItems(cleanup, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{{Update: update}}})
-	if state == "launched" && Conflict(save) {
+	_, save := transactWithRetry(cleanup, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{{Update: update}}})
+	if state == "launched" && isConditionalCheckFailed(save) {
 		// Pause or an end event can finish the registration while this launch
 		// is in flight, once AWS shows its workflow or task ended; the save
 		// above then fails its condition. AWS's reply still proves the launch:
@@ -268,14 +315,23 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 		// the same reply. A recorded different task is an error, not an
 		// overwrite. A save that failed for another reason, such as
 		// throttling, is reported below as it is.
-		kept := &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET " + strings.Join(outcome, ", ")), ConditionExpression: aws.String("launch_owner=:owner AND launch_state=:finished AND pin=:pin"), ExpressionAttributeValues: with(map[string]dt.AttributeValue{":finished": S("finished")})}
+		extra := map[string]dt.AttributeValue{":finished": S("finished"), ":fin_expires": N(time.Now().Add(finishedWriterTTL).Unix())}
+		kept := &dt.Update{TableName: aws.String(s.Table), Key: Key("finished/" + w.ID), UpdateExpression: aws.String("SET " + strings.Join(outcome, ", ") + ", expires=if_not_exists(expires, :fin_expires)"), ConditionExpression: aws.String("launch_owner=:owner AND launch_state=:finished AND pin=:pin"), ExpressionAttributeValues: with(extra)}
 		if nativeID != "" {
 			kept.ConditionExpression = aws.String(aws.ToString(kept.ConditionExpression) + " AND (attribute_not_exists(task_arn) OR task_arn=:empty OR task_arn=:task)")
 			kept.ExpressionAttributeValues[":empty"] = S("")
 		}
-		_, e := s.API.TransactWriteItems(cleanup, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{{Update: kept}}})
+		_, e := transactWithRetry(cleanup, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{{Update: kept}}})
+		if isConditionalCheckFailed(e) {
+			keptLegacy := &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET " + strings.Join(outcome, ", ")), ConditionExpression: aws.String("launch_owner=:owner AND launch_state=:finished AND pin=:pin"), ExpressionAttributeValues: with(map[string]dt.AttributeValue{":finished": S("finished")})}
+			if nativeID != "" {
+				keptLegacy.ConditionExpression = aws.String(aws.ToString(keptLegacy.ConditionExpression) + " AND (attribute_not_exists(task_arn) OR task_arn=:empty OR task_arn=:task)")
+				keptLegacy.ExpressionAttributeValues[":empty"] = S("")
+			}
+			_, e = transactWithRetry(cleanup, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{{Update: keptLegacy}}})
+		}
 		if e == nil {
-			return out, metadata, nil
+			return out, metadata, launchErr
 		}
 		save = errors.Join(save, e)
 	}
@@ -336,6 +392,9 @@ func captureLaunchMetadata(destination *middleware.Metadata) func(*middleware.St
 			return e
 		}
 		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("MARLaunchOutcome", func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+			if state, _ := ctx.Value(launchSendKey{}).(*launchSendState); state != nil {
+				state.entered.Store(true)
+			}
 			out, metadata, e := next.HandleInitialize(ctx, in)
 			*destination = metadata
 			return out, metadata, e
@@ -376,7 +435,7 @@ func rejectedLaunch(e error, metadata middleware.Metadata) (string, bool) {
 // Closing admission fences a prepared request: the before-effect transition
 // can no longer win. This is conditional state proof, not lease/listing inference.
 func (s Store) RejectPrepared(ctx context.Context, w Writer) error {
-	_, e := s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{{ConditionCheck: &dt.ConditionCheck{TableName: aws.String(s.Table), Key: Key(Control), ConditionExpression: aws.String("admission_open=:closed"), ExpressionAttributeValues: map[string]dt.AttributeValue{":closed": &dt.AttributeValueMemberBOOL{Value: false}}}}, {Update: &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET launch_state=:rejected, rejection_code=:code"), ConditionExpression: aws.String("launch_state=:prepared AND launch_owner=:owner AND pin=:pin"), ExpressionAttributeValues: map[string]dt.AttributeValue{":rejected": S("rejected"), ":prepared": S("prepared"), ":owner": S(w.LaunchOwner), ":pin": S(w.Pin), ":code": S("AdmissionClosedBeforeLaunch")}}}}})
+	_, e := transactWithRetry(ctx, s.API, &dynamodb.TransactWriteItemsInput{TransactItems: []dt.TransactWriteItem{{ConditionCheck: &dt.ConditionCheck{TableName: aws.String(s.Table), Key: Key(Control), ConditionExpression: aws.String("admission_open=:closed"), ExpressionAttributeValues: map[string]dt.AttributeValue{":closed": &dt.AttributeValueMemberBOOL{Value: false}}}}, {Update: &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET launch_state=:rejected, rejection_code=:code, expires=:expires"), ConditionExpression: aws.String("launch_state=:prepared AND launch_owner=:owner AND pin=:pin"), ExpressionAttributeValues: map[string]dt.AttributeValue{":rejected": S("rejected"), ":prepared": S("prepared"), ":owner": S(w.LaunchOwner), ":pin": S(w.Pin), ":code": S("AdmissionClosedBeforeLaunch"), ":expires": N(time.Now().Add(rejectedWriterTTL).Unix())}}}}})
 	return e
 }
 
@@ -413,6 +472,9 @@ func guardLaunchSend(stack *middleware.Stack) error {
 	return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc("MARLaunchBeforeSend", func(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
 		if e := ctx.Err(); e != nil {
 			return middleware.DeserializeOutput{}, middleware.Metadata{}, &launchNotSent{e}
+		}
+		if state, _ := ctx.Value(launchSendKey{}).(*launchSendState); state != nil {
+			state.sent.Store(true)
 		}
 		return next.HandleDeserialize(ctx, in)
 	}), middleware.Before)

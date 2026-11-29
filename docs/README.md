@@ -11,10 +11,13 @@ the current software; proposed behavior is labeled separately.
 | Choose AWS accounts and set up installer access            | [Recommended AWS setup](installation.md#recommended-aws-setup)      |
 | Install, connect accounts, and run the first review        | [Installation](installation.md)                                     |
 | Configure reviewers, inheritance, and automatic follow-ups | [Review settings](installation.md#configure-reviews)                |
+| Manage commercial trial, seats, billing, and account removal | [Licensing and billing](installation.md#licensing-billing-and-account-lifecycle) |
 | Apply a new release safely                                 | [Updates](installation.md#updates)                                  |
 | Restore a limited provider and resume a review             | [Recovery](installation.md#recover-an-eligible-usage-limit-failure) |
+| Uninstall MAR and remove retained AWS resources            | [Data retention and removal](installation.md#data-retention-and-removal) |
 | Understand a failed or slow run                            | [Diagnostics](review-evidence.md)                                   |
 
+- [Online user documentation](https://multiagentreviewer.com/docs) — guided onboarding, AWS setup, billing, and troubleshooting on `multiagentreviewer.com`.
 - [Browser updates](browser-upgrades.md) — the six update steps, failure handling, and backups.
 
 ## Understand and develop MAR
@@ -22,6 +25,7 @@ the current software; proposed behavior is labeled separately.
 | Topic                                                  | Reference                                            |
 | ------------------------------------------------------ | ---------------------------------------------------- |
 | Workflow, state, security boundaries, and limitations  | [Architecture](architecture.md)                      |
+| Security model and trust boundaries                    | [Security policy](../SECURITY.md)                    |
 | Local development, diagnostics, and release production | [Development](development.md)                        |
 | Container inputs, credentials, privileges, and outputs | [Container stages](container-stages.md)              |
 | Native entrypoints and normalization instructions      | [Agent instruction inventory](agent-instructions.md) |
@@ -35,18 +39,16 @@ Some optional qualification gates and local Muse diagnostic mirroring have
 roles also have [broader authority than individual run requests](architecture.md#trust-and-credentials).
 These are stated limits, not guarantees provided by the documentation.
 
-## Current and planned experience
+## Website, licensing, and data model
 
-[User experience design](user-experience.md) records the agreed direction and
-open design work for multiagentreviewer.com, browser installation, licensing,
-Clerk sign-in, and Stripe billing. The public website, account workspace,
-installation linking, and account-wide original trial storage are implemented,
-deployed, and qualified; see [website/](../website/README.md). AWS browser
-installation, dashboard redesign, Stripe billing, and review admission remain
-subsequent work. The [implementation plan](account-and-installation-plan.md)
-maps those remaining delivery and validation gates; the
-[licensing API specification](licensing-api.md) distinguishes implemented
-linking and trial storage from remaining Stripe access states and review admission.
+The public website ([multiagentreviewer.com](https://multiagentreviewer.com)),
+[online documentation](https://multiagentreviewer.com/docs),
+[Terms of Service](https://multiagentreviewer.com/terms),
+[Privacy Policy](https://multiagentreviewer.com/privacy), browser AWS
+installation, customer-hosted React dashboard, installation linking, Stripe
+billing, **Disconnect**, and self-service **Delete MAR account** are
+implemented. See [the licensing API specification](licensing-api.md) for the
+canonical licensing status contract.
 
 [Data design](data-design.md) describes what MAR retains, what it logs, and
 how it makes review history queryable.

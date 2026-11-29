@@ -27,6 +27,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
@@ -37,6 +38,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacapacity"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
@@ -75,11 +77,31 @@ type awsClients struct {
 	Lambda interface {
 		Invoke(context.Context, *awslambda.InvokeInput, ...func(*awslambda.Options)) (*awslambda.InvokeOutput, error)
 	}
-	S3       objectClient
-	ECR      launchreconcile.ECRAPI
-	DynamoDB reviewprogress.API
-	SFN      reviewstatus.Executions
-	SSM      parameterClient
+	S3            objectClient
+	ECR           launchreconcile.ECRAPI
+	DynamoDB      reviewprogress.API
+	LicenseDB     management.DynamoAPI
+	SFN           reviewstatus.Executions
+	SSM           parameterClient
+	LicenseClient *licensing.Client
+}
+
+// readOnlyParameters exposes GetParameter only so ReviewAdmission can never
+// mutate or delete licensing SSM SecureStrings.
+type readOnlyParameters struct {
+	ssm parameterClient
+}
+
+func (p readOnlyParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	return p.ssm.GetParameter(ctx, in, opts...)
+}
+
+func (p readOnlyParameters) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	return nil, errors.New("admission licensing parameters are read-only")
+}
+
+func (p readOnlyParameters) DeleteParameter(context.Context, *ssm.DeleteParameterInput, ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
+	return nil, errors.New("admission licensing parameters are read-only")
 }
 
 // startupError names why a handler could not be configured. Reason is a
@@ -166,7 +188,7 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 	if !ok || env("MAR_STATUS_QUEUE_ARN") == "" {
 		return nil, &startupError{Reason: "status_queue_configuration_invalid"}
 	}
-	worker := statusqueue.Worker{Store: &artifacts.S3{Client: c.S3, ShortRetentionPrefix: env("MAR_SHORT_RETENTION_PREFIX")}, Bucket: env("MAR_BUCKET"), QueueARN: env("MAR_STATUS_QUEUE_ARN"), Callbacks: callbacks, Resolve: report.resolve, Report: report.handle,
+	worker := statusqueue.Worker{Store: &artifacts.S3{Client: c.S3}, Bucket: env("MAR_BUCKET"), QueueARN: env("MAR_STATUS_QUEUE_ARN"), Callbacks: callbacks, Resolve: report.resolve, Report: report.handle,
 		Classify: func(err error) string {
 			var typed messages.InvokeResponse_Error
 			if errors.As(err, &typed) {
@@ -318,6 +340,25 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 	bucket := env("MAR_BUCKET")
 	progress := reviewprogress.DynamoStore{API: c.DynamoDB, Table: env("MAR_REVIEW_PROGRESS_TABLE"), LifecycleTable: env("MAR_LIFECYCLE_TABLE")}
 	if mode == "admission" {
+		var licConn *management.LicenseConnection
+		var licStore management.DynamoStore
+		licDB := c.LicenseDB
+		if licDB == nil {
+			licDB, _ = c.DynamoDB.(management.DynamoAPI)
+		}
+		if authTable := env("MAR_AUTH_TABLE"); authTable != "" && licDB != nil && c.SSM != nil {
+			licStore = management.DynamoStore{API: licDB, Table: authTable}
+			licClient := c.LicenseClient
+			if licClient == nil {
+				licClient = licensing.NewClient()
+			}
+			licConn = &management.LicenseConnection{
+				Store:      licStore,
+				CacheStore: licStore,
+				Parameters: readOnlyParameters{ssm: c.SSM},
+				Client:     licClient,
+			}
+		}
 		host := cloudstage.Host{
 			Store:    &artifacts.S3{Client: c.S3},
 			Progress: progress,
@@ -329,6 +370,43 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 				client := githubapp.Client{Config: githubapp.Config{Owner: owner, AppID: appID, InstallationID: installation}}
 				return client.Mint(ctx, name, key)
 			},
+			EvaluateLicense: func(ctx context.Context, req cloudstage.LicenseCheckRequest) (cloudstage.LicenseCheckResult, error) {
+				if licConn == nil {
+					return cloudstage.LicenseCheckResult{}, failure.New("pre-agent licensing connection is not configured")
+				}
+				decision, err := licConn.EvaluateReview(ctx, management.ReviewAdmissionRequest{
+					AuthorID:        req.AuthorID,
+					AuthorType:      req.AuthorType,
+					AuthorLogin:     req.AuthorLogin,
+					AllowTrialStart: req.AllowTrialStart,
+				})
+				if err != nil {
+					if blocked, ok := classifyLicenseEvaluationError(err); ok {
+						return blocked, nil
+					}
+					return cloudstage.LicenseCheckResult{}, err
+				}
+				res := cloudstage.LicenseCheckResult{
+					Allowed:         decision.Allowed,
+					Reason:          decision.Reason,
+					Use:             decision.Use,
+					Status:          decision.Status,
+					PaymentWarning:  decision.PaymentWarning,
+					UsedOutageGrace: decision.UsedOutageGrace,
+					TrialStarted:    decision.TrialStarted,
+				}
+				if decision.Denial != nil {
+					res.ErrorCode = decision.Denial.Code
+				}
+				if !decision.Allowed || decision.PaymentWarning {
+					if cache, _, cacheErr := licStore.GetLicenseCache(ctx); cacheErr == nil && cache.Outcome == "license" && cache.License != nil {
+						res.TrialEndsAt = cache.License.TrialEndsAt
+						res.PaidThrough = cache.License.PaidThrough
+						res.RecoveryEndsAt = cache.License.RecoveryEndsAt
+					}
+				}
+				return res, nil
+			},
 		}
 		return func(ctx context.Context, raw json.RawMessage) (cloudstage.AdmissionResult, error) {
 			ctx, raw, cancel, err := rawStageContext(ctx, raw, 60*time.Second)
@@ -336,7 +414,19 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 				return cloudstage.AdmissionResult{}, stageOperationError(err, "AdmissionFailed")
 			}
 			defer cancel()
-			result, err := cloudstage.Admit(ctx, raw, host)
+			admissionMode, raw, err := extractAdmissionMode(raw)
+			if err != nil {
+				return cloudstage.AdmissionResult{}, messages.InvokeResponse_Error{Type: "AdmissionFailed.invalid_request", Message: err.Error()}
+			}
+			var result cloudstage.AdmissionResult
+			switch admissionMode {
+			case "", "admission":
+				result, err = cloudstage.Admit(ctx, raw, host)
+			case "pre_agent":
+				result, err = cloudstage.AdmitPreAgent(ctx, raw, host)
+			default:
+				return cloudstage.AdmissionResult{}, messages.InvokeResponse_Error{Type: "AdmissionFailed.invalid_request", Message: "admission mode is invalid"}
+			}
 			if invocationExecutionTimeout(ctx, err) {
 				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
 			}
@@ -604,6 +694,67 @@ func rawStageContext(ctx context.Context, raw json.RawMessage, budget time.Durat
 	}
 	bounded, cancel, err := stageContext(ctx, started, budget, executionDeadline)
 	return bounded, raw, cancel, err
+}
+
+func extractAdmissionMode(raw json.RawMessage) (string, json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return "", raw, nil
+	}
+	value, ok := fields["mode"]
+	if !ok {
+		return "", raw, nil
+	}
+	var mode string
+	if json.Unmarshal(value, &mode) != nil {
+		return "", raw, failure.New("admission mode is invalid")
+	}
+	delete(fields, "mode")
+	updated, err := json.Marshal(fields)
+	if err != nil {
+		return "", raw, err
+	}
+	return mode, updated, nil
+}
+
+func classifyLicenseEvaluationError(err error) (cloudstage.LicenseCheckResult, bool) {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return cloudstage.LicenseCheckResult{}, false
+	}
+	if _, ok := artifacts.ServiceDetails(err); ok {
+		return cloudstage.LicenseCheckResult{}, false
+	}
+	if errors.Is(err, management.ErrMissing) {
+		return cloudstage.LicenseCheckResult{
+			Allowed:   false,
+			Reason:    "disconnected",
+			ErrorCode: "invalid_installation_key",
+		}, true
+	}
+	var remote *licensing.Error
+	if errors.As(err, &remote) {
+		reason := "licensing_unavailable"
+		if remote.IsUseRequired() || remote.IsCommercialUseRequired() {
+			reason = "use_required"
+		} else if remote.IsPermanentRevocation() {
+			reason = "disconnected"
+		}
+		return cloudstage.LicenseCheckResult{
+			Allowed:   false,
+			Reason:    reason,
+			ErrorCode: remote.Code,
+		}, true
+	}
+	var clientErr *licensing.ClientError
+	if errors.As(err, &clientErr) && !licensing.IsTransient(err) {
+		return cloudstage.LicenseCheckResult{
+			Allowed:   false,
+			Reason:    "licensing_unavailable",
+			ErrorCode: clientErr.Category,
+		}, true
+	}
+	return cloudstage.LicenseCheckResult{}, false
 }
 
 // workContext bounds the reporter's work to reportReserve before the stage

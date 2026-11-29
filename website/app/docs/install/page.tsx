@@ -50,8 +50,11 @@ export default function InstallGuide() {
         <a href="/account#installations">MAR account’s Installations page</a>,
         choose <strong>Install MAR</strong>. Confirm commercial or
         non-commercial use, the GitHub administrator, the AWS account ID, the
-        Region, and how you sign in to AWS. Choose <strong>Open AWS</strong>{" "}
-        when the guide is ready.
+        Region, and how you sign in to AWS, then choose{" "}
+        <strong>Continue</strong> and <strong>Open AWS</strong> when the guide
+        is ready. If you cancel before finishing setup, use{" "}
+        <strong>Clean up setup</strong> on the saved entry in{" "}
+        <strong>Installations</strong>.
       </p>
 
       <h2 id="approve-aws-setup">1. Prepare AWS</h2>
@@ -75,7 +78,8 @@ export default function InstallGuide() {
           Read the IAM acknowledgment, select the checkbox, and choose{" "}
           <strong>Create stack</strong>. Keep or reopen the original MAR tab to
           see progress. When MAR confirms your dashboard is ready, choose{" "}
-          <strong>Continue</strong>.
+          <strong>Continue to GitHub setup</strong> (or{" "}
+          <strong>Continue</strong> where shown).
         </li>
       </ol>
       <figure>
@@ -155,8 +159,11 @@ export default function InstallGuide() {
         approving the stack, have your AWS administrator review the full{" "}
         <code>CustomerInstallation</code> policy under{" "}
         <code>Resources → InstallerRole</code> in the installer template used by
-        your CloudFormation <strong>Quick create stack</strong> link. Use a
-        dedicated AWS account for MAR.
+        your CloudFormation <strong>Quick create stack</strong> link. Once setup
+        completes, MAR automatically removes the{" "}
+        <code>CustomerInstallation</code> inline policy from{" "}
+        <code>MultiAgentReviewerInstallation</code>. Use a dedicated AWS account
+        for MAR.
       </p>
       <p>
         The acknowledgment includes permission to create named IAM resources

@@ -14,6 +14,8 @@ import (
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 )
 
 type fakeDynamo struct {
@@ -39,6 +41,9 @@ func (d *fakeDynamo) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...
 	}
 	switch aws.ToString(in.ConditionExpression) {
 	case "attribute_not_exists(pk)":
+		if d.item != nil {
+			return nil, &dbtypes.ConditionalCheckFailedException{}
+		}
 	case "#data = :before":
 		before, ok := in.ExpressionAttributeValues[":before"].(*dbtypes.AttributeValueMemberS)
 		current, exists := d.item["data"].(*dbtypes.AttributeValueMemberS)
@@ -78,11 +83,34 @@ func TestConnectionPointerCASUsesStoredBytesAndHasNoTTL(t *testing.T) {
 		t.Fatal("stale replacement accepted")
 	}
 }
+
+func TestDynamoStoreReplacePersistsExpiresWhenSet(t *testing.T) {
+	d := &fakeDynamo{t: t}
+	s := DynamoStore{API: d, Table: "auth"}
+	ctx := context.Background()
+	initial := Record{Verifier: "v1", Expires: 100}
+	if err := s.Create(ctx, "lifecycle-review:abc", "attempt", initial); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Get(ctx, "lifecycle-review:abc", "attempt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := Record{Verifier: "v2", Expires: 200}
+	if err := s.Replace(ctx, "lifecycle-review:abc", "attempt", before, after); err != nil {
+		t.Fatal(err)
+	}
+	ttl, ok := d.item["expires"].(*dbtypes.AttributeValueMemberN)
+	if !ok || ttl.Value != "200" {
+		t.Fatalf("Replace did not persist expires attribute: %+v", d.item["expires"])
+	}
+}
 func (d *fakeDynamo) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
 	if d.fail != nil {
 		return nil, d.fail
 	}
-	if in.ReturnValues != dbtypes.ReturnValueAllOld {
+	sk, _ := in.Key["sk"].(*dbtypes.AttributeValueMemberS)
+	if (sk == nil || sk.Value != "cache") && in.ReturnValues != dbtypes.ReturnValueAllOld {
 		d.t.Error("consume does not atomically return old value")
 	}
 	old := d.item
@@ -379,5 +407,165 @@ func TestGeneratedOwnerKeepsApprovedIDAfterUsernameReassignment(t *testing.T) {
 	config, err := LoadConfig(ctx, p)
 	if err != nil || config.Owner.ID != 77 {
 		t.Fatalf("owner changed: %+v %v", config.Owner, err)
+	}
+}
+
+func (s *memoryStore) GetLicenseCache(_ context.Context) (LicenseCache, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fail {
+		return LicenseCache{}, "", errors.New("store unavailable")
+	}
+	r, ok := s.records["licensing/cache"]
+	if !ok {
+		return LicenseCache{}, "", ErrMissing
+	}
+	var c LicenseCache
+	if err := json.Unmarshal([]byte(r.stored), &c); err != nil {
+		return LicenseCache{}, "", failure.New("invalid license cache record")
+	}
+	return c, r.stored, nil
+}
+
+func (s *memoryStore) PutLicenseCache(_ context.Context, beforeRaw string, after LicenseCache) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fail {
+		return errors.New("store unavailable")
+	}
+	normalized, err := normalizeLicenseCache(after)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return err
+	}
+	current, exists := s.records["licensing/cache"]
+	if beforeRaw == "" {
+		if exists {
+			return ErrExists
+		}
+	} else if !exists || current.stored != beforeRaw {
+		return ErrExists
+	}
+	s.records["licensing/cache"] = Record{stored: string(raw)}
+	return nil
+}
+
+func (s *memoryStore) DeleteLicenseCache(_ context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fail {
+		return errors.New("store unavailable")
+	}
+	delete(s.records, "licensing/cache")
+	return nil
+}
+
+func TestDynamoStoreLicenseCacheSchemaCASAndNoTTL(t *testing.T) {
+	d := &fakeDynamo{t: t}
+	s := DynamoStore{API: d, Table: "auth"}
+	ctx := context.Background()
+
+	if _, _, err := s.GetLicenseCache(ctx); !errors.Is(err, ErrMissing) {
+		t.Fatalf("expected ErrMissing, got %v", err)
+	}
+
+	first := LicenseCache{
+		InstallationID: "4b36e858-54bc-44a9-9221-e0b1a51cfe64",
+		KeyAttempt:     "6df485c2-92b6-4e14-8964-bb1b0d3c7c11",
+		Outcome:        "license",
+		License: &licensing.License{
+			AccountID:   "6a1fc394-df15-448f-b9d6-b78cdb0913ba",
+			Use:         "commercial",
+			Status:      "paid",
+			PaidThrough: "2026-11-09T12:00:00Z",
+			GitHubIDs:   []int64{583231},
+		},
+		PendingTrialStart: &PendingTrialStart{
+			OperationID: "5920965c-2ff7-4b42-991f-bb7fb7aefea5",
+			StartedAt:   "2026-10-09T17:03:00Z",
+		},
+		UpdatedAt:    "2026-10-09T17:03:00Z",
+		LastOutageAt: "2026-10-09T17:05:00Z",
+	}
+	if err := s.PutLicenseCache(ctx, "", first); err != nil {
+		t.Fatal(err)
+	}
+	if pk, ok := d.item["pk"].(*dbtypes.AttributeValueMemberS); !ok || pk.Value != "licensing" {
+		t.Fatalf("unexpected pk: %+v", d.item["pk"])
+	}
+	if sk, ok := d.item["sk"].(*dbtypes.AttributeValueMemberS); !ok || sk.Value != "cache" {
+		t.Fatalf("unexpected sk: %+v", d.item["sk"])
+	}
+	if _, hasExpires := d.item["expires"]; hasExpires {
+		t.Fatal("sk=cache must omit DynamoDB expires TTL attribute")
+	}
+
+	dataAttr, ok := d.item["data"].(*dbtypes.AttributeValueMemberS)
+	if !ok {
+		t.Fatalf("missing data string attribute: %+v", d.item["data"])
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(dataAttr.Value), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"user", "generation", "grant", "csrf", "verifier", "expires", "denial"} {
+		if _, exists := decoded[forbidden]; exists {
+			t.Fatalf("unexpected key %q in sk=cache JSON: %s", forbidden, dataAttr.Value)
+		}
+	}
+	for _, required := range []string{"installation_id", "key_attempt", "outcome", "license", "pending_trial_start", "updated_at", "last_outage_at"} {
+		if _, exists := decoded[required]; !exists {
+			t.Fatalf("missing key %q in sk=cache JSON: %s", required, dataAttr.Value)
+		}
+	}
+
+	got, raw, err := s.GetLicenseCache(ctx)
+	if err != nil || got.KeyAttempt != first.KeyAttempt || raw != dataAttr.Value {
+		t.Fatalf("GetLicenseCache = %+v, %q, %v", got, raw, err)
+	}
+
+	// Duplicate create (empty beforeRaw) must fail with ErrExists.
+	if err := s.PutLicenseCache(ctx, "", first); !errors.Is(err, ErrExists) {
+		t.Fatalf("expected ErrExists on duplicate create, got %v", err)
+	}
+
+	// CAS update with stale raw must fail.
+	denied := LicenseCache{
+		InstallationID: first.InstallationID,
+		KeyAttempt:     first.KeyAttempt,
+		Outcome:        "denied",
+		Denial: &LicenseDenial{
+			HTTPStatus: 403,
+			Code:       "installation_disconnected",
+			RecordedAt: "2026-10-09T17:10:00Z",
+		},
+		UpdatedAt: "2026-10-09T17:10:00Z",
+	}
+	if err := s.PutLicenseCache(ctx, `{"stale":true}`, denied); !errors.Is(err, ErrExists) {
+		t.Fatalf("expected ErrExists on stale CAS, got %v", err)
+	}
+	if err := s.PutLicenseCache(ctx, raw, denied); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasExpires := d.item["expires"]; hasExpires {
+		t.Fatal("CAS update added expires TTL attribute")
+	}
+	deniedData := d.item["data"].(*dbtypes.AttributeValueMemberS).Value
+	var deniedMap map[string]any
+	if err := json.Unmarshal([]byte(deniedData), &deniedMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasLicense := deniedMap["license"]; hasLicense {
+		t.Fatalf("denied sk=cache retained license field: %s", deniedData)
+	}
+
+	if err := s.DeleteLicenseCache(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.GetLicenseCache(ctx); !errors.Is(err, ErrMissing) {
+		t.Fatalf("expected ErrMissing after delete, got %v", err)
 	}
 }

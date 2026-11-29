@@ -1,13 +1,13 @@
 import { test, expect } from "@playwright/test";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, createWriteStream } from "node:fs";
+import { mkdtempSync, createWriteStream, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-let child, origin, log;
+let child, origin, log, directory;
 test.beforeAll(async () => {
-  mkdirSync(join(root, ".agent-layer/tmp"), { recursive: true });
-  const directory = mkdtempSync(join(root, ".agent-layer/tmp/setup-browser-"));
+  directory = mkdtempSync(join(tmpdir(), "setup-browser-"));
   log = createWriteStream(join(directory, "server.log"));
   child = spawn(
     "go",
@@ -77,7 +77,8 @@ test.afterAll(async () => {
         done();
       });
     });
-  log?.end();
+  if (log) await new Promise((done) => log.end(done));
+  if (directory) rmSync(directory, { recursive: true, force: true });
 });
 
 test.describe.configure({ mode: "serial" });

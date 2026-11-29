@@ -44,4 +44,9 @@ export type AccountStore = {
   add(account: AccountRecord, profile: GitHubAccount): Promise<void>;
   remove(account: AccountRecord, id: number): Promise<void>;
   limitLookup(owner: string): Promise<void>;
+  deleteAccount?(
+    account: AccountRecord,
+    beforeDelete?: () => Promise<void>,
+    now?: number,
+  ): Promise<void>;
 };

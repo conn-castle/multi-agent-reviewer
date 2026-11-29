@@ -4,7 +4,8 @@ Use the Go version declared in [go.mod](../go.mod), Node.js supported by
 [infrastructure/package.json](../infrastructure/package.json), Docker/Compose,
 and authenticated GitHub/AWS tooling for the boundaries you exercise. Native
 provider accounts are needed only for explicitly selected live gates.
-All agent-only logs, scripts, runs, and prototypes belong under `.agent-layer/tmp/`.
+Set `MAR_QUALIFICATION_ARTIFACT_ROOT` to direct local qualification runs into a
+task-specific scratch directory.
 
 ## Local checks
 
@@ -29,16 +30,18 @@ Chromium may also need its platform libraries; CI provisions them with Playwrigh
 and known limits. Formatting/build/infra checks are separate from `qualify local`.
 
 `qualify-images.mjs` owns the local image lifetime: it builds `trusted` plus the
-five payload-free Codex, Claude, Grok, Antigravity and Muse provider bases (six images total) with unique run
-references, sets `MAR_CLAUDE_IMAGE` alongside the other candidate image variables,
-and prepares runnable provider images
-through the exact compiled worker and shared Go assembler, verifies config/rootfs
-transport separately from registry manifest and Docker local IDs, then extracts the pinned Codex/Muse
-binaries, runs `qualify.mjs local`, and retires its verified temporary references
-and disposable executable inputs after the foreground consumer finishes. Build,
-consumer and cleanup logs, image IDs and `report.json` remain under
-`.agent-layer/tmp/qualification-images-*`. It sets `TMPDIR` inside that run's
-directory and keeps normal compiler/download cache settings. It reuses the
+five payload-free Codex, Claude, Grok, Antigravity and Muse provider bases (six
+candidate references from `docker/Dockerfile` `--target trusted` and
+`--target runtime-base`) with unique run references, sets `MAR_CLAUDE_IMAGE`
+alongside the other candidate image variables, and prepares runnable provider
+images through the exact compiled worker and shared Go assembler, verifies
+config/rootfs transport separately from registry manifest and Docker local IDs,
+then extracts the pinned Codex/Muse binaries, runs `qualify.mjs local`, and
+retires its verified temporary references and disposable executable inputs after
+the foreground consumer finishes. Build, consumer and cleanup logs, image IDs
+and `report.json` are written under `MAR_QUALIFICATION_ARTIFACT_ROOT` (defaulting
+to `.agent-layer/tmp/qualification-images-*`). It sets `TMPDIR` inside that
+run's directory and keeps normal compiler/download cache settings. It reuses the
 selected Docker builder and all of its cache. When `trusted` is selected,
 `scripts/check-rds-ca.mjs` first makes an independent, unconditional HTTPS GET of
 the current mutable AWS RDS bundle and verifies the Dockerfile's declared SHA256.
@@ -84,17 +87,16 @@ node scripts/qualify-images.mjs --targets codex,grok -- sh -c 'go test ./interna
 ```
 
 Consumers receive immutable image IDs in `MAR_TRUSTED_IMAGE` (trusted),
-`MAR_NORMALIZATION_IMAGE` (Codex), `MAR_GROK_IMAGE`, `MAR_ANTIGRAVITY_IMAGE`, and
-`MAR_MUSE_IMAGE`, plus
+`MAR_NORMALIZATION_IMAGE` (Codex), `MAR_CLAUDE_IMAGE`, `MAR_GROK_IMAGE`,
+`MAR_ANTIGRAVITY_IMAGE`, and `MAR_MUSE_IMAGE`, plus
 `MAR_CODEX_REVIEW_NATIVE_BINARY`/`MAR_MUSE_BINARY` when those targets are built.
-Other selectable Dockerfile targets are `claude`, `management`, `webhook`, and
-`review-status`; their IDs use `MAR_CLAUDE_IMAGE`, `MAR_MANAGEMENT_IMAGE`,
-`MAR_WEBHOOK_IMAGE`, and
-`MAR_REVIEW_STATUS_IMAGE`. `MAR_QUALIFICATION_IMAGES_REPORT` locates the ownership
-report. Consumers must use these inputs rather than rebuild under fixed names.
-The live `demo-native`/`review-pr` commands still build their own images; this
-wrapper does not own those builds. Those drivers automatically prepare their
-provider runtimes through the same Go assembler after building the bases.
+The final Dockerfile targets in `docker/Dockerfile` are `runtime-base` (shared
+by `codex`, `claude`, `antigravity`, `grok`, and `muse`), `trusted`,
+`management`, `webhook`, and `review-status`; `qualify-images.mjs` maps
+`management`, `webhook`, and `review-status` to `MAR_MANAGEMENT_IMAGE`,
+`MAR_WEBHOOK_IMAGE`, and `MAR_REVIEW_STATUS_IMAGE`. `MAR_QUALIFICATION_IMAGES_REPORT`
+locates the ownership report. Consumers must use these inputs rather than
+rebuild under fixed names.
 
 Cleanup runs on success, failure, SIGINT, SIGTERM, and SIGHUP. It forwards signals
 to the command's process group and awaits termination before cleanup; commands
@@ -138,7 +140,8 @@ MAR_DOCKER_LIFECYCLE_TEST=1 node --test scripts/qualify-images.test.mjs
 The customer application keeps its Go management authentication and HTTP handlers.
 Its React source is in `website/components/dashboard`; it shares the website's
 pinned React/esbuild dependencies while embedding a separate application bundle.
-After editing the components or CSS, run:
+After installing website dependencies (`npm ci --prefix website`) and editing
+the components or CSS, run:
 
 ```bash
 node website/scripts/build-dashboard.mjs
@@ -149,96 +152,25 @@ source changes. CI and local qualification use `--check` to reject stale assets.
 The installation/bootstrap templates remain separate. Basic management forms
 remain available when JavaScript is disabled.
 
-## Local native diagnostics
+## Reviewer CLI and container stages
 
-Ignored credential-only stores are `.mar-auth/<provider>/`; native credentials there are their canonical local source. Never share native homes,
-memories, sessions, or caches. The default local roster is Codex, Claude,
-Antigravity, and Grok. Credentials must be placed in the provider’s canonical store. See the canonical
-[auth path mapping](../internal/containerrun/names.go). Local Claude also accepts
-a native setup token through a private `MAR_CLAUDE_SETUP_TOKEN_FILE`. Antigravity can
-project an already-authorized host Secret Service token without mounting its
-session bus. See [container authentication](container-stages.md#runtime-requirements). Select Muse explicitly after importing its native OAuth
-`auth.json` into `.mar-auth/muse/`. Never supply metered API keys.
+`cmd/reviewer` provides the container runtime stages (`review`, `normalize`,
+and `cloud-stage` subcommands `prepare`, `review`, `extract`, `normalize`,
+`finalize`, `auth`, and `catalog`), the agent submission tools (`findings` and
+`groups`), and `lifecycle-sql` for schema provisioning and forward-only
+migrations. `cmd/review-index` (`review-index load`) indexes retained S3
+mirrors into PostgreSQL `mar_index`.
 
-```bash
-go run ./cmd/reviewer demo-native
-go run ./cmd/reviewer demo-native --providers codex,antigravity,grok
-go run ./cmd/reviewer demo-native --providers muse
-go run ./cmd/reviewer demo-native --short-timeout-provider grok --timeout 8s
-```
+Current default model selections live in
+[review settings](../internal/reviewsettings/settings.go), not a second
+documentation table. Hosted saved settings can differ. Claude reasoning effort
+and native review intensity are distinct.
 
-The demo builds selected images, materializes isolated fixture checkouts, and
-retains native outputs/comparison evidence. The short timeout is a cancellation
-probe, not a normal review. Native usage is billable/allowance-consuming. These
-commands do not prove hosted EFS, Fargate admission, or GitHub publication.
-
-Current default model selections are in
-[review settings](../internal/reviewsettings/settings.go) and local container
-configuration, not a second documentation table. Hosted saved settings can differ.
-Claude reasoning effort and native review intensity are distinct.
-
-## Local real-PR review
-
-Use a disposable external PR, Docker PostgreSQL, `gh` authentication, a configured
-AWS region, and a development S3 bucket. Only the current schema is supported:
-use a fresh database rather than one created by older source, which is not
-detected or migrated. Never delete the PostgreSQL volume. For example:
-
-```bash
-docker compose up -d --wait
-docker compose exec postgres psql -U mar -d postgres -c "CREATE DATABASE mar_aggregate;"
-export MAR_DATABASE_URL='postgres://mar:mar@127.0.0.1:5433/mar_aggregate?sslmode=disable'
-go run ./cmd/reviewer review-pr --repo owner/name --pr 123 --bucket your-dev-bucket
-```
-
-Choose an unused database name if this one exists. `review-pr` checks GitHub
-publisher identity, AWS/bucket access, database connectivity, and login for the selected
-Normalize and Consolidate agents before admission. It uses immutable S3 input and commits the branch and Consolidate
-outcomes before Publish records history and publishes. `--providers codex,grok` selects a
-subset. A failed normalization of successful native text blocks consolidation; a provider
-failure does not stop siblings. Nonzero infrastructure/publication results require
-investigation even if some models succeeded.
-
-Retry Publish with its retained request without rerunning models:
-
-```bash
-go run ./cmd/reviewer finalize --input .agent-layer/tmp/review-pr-<run-id>/finalize.json
-```
-
-The preview includes the actual review body/marker. Read retained evidence before
-repeating paid model calls. GitHub user credentials or App installation tokens
-stay in trusted host code; native children get only their provider credentials.
-
-## Hosted diagnostics
-
-```bash
-go run ./cmd/reviewer hosted-fixture
-go run ./cmd/reviewer hosted-fixture --expect-unreconciled-failure
-```
-
-These use deployed outputs and real billable AWS tasks with deterministic native
-outcomes. The default includes a simulated Claude failure and successful siblings;
-committed artifacts, not just workflow status, determine the verdict. The second
-case requires Grok and proves an uncommitted branch causes
-`provider_reconciliation_failed` while sibling manifests survive. Run fixtures
-one at a time; overlapping starts are not blocked. They do not publish to GitHub
-or prove provider authentication/entitlement.
-
-`hosted-start` performs a fresh live review, bypassing automatic deduplication/
-allowances; it is not usage-limit resume. `hosted-auth` is an operator connection
-path. For Claude it imports an existing setup token through stdin; browser
-connection runs native setup-token in its task. Avoid simultaneous CLI/browser
-login for the same provider. See each command's help and
-[installation recovery](installation.md#recover-an-eligible-usage-limit-failure).
-
-## Container stages
-
-Build only the targets you need from the current tree:
+Build only the `docker/Dockerfile` targets you need from the current tree:
 
 ```bash
 docker build --target trusted -t mar-trusted:local -f docker/Dockerfile .
-docker build --target codex -t mar-codex:local -f docker/Dockerfile .
-docker build --target grok -t mar-grok:local -f docker/Dockerfile .
+docker build --target runtime-base -t mar-runtime-base:local -f docker/Dockerfile .
 ```
 
 Explicit `cloud-stage` commands run one production stage and exit. AWS handoff
@@ -301,27 +233,33 @@ and `local-qualification` artifacts on the release run. A separate image
 publishing job requires successful validation and either passing or reused
 qualification. With reused qualification it rechecks the live RDS CA bundle
 before authenticating to AWS, including on retries of the publishing job.
-It receives
-`id-token: write`; it runs no npm installs, Playwright or qualification commands.
-Its dependency-free publisher builds and publishes the nine digest-pinned ECR
-Public images using vendor AWS OIDC. A third job without OIDC permission consumes
-the publishing job's small JSON pins/provenance artifact by its immutable ID from
-the same workflow run. It synthesizes both templates from TypeScript CDK,
-prepares the small interface5 browser worker
-and original release metadata. Image payloads remain in the registry;
-packaging never rebuilds or transfers them. The GitHub release remains a **draft**
-for human inspection. Packaging retains the original worker, release,
-manifest and notices by immutable Actions artifact ID. The original worker's
-actual `native-pins.json` computation record is retained separately in
+It receives `id-token: write`; it runs no npm installs, Playwright or
+qualification commands. Its dependency-free publisher builds and publishes the
+nine digest-pinned ECR Public images using vendor AWS OIDC. The `package` job
+declares `environment: release-package-reader`,
+`permissions: { contents: write, id-token: write }`, and authenticates via
+`aws-actions/configure-aws-credentials` assuming `${{ vars.MAR_ECR_PUBLIC_READER_ROLE }}`
+with `output-env-credentials: false` and `output-credentials: true`, passing
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` only to
+`node scripts/package-release.mjs` for ECR Public native-pin reads. Subsequent
+Go/Node artifact packaging and draft creation steps do not inherit those
+credentials. It consumes the publishing job's small JSON pins/provenance
+artifact by its immutable ID from the same workflow run, synthesizes the
+templates from TypeScript CDK, and prepares the browser worker
+(`installer_interface: 5`) and original release metadata. Image payloads remain
+in the registry; packaging never rebuilds or transfers them. The GitHub release
+remains a **draft** for human inspection. Packaging retains the original worker,
+release, manifest and notices by immutable Actions artifact ID. The original
+worker's actual `native-pins.json` computation record is retained separately in
 `release-package-provenance-<run_attempt>`. Download it from the same workflow run
 and retain it with the original package and publication provenance for later
-qualification; do not reconstruct it from release metadata.
-A fourth `publish-artifacts` job downloads only the original package ID and uses
-the existing pinned vendor OIDC role to publish and verify the original bytes through private S3 and public CloudFront.
-It runs no installs, builds, Docker or provider downloads; the package job has
-no AWS credentials or OIDC permission. Failed public publication retains partial
-receipts and fails the workflow while the draft stays private. Rerunning that
-job uses the original package rather than rebuilding or repinning it.
+qualification; do not reconstruct it from release metadata. A fourth
+`publish-artifacts` job downloads only the original package ID and uses the
+existing pinned vendor OIDC role to publish and verify the original bytes
+through private S3 and public CloudFront. It runs no installs, builds, Docker or
+provider downloads. Failed public publication retains partial receipts and
+fails the workflow while the draft stays private. Rerunning that job uses the
+original package rather than rebuilding or repinning it.
 Immutable candidate image and original-artifact publication requires verified
 vendor account, alias and repository setup and ordinary mechanical notice and
 checksum checks. These public candidate bytes are needed before cloud

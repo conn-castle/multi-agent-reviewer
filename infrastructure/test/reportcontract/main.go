@@ -245,6 +245,8 @@ func keys(out io.Writer) error {
 		"stored_input":   cloudstage.StoredInputPath,
 		"recovery_input": cloudstage.RecoveryInputPath(1),
 		"admission":      "admission.json",
+		"license_block":  cloudstage.LicenseBlockPath(0),
+		"license_status": cloudstage.LicenseStatusPath,
 
 		"normalize_result":          manifests.NormalizeResultPath(reviewerKey, norm),
 		"normalize_launch_evidence": manifests.NormalizePrefix(reviewerKey, norm) + "/" + manifests.NormalizationLaunchEvidenceName,

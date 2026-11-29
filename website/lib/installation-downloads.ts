@@ -196,7 +196,7 @@ export async function handleInstallationDownload(
           throw new AccountError(
             409,
             "unsupported_installer_interface",
-            "This saved setup uses an unsupported installer. Preserve its AWS state and contact MAR support for an operator-reviewed restart or migration to interface5; its release cannot be repinned.",
+            "This saved setup uses an unsupported installer version. Preserve its AWS state and contact MAR support for an operator-reviewed restart or migration; its release cannot be repinned.",
           );
         if (saved.data.status === "removed")
           throw new AccountError(
@@ -354,7 +354,7 @@ export async function handleInstallationDownload(
       return json(401, {
         error: "download_expired",
         message:
-          "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup) is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration. If retained controls report work or cannot prove the prior execution absent, preserve them and ask MAR support to inspect /multi-agent-reviewer/setup/control.execution plus identity/cache/build/selection and MultiAgentReviewer/MarAssets; do not delete setup/*.",
+          "Download authorization is invalid or expired. Access lasts 8 hours. If the AWS setup stack (MultiAgentReviewerSetup) is ROLLBACK_COMPLETE and no installation work exists, delete only that rolled-back setup stack before opening your saved installation in MAR and choosing Retry installation. Keep a successful setup stack and existing application configuration. If retained setup resources report work or cannot confirm the prior installation was absent, preserve them along with MultiAgentReviewer/MarAssets and MAR setup parameters, and contact MAR support.",
       });
     if (!validRelease(saved.release))
       throw new Error("Saved installation release is invalid.");

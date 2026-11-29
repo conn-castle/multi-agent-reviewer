@@ -31,6 +31,8 @@ func (h Handler) reviewClaim(ctx context.Context, binding *lifecycle.Binding, re
 	return h.Reviews.Claims.Lookup(ctx, repo, pull, run)
 }
 
+const lifecycleReviewTTL = 30 * 24 * time.Hour
+
 type reviewAcceptanceMode uint8
 
 const (
@@ -242,7 +244,7 @@ func (h Handler) ReplayIntent(ctx context.Context, i lifecycle.Intent, epoch int
 		if e != nil {
 			return result, e
 		}
-		next.Expires = 0 // Lifecycle delivery receipts outlive long recovery; never attach app TTL.
+		next.Expires = h.now().Add(lifecycleReviewTTL).Unix() // Outlive 7-day review-start and multi-day recovery while bounding table growth.
 		if record.ReviewStart == nil {
 			e = h.Store.Create(ctx, pk, "attempt", next)
 		} else {

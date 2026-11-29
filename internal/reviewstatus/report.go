@@ -21,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -272,6 +273,9 @@ func (r Reporter) latestAttempt(ctx context.Context, arn string, req cloudstage.
 		}
 		return latest.LatestCheckID, previousExecutionARN, false, nil
 	}
+	if req.Recovery == nil && latest.Generation == 0 && latest.Execution == arn && latest.CheckID > 0 {
+		return latest.CheckID, "", false, nil
+	}
 	return 0, "", false, nil
 }
 
@@ -320,6 +324,22 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	if err != nil {
 		return err
 	}
+	generation := int64(0)
+	if req.Recovery != nil {
+		generation = req.Recovery.Generation
+	}
+	if execution.Status == types.ExecutionStatusSucceeded {
+		switch aws.ToString(execution.Output) {
+		case `"no_changes"`:
+			_, _, head, err := r.reviewSnapshot(req, admission, snapshot)
+			if err != nil {
+				return err
+			}
+			return r.reportPreAgentNoChanges(ctx, req, generation, head, knownCheckID, previousExecutionARN, result)
+		case `"license_blocked"`:
+			return r.reportLicenseBlocked(ctx, arn, execution, req, admission, snapshot, knownCheckID, generation, previousExecutionARN, result)
+		}
+	}
 	history, err := r.executionHistory(ctx, arn)
 	if err != nil {
 		return err
@@ -346,10 +366,6 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	}
 	terminal := execution.Status != types.ExecutionStatusRunning || failed
 	finished := terminal || states["Publish"] == "success"
-	generation := int64(0)
-	if req.Recovery != nil {
-		generation = req.Recovery.Generation
-	}
 	check := Check{Name: CheckName, RunID: CheckExternalID(req.RunID, generation), Status: "in_progress", Output: Output{Title: "Review in progress"}}
 	// An omitted details URL defaults to the App's homepage, which can be an
 	// obsolete installation callback. Keep the Check linked to the actual PR.
@@ -375,6 +391,9 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	}
 	s := &checkSummary{ended: execution.Status != types.ExecutionStatusRunning}
 	s.writeHeader(req, run, runRaw != nil, check.StartedAt, check.Head)
+	if err := r.appendLicenseWarning(ctx, req.RunID, generation, s); err != nil {
+		return err
+	}
 	switch {
 	case runRaw != nil:
 		s.add("Prepare", "success")
@@ -442,7 +461,14 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 		if snapshotUnavailable {
 			fmt.Fprintf(s, "\n%s\n", stage.ErrSnapshotUnavailable)
 		} else if s.action && !normSuccess && r.OfferResume != nil {
-			evidenceErr = joinFailures(evidenceErr, r.offerResume(ctx, s, &check, req, arn))
+			if req.Recovery == nil && knownCheckID == 0 && r.GitHub != nil {
+				var checkErr error
+				knownCheckID, check.Head, checkErr = r.ensureTerminalCheck(ctx, req, check, s)
+				if checkErr != nil {
+					return checkErr
+				}
+			}
+			evidenceErr = joinFailures(evidenceErr, r.offerResume(WithKnownCheckID(ctx, knownCheckID), s, &check, req, arn))
 		}
 	}
 	if r.ManagementURL != "" {
@@ -898,8 +924,58 @@ func conclude(check *Check, s *checkSummary, execution *sfn.DescribeExecutionOut
 	}
 }
 
+// ensureTerminalCheck guarantees the original Check exists on GitHub before
+// OfferResume runs so a first-time terminal Check is never stranded without
+// Resume, while avoiding patching/clobbering an already-existing Check.
+func (r Reporter) ensureTerminalCheck(ctx context.Context, req cloudstage.PrepareRequest, check Check, s *checkSummary) (int64, string, error) {
+	github, err := r.mintCheckClient(ctx, req.Repository)
+	if err != nil {
+		return 0, check.Head, err
+	}
+	if check.Head == "" {
+		check.Head, err = github.Head(ctx, req.Repository, req.PullNumber)
+		if err != nil {
+			return 0, "", err
+		}
+	}
+	existing, err := github.FindCheck(ctx, req.Repository, check.Head, check.RunID)
+	if err != nil {
+		return 0, check.Head, err
+	}
+	if existing != nil {
+		return existing.ID, check.Head, nil
+	}
+	var summary checkSummary
+	summary.blocked = s.blocked
+	summary.WriteString(s.String())
+	if r.ManagementURL != "" {
+		summary.writeReconnectLinks(r.ManagementURL)
+	}
+	summary.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
+	provisional := check
+	provisional.Actions = nil
+	provisional.Output.Summary = summary.String()
+	created, err := github.Upsert(ctx, req.Repository, provisional, 0)
+	if err != nil {
+		return 0, check.Head, err
+	}
+	return created.ID, check.Head, nil
+}
+
+type resumeCopy struct {
+	description  string
+	instructions string
+}
+
 // offerResume offers Resume review when eligible and returns any eligibility failure.
 func (r Reporter) offerResume(ctx context.Context, s *checkSummary, check *Check, req cloudstage.PrepareRequest, arn string) error {
+	return r.offerResumeWithCopy(ctx, s, check, req, arn, resumeCopy{
+		description:  "Retry after restoring provider capacity",
+		instructions: resumeInstructions,
+	})
+}
+
+func (r Reporter) offerResumeWithCopy(ctx context.Context, s *checkSummary, check *Check, req cloudstage.PrepareRequest, arn string, copyText resumeCopy) error {
 	var evidenceErr error
 	eligible, err := r.OfferResume(ctx, req, arn)
 	if errors.Is(err, stage.ErrSnapshotUnavailable) {
@@ -910,12 +986,186 @@ func (r Reporter) offerResume(ctx context.Context, s *checkSummary, check *Check
 		evidenceErr = evidenceFailure("recovery eligibility could not be established", err)
 		slog.WarnContext(ctx, "review_resume_unavailable", "run_id", req.RunID, "execution_arn", arn, "detail", reviewer.FailureMessage(err), "error_type", fmt.Sprintf("%T", err))
 		fmt.Fprintf(s, "\nResume unavailable: %s\n", reviewer.FailureMessage(err))
+		if !eligible {
+			check.PreserveActions = true
+		}
 	}
 	if eligible {
-		check.Actions = []Action{{Label: "Resume review", Description: "Retry after restoring provider capacity", Identifier: ResumeAction}}
-		s.WriteString("\n" + resumeInstructions + "\n")
+		check.Actions = []Action{{Label: "Resume review", Description: copyText.description, Identifier: ResumeAction}}
+		s.WriteString("\n" + copyText.instructions + "\n")
 	}
 	return evidenceErr
+}
+
+func (r Reporter) reportPreAgentNoChanges(ctx context.Context, req cloudstage.PrepareRequest, generation int64, head string, knownCheckID int64, previousExecutionARN string, result *Result) error {
+	check := Check{
+		Name:       CheckName,
+		RunID:      CheckExternalID(req.RunID, generation),
+		Head:       head,
+		Status:     "completed",
+		Conclusion: "skipped",
+		DetailsURL: pullRequestURL(req.Repository, req.PullNumber),
+		Output: Output{
+			Title:   "Not reviewed — no changes",
+			Summary: fmt.Sprintf("No review was started because PR #%d has no code changes to review.\n\nRun `%s` · PR #%d\n", req.PullNumber, req.RunID, req.PullNumber),
+		},
+	}
+	*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
+	return r.publishCheck(ctx, req, check, knownCheckID, generation, false, previousExecutionARN, result)
+}
+
+func (r Reporter) reportLicenseBlocked(ctx context.Context, arn string, execution *sfn.DescribeExecutionOutput, req cloudstage.PrepareRequest, admission *cloudstage.AdmissionHandoff, snapshot stage.LoadedRun, knownCheckID, generation int64, previousExecutionARN string, result *Result) error {
+	raw, err := r.readRunArtifact(ctx, req.RunID, cloudstage.LicenseBlockPath(generation))
+	if err != nil {
+		return err
+	}
+	if raw == nil {
+		return evidenceFailure("licensing block record is missing", stage.ErrMissing)
+	}
+	block, err := cloudstage.DecodeLicenseBlock(raw, req.RunID, generation)
+	if err != nil {
+		return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "licensing block record is invalid", Cause: err}
+	}
+	if snapshot.Raw == nil {
+		return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: stage.ErrPreparationMissing.Error(), Cause: stage.ErrPreparationMissing}
+	}
+	run, runRaw, head, err := r.reviewSnapshot(req, admission, snapshot)
+	if err != nil {
+		return err
+	}
+	check := Check{
+		Name:       CheckName,
+		RunID:      CheckExternalID(req.RunID, generation),
+		Head:       head,
+		Status:     "completed",
+		Conclusion: "action_required",
+		DetailsURL: pullRequestURL(req.Repository, req.PullNumber),
+		Output:     Output{Title: "Review paused — licensing action required"},
+	}
+	if execution.StartDate != nil {
+		check.StartedAt = execution.StartDate.UTC().Format(time.RFC3339)
+	}
+	s := &checkSummary{ended: true}
+	s.writeHeader(req, run, runRaw != nil, check.StartedAt, check.Head)
+	writeLicenseBlockSummary(s, block, r.ManagementURL)
+	var evidenceErr error
+	if r.OfferResume != nil {
+		if req.Recovery == nil && knownCheckID == 0 && r.GitHub != nil {
+			var checkErr error
+			knownCheckID, check.Head, checkErr = r.ensureTerminalCheck(ctx, req, check, s)
+			if checkErr != nil {
+				return checkErr
+			}
+		}
+		evidenceErr = joinFailures(evidenceErr, r.offerResumeWithCopy(WithKnownCheckID(ctx, knownCheckID), s, &check, req, arn, resumeCopy{
+			description:  licenseResumeDescription,
+			instructions: licenseResumeInstructions,
+		}))
+	}
+	s.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
+	check.Output.Summary = s.String()
+	*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
+	return joinFailures(r.publishCheck(ctx, req, check, knownCheckID, generation, runRaw != nil, previousExecutionARN, result), evidenceErr)
+}
+
+func writeLicenseBlockSummary(s *checkSummary, block cloudstage.LicenseBlock, managementURL string) {
+	workspaceURL := strings.TrimSuffix(managementURL, "/")
+	accountURL := licensing.Origin + "/account"
+	switch block.Reason {
+	case "never_connected":
+		s.WriteString("**Licensing required:** This installation is not connected to a MAR account yet.\n")
+		if workspaceURL != "" {
+			fmt.Fprintf(s, "\n[Connect this installation in your MAR workspace](%s/license), then choose **Resume review**.\n", workspaceURL)
+		} else {
+			s.WriteString("\nConnect this installation in your MAR workspace, then choose **Resume review**.\n")
+		}
+	case "disconnected":
+		switch block.ErrorCode {
+		case "installation_scope_required":
+			s.WriteString("**Licensing reconnection required:** This installation's connection lacks the required installation scope.\n")
+		case "invalid_installation_key", "invalid_credentials":
+			s.WriteString("**Licensing reconnection required:** This installation's MAR account credential is no longer valid.\n")
+		case "different_account":
+			s.WriteString("**Licensing reconnection required:** This installation's connection resolved to another MAR account.\n")
+		default:
+			s.WriteString("**Installation disconnected:** This installation was disconnected from its MAR account.\n")
+		}
+		if workspaceURL != "" {
+			fmt.Fprintf(s, "\n[Reconnect in your MAR workspace](%s/license) using the same MAR account, then choose **Resume review**.\n", workspaceURL)
+		} else {
+			s.WriteString("\nReconnect in your MAR workspace using the same MAR account, then choose **Resume review**.\n")
+		}
+	case "use_required":
+		s.WriteString("**Installation use required:** Choose commercial or non-commercial use for this installation before reviews can run.\n")
+		fmt.Fprintf(s, "\n[Select installation use in your MAR account](%s)", accountURL)
+		if workspaceURL != "" {
+			fmt.Fprintf(s, " or check connection status in [your MAR workspace](%s/license)", workspaceURL)
+		}
+		s.WriteString(", then choose **Resume review**.\n")
+	case "trial_expired":
+		if block.TrialEndsAt != "" {
+			fmt.Fprintf(s, "**Commercial trial ended:** Your 14-day MAR commercial trial ended on `%s`.\n", block.TrialEndsAt)
+		} else {
+			s.WriteString("**Commercial trial ended:** Your 14-day MAR commercial trial has ended.\n")
+		}
+		fmt.Fprintf(s, "\n[Purchase a subscription and assign seats in your MAR account](%s), then choose **Resume review**.\n", accountURL)
+	case "payment_paused":
+		if block.RecoveryEndsAt != "" {
+			fmt.Fprintf(s, "**Subscription payment paused:** The payment recovery period ended on `%s`.\n", block.RecoveryEndsAt)
+		} else {
+			s.WriteString("**Subscription payment paused:** Subscription billing is currently paused.\n")
+		}
+		fmt.Fprintf(s, "\n[Update billing in your MAR account](%s), then choose **Resume review**.\n", accountURL)
+	case "subscription_expired":
+		if block.PaidThrough != "" {
+			fmt.Fprintf(s, "**Subscription expired:** Your MAR subscription expired on `%s`.\n", block.PaidThrough)
+		} else {
+			s.WriteString("**Subscription expired:** Your MAR subscription has expired.\n")
+		}
+		fmt.Fprintf(s, "\n[Renew your subscription in your MAR account](%s), then choose **Resume review**.\n", accountURL)
+	case "author_not_licensed":
+		if block.AuthorLogin != "" && block.AuthorID > 0 {
+			fmt.Fprintf(s, "**Unlicensed PR author:** PR author `%s` (GitHub ID `%d`) is not assigned a licensed seat.\n", findings.LiteralMarkdown(block.AuthorLogin), block.AuthorID)
+		} else if block.AuthorID > 0 {
+			fmt.Fprintf(s, "**Unlicensed PR author:** PR author GitHub ID `%d` is not assigned a licensed seat.\n", block.AuthorID)
+		} else {
+			s.WriteString("**Unlicensed PR author:** The pull request author is not assigned a licensed seat.\n")
+		}
+		fmt.Fprintf(s, "\n[Assign a seat in your MAR account](%s), then choose **Resume review**.\n", accountURL)
+	case "author_unavailable":
+		s.WriteString("**PR author unavailable:** GitHub did not provide a valid PR author identity to evaluate licensing.\n")
+		fmt.Fprintf(s, "\nCheck the pull request and [MAR account](%s), then choose **Resume review**.\n", accountURL)
+	default:
+		s.WriteString("**Licensing service unavailable:** MAR could not confirm licensing status and no connected cache is available.\n")
+		if workspaceURL != "" {
+			fmt.Fprintf(s, "\nCheck [your MAR workspace](%s/license) and [MAR account](%s), then choose **Resume review**.\n", workspaceURL, accountURL)
+		} else {
+			fmt.Fprintf(s, "\nCheck your [MAR account](%s), then choose **Resume review**.\n", accountURL)
+		}
+	}
+}
+
+func (r Reporter) appendLicenseWarning(ctx context.Context, runID string, generation int64, s *checkSummary) error {
+	if r.Read == nil {
+		return nil
+	}
+	raw, err := r.readRunArtifact(ctx, runID, cloudstage.LicenseStatusPath)
+	if err != nil || raw == nil {
+		return err
+	}
+	status, err := cloudstage.DecodeLicenseStatus(raw, runID)
+	if err != nil {
+		return &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report", Message: "licensing status record is invalid", Cause: err}
+	}
+	if status.Status != "payment_recovery" || status.Generation != generation {
+		return nil
+	}
+	if status.RecoveryEndsAt != "" {
+		fmt.Fprintf(s, "> **Payment warning:** Your MAR subscription is in payment recovery until `%s`. Update billing at %s/account to avoid paused reviews.\n\n", status.RecoveryEndsAt, licensing.Origin)
+	} else {
+		fmt.Fprintf(s, "> **Payment warning:** Your MAR subscription is in payment recovery. Update billing at %s/account to avoid paused reviews.\n\n", licensing.Origin)
+	}
+	return nil
 }
 
 // mintCheckClient is shared by normal Check reporting and automatic limit reporting.

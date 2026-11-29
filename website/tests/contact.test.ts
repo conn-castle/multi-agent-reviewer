@@ -201,3 +201,119 @@ test("an ambiguous delivery failure is not reported as a confirmed non-delivery"
   assert.equal(record.error_name, "ServiceUnavailableException");
   assert.doesNotMatch(errors.join("\n"), /Private mail service response/);
 });
+
+test("honeypot submissions drop silently without loading dependencies or logging PII", async (context) => {
+  const infos: string[] = [];
+  context.mock.method(console, "info", (value: unknown) =>
+    infos.push(String(value)),
+  );
+  let loaded = false;
+  const response = await handleContact(
+    request({ ...valid, website: "https://spam.example", message: "short" }),
+    async () => {
+      loaded = true;
+      return dependencies().load();
+    },
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { ok: true });
+  assert.equal(loaded, false);
+  const record = JSON.parse(infos.at(-1)!);
+  assert.equal(record.event, "contact_honeypot_blocked");
+  assert.equal(record.status, 200);
+  assert.doesNotMatch(infos.join("\n"), /spam\.example|person@example\.com/);
+
+  const fixture = dependencies();
+  const legitimate = await handleContact(
+    request({ ...valid, website: "" }),
+    fixture.load,
+  );
+  assert.equal(legitimate.status, 200);
+  assert.deepEqual(fixture.delivered, [valid]);
+});
+
+test("contact rejects unknown fields and non-string honeypot fields without delivery", async () => {
+  for (const body of [
+    { ...valid, extra: "unexpected" },
+    { ...valid, website: 123 },
+  ]) {
+    let loaded = false;
+    const response = await handleContact(request(body), async () => {
+      loaded = true;
+      return dependencies().load();
+    });
+    assert.equal(response.status, 400);
+    assert.equal(loaded, false);
+  }
+});
+
+test("contact rejects stalled streaming bodies with 408 without delivery", async () => {
+  let loaded = false;
+  const stalled = new ReadableStream<Uint8Array>({
+    start() {},
+  });
+  const req = new Request("https://multiagentreviewer.com/api/contact", {
+    method: "POST",
+    headers: {
+      origin: "https://multiagentreviewer.com",
+      "content-type": "application/json",
+    },
+    body: stalled,
+    duplex: "half",
+  } as RequestInit);
+  const response = await handleContact(
+    req,
+    async () => {
+      loaded = true;
+      return dependencies().load();
+    },
+    { bodyTimeoutMs: 25 },
+  );
+  assert.equal(response.status, 408);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal((await response.json()).ok, false);
+  assert.equal(loaded, false);
+});
+
+test("contact timeout ignores stream cancel rejections without emitting unhandledRejection", async () => {
+  const rejections: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    rejections.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let loaded = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {
+        return Promise.reject(new Error("cancel_boom"));
+      },
+    });
+    const req = new Request("https://multiagentreviewer.com/api/contact", {
+      method: "POST",
+      headers: {
+        origin: "https://multiagentreviewer.com",
+        "content-type": "application/json",
+      },
+      body: stalled,
+      duplex: "half",
+    } as RequestInit);
+    const response = await handleContact(
+      req,
+      async () => {
+        loaded = true;
+        return dependencies().load();
+      },
+      { bodyTimeoutMs: 25 },
+    );
+    assert.equal(response.status, 408);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal((await response.json()).ok, false);
+    assert.equal(loaded, false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(rejections, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});

@@ -334,7 +334,7 @@ func TestPrepareRebuildsAfterInterruptedResultPut(t *testing.T) {
 func TestPrepareMetadataFailureMarksDiagnosticsIncomplete(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "invalid")
 	for name, prepareStage := range map[string]func(context.Context, []byte, Host) (Outcome, error){
-		"Prepare": Prepare, "FixturePrepare": FixturePrepare,
+		"Prepare": Prepare,
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := prepareStage(t.Context(), []byte(storedPrepareRequest), Host{})

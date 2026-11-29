@@ -28,7 +28,7 @@ jobs:
       actions: read
     env:
       MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
-      # Claude uses the identical runtime-base already built as codex.
+      # Claude uses the identical runtime-base already built for codex.
       MAR_CLAUDE_IMAGE: mar-normalization-qualification:ci
       MAR_GROK_IMAGE: mar-grok-qualification:ci
       MAR_ANTIGRAVITY_IMAGE: mar-antigravity-qualification:ci
@@ -104,7 +104,7 @@ jobs:
       - &setup-node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: "22"
+          node-version: "24"
       - &install-al
         name: Install pinned Agent Layer CLI for hermetic integration tests
         env:
@@ -137,7 +137,7 @@ jobs:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
-          target: codex
+          target: runtime-base
           tags: ${{ env.MAR_NORMALIZATION_IMAGE }}
           load: true
           cache-from: type=gha,scope=qualification-codex
@@ -148,7 +148,7 @@ jobs:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
-          target: grok
+          target: runtime-base
           tags: ${{ env.MAR_GROK_IMAGE }}
           load: true
           cache-from: type=gha,scope=qualification-grok
@@ -158,7 +158,7 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          target: antigravity
+          target: runtime-base
           platforms: linux/amd64
           load: true
           tags: ${{ env.MAR_ANTIGRAVITY_IMAGE }}
@@ -205,21 +205,21 @@ jobs:
         env:
           NATIVE_TARGETS: codex:MAR_NORMALIZATION_IMAGE claude:MAR_CLAUDE_IMAGE grok:MAR_GROK_IMAGE antigravity:MAR_ANTIGRAVITY_IMAGE
         run: &prepare-native-runtimes |
-          mkdir -p .agent-layer/tmp/native-qualification
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o .agent-layer/tmp/native-qualification/worker ./cmd/browser-install
+          mkdir -p "$RUNNER_TEMP/native-qualification"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/native-qualification/worker" ./cmd/browser-install
           pids=()
           for pair in $NATIVE_TARGETS; do
             target="${pair%%:*}"
             variable="${pair#*:}"
             base="${!variable}"
-            .agent-layer/tmp/native-qualification/worker internal-native prepare-local --base "$base" --target "$target" --tag "$base-$target-runtime" --out ".agent-layer/tmp/native-qualification/$target.json" > ".agent-layer/tmp/native-qualification/$target.log" 2>&1 &
+            "$RUNNER_TEMP/native-qualification/worker" internal-native prepare-local --base "$base" --target "$target" --tag "$base-$target-runtime" --out "$RUNNER_TEMP/native-qualification/$target.json" > "$RUNNER_TEMP/native-qualification/$target.log" 2>&1 &
             pids+=("$!")
           done
           failed=0
           for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
           for pair in $NATIVE_TARGETS; do
             echo "::group::prepare ${pair%%:*}"
-            cat ".agent-layer/tmp/native-qualification/${pair%%:*}.log"
+            cat "$RUNNER_TEMP/native-qualification/${pair%%:*}.log"
             echo "::endgroup::"
           done
           if [ "$failed" -ne 0 ]; then
@@ -272,14 +272,14 @@ jobs:
           trap finish_native_dispatch EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
-          run_native_command timeout -k 30s 120s env CGO_ENABLED=0 go test -c -o .agent-layer/tmp/native-qualification/normalize.test ./internal/findings
+          run_native_command timeout -k 30s 120s env CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/native-qualification/normalize.test" ./internal/findings
           for pair in $NATIVE_DISPATCH_TARGETS; do
             target="${pair%%:*}"
             variable="${pair#*:}"
-            log=".agent-layer/tmp/native-qualification/dispatch-$target.log"
+            log="$RUNNER_TEMP/native-qualification/dispatch-$target.log"
             status=0
             active_container="mar-native-dispatch-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-$target"
-            run_native_command timeout -k 30s 90s docker run --init --name "$active_container" --label "mar.native-qualification=$active_container" --network none --read-only --user 65532:65532 --security-opt no-new-privileges --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m,mode=1777 --env MAR_NATIVE_DISPATCH_AGENT="$target" --mount "type=bind,source=$PWD/.agent-layer/tmp/native-qualification/normalize.test,target=/opt/mar/normalize.test,readonly" --entrypoint /opt/mar/normalize.test "${!variable}" -test.run '^TestPinnedNativeDispatchOffline$' -test.count=1 -test.v -test.timeout=60s > "$log" 2>&1 || status=$?
+            run_native_command timeout -k 30s 90s docker run --init --name "$active_container" --label "mar.native-qualification=$active_container" --network none --read-only --user 65532:65532 --security-opt no-new-privileges --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m,mode=1777 --env MAR_NATIVE_DISPATCH_AGENT="$target" --mount "type=bind,source=$RUNNER_TEMP/native-qualification/normalize.test,target=/opt/mar/normalize.test,readonly" --entrypoint /opt/mar/normalize.test "${!variable}" -test.run '^TestPinnedNativeDispatchOffline$' -test.count=1 -test.v -test.timeout=60s > "$log" 2>&1 || status=$?
             cat "$log"
             cleanup_native_container || { echo "::error::Native qualification container cleanup failed" >&2; exit 1; }
             [ "$status" -eq 0 ] || exit "$status"
@@ -311,11 +311,11 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         run: |
-          if ! compgen -G '.agent-layer/tmp/qualification-*/services.log' > /dev/null; then
+          if ! compgen -G "${RUNNER_TEMP:-/tmp}/qualification-*/services.log" > /dev/null; then
             echo "Qualification services were not started; nothing to record"
             exit 0
           fi
-          logs=.agent-layer/tmp/qualification-services
+          logs="${RUNNER_TEMP:-/tmp}/qualification-services"
           mkdir -p "$logs"
           {
             free -m
@@ -341,11 +341,11 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           path: |
-            .agent-layer/tmp/ci-build-evidence/build-inputs.json
-            .agent-layer/tmp/native-qualification/*.json
-            .agent-layer/tmp/native-qualification/*.log
-            .agent-layer/tmp/qualification-*/report.json
-            .agent-layer/tmp/qualification-*/*.log
+            ${{ runner.temp }}/ci-build-evidence/build-inputs.json
+            ${{ runner.temp }}/native-qualification/*.json
+            ${{ runner.temp }}/native-qualification/*.log
+            ${{ runner.temp }}/qualification-*/report.json
+            ${{ runner.temp }}/qualification-*/*.log
 
   native-reviewer:
     needs: changes
@@ -379,7 +379,7 @@ jobs:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
-          target: codex
+          target: runtime-base
           tags: ${{ env.MAR_NORMALIZATION_IMAGE }}
           load: true
           cache-from: type=gha,scope=qualification-codex
@@ -389,7 +389,7 @@ jobs:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
-          target: muse
+          target: runtime-base
           tags: ${{ env.MAR_MUSE_IMAGE }}
           load: true
           cache-from: type=gha,scope=qualification-muse
@@ -482,7 +482,7 @@ jobs:
       - &setup-node-npm
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: |
             infrastructure/package-lock.json
@@ -627,12 +627,12 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: qualification-*
-          path: .agent-layer/tmp/qualification-parts
+          path: ${{ runner.temp }}/qualification-parts
       - name: Prove the planned parts covered local qualification exactly once
         env:
           BASE: ${{ needs.changes.outputs.base }}
         run: |
-          mapfile -t reports < <(find .agent-layer/tmp/qualification-parts -path '*/qualification-*/report.json' | sort)
+          mapfile -t reports < <(find "$RUNNER_TEMP/qualification-parts" -path '*/qualification-*/report.json' | sort)
           plan=()
           if [ -n "$BASE" ]; then plan=(--base "$BASE"); fi
           node scripts/qualify.mjs combine "${plan[@]}" "${reports[@]}"
@@ -643,4 +643,4 @@ jobs:
           name: local-qualification
           include-hidden-files: true
           if-no-files-found: error
-          path: .agent-layer/tmp/qualification-*/report.json
+          path: ${{ runner.temp }}/qualification-*/report.json

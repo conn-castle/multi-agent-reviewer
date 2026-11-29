@@ -133,6 +133,7 @@ func TestDeriveExecutionEndRecordsAWSFacts(t *testing.T) {
 		{types.ExecutionStatusSucceeded, "", "", `"duplicate_head"`, "duplicate_head"},
 		{types.ExecutionStatusSucceeded, "", "", `"no_changes"`, "no_changes"},
 		{types.ExecutionStatusSucceeded, "", "", `"review_limit_reached"`, "review_limit_reached"},
+		{types.ExecutionStatusSucceeded, "", "", `"license_blocked"`, "license_blocked"},
 		{types.ExecutionStatusFailed, "resume_canary_target_rejected", "", "", "resume_canary_target_rejected"},
 		// StopExecution accepts any error code; only a FAILED execution reports
 		// an admission failure.

@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS review_runs (
         AND selected_reviewers::text ~ '^\{[a-z][a-z0-9_-]{0,63}(,[a-z][a-z0-9_-]{0,63})*\}$'
     ),
     prepared_at TIMESTAMPTZ NOT NULL,
-    run_manifest_path TEXT NOT NULL CHECK (run_manifest_path = 'run-manifest.json'),
+    run_manifest_path TEXT NOT NULL,
     run_manifest_size_bytes BIGINT NOT NULL CHECK (run_manifest_size_bytes > 0),
     run_manifest_sha256 TEXT NOT NULL CHECK (run_manifest_sha256 ~ '^[0-9a-f]{64}$'),
     normalization_attempt_id TEXT CHECK (
@@ -139,16 +139,6 @@ CREATE TABLE IF NOT EXISTS stage_attempts (
     ),
     PRIMARY KEY (run_id, stage, attempt_id),
     CHECK (completed_at >= started_at),
-    CONSTRAINT stage_attempts_provider_scope_check CHECK (
-        (
-            stage = 'provider'
-            AND scope IN ('codex', 'claude', 'antigravity', 'grok', 'muse')
-        )
-        OR (
-            stage = 'normalization'
-            AND scope = 'aggregate'
-        )
-    ),
     CHECK (
         (retained_output_path IS NULL)
         = (retained_output_size_bytes IS NULL)
@@ -178,4 +168,9 @@ CREATE TABLE IF NOT EXISTS stage_attempts (
         classification = 'credential_detected'
         OR discarded_output_sha256 IS NULL
     )
+);
+
+CREATE TABLE IF NOT EXISTS mar_schema_migrations (
+    source_sha256 TEXT PRIMARY KEY,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

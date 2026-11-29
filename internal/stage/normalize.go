@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/containerrun"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -59,7 +58,7 @@ func normalizeModelSelection(run prepare.Manifest) (string, string) {
 	if run.Settings != nil {
 		return run.Settings.Settings.NormalizeSelection().Model, run.Settings.Settings.NormalizeSelection().Reasoning
 	}
-	selection := containerrun.Defaults[reviewer.Codex]
+	selection := DefaultSelections[reviewer.Codex]
 	return selection.Model, selection.Reasoning
 }
 

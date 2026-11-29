@@ -8,6 +8,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -100,7 +101,7 @@ func ValidateStandaloneManifest(got Manifest) error {
 	if !artifacts.ValidID(got.RunID) {
 		return failure.New("run manifest identity is invalid")
 	}
-	if err := validRepoSegment(got.Repository.Owner); err != nil || validRepoSegment(got.Repository.Name) != nil {
+	if !githubapp.ValidOwner(got.Repository.Owner) || !githubapp.ValidRepository(got.Repository.Name) {
 		return failure.New("run manifest repository is invalid")
 	}
 	if got.Repository.ID < 1 {

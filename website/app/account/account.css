@@ -306,6 +306,33 @@
   flex: 1;
   outline: none;
 }
+.account-workspace .workspace-footer {
+  padding: 18px 32px 24px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  font-size: 14px;
+  color: var(--muted);
+  background: var(--paper);
+}
+.account-workspace .workspace-footer p {
+  margin: 0;
+}
+.account-workspace .workspace-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+}
+.account-workspace .workspace-footer-links a {
+  font-size: 14px;
+  text-decoration: none;
+}
+.account-workspace .workspace-footer-links a:hover {
+  text-decoration: underline;
+}
 .account-workspace .page-heading {
   display: flex;
   justify-content: space-between;
@@ -497,6 +524,7 @@
   padding: 18px 20px;
   border-bottom: 1px solid #e7eade;
   vertical-align: middle;
+  overflow-wrap: anywhere;
 }
 .account-workspace .account-table tr:last-child td {
   border-bottom: 0;
@@ -1131,7 +1159,8 @@
 }
 @media (min-width: 1650px) {
   .account-workspace main,
-  .account-workspace .workspace-header {
+  .account-workspace .workspace-header,
+  .account-workspace .workspace-footer {
     padding-left: 48px;
     padding-right: 48px;
   }
@@ -1199,6 +1228,9 @@
   }
   .account-workspace main {
     padding: 28px 24px 40px;
+  }
+  .account-workspace .workspace-footer {
+    padding: 16px 24px 22px;
   }
   .account-workspace .table-toolbar {
     flex-wrap: wrap;
@@ -1336,6 +1368,12 @@
   .account-workspace main {
     padding: 28px 20px 40px;
   }
+  .account-workspace .workspace-footer {
+    padding: 16px 20px 22px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
   .account-workspace h1 {
     font-size: 34px;
   }
@@ -1351,41 +1389,85 @@
   .account-workspace .table-toolbar {
     padding: 16px;
   }
-  .account-workspace .account-table thead tr {
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    thead
+    tr {
     display: block;
   }
-  .account-workspace .account-table th {
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    th {
     display: block;
     padding: 12px 16px;
   }
-  .account-workspace .account-table th.status-column,
-  .account-workspace .account-table th.action-column {
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    th:first-child {
+    width: auto;
+  }
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    th:not(:first-child) {
     display: none;
   }
-  .account-workspace .account-table tbody tr {
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    tbody
+    tr {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     border-bottom: 1px solid var(--line);
   }
-  .account-workspace .account-table tbody tr:last-child {
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    tbody
+    tr:last-child {
     border-bottom: 0;
   }
-  .account-workspace .account-table td {
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    td {
     display: block;
     border: 0;
-    padding: 16px 16px 0;
+    padding: 0 16px;
   }
-  .account-workspace .account-table td:nth-child(2) {
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    td:first-child {
     grid-column: 1;
-    padding: 7px 16px 16px;
+    padding-top: 14px;
+    font-weight: 600;
   }
-  .account-workspace .account-table td.row-action {
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    td:nth-child(2) {
+    grid-column: 1;
+    padding-top: 4px;
+  }
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    td:nth-child(3) {
+    grid-column: 1;
+    padding-top: 7px;
+    padding-bottom: 14px;
+  }
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    td.row-action {
     grid-column: 2;
-    grid-row: 1/3;
+    grid-row: 1/4;
     align-self: center;
     padding: 10px 16px 10px 4px;
   }
-  .account-workspace .account-table td.no-results {
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    td.row-action:empty {
+    display: none;
+  }
+  .account-workspace
+    .account-table:not(.licensed-table):not(.installation-table)
+    td.no-results {
     grid-column: 1/-1;
   }
   .account-workspace .licensed-table th {
@@ -1477,7 +1559,8 @@
     padding-left: 16px;
     padding-right: 16px;
   }
-  .account-workspace .workspace-header {
+  .account-workspace .workspace-header,
+  .account-workspace .workspace-footer {
     padding-left: 16px;
     padding-right: 16px;
   }
@@ -2140,6 +2223,21 @@
   color: var(--muted);
   white-space: nowrap;
 }
+.account-workspace button.installation-disconnect {
+  border: 0;
+  background: none;
+  padding: 4px 0;
+  min-height: 32px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.account-workspace button.installation-disconnect:hover {
+  background: none;
+  color: var(--coral);
+}
 @container (max-width:1070px) {
   .account-workspace .installation-table td:last-child {
     width: auto;
@@ -2164,6 +2262,87 @@
 .account-workspace .installation-follow-up h3 {
   color: var(--ink);
   margin-bottom: 8px;
+}
+
+/* Shared installation progress indicators across account details and /install. */
+.journey-wait {
+  margin: 25px 0 0;
+}
+.journey-wait-label {
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+  font-size: 14px;
+  margin-bottom: 9px;
+  color: var(--muted);
+}
+.journey-bar {
+  height: 7px;
+  border-radius: 6px;
+  background: #e6e7dc;
+  overflow: hidden;
+}
+.journey-bar span {
+  display: block;
+  height: 100%;
+  background: var(--coral);
+  border-radius: inherit;
+  transition: width 1s linear;
+}
+.journey-wait .quiet-note {
+  font-size: 13px;
+  margin: 8px 0 0;
+}
+.journey-text-button {
+  border: 0;
+  background: none;
+  color: var(--coral);
+  padding: 8px 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  font: 500 14px/1.4 var(--sans);
+}
+.installation-spinner {
+  display: inline-block;
+  width: 18px;
+  height: 18px;
+  margin-right: 10px;
+  border: 2px solid #d7c2af;
+  border-top-color: var(--coral);
+  border-radius: 50%;
+  vertical-align: middle;
+  animation: installation-spin 1s linear infinite;
+}
+@keyframes installation-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.installation-refresh {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-block: 16px;
+}
+.installation-refresh .quiet-note {
+  margin: 0;
+}
+@media (max-width: 700px) {
+  .journey-wait-label {
+    flex-direction: column;
+    gap: 4px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .installation-spinner {
+    animation: none;
+  }
+  .journey-bar span {
+    transition: none;
+  }
 }
 
 /* Quiet secondary actions in the installation flow, including status dialogs. */
@@ -2203,16 +2382,6 @@
   .installation-progress-steps
   .blocked
   .installation-step-status {
-  color: #795119;
-}
-/* The installation guide marks a stopped step like the account details do. */
-.install-wizard .journey-milestones li.blocked .journey-step-number {
-  color: #795119;
-  border-color: #c7a66e;
-  background: #fcf5e9;
-  font-weight: 600;
-}
-.install-wizard .journey-milestones li.blocked small {
   color: #795119;
 }
 
