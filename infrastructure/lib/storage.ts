@@ -210,7 +210,7 @@ export function createStorage(
     credentials: rds.Credentials.fromGeneratedSecret("mar"),
     storageEncrypted: true,
     deletionProtection: true,
-    removalPolicy: cdk.RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
+    removalPolicy: cdk.RemovalPolicy.RETAIN,
     defaultDatabaseName: "mar",
   });
   (aurora.node.defaultChild as rds.CfnDBCluster).deletionProtection =
@@ -219,11 +219,10 @@ export function createStorage(
       true,
       false,
     ) as unknown as boolean;
-  // The exposed secret is an attachment; retain Writer, Secret, and Attachment
-  // on update/delete while still rolling back cleanly if first-install fails.
-  cdk.RemovalPolicies.of(aurora).retainOnUpdateOrDelete({
+  // The exposed secret is an attachment; retain both it and the generated
+  // credential resource without changing either resource's logical identity.
+  cdk.RemovalPolicies.of(aurora).retain({
     applyToResourceTypes: [
-      "AWS::RDS::DBInstance",
       "AWS::SecretsManager::Secret",
       "AWS::SecretsManager::SecretTargetAttachment",
     ],
@@ -295,7 +294,7 @@ export function createHistoryReaderSecret(
       generateStringKey: "password",
       passwordLength: 40,
     },
-    removalPolicy: cdk.RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
+    removalPolicy: cdk.RemovalPolicy.RETAIN,
   });
 }
 

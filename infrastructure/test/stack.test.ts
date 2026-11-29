@@ -1077,7 +1077,7 @@ test("management reads history only as a provisioned read-only role, never with 
     expect(
       resources[id].Properties.GenerateSecretString.GenerateStringKey,
     ).toBe("password");
-    expect(resources[id].DeletionPolicy).toBe("RetainExceptOnCreate");
+    expect(resources[id].DeletionPolicy).toBe("Retain");
   }
   // Management holds only the reader secret.
   const managementEnv = resources[management].Properties.Environment.Variables;
@@ -3930,12 +3930,12 @@ test("history, database credentials, and provider auth survive stack removal or 
     "AWS::SecretsManager::SecretTargetAttachment",
   ]) {
     const resources = Object.values(template.findResources(type));
-    // The master and history-reader secrets both use RetainExceptOnCreate.
+    // The master and history-reader secrets are both retained.
     expect(resources).toHaveLength(
       type === "AWS::SecretsManager::Secret" ? 2 : 1,
     );
     for (const resource of resources) {
-      expect(resource.DeletionPolicy).toBe("RetainExceptOnCreate");
+      expect(resource.DeletionPolicy).toBe("Retain");
       expect(resource.UpdateReplacePolicy).toBe("Retain");
     }
   }

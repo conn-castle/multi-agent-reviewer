@@ -335,3 +335,63 @@ test("two-release bridge: AssetsDeploymentRole and DeploymentRole allow every R2
     expect(permits(assetsDeployment, action, resource)).toBe(false);
   }
 });
+
+test("two-release bridge: History RDS and secret resources keep Retain policies so MultiAgentReviewer updates never trigger secretsmanager:GetSecretValue", () => {
+  const { application, lifecycle } = synthRelease();
+  const account = "111122223333";
+  const region = "us-east-1";
+  const appStackId = `arn:aws:cloudformation:${region}:${account}:stack/MultiAgentReviewer/a1b2`;
+
+  const deploymentRoleId = Object.keys(lifecycle.Resources).find(
+    (id) =>
+      id.startsWith("DeploymentRole") &&
+      lifecycle.Resources[id].Type === "AWS::IAM::Role",
+  )!;
+  const deployment = policiesFor(lifecycle.Resources, deploymentRoleId);
+
+  const expectedCounts: Record<string, number> = {
+    "AWS::RDS::DBCluster": 1,
+    "AWS::RDS::DBInstance": 1,
+    "AWS::RDS::DBSubnetGroup": 1,
+    "AWS::SecretsManager::Secret": 2,
+    "AWS::SecretsManager::SecretTargetAttachment": 1,
+  };
+  const optionalTypes = new Set([
+    "AWS::RDS::DBClusterParameterGroup",
+    "AWS::RDS::DBParameterGroup",
+  ]);
+
+  const seenCounts: Record<string, number> = {};
+  for (const [id, resource] of Object.entries<any>(application.Resources)) {
+    const type: string = resource.Type;
+    if (!(type in expectedCounts) && !optionalTypes.has(type)) continue;
+
+    seenCounts[type] = (seenCounts[type] ?? 0) + 1;
+    expect(resource.DeletionPolicy).toBe("Retain");
+    expect(resource.UpdateReplacePolicy).toBe("Retain");
+
+    if (type === "AWS::SecretsManager::Secret") {
+      const tags = {
+        "aws:cloudformation:logical-id": id,
+        "aws:cloudformation:stack-id": appStackId,
+      };
+      const arns = [
+        `arn:aws:secretsmanager:${region}:${account}:secret:${id}-abcdef`,
+      ];
+      if (id.startsWith("MultiAgentReviewerHistorySecret")) {
+        arns.push(
+          `arn:aws:secretsmanager:${region}:${account}:secret:MultiAgentReviewerHistorySe-abc123DEF456-abcdef`,
+        );
+      }
+      for (const secretArn of arns) {
+        expect(
+          permits(deployment, "secretsmanager:GetSecretValue", secretArn, tags),
+        ).toBe(false);
+      }
+    }
+  }
+
+  for (const [type, count] of Object.entries(expectedCounts)) {
+    expect(seenCounts[type]).toBe(count);
+  }
+});
