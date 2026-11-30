@@ -113,6 +113,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
       region: { type: "string" },
       account: { type: "string" },
       profile: { type: "string" },
+      "role-arn": { type: "string" },
       "final-snapshot-id": { type: "string" },
       "skip-final-snapshot": { type: "boolean", default: false },
     },
@@ -132,6 +133,12 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     throw new Error("--account must be a 12-digit AWS account ID");
   }
   if (
+    values["role-arn"] !== undefined &&
+    !/^arn:aws[a-z-]*:iam::\d{12}:role\/[A-Za-z0-9_+=,.@\/-]+$/.test(values["role-arn"])
+  ) {
+    throw new Error("--role-arn must be a valid IAM role ARN");
+  }
+  if (
     values["final-snapshot-id"] !== undefined &&
     !/^[a-zA-Z][a-zA-Z0-9-]{0,254}$/.test(values["final-snapshot-id"])
   ) {
@@ -144,6 +151,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     region: values.region,
     account: values.account,
     profile: values.profile,
+    roleArn: values["role-arn"],
     finalSnapshotId: values["final-snapshot-id"],
     skipFinalSnapshot: values["skip-final-snapshot"],
   };
@@ -353,9 +361,11 @@ function deleteRole(call, roleName) {
 }
 
 function emptyAndDeleteBucket(call, bucket) {
-  if (!bucket) return;
+  if (!bucket) return { bucket, deleted: true };
   const exists = ignoreSyncNotFound(() => call(["s3api", "head-bucket", "--bucket", bucket]), /404|Not Found/);
-  if (!exists) return;
+  if (!exists) return { bucket, deleted: true };
+  let totalErrors = 0;
+  const sampleErrors = [];
   let keyMarker;
   let versionIdMarker;
   for (;;) {
@@ -379,20 +389,28 @@ function emptyAndDeleteBucket(call, bucket) {
       ]);
       const errors = res?.Errors ?? [];
       if (errors.length > 0) {
-        const sample = errors
-          .slice(0, 5)
-          .map((e) => `${e.Key}@${e.VersionId ?? "null"}:${e.Code ?? "Error"}`)
-          .join(", ");
-        throw new Error(
-          `Bucket ${bucket} could not be emptied (${errors.length} object deletion errors, e.g. ${sample}; active COMPLIANCE Object Lock prevents deletion until retention expires)`,
-        );
+        totalErrors += errors.length;
+        for (const err of errors) {
+          if (sampleErrors.length < 5) {
+            sampleErrors.push(`${err.Key}@${err.VersionId ?? "null"}:${err.Code ?? "Error"}`);
+          }
+        }
       }
     }
     if (!out?.IsTruncated) break;
     keyMarker = out.NextKeyMarker;
     versionIdMarker = out.NextVersionIdMarker;
   }
+  if (totalErrors > 0) {
+    return {
+      bucket,
+      deleted: false,
+      errorCount: totalErrors,
+      message: `Bucket ${bucket} could not be emptied (${totalErrors} object deletion errors, e.g. ${sampleErrors.join(", ")}; active COMPLIANCE Object Lock prevents deletion until retention expires)`,
+    };
+  }
   ignoreSyncNotFound(() => call(["s3api", "delete-bucket", "--bucket", bucket]));
+  return { bucket, deleted: true };
 }
 
 function deleteBackupVault(call, vaultName) {
@@ -604,7 +622,28 @@ async function deleteAuroraClusters(call, clusters, { finalSnapshotId, skipFinal
   }
 }
 
-async function waitEnisReleased(call, vpcIds, deps) {
+function isEfsEni(eni) {
+  const desc = String(eni?.Description ?? "");
+  return (
+    String(eni?.InterfaceType ?? "") === "efs" ||
+    desc.includes("EFSMountTarget") ||
+    desc.includes("EFS mount target")
+  );
+}
+
+function isPreStackEni(eni) {
+  if (isEfsEni(eni)) return false;
+  const desc = String(eni?.Description ?? "");
+  const requester = String(eni?.RequesterId ?? "");
+  return (
+    ["RDSNetworkInterface", "Lambda"].some((marker) => desc.includes(marker)) ||
+    desc.startsWith("arn:aws:ecs:") ||
+    requester.toLowerCase().includes("ecs")
+  );
+}
+
+async function waitEnisReleased(call, vpcIds, deps, { mode = "pre-stack" } = {}) {
+  const matcher = mode === "efs" ? isEfsEni : isPreStackEni;
   for (const vpcId of vpcIds) {
     await waitUntilAbsent(
       async () => {
@@ -616,19 +655,91 @@ async function waitEnisReleased(call, vpcIds, deps) {
             `Name=vpc-id,Values=${vpcId}`,
           ]),
         );
-        const enis = (out?.NetworkInterfaces ?? []).filter((eni) =>
-          ["RDSNetworkInterface", "EFSMountTarget", "Lambda"].some(
-            (marker) =>
-              String(eni.Description ?? "").includes(marker) ||
-              String(eni.InterfaceType ?? "") === "efs",
-          ),
-        );
+        const enis = (out?.NetworkInterfaces ?? []).filter(matcher);
         return enis.length > 0;
       },
-      `VPC ${vpcId} network interfaces`,
+      mode === "efs" ? `VPC ${vpcId} EFS network interfaces` : `VPC ${vpcId} network interfaces`,
       deps,
     );
   }
+}
+
+function isTransientRoleError(error) {
+  if (!error) return false;
+  if (error.awsCode && !["ValidationError", "AccessDenied", "AccessDeniedException"].includes(error.awsCode)) {
+    return false;
+  }
+  const text = `${error.message ?? ""} ${error.stderr ?? ""}`;
+  return /role .* is invalid|cannot be assumed|not authorized to perform: sts:AssumeRole/i.test(text);
+}
+
+async function createTempDeletionRole(call, { account, partition, sleep, rolePropagateDelayMs = 5000 }, onCreated) {
+  const roleName = `mar-uninstall-cfn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const trustPolicy = JSON.stringify({
+    Version: "2012-10-17",
+    Statement: [
+      {
+        Effect: "Allow",
+        Principal: { Service: "cloudformation.amazonaws.com" },
+        Action: "sts:AssumeRole",
+      },
+    ],
+  });
+  const created = call([
+    "iam",
+    "create-role",
+    "--role-name",
+    roleName,
+    "--assume-role-policy-document",
+    trustPolicy,
+    "--description",
+    "Temporary role for MAR CloudFormation stack deletion",
+  ]);
+  onCreated(roleName);
+  const inlinePolicy = JSON.stringify({
+    Version: "2012-10-17",
+    Statement: [
+      {
+        Effect: "Allow",
+        Action: "*",
+        Resource: "*",
+      },
+    ],
+  });
+  call([
+    "iam",
+    "put-role-policy",
+    "--role-name",
+    roleName,
+    "--policy-name",
+    "MarUninstallCloudFormationDelete",
+    "--policy-document",
+    inlinePolicy,
+  ]);
+  await sleep(rolePropagateDelayMs);
+  return created?.Role?.Arn ?? `arn:${partition}:iam::${account}:role/${roleName}`;
+}
+
+async function deleteStack(call, stackName, snapshot, roleArn, deps) {
+  if (!snapshot?.exists) return;
+  const args = ["cloudformation", "delete-stack", "--stack-name", stackName];
+  if (roleArn) args.push("--role-arn", roleArn);
+  const maxAttempts = roleArn ? (deps.maxRolePropagateAttempts ?? 6) : 1;
+  const delayMs = deps.rolePropagateDelayMs ?? 5000;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      call(args);
+      break;
+    } catch (error) {
+      if (isNotFound(error)) return;
+      if (roleArn && attempt + 1 < maxAttempts && isTransientRoleError(error)) {
+        await deps.sleep(delayMs);
+        continue;
+      }
+      throw error;
+    }
+  }
+  await waitStackDeleted(call, stackName, deps);
 }
 
 function buildPlan({
@@ -742,11 +853,14 @@ export async function uninstall(options, deps = {}) {
     sleep,
     maxAttempts: deps.maxWaitAttempts ?? 60,
     intervalMs: deps.waitIntervalMs ?? 5000,
+    maxRolePropagateAttempts: deps.maxRolePropagateAttempts ?? 6,
+    rolePropagateDelayMs: deps.rolePropagateDelayMs ?? 5000,
   };
 
   const identity = call(["sts", "get-caller-identity"]);
   const account = identity?.Account;
   if (!account) throw new Error("Could not determine AWS account ID from sts get-caller-identity");
+  const partition = String(identity?.Arn ?? "").split(":")[1] || "aws";
   if (options.account && account !== options.account) {
     throw new Error(`Connected AWS account ${account} does not match expected --account ${options.account}`);
   }
@@ -784,174 +898,264 @@ export async function uninstall(options, deps = {}) {
     );
   }
 
-  // 1. Stop running work.
-  ignoreSyncNotFound(() => call(["events", "disable-rule", "--name", SETUP_RULE]));
-  for (const r of byType(snapshots.setup.resources, "AWS::Lambda::Function")) {
-    if (r.logicalId === "StatusReporter") {
-      ignoreSyncNotFound(() =>
-        call([
-          "lambda",
-          "put-function-concurrency",
-          "--function-name",
-          r.physicalId,
-          "--reserved-concurrent-executions",
-          "0",
-        ]),
+  const targetedSnapshots = options.cleanupSetupOnly
+    ? [snapshots.setup]
+    : [snapshots.setup, snapshots.app, snapshots.lifecycle, snapshots.assets];
+  const needsDeletionRole = !options.roleArn && targetedSnapshots.some((s) => s.exists && Boolean(s.stack?.RoleARN));
+
+  const failures = [];
+  const retainedLockedBuckets = [];
+  const handleBucket = (bucket) => {
+    try {
+      const result = emptyAndDeleteBucket(call, bucket);
+      if (result && !result.deleted) {
+        retainedLockedBuckets.push({
+          bucket: result.bucket,
+          errorCount: result.errorCount,
+          message: result.message,
+        });
+        failures.push(result.message);
+        log(JSON.stringify({ action: "warning", bucket: result.bucket, message: result.message }, null, 2));
+      }
+    } catch (error) {
+      const message = error?.message ?? String(error);
+      failures.push(message);
+      log(JSON.stringify({ action: "warning", bucket, message }, null, 2));
+    }
+  };
+
+  let tempRoleName = null;
+  let deletionRoleArn = options.roleArn;
+  let primaryError = null;
+  let cleanupError = null;
+
+  const roleArnFor = (snapshot) => options.roleArn || (snapshot.stack?.RoleARN ? deletionRoleArn : undefined);
+
+  try {
+    if (needsDeletionRole) {
+      deletionRoleArn = await createTempDeletionRole(
+        call,
+        {
+          account,
+          partition,
+          sleep,
+          rolePropagateDelayMs: waitOpts.rolePropagateDelayMs,
+        },
+        (name) => {
+          tempRoleName = name;
+        },
       );
     }
-  }
-  const setupMachineArns = plan.setup.machines.length
-    ? plan.setup.machines
-    : [`arn:aws:states:${options.region}:${account}:stateMachine:${SETUP_WORKFLOW}`];
-  for (const arn of setupMachineArns) stopStateMachineExecutions(call, arn);
-  stopCodeBuildBuilds(call, SETUP_PROJECT);
 
-  if (!options.cleanupSetupOnly) {
-    stopCodeBuildBuilds(call, LIFECYCLE_PROJECT);
-    for (const arn of [
-      ...byType(snapshots.lifecycle.resources, "AWS::StepFunctions::StateMachine").map((r) => r.physicalId),
-      `arn:aws:states:${options.region}:${account}:stateMachine:${LIFECYCLE_WORKFLOW}`,
-    ]) {
-      stopStateMachineExecutions(call, arn);
+    // 1. Stop running work.
+    ignoreSyncNotFound(() => call(["events", "disable-rule", "--name", SETUP_RULE]));
+    for (const r of byType(snapshots.setup.resources, "AWS::Lambda::Function")) {
+      if (r.logicalId === "StatusReporter") {
+        ignoreSyncNotFound(() =>
+          call([
+            "lambda",
+            "put-function-concurrency",
+            "--function-name",
+            r.physicalId,
+            "--reserved-concurrent-executions",
+            "0",
+          ]),
+        );
+      }
     }
-    for (const arn of plan.application.machines) stopStateMachineExecutions(call, arn);
-    for (const cluster of plan.application.ecsClusters) stopEcsTasks(call, cluster);
+    const setupMachineArns = plan.setup.machines.length
+      ? plan.setup.machines
+      : [`arn:aws:states:${options.region}:${account}:stateMachine:${SETUP_WORKFLOW}`];
+    for (const arn of setupMachineArns) stopStateMachineExecutions(call, arn);
+    stopCodeBuildBuilds(call, SETUP_PROJECT);
+
+    if (!options.cleanupSetupOnly) {
+      stopCodeBuildBuilds(call, LIFECYCLE_PROJECT);
+      for (const arn of [
+        ...byType(snapshots.lifecycle.resources, "AWS::StepFunctions::StateMachine").map((r) => r.physicalId),
+        `arn:aws:states:${options.region}:${account}:stateMachine:${LIFECYCLE_WORKFLOW}`,
+      ]) {
+        stopStateMachineExecutions(call, arn);
+      }
+      for (const arn of plan.application.machines) stopStateMachineExecutions(call, arn);
+      for (const cluster of plan.application.ecsClusters) stopEcsTasks(call, cluster);
+    }
+
+    // 2. Delete MultiAgentReviewerSetup stack + retained setup resources (preserving setup/* & license/* SSM).
+    await deleteStack(call, STACKS.setup, snapshots.setup, roleArnFor(snapshots.setup), waitOpts);
+    for (const bucket of plan.setup.buckets) handleBucket(bucket);
+    for (const role of plan.setup.roles) deleteRole(call, role);
+    for (const arn of setupMachineArns) {
+      ignoreSyncNotFound(() => call(["stepfunctions", "delete-state-machine", "--state-machine-arn", arn]));
+    }
+    ignoreSyncNotFound(() => call(["codebuild", "delete-project", "--name", SETUP_PROJECT]));
+    deleteEventRule(call, SETUP_RULE);
+    for (const fn of plan.setup.lambdas) {
+      ignoreSyncNotFound(() => call(["lambda", "delete-function-url-config", "--function-name", fn]));
+      ignoreSyncNotFound(() => call(["lambda", "delete-function", "--function-name", fn]));
+      ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", `/aws/lambda/${fn}`]));
+    }
+    ignoreSyncNotFound(() =>
+      call(["logs", "delete-log-group", "--log-group-name", `/aws/codebuild/${SETUP_PROJECT}`]),
+    );
+
+    if (!options.cleanupSetupOnly) {
+      // 3. Aurora DeletionProtection removal, instance/cluster deletion & non-EFS ENI release before app stack deletion.
+      if (plan.application.clusters.length > 0) {
+        await deleteAuroraClusters(call, plan.application.clusters, options, waitOpts);
+      }
+      if (plan.application.vpcs.length > 0 && (plan.application.clusters.length > 0 || snapshots.app.exists)) {
+        await waitEnisReleased(call, plan.application.vpcs, waitOpts, { mode: "pre-stack" });
+      }
+
+      // 4. MultiAgentReviewer stack + retained application resources.
+      await deleteStack(call, STACKS.app, snapshots.app, roleArnFor(snapshots.app), waitOpts);
+      for (const fsId of plan.application.efs) {
+        const mtOut = ignoreSyncNotFound(() =>
+          call(["efs", "describe-mount-targets", "--file-system-id", fsId]),
+        );
+        const mtIds = (mtOut?.MountTargets ?? []).map((mt) => mt.MountTargetId).filter(Boolean);
+        for (const mtId of mtIds) {
+          ignoreSyncNotFound(() => call(["efs", "delete-mount-target", "--mount-target-id", mtId]));
+        }
+        if (mtIds.length > 0) {
+          await waitUntilAbsent(
+            async () => {
+              const remaining = ignoreSyncNotFound(() =>
+                call(["efs", "describe-mount-targets", "--file-system-id", fsId]),
+              );
+              return (remaining?.MountTargets?.length ?? 0) > 0;
+            },
+            `EFS mount targets for ${fsId}`,
+            waitOpts,
+          );
+          if (plan.application.vpcs.length > 0) {
+            await waitEnisReleased(call, plan.application.vpcs, waitOpts, { mode: "efs" });
+          }
+        }
+        ignoreSyncNotFound(() => call(["efs", "delete-file-system", "--file-system-id", fsId]));
+      }
+      for (const vault of plan.application.backupVaults) deleteBackupVault(call, vault);
+      for (const secretId of plan.application.secrets) {
+        ignoreSyncNotFound(() =>
+          call([
+            "secretsmanager",
+            "delete-secret",
+            "--secret-id",
+            secretId,
+            "--force-delete-without-recovery",
+          ]),
+        );
+      }
+      for (const queueUrl of plan.application.queues) {
+        ignoreSyncNotFound(() => call(["sqs", "delete-queue", "--queue-url", queueUrl]));
+      }
+      for (const table of plan.application.tables) {
+        ignoreSyncNotFound(() => call(["dynamodb", "delete-table", "--table-name", table]));
+      }
+      for (const group of plan.application.logGroups) {
+        ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", group]));
+      }
+
+      // 5. MultiAgentReviewerLifecycle stack + retained lifecycle resources.
+      await deleteStack(call, STACKS.lifecycle, snapshots.lifecycle, roleArnFor(snapshots.lifecycle), waitOpts);
+      for (const table of plan.lifecycle.tables) {
+        ignoreSyncNotFound(() => call(["dynamodb", "delete-table", "--table-name", table]));
+      }
+      for (const bucket of plan.lifecycle.buckets) handleBucket(bucket);
+      for (const vault of plan.lifecycle.backupVaults) deleteBackupVault(call, vault);
+      for (const keyId of plan.lifecycle.kmsKeys) {
+        ignoreSyncNotFound(
+          () =>
+            call([
+              "kms",
+              "schedule-key-deletion",
+              "--key-id",
+              keyId,
+              "--pending-window-in-days",
+              "7",
+            ]),
+          /pending deletion|KMSInvalidStateException/i,
+        );
+      }
+      for (const fn of plan.lifecycle.lambdas) {
+        ignoreSyncNotFound(() => call(["lambda", "delete-function", "--function-name", fn]));
+      }
+      for (const group of plan.lifecycle.logGroups) {
+        ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", group]));
+      }
+
+      // 6. MarAssets stack + retained asset resources (best-effort continuation on COMPLIANCE Object Lock).
+      await deleteStack(call, STACKS.assets, snapshots.assets, roleArnFor(snapshots.assets), waitOpts);
+      for (const bucket of plan.assets.buckets) handleBucket(bucket);
+      for (const vault of plan.assets.backupVaults) deleteBackupVault(call, vault);
+      for (const repo of plan.assets.repositories) {
+        ignoreSyncNotFound(() =>
+          call(["ecr", "delete-repository", "--repository-name", repo, "--force"]),
+        );
+      }
+
+      // 7. Delete /multi-agent-reviewer/* SSM parameters.
+      for (let i = 0; i < plan.ssm.deleted.length; i += 10) {
+        const batch = plan.ssm.deleted.slice(i, i + 10);
+        if (batch.length > 0) {
+          call(["ssm", "delete-parameters", "--names", ...batch]);
+        }
+      }
+    }
+  } catch (error) {
+    primaryError = error;
+  } finally {
+    if (tempRoleName) {
+      try {
+        deleteRole(call, tempRoleName);
+      } catch (error) {
+        cleanupError = error;
+      }
+    }
   }
 
-  // 2. Delete MultiAgentReviewerSetup stack + retained setup resources (preserving setup/* & license/* SSM).
-  if (snapshots.setup.exists) {
-    call(["cloudformation", "delete-stack", "--stack-name", STACKS.setup]);
-    await waitStackDeleted(call, STACKS.setup, waitOpts);
+  if (primaryError) {
+    if (cleanupError) {
+      log(JSON.stringify({ action: "warning", message: `Failed to delete temporary role ${tempRoleName}: ${cleanupError.message}` }, null, 2));
+    }
+    throw primaryError;
   }
-  for (const bucket of plan.setup.buckets) emptyAndDeleteBucket(call, bucket);
-  for (const role of plan.setup.roles) deleteRole(call, role);
-  for (const arn of setupMachineArns) {
-    ignoreSyncNotFound(() => call(["stepfunctions", "delete-state-machine", "--state-machine-arn", arn]));
+  if (cleanupError) {
+    failures.push(`Failed to delete temporary role ${tempRoleName}: ${cleanupError.message}`);
   }
-  ignoreSyncNotFound(() => call(["codebuild", "delete-project", "--name", SETUP_PROJECT]));
-  deleteEventRule(call, SETUP_RULE);
-  for (const fn of plan.setup.lambdas) {
-    ignoreSyncNotFound(() => call(["lambda", "delete-function-url-config", "--function-name", fn]));
-    ignoreSyncNotFound(() => call(["lambda", "delete-function", "--function-name", fn]));
-    ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", `/aws/lambda/${fn}`]));
-  }
-  ignoreSyncNotFound(() =>
-    call(["logs", "delete-log-group", "--log-group-name", `/aws/codebuild/${SETUP_PROJECT}`]),
-  );
 
   if (options.cleanupSetupOnly) {
-    log(JSON.stringify({ action: "executed", mode: "cleanup-setup-only", preservedSsm: plan.ssm.preserved }, null, 2));
-    return plan;
-  }
-
-  // 3. Aurora DeletionProtection removal, instance/cluster deletion & ENI release before app stack deletion.
-  if (plan.application.clusters.length > 0) {
-    await deleteAuroraClusters(call, plan.application.clusters, options, waitOpts);
-    await waitEnisReleased(call, plan.application.vpcs, waitOpts);
-  }
-
-  // 4. MultiAgentReviewer stack + retained application resources.
-  if (snapshots.app.exists) {
-    call(["cloudformation", "delete-stack", "--stack-name", STACKS.app]);
-    await waitStackDeleted(call, STACKS.app, waitOpts);
-  }
-  for (const fsId of plan.application.efs) {
-    const mtOut = ignoreSyncNotFound(() =>
-      call(["efs", "describe-mount-targets", "--file-system-id", fsId]),
-    );
-    const mtIds = (mtOut?.MountTargets ?? []).map((mt) => mt.MountTargetId).filter(Boolean);
-    for (const mtId of mtIds) {
-      ignoreSyncNotFound(() => call(["efs", "delete-mount-target", "--mount-target-id", mtId]));
-    }
-    if (mtIds.length > 0) {
-      await waitUntilAbsent(
-        async () => {
-          const remaining = ignoreSyncNotFound(() =>
-            call(["efs", "describe-mount-targets", "--file-system-id", fsId]),
-          );
-          return (remaining?.MountTargets?.length ?? 0) > 0;
+    log(
+      JSON.stringify(
+        {
+          action: "executed",
+          mode: "cleanup-setup-only",
+          preservedSsm: plan.ssm.preserved,
+          retainedLockedBuckets,
         },
-        `EFS mount targets for ${fsId}`,
-        waitOpts,
-      );
-    }
-    ignoreSyncNotFound(() => call(["efs", "delete-file-system", "--file-system-id", fsId]));
-  }
-  for (const vault of plan.application.backupVaults) deleteBackupVault(call, vault);
-  for (const secretId of plan.application.secrets) {
-    ignoreSyncNotFound(() =>
-      call([
-        "secretsmanager",
-        "delete-secret",
-        "--secret-id",
-        secretId,
-        "--force-delete-without-recovery",
-      ]),
+        null,
+        2,
+      ),
     );
-  }
-  for (const queueUrl of plan.application.queues) {
-    ignoreSyncNotFound(() => call(["sqs", "delete-queue", "--queue-url", queueUrl]));
-  }
-  for (const table of plan.application.tables) {
-    ignoreSyncNotFound(() => call(["dynamodb", "delete-table", "--table-name", table]));
-  }
-  for (const group of plan.application.logGroups) {
-    ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", group]));
-  }
-
-  // 5. MultiAgentReviewerLifecycle stack + retained lifecycle resources.
-  if (snapshots.lifecycle.exists) {
-    call(["cloudformation", "delete-stack", "--stack-name", STACKS.lifecycle]);
-    await waitStackDeleted(call, STACKS.lifecycle, waitOpts);
-  }
-  for (const table of plan.lifecycle.tables) {
-    ignoreSyncNotFound(() => call(["dynamodb", "delete-table", "--table-name", table]));
-  }
-  for (const bucket of plan.lifecycle.buckets) emptyAndDeleteBucket(call, bucket);
-  for (const vault of plan.lifecycle.backupVaults) deleteBackupVault(call, vault);
-  for (const keyId of plan.lifecycle.kmsKeys) {
-    ignoreSyncNotFound(
-      () =>
-        call([
-          "kms",
-          "schedule-key-deletion",
-          "--key-id",
-          keyId,
-          "--pending-window-in-days",
-          "7",
-        ]),
-      /pending deletion|KMSInvalidStateException/i,
-    );
-  }
-  for (const fn of plan.lifecycle.lambdas) {
-    ignoreSyncNotFound(() => call(["lambda", "delete-function", "--function-name", fn]));
-  }
-  for (const group of plan.lifecycle.logGroups) {
-    ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", group]));
-  }
-
-  // 6. MarAssets stack + retained asset resources (fails loudly on COMPLIANCE Object Lock).
-  if (snapshots.assets.exists) {
-    call(["cloudformation", "delete-stack", "--stack-name", STACKS.assets]);
-    await waitStackDeleted(call, STACKS.assets, waitOpts);
-  }
-  for (const bucket of plan.assets.buckets) emptyAndDeleteBucket(call, bucket);
-  for (const vault of plan.assets.backupVaults) deleteBackupVault(call, vault);
-  for (const repo of plan.assets.repositories) {
-    ignoreSyncNotFound(() =>
-      call(["ecr", "delete-repository", "--repository-name", repo, "--force"]),
+  } else {
+    log(
+      JSON.stringify(
+        {
+          action: "executed",
+          mode: "full",
+          deletedSsmCount: plan.ssm.deleted.length,
+          retainedLockedBuckets,
+        },
+        null,
+        2,
+      ),
     );
   }
 
-  // 7. Delete /multi-agent-reviewer/* SSM parameters.
-  for (let i = 0; i < plan.ssm.deleted.length; i += 10) {
-    const batch = plan.ssm.deleted.slice(i, i + 10);
-    if (batch.length > 0) {
-      call(["ssm", "delete-parameters", "--names", ...batch]);
-    }
+  if (failures.length > 0) {
+    throw new Error(failures.join("; "));
   }
-
-  log(JSON.stringify({ action: "executed", mode: "full", deletedSsmCount: plan.ssm.deleted.length }, null, 2));
   return plan;
 }
 

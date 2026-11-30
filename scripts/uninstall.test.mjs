@@ -6,7 +6,7 @@ function makeError(message, awsCode) {
   return Object.assign(new Error(message), { awsCode, stderr: message });
 }
 
-function baseHarness({ ssm = [], lockedBucket = false, setupOnly = false } = {}) {
+function baseHarness({ ssm = [], lockedBucket = false, setupOnly = false, stackRoleArns = {} } = {}) {
   const calls = [];
   const deletedStacks = new Set();
   const stackResources = {
@@ -56,7 +56,9 @@ function baseHarness({ ssm = [], lockedBucket = false, setupOnly = false } = {})
       if (deletedStacks.has(name)) {
         throw makeError(`Stack with id ${name} does not exist`, "ValidationError");
       }
-      return { Stacks: [{ StackName: name, StackStatus: "CREATE_COMPLETE" }] };
+      const stack = { StackName: name, StackStatus: "CREATE_COMPLETE" };
+      if (stackRoleArns[name]) stack.RoleARN = stackRoleArns[name];
+      return { Stacks: [stack] };
     }
     if (cmd === "cloudformation list-stack-resources") {
       const name = args[args.indexOf("--stack-name") + 1];
@@ -152,12 +154,26 @@ test("parseCliArgs defaults to --plan and enforces safety flags", () => {
     region: "us-east-1",
     account: undefined,
     profile: undefined,
+    roleArn: undefined,
     finalSnapshotId: undefined,
     skipFinalSnapshot: false,
   });
+  assert.equal(
+    parseCliArgs(["--region", "us-east-1", "--role-arn", "arn:aws:iam::111122223333:role/CustomCfnDeleteRole"]).roleArn,
+    "arn:aws:iam::111122223333:role/CustomCfnDeleteRole",
+  );
+  assert.equal(
+    parseCliArgs(["--region", "us-gov-west-1", "--role-arn", "arn:aws-us-gov:iam::111122223333:role/service-role/CfnDel"]).roleArn,
+    "arn:aws-us-gov:iam::111122223333:role/service-role/CfnDel",
+  );
   assert.throws(() => parseCliArgs([]), /--region is required/);
   assert.throws(() => parseCliArgs(["--region", "us-east-1", "--plan", "--execute"]), /either --plan or --execute/);
   assert.throws(() => parseCliArgs(["--region", "us-east-1", "--account", "bad"]), /12-digit/);
+  assert.throws(() => parseCliArgs(["--region", "us-east-1", "--role-arn", "bad-arn"]), /--role-arn must be a valid IAM role ARN/);
+  assert.throws(
+    () => parseCliArgs(["--region", "us-east-1", "--role-arn", "arn:aws:iam::111122223333:user/NotARole"]),
+    /--role-arn must be a valid IAM role ARN/,
+  );
   assert.throws(
     () => parseCliArgs(["--region", "us-east-1", "--final-snapshot-id", "snap-1", "--skip-final-snapshot"]),
     /either --final-snapshot-id or --skip-final-snapshot/,
@@ -499,4 +515,469 @@ test("full --execute with --final-snapshot-id fails clearly when cluster is dele
   assert.ok(
     existingSnap.calls.some((a) => a.join(" ") === "cloudformation delete-stack --stack-name MultiAgentReviewer"),
   );
+});
+
+test("Defect 1: Step 3 ignores EFS ENIs until MultiAgentReviewer stack deletes mount targets, while waiting for RDS/ECS ENIs", async () => {
+  const base = baseHarness({ ssm: [] });
+  const calls = [];
+  let appStackDeleted = false;
+  let rdsEniPolls = 0;
+  let ecsEniPolls = 0;
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "ec2 describe-network-interfaces") {
+      const enis = [];
+      if (!appStackDeleted) {
+        enis.push({
+          NetworkInterfaceId: "eni-efs-1",
+          InterfaceType: "efs",
+          Description: "EFS mount target for fs-123 (fsmt-1)",
+        });
+      }
+      rdsEniPolls++;
+      if (rdsEniPolls < 2) {
+        enis.push({
+          NetworkInterfaceId: "eni-rds-1",
+          InterfaceType: "interface",
+          Description: "RDSNetworkInterface",
+        });
+      }
+      ecsEniPolls++;
+      if (ecsEniPolls < 2) {
+        enis.push({
+          NetworkInterfaceId: "eni-ecs-1",
+          InterfaceType: "interface",
+          Description: "arn:aws:ecs:us-east-1:111122223333:attachment/task-1",
+          RequesterId: "123456789012",
+        });
+      }
+      return { NetworkInterfaces: enis };
+    }
+    if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewer") {
+      appStackDeleted = true;
+    }
+    return base.aws(args);
+  };
+
+  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+    maxWaitAttempts: 3,
+  });
+
+  assert.equal(rdsEniPolls, 2);
+  assert.equal(ecsEniPolls, 2);
+  assert.equal(appStackDeleted, true);
+  const eniPollBeforeStack = calls.findIndex((a) => `${a[0]} ${a[1]}` === "ec2 describe-network-interfaces");
+  const appDeleteIdx = calls.findIndex(
+    (a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack" && a[a.indexOf("--stack-name") + 1] === "MultiAgentReviewer",
+  );
+  assert.ok(eniPollBeforeStack >= 0 && eniPollBeforeStack < appDeleteIdx);
+});
+
+test("Defect 1: Step 3 waits for detaching ECS/Lambda ENIs even when clusters.length === 0 if app stack exists", async () => {
+  const base = baseHarness({ ssm: [] });
+  const calls = [];
+  let ecsPolls = 0;
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "cloudformation list-stack-resources" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewer") {
+      return {
+        StackResourceSummaries: [
+          { LogicalResourceId: "Vpc", ResourceType: "AWS::EC2::VPC", PhysicalResourceId: "vpc-123" },
+          { LogicalResourceId: "AuthFs", ResourceType: "AWS::EFS::FileSystem", PhysicalResourceId: "fs-123" },
+        ],
+      };
+    }
+    if (cmd === "ec2 describe-network-interfaces") {
+      ecsPolls++;
+      if (ecsPolls < 2) {
+        return {
+          NetworkInterfaces: [
+            {
+              NetworkInterfaceId: "eni-ecs-req",
+              InterfaceType: "interface",
+              Description: "attachment",
+              RequesterId: "amazon-ecs",
+            },
+          ],
+        };
+      }
+      return { NetworkInterfaces: [] };
+    }
+    return base.aws(args);
+  };
+
+  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+    maxWaitAttempts: 3,
+  });
+
+  assert.equal(ecsPolls, 2);
+  const eniIdx = calls.findIndex((a) => `${a[0]} ${a[1]}` === "ec2 describe-network-interfaces");
+  const appDeleteIdx = calls.findIndex(
+    (a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack" && a[a.indexOf("--stack-name") + 1] === "MultiAgentReviewer",
+  );
+  assert.ok(eniIdx >= 0 && eniIdx < appDeleteIdx);
+});
+
+test("Defect 1: Step 4 fallback deletes surviving EFS mount targets and waits for EFS ENIs before deleting file system", async () => {
+  const base = baseHarness({ ssm: [] });
+  const calls = [];
+  let mtDeleted = false;
+  let efsEniPolls = 0;
+  let appDeleted = false;
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewer") {
+      appDeleted = true;
+    }
+    if (cmd === "efs describe-mount-targets") {
+      return { MountTargets: mtDeleted ? [] : [{ MountTargetId: "fsmt-surviving" }] };
+    }
+    if (cmd === "efs delete-mount-target") {
+      mtDeleted = true;
+      return {};
+    }
+    if (cmd === "ec2 describe-network-interfaces") {
+      if (!appDeleted) return { NetworkInterfaces: [] };
+      efsEniPolls++;
+      if (efsEniPolls < 2) {
+        return {
+          NetworkInterfaces: [
+            { NetworkInterfaceId: "eni-efs-9", InterfaceType: "efs", Description: "EFS mount target for fs-123" },
+          ],
+        };
+      }
+      return { NetworkInterfaces: [] };
+    }
+    return base.aws(args);
+  };
+
+  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+    maxWaitAttempts: 4,
+  });
+
+  assert.equal(mtDeleted, true);
+  assert.equal(efsEniPolls, 2);
+  const delMtIdx = calls.findIndex((a) => `${a[0]} ${a[1]}` === "efs delete-mount-target");
+  const delFsIdx = calls.findIndex((a) => `${a[0]} ${a[1]}` === "efs delete-file-system");
+  const postEniIdx = calls.findLastIndex((a) => `${a[0]} ${a[1]}` === "ec2 describe-network-interfaces");
+  assert.ok(delMtIdx >= 0 && delMtIdx < postEniIdx && postEniIdx < delFsIdx);
+});
+
+test("Defects 2 & 3: creates temporary partition-agnostic CFN deletion role when RoleARN is stored, retries propagation, overrides AssetsDeploymentRole/DeploymentRole, and deletes role in finally", async () => {
+  const stackRoleArns = {
+    MultiAgentReviewer: "arn:aws-us-gov:iam::111122223333:role/MultiAgentReviewerLifecycle-DeploymentRole-abc",
+    MultiAgentReviewerLifecycle: "arn:aws-us-gov:iam::111122223333:role/MultiAgentReviewerLifecycle-DeploymentRole-abc",
+    MarAssets: "arn:aws-us-gov:iam::111122223333:role/MultiAgentReviewer-AssetsDeploymentRole-def",
+  };
+  const base = baseHarness({ ssm: [], stackRoleArns });
+  const calls = [];
+  const tempPolicies = new Map();
+  let createdRoleName = null;
+  let createdRoleArn = null;
+  let appDeleteAttempts = 0;
+
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "sts get-caller-identity") {
+      return { Account: "111122223333", Arn: "arn:aws-us-gov:sts::111122223333:assumed-role/Admin/session" };
+    }
+    if (cmd === "iam create-role") {
+      createdRoleName = args[args.indexOf("--role-name") + 1];
+      createdRoleArn = `arn:aws-us-gov:iam::111122223333:role/${createdRoleName}`;
+      return { Role: { RoleName: createdRoleName, Arn: createdRoleArn } };
+    }
+    if (cmd === "iam put-role-policy") {
+      const roleName = args[args.indexOf("--role-name") + 1];
+      const policyName = args[args.indexOf("--policy-name") + 1];
+      tempPolicies.set(roleName, [...(tempPolicies.get(roleName) ?? []), policyName]);
+      return {};
+    }
+    if (cmd === "iam list-role-policies") {
+      const roleName = args[args.indexOf("--role-name") + 1];
+      if (roleName === createdRoleName) return { PolicyNames: tempPolicies.get(roleName) ?? [] };
+    }
+    if (cmd === "iam list-attached-role-policies") {
+      const roleName = args[args.indexOf("--role-name") + 1];
+      if (roleName === createdRoleName) return { AttachedPolicies: [] };
+    }
+    if (cmd === "cloudformation delete-stack") {
+      const stackName = args[args.indexOf("--stack-name") + 1];
+      if (stackName === "MultiAgentReviewer") {
+        appDeleteAttempts++;
+        if (appDeleteAttempts === 1) {
+          throw makeError(`Role ${createdRoleArn} is invalid or cannot be assumed`, "ValidationError");
+        }
+      }
+    }
+    return base.aws(args);
+  };
+
+  const sleepCalls = [];
+  await uninstall(parseCliArgs(["--region", "us-gov-west-1", "--execute", "--skip-final-snapshot"]), {
+    aws,
+    sleep: async (ms) => {
+      sleepCalls.push(ms);
+    },
+    log: () => {},
+  });
+
+  assert.ok(createdRoleName);
+  assert.ok(createdRoleName.length <= 64);
+  assert.equal(createdRoleName.startsWith("MultiAgentReviewer-"), false);
+  assert.ok(sleepCalls.includes(5000));
+  assert.equal(appDeleteAttempts, 2);
+
+  const createRoleCall = calls.find((a) => `${a[0]} ${a[1]}` === "iam create-role");
+  const trustDoc = JSON.parse(createRoleCall[createRoleCall.indexOf("--assume-role-policy-document") + 1]);
+  assert.equal(trustDoc.Statement[0].Principal.Service, "cloudformation.amazonaws.com");
+
+  const putPolicyCall = calls.find((a) => `${a[0]} ${a[1]}` === "iam put-role-policy");
+  const inlineDoc = JSON.parse(putPolicyCall[putPolicyCall.indexOf("--policy-document") + 1]);
+  assert.deepEqual(inlineDoc.Statement[0], { Effect: "Allow", Action: "*", Resource: "*" });
+  assert.equal(calls.some((a) => `${a[0]} ${a[1]}` === "iam attach-role-policy"), false);
+
+  const stackDeleteRoleFor = (name) => {
+    const match = calls
+      .filter((a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack" && a[a.indexOf("--stack-name") + 1] === name)
+      .at(-1);
+    const roleIdx = match.indexOf("--role-arn");
+    return roleIdx >= 0 ? match[roleIdx + 1] : undefined;
+  };
+  assert.equal(stackDeleteRoleFor("MultiAgentReviewerSetup"), undefined);
+  assert.equal(stackDeleteRoleFor("MultiAgentReviewer"), createdRoleArn);
+  assert.equal(stackDeleteRoleFor("MultiAgentReviewerLifecycle"), createdRoleArn);
+  assert.equal(stackDeleteRoleFor("MarAssets"), createdRoleArn);
+
+  const iApp = calls.findLastIndex(
+    (a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack" && a[a.indexOf("--stack-name") + 1] === "MultiAgentReviewer",
+  );
+  const iAssets = calls.findLastIndex(
+    (a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack" && a[a.indexOf("--stack-name") + 1] === "MarAssets",
+  );
+  const iTempDelPolicy = calls.findIndex(
+    (a) => `${a[0]} ${a[1]}` === "iam delete-role-policy" && a[a.indexOf("--role-name") + 1] === createdRoleName,
+  );
+  const iTempDelRole = calls.findIndex(
+    (a) => `${a[0]} ${a[1]}` === "iam delete-role" && a[a.indexOf("--role-name") + 1] === createdRoleName,
+  );
+  assert.ok(iApp < iAssets);
+  assert.ok(iAssets < iTempDelPolicy && iTempDelPolicy < iTempDelRole);
+});
+
+test("Defects 2 & 3: explicit --role-arn skips temp role creation and --plan with RoleARN stays read-only", async () => {
+  const stackRoleArns = {
+    MultiAgentReviewer: "arn:aws:iam::111122223333:role/MultiAgentReviewerLifecycle-DeploymentRole-abc",
+    MarAssets: "arn:aws:iam::111122223333:role/MultiAgentReviewer-AssetsDeploymentRole-def",
+  };
+  const customRoleArn = "arn:aws:iam::111122223333:role/CustomCfnDeleteRole";
+
+  const planHarness = baseHarness({ ssm: [], stackRoleArns });
+  await uninstall(parseCliArgs(["--region", "us-east-1"]), {
+    aws: planHarness.aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  const mutatingInPlan = planHarness.calls.filter(([, op]) => /^(create|delete|put|modify|stop|detach)/.test(op));
+  assert.deepEqual(mutatingInPlan, []);
+
+  const execHarness = baseHarness({ ssm: [], stackRoleArns });
+  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot", "--role-arn", customRoleArn]), {
+    aws: execHarness.aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.equal(execHarness.calls.some((a) => `${a[0]} ${a[1]}` === "iam create-role"), false);
+  const deleteStackCalls = execHarness.calls.filter((a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack");
+  assert.equal(deleteStackCalls.length, 4);
+  for (const callArgs of deleteStackCalls) {
+    assert.equal(callArgs[callArgs.indexOf("--role-arn") + 1], customRoleArn);
+  }
+});
+
+test("Defects 2 & 3: finally deletes temp role on mid-run error without masking primary error, and surfaces cleanup failure if primary succeeded", async () => {
+  const stackRoleArns = {
+    MultiAgentReviewer: "arn:aws:iam::111122223333:role/DeploymentRole",
+  };
+
+  const primaryFailBase = baseHarness({ ssm: [], stackRoleArns });
+  let tempRolePrimary = null;
+  const logsPrimary = [];
+  await assert.rejects(
+    () =>
+      uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+        aws: (args) => {
+          const cmd = `${args[0]} ${args[1]}`;
+          if (cmd === "iam create-role") tempRolePrimary = args[args.indexOf("--role-name") + 1];
+          if (cmd === "rds delete-db-cluster") throw makeError("RDS boom", "InternalFailure");
+          if (cmd === "iam delete-role" && args[args.indexOf("--role-name") + 1] === tempRolePrimary) {
+            throw makeError("Cleanup denied", "AccessDenied");
+          }
+          return primaryFailBase.aws(args);
+        },
+        sleep: async () => {},
+        log: (m) => logsPrimary.push(m),
+      }),
+    /RDS boom/,
+  );
+  assert.ok(tempRolePrimary);
+  assert.ok(logsPrimary.some((l) => l.includes("Cleanup denied")));
+
+  const cleanupFailBase = baseHarness({ ssm: [], stackRoleArns });
+  let tempRoleCleanup = null;
+  await assert.rejects(
+    () =>
+      uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+        aws: (args) => {
+          const cmd = `${args[0]} ${args[1]}`;
+          if (cmd === "iam create-role") tempRoleCleanup = args[args.indexOf("--role-name") + 1];
+          if (cmd === "iam delete-role" && args[args.indexOf("--role-name") + 1] === tempRoleCleanup) {
+            throw makeError("DeleteRole blocked", "AccessDenied");
+          }
+          return cleanupFailBase.aws(args);
+        },
+        sleep: async () => {},
+        log: () => {},
+      }),
+    /Failed to delete temporary role .*DeleteRole blocked/,
+  );
+});
+
+test("Defect 4: COMPLIANCE-locked bucket drains all unlocked pages/chunks, continues to BackupVault, ECR, SSM, and temp-role cleanup, then fails loudly", async () => {
+  const stackRoleArns = {
+    MultiAgentReviewer: "arn:aws:iam::111122223333:role/DeploymentRole",
+    MultiAgentReviewerLifecycle: "arn:aws:iam::111122223333:role/DeploymentRole",
+    MarAssets: "arn:aws:iam::111122223333:role/AssetsDeploymentRole",
+  };
+  const ssm = [
+    "/multi-agent-reviewer/setup/identity",
+    "/multi-agent-reviewer/license/installation",
+    "/multi-agent-reviewer/management/config",
+  ];
+  const base = baseHarness({ ssm, stackRoleArns });
+  const calls = [];
+  const logs = [];
+  let createdRoleName = null;
+  const page1Versions = Array.from({ length: 1001 }, (_, i) => ({
+    Key: `runs/${i}/result.json`,
+    VersionId: `v${i}`,
+  }));
+  const deletedChunks = [];
+
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "iam create-role") {
+      createdRoleName = args[args.indexOf("--role-name") + 1];
+      return { Role: { RoleName: createdRoleName, Arn: `arn:aws:iam::111122223333:role/${createdRoleName}` } };
+    }
+    if (cmd === "s3api list-object-versions" && args[args.indexOf("--bucket") + 1] === "mar-artifacts-bucket") {
+      if (!args.includes("--key-marker")) {
+        return {
+          Versions: page1Versions,
+          DeleteMarkers: [{ Key: "runs/dm/marker", VersionId: "dm0" }],
+          IsTruncated: true,
+          NextKeyMarker: "page2-key",
+          NextVersionIdMarker: "page2-ver",
+        };
+      }
+      return {
+        Versions: [{ Key: "deployments/latest.json", VersionId: "v-page2" }],
+        DeleteMarkers: [{ Key: "deployments/old.json", VersionId: "dm-page2" }],
+        IsTruncated: false,
+      };
+    }
+    if (cmd === "s3api delete-objects" && args[args.indexOf("--bucket") + 1] === "mar-artifacts-bucket") {
+      const payload = JSON.parse(args[args.indexOf("--delete") + 1]);
+      deletedChunks.push(payload.Objects);
+      if (payload.Objects.some((o) => o.Key === "runs/0/result.json")) {
+        return {
+          Errors: [{ Key: "runs/0/result.json", VersionId: "v0", Code: "AccessDenied" }],
+        };
+      }
+      return { Deleted: payload.Objects };
+    }
+    return base.aws(args);
+  };
+
+  await assert.rejects(
+    () =>
+      uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+        aws,
+        sleep: async () => {},
+        log: (m) => logs.push(m),
+      }),
+    /COMPLIANCE Object Lock prevents deletion/,
+  );
+
+  // Page 1 had 1002 items (2 chunks: 1000 + 2) and Page 2 had 2 items (1 chunk: 2).
+  assert.equal(deletedChunks.length, 3);
+  assert.equal(deletedChunks[0].length, 1000);
+  assert.equal(deletedChunks[1].length, 2);
+  assert.deepEqual(deletedChunks[2], [
+    { Key: "deployments/latest.json", VersionId: "v-page2" },
+    { Key: "deployments/old.json", VersionId: "dm-page2" },
+  ]);
+
+  assert.equal(
+    calls.some((a) => `${a[0]} ${a[1]}` === "s3api delete-bucket" && a[a.indexOf("--bucket") + 1] === "mar-artifacts-bucket"),
+    false,
+  );
+  assert.ok(
+    calls.some(
+      (a) => `${a[0]} ${a[1]}` === "backup delete-backup-vault" && a[a.indexOf("--backup-vault-name") + 1] === "mar-assets-vault",
+    ),
+  );
+  assert.ok(
+    calls.some(
+      (a) => `${a[0]} ${a[1]}` === "ecr delete-repository" && a[a.indexOf("--repository-name") + 1] === "mar-images" && a.includes("--force"),
+    ),
+  );
+  const ssmDeleteCall = calls.find((a) => `${a[0]} ${a[1]}` === "ssm delete-parameters");
+  assert.ok(ssmDeleteCall);
+  for (const param of ssm) assert.ok(ssmDeleteCall.includes(param));
+  assert.ok(
+    calls.some((a) => `${a[0]} ${a[1]}` === "iam delete-role" && a[a.indexOf("--role-name") + 1] === createdRoleName),
+  );
+  const summaryLog = logs.find((l) => l.includes('"action": "executed"'));
+  assert.ok(summaryLog);
+  const parsedSummary = JSON.parse(summaryLog);
+  assert.equal(parsedSummary.retainedLockedBuckets.length, 1);
+  assert.equal(parsedSummary.retainedLockedBuckets[0].bucket, "mar-artifacts-bucket");
+});
+
+test("Defect 4: lock-free buckets with RoleARN stacks exit cleanly and delete bucket, vault, ECR, SSM, and temp role", async () => {
+  const stackRoleArns = {
+    MultiAgentReviewer: "arn:aws:iam::111122223333:role/DeploymentRole",
+    MultiAgentReviewerLifecycle: "arn:aws:iam::111122223333:role/DeploymentRole",
+    MarAssets: "arn:aws:iam::111122223333:role/AssetsDeploymentRole",
+  };
+  const { aws, calls } = baseHarness({
+    ssm: ["/multi-agent-reviewer/management/config"],
+    lockedBucket: false,
+    stackRoleArns,
+  });
+  const logs = [];
+  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+    aws,
+    sleep: async () => {},
+    log: (m) => logs.push(m),
+  });
+  assert.ok(
+    calls.some((a) => `${a[0]} ${a[1]}` === "s3api delete-bucket" && a[a.indexOf("--bucket") + 1] === "mar-artifacts-bucket"),
+  );
+  const summary = JSON.parse(logs.find((l) => l.includes('"action": "executed"')));
+  assert.deepEqual(summary.retainedLockedBuckets, []);
 });
