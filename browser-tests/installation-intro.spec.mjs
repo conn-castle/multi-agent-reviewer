@@ -164,7 +164,15 @@ test("invalid SSO details and duplicate AWS destinations retain the form and off
  await page.getByRole("button",{name:"Continue",exact:true}).click();expect(state.starts).toHaveLength(0);await expect(page.getByRole("alert")).toBeVisible();
  await page.getByRole("textbox",{name:"AWS access portal URL",exact:true}).fill("https://example.awsapps.com/start");
  await page.getByRole("button",{name:"Continue",exact:true}).click();
- await expect(page.getByText(/Sign in through your AWS access portal.*example\.awsapps\.com/)).toBeVisible();
+ const ssoLink=page.getByRole("link",{name:/Sign in through your AWS access portal.*example\.awsapps\.com/});
+ await expect(ssoLink).toBeVisible();
+ await expect(ssoLink).toHaveAttribute("href","https://example.awsapps.com/start/#/console?account_id=012345678901");
+ await expect(ssoLink).toHaveAttribute("target","_blank");
+ await expect(ssoLink).toHaveAttribute("rel",/\bnoopener\b/);
+ await expect(ssoLink).toHaveAttribute("rel",/\bnoreferrer\b/);
+ await expect(page.getByText(/Already signed in\? Skip to Open AWS\./)).toBeVisible();
+ await expect(page.getByText(/verify account 012345678901/)).toBeVisible();
+ await expect(page.getByRole("button",{name:"Open AWS ↗",exact:true})).toHaveCount(1);
  expect(state.starts).toHaveLength(0);
  await page.getByRole("button",{name:"Edit details",exact:true}).click();
  await page.getByRole("combobox",{name:"How do you sign in to AWS?",exact:true}).selectOption("console");
@@ -173,6 +181,71 @@ test("invalid SSO details and duplicate AWS destinations retain the form and off
  await page.getByRole("button",{name:"Open AWS ↗",exact:true}).click();
  await expect(page.getByRole("alert")).toContainText("already has a saved setup");
  await expect(page.getByRole("link",{name:"Continue existing installation",exact:true})).toHaveAttribute("href",`/install?installation=${id}&step=continue`);
+});
+
+test("SSO Option 3 links Step 1 to the portal account selector, opens Quick Create directly, and survives reload",async({page,context})=>{
+ const state=await api(page);
+ await context.route("https://*.console.aws.amazon.com/**",r=>r.fulfill({body:"AWS approval boundary",contentType:"text/html"}));
+ await page.goto(origin+"/install");
+ await details(page);
+ await page.getByRole("combobox",{name:"How do you sign in to AWS?",exact:true}).selectOption("sso");
+ await page.getByRole("textbox",{name:"AWS access portal URL",exact:true}).fill("https://example.awsapps.com/start");
+ await page.getByRole("button",{name:"Continue",exact:true}).click();
+
+ const expectedPortalHref="https://example.awsapps.com/start/#/console?account_id=012345678901";
+ const step1Link=page.getByRole("link",{name:/Sign in through your AWS access portal.*example\.awsapps\.com/});
+ await expect(step1Link).toBeVisible();
+ await expect(step1Link).toHaveAttribute("href",expectedPortalHref);
+ await expect(step1Link).toHaveAttribute("target","_blank");
+ await expect(step1Link).toHaveAttribute("rel",/\bnoopener\b/);
+ await expect(step1Link).toHaveAttribute("rel",/\bnoreferrer\b/);
+ await expect(page.getByText(/Already signed in\? Skip to Open AWS\./)).toBeVisible();
+ await expect(page.getByText(/verify account 012345678901/)).toBeVisible();
+ await expect(page.getByRole("button",{name:"Open AWS ↗",exact:true})).toHaveCount(1);
+
+ const popup=context.waitForEvent("page");
+ await page.getByRole("button",{name:"Open AWS ↗",exact:true}).click();
+ const aws=await popup;
+ await expect(aws).toHaveURL(/^https:\/\/us-east-1\.console\.aws\.amazon\.com\/cloudformation\/home\?region=us-east-1#\/stacks\/create\/review\?/);
+ const opened=new URL(aws.url());
+ expect(opened.hostname).not.toContain("awsapps.com");
+ expect(opened.search).toBe("?region=us-east-1");
+ const openedParams=new URLSearchParams(opened.hash.slice("#/stacks/create/review?".length));
+ expect(openedParams.get("param_DownloadToken")).toBe("d".repeat(43));
+ expect(openedParams.get("param_SetupToken")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+ expect(openedParams.get("param_ExpectedAWSAccount")).toBe("012345678901");
+ await aws.close();
+
+ await expect(page).toHaveURL(`${origin}/install?installation=${id}&step=continue`);
+ await page.reload();
+ await expect(page.getByRole("heading",{name:"Approve setup in the AWS tab.",exact:true})).toBeVisible();
+ await expect(step1Link).toBeVisible();
+ await expect(step1Link).toHaveAttribute("href",expectedPortalHref);
+ await expect(page.getByRole("button",{name:"Open AWS ↗",exact:true})).toHaveCount(1);
+ expect(state.starts).toHaveLength(1);
+
+ const reopenedPopup=context.waitForEvent("page");
+ await page.getByRole("button",{name:"Open AWS ↗",exact:true}).click();
+ const reopened=await reopenedPopup;
+ await expect(reopened).toHaveURL(opened.href);
+ await reopened.close();
+});
+
+test("SSO launch without portalUrl renders Step 1 as plain text while keeping Open AWS and account verification",async({page})=>{
+ const state=await api(page);state.saved=true;
+ const token="s".repeat(43),release="a".repeat(64);
+ const approvalParams=new URLSearchParams({templateURL:"https://assets.s3.us-east-1.amazonaws.com/starter.json",stackName:"MultiAgentReviewerSetup",param_InstallationID:id,param_ReleaseID:release,param_ExpectedAWSAccount:"012345678901",param_SetupToken:token});
+ const approval=`https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?${approvalParams}`;
+ await page.addInitScript(({id,token,release,approval})=>{
+  sessionStorage.setItem("mar-install-launch:"+id,JSON.stringify({token,region:"us-east-1",release,step:3,accountId:"012345678901",admin:"fixture",mode:"sso",approval,approvedAt:Date.now()}));
+ },{id,token,release,approval});
+ await page.goto(`${origin}/install?installation=${id}&step=continue`);
+ await expect(page.getByRole("heading",{name:"Approve setup in the AWS tab.",exact:true})).toBeVisible();
+ await expect(page.getByText(/Sign in through your AWS access portal/)).toBeVisible();
+ await expect(page.getByRole("link",{name:/Sign in through your AWS access portal/})).toHaveCount(0);
+ await expect(page.getByText(/Already signed in\? Skip to Open AWS\./)).toBeVisible();
+ await expect(page.getByText(/verify account 012345678901/)).toBeVisible();
+ await expect(page.getByRole("button",{name:"Open AWS ↗",exact:true})).toHaveCount(1);
 });
 
 test("cleanup gives scoped AWS instructions, retains failed removal, and keeps the receipt available after reload on mobile",async({page})=>{

@@ -97,23 +97,29 @@ test("SSO links cannot send installation authorization to an untrusted portal", 
     );
 });
 
-test("SSO shortcut retains the complete installation destination and leaves AWS role selection open", () => {
-  const target =
-    "https://us-east-2.console.aws.amazon.com/cloudformation/home?region=us-east-2#/stacks/create/review?templateURL=https%3A%2F%2Ffixture.s3.amazonaws.com%2Fstarter.json&param_SetupToken=synthetic_token-123&param_InstallationID=fixture";
-  const url = new URL(
-    awsSSOConsoleURL(
-      parseAWSSSO(
-        "https://example.awsapps.com/start/#/console?account_id=999999999999&role_name=OldRole&destination=https%3A%2F%2Fattacker.example",
-        "012345678901",
-      ),
-      target,
-    ),
-  );
-  assert.equal(url.origin + url.pathname, "https://example.awsapps.com/start/");
-  assert.equal(url.search, "");
-  const parameters = new URLSearchParams(url.hash.slice("#/console?".length));
-  assert.deepEqual([...parameters.keys()], ["account_id", "destination"]);
-  assert.equal(parameters.get("account_id"), "012345678901");
-  assert.equal(parameters.get("destination"), target);
-  assert.equal(parameters.has("role_name"), false);
+test("SSO shortcut opens only the portal account selector without a CloudFormation destination", () => {
+  for (const [portal, expectedBase] of [
+    [
+      "https://example.awsapps.com/start/#/console?account_id=999999999999&role_name=OldRole&destination=https%3A%2F%2Fattacker.example",
+      "https://example.awsapps.com/start/",
+    ],
+    [
+      "https://ssoins-1234567890abcdef.portal.us-east-1.app.aws/",
+      "https://ssoins-1234567890abcdef.portal.us-east-1.app.aws/",
+    ],
+    [
+      "https://ssoins-1234567890abcdef.us-east-1.portal.amazonaws.com/",
+      "https://ssoins-1234567890abcdef.us-east-1.portal.amazonaws.com/",
+    ],
+  ]) {
+    const url = new URL(awsSSOConsoleURL(parseAWSSSO(portal, "012345678901")));
+    assert.equal(url.origin + url.pathname, expectedBase);
+    assert.equal(url.search, "");
+    assert.equal(url.href, `${expectedBase}#/console?account_id=012345678901`);
+    const parameters = new URLSearchParams(url.hash.slice("#/console?".length));
+    assert.deepEqual([...parameters.keys()], ["account_id"]);
+    assert.equal(parameters.get("account_id"), "012345678901");
+    assert.equal(parameters.has("destination"), false);
+    assert.equal(parameters.has("role_name"), false);
+  }
 });

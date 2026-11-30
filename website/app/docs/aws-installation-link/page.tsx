@@ -16,10 +16,12 @@ export default function AWSInstallationLink() {
     >
       <h2 id="what-the-link-contains">What the link contains</h2>
       <p>
-        In MAR’s installer, <strong>Open AWS</strong> opens a CloudFormation{" "}
-        <strong>Quick create stack</strong> destination. If you selected IAM
-        Identity Center, AWS first opens the access portal you entered and then
-        passes the destination to your console session.
+        In MAR’s installer, <strong>Open AWS</strong> always opens a direct
+        CloudFormation <strong>Quick create stack</strong> destination. If you
+        selected IAM Identity Center, Step 1 in the guide provides a separate
+        link to open your access portal for the selected account first; once
+        signed in, <strong>Open AWS</strong> opens the CloudFormation form
+        directly without passing setup tokens through the SSO portal.
       </p>
       <ul>
         <li>
@@ -47,8 +49,9 @@ export default function AWSInstallationLink() {
       <ol>
         <li>
           Check that you are on an AWS-hosted sign-in or console page. For IAM
-          Identity Center, use your organization’s AWS-hosted access portal URL
-          and choose the intended account and deployment role.
+          Identity Center, sign in through the Step 1 link to your
+          organization’s AWS-hosted access portal and choose the intended
+          account and deployment role before choosing <strong>Open AWS</strong>.
         </li>
         <li>
           In the AWS console, compare the 12-digit account ID and Region with

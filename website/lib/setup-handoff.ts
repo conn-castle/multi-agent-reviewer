@@ -20,6 +20,7 @@ export type Launch = {
   accountId: string;
   admin: string;
   mode: "console" | "sso";
+  portalUrl?: string;
   // The exact AWS approval this tab opened, reusable until its 8-hour
   // download authorization ends; never stored by MAR.
   approval?: string;
@@ -34,16 +35,38 @@ export function saveLaunch(installation: string, launch: Launch) {
 
 export function readLaunch(installation: string): Launch | null {
   try {
+    if (typeof sessionStorage === "undefined") return null;
     const value = JSON.parse(
       sessionStorage.getItem(STORAGE + installation) ?? "null",
     );
-    return value &&
-      /^[a-f0-9]{64}$/.test(value.release) &&
-      /^[a-z]{2}-[a-z]+-\d+$/.test(value.region) &&
-      /^[A-Za-z0-9_-]{43}$/.test(value.token) &&
-      value.step === 3
-      ? value
-      : null;
+    if (
+      !value ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      typeof value.release !== "string" ||
+      !/^[a-f0-9]{64}$/.test(value.release) ||
+      typeof value.region !== "string" ||
+      !/^[a-z]{2}-[a-z]+-\d+$/.test(value.region) ||
+      typeof value.token !== "string" ||
+      !/^[A-Za-z0-9_-]{43}$/.test(value.token) ||
+      value.step !== 3 ||
+      typeof value.accountId !== "string" ||
+      !/^\d{12}$/.test(value.accountId) ||
+      typeof value.admin !== "string" ||
+      !value.admin.trim() ||
+      (value.mode !== "console" && value.mode !== "sso")
+    )
+      return null;
+    if (value.mode === "sso" && typeof value.portalUrl === "string") {
+      try {
+        value.portalUrl = parseAWSSSO(value.portalUrl, value.accountId).portal;
+      } catch {
+        delete value.portalUrl;
+      }
+    } else {
+      delete value.portalUrl;
+    }
+    return value;
   } catch {
     return null;
   }
@@ -68,33 +91,13 @@ export function savedApproval(
     return null;
   if (now - launch.approvedAt! >= APPROVAL_LIFETIME) return { expired: true };
   try {
-    let target = new URL(launch.approval);
+    const target = new URL(launch.approval);
     if (target.username || target.password || target.port) return null;
-    if (launch.mode === "sso") {
-      const portal = parseAWSSSO(
-        target.origin + target.pathname,
-        launch.accountId,
-      );
-      const shortcut = new URLSearchParams(
-        target.hash.slice("#/console?".length),
-      );
-      if (
-        portal.portal !== target.origin + target.pathname ||
-        target.search ||
-        !target.hash.startsWith("#/console?") ||
-        [...shortcut.keys()].join() !== "account_id,destination" ||
-        shortcut.get("account_id") !== launch.accountId
-      )
-        return null;
-      target = new URL(shortcut.get("destination")!);
-    }
     const parameters = new URLSearchParams(
       target.hash.slice("#/stacks/create/review?".length),
     );
     return target.origin ===
       `https://${launch.region}.console.aws.amazon.com` &&
-      !target.username &&
-      !target.password &&
       target.pathname === "/cloudformation/home" &&
       target.search === `?region=${launch.region}` &&
       target.hash.startsWith("#/stacks/create/review?") &&

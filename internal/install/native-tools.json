@@ -49,9 +49,9 @@
       "payload_sha256": "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48"
     },
     "grok": {
-      "version": "1.0.92",
-      "url": "https://x.ai/cli/grok-1.0.92-linux-x86_64",
-      "sha256": "add4d201dbf2c0bd6077a36feb55a76939de30bae48dbb06f16b2307d38ceacb",
+      "version": "1.0.96",
+      "url": "https://x.ai/cli/grok-1.0.96-linux-x86_64",
+      "sha256": "1b4b99dd057eed06065988c046f3045bb3da27f698cc9a2e5d1f934b08f5ea1f",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/grok/grok",

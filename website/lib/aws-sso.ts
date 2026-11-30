@@ -38,18 +38,17 @@ export function parseAWSSSO(portal: string, accountId: string): AWSSSO {
   const account = accountId.trim();
   if (!/^\d{12}$/.test(account))
     throw new Error("Enter the 12-digit AWS account ID to install into.");
-  // Discard portal navigation/login state; MAR supplies its own destination.
+  // Discard pasted portal navigation/login state; MAR supplies only the target account.
   return {
     portal: `${url.origin}${classic ? "/start/" : "/"}`,
     accountId: account,
   };
 }
 
-export function awsSSOConsoleURL(sso: AWSSSO, destination: string): string {
+export function awsSSOConsoleURL(sso: AWSSSO): string {
   const url = new URL(sso.portal);
   url.hash = `/console?${new URLSearchParams({
     account_id: sso.accountId,
-    destination,
   })}`;
   return url.href;
 }

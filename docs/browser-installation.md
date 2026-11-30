@@ -63,35 +63,45 @@ transfer evidence, protected inventory and the required pre-cutover procedure.
 
 For AWS sign-in, the installation form supports the standard AWS console or
 IAM Identity Center (SSO). SSO asks for the AWS-hosted access portal URL and the
-12-digit target account ID, then opens an AWS console shortcut with the complete
-installation destination. AWS handles authentication and role selection; MAR
-does not specify a role. The portal URL remains browser-only. The selected account
-ID and region are saved with the installation so its owner can identify it later;
-this grants no vendor AWS access.
+12-digit target account ID. Instead of wrapping the CloudFormation Quick-Create
+destination inside the IAM Identity Center portal shortcut, Step 1 in the guide
+links directly to `<portal>#/console?account_id=<id>` (account selection only,
+with no `destination` parameter), while **Open AWS** always opens the direct
+CloudFormation Quick-Create URL (`https://<region>.console.aws.amazon.com/cloudformation/home?region=<region>#/stacks/create/review?...`).
+AWS handles authentication and role selection; MAR does not specify a role. The
+portal URL remains browser-only (`sessionStorage` in that tab so the Step 1 link
+survives reloads). The selected account ID and region are saved with the
+installation so its owner can identify it later; this grants no vendor AWS
+access.
 
 MAR puts installation parameters, including the temporary `param_DownloadToken`
-and `param_SetupToken` bearers, only in URL fragments of the links it opens.
-Later AWS redirects can move them into query strings, which server, proxy and
-history records may retain. The signed-out console page moves its fragment into
-a `hashArgs` query parameter (unauthenticated response, 2026-10-17). Static
-inspection of the AWS access portal bundle published 2026-10-13
-(`https://assets.sso-portal.us-east-1.amazonaws.com/2026-10-13-09-40-59-803/main.js`,
-SHA-256 `c413799291893b1a54a137605d6924606212a9b80446da55e3e121f5f62a51e9`)
-shows it sending the shortcut destination to AWS sign-in as a `Destination`
-query parameter and able to include its deep link in its sign-in request. This
-is not an observed authenticated handoff, and whether an external identity
-provider receives these values is unverified. See
-[bearer scope](#distribution-interface-and-data).
+and `param_SetupToken` bearers, only in URL `#/` fragments of the direct
+CloudFormation Quick-Create link opened by **Open AWS**. MAR’s Step 1 portal
+link omits `destination`, `param_DownloadToken`, and `param_SetupToken`
+entirely, so the portal shortcut never places those tokens in
+`signin.aws.amazon.com/federation` query strings (`Destination=` or
+triple-encoded `Issuer=`) and MAR adds zero bytes to
+`signin.aws.amazon.com/federation` HTTP request heads (empirically verified
+live to enforce a ~16 KB total request-head limit returning empty-body
+`HTTP 400` for multi-account users with large `aws.amazon.com` cookie jars). If
+**Open AWS** is opened without an active AWS console session, signed-out
+CloudFormation redirects still move the fragment into a `hashArgs` query
+parameter on AWS sign-in—which server, proxy, and browser history records may
+retain, and whether AWS later forwards those values during downstream sign-in
+or external identity-provider redirects is unverified—so SSO users should sign
+in via the Step 1 portal link first before clicking **Open AWS**, and always
+keep installation links private. See [bearer scope](#distribution-interface-and-data).
 
 Portal validation accepts commercial AWS `*.awsapps.com/start` and regional
 IAM Identity Center portal formats. It requires HTTPS, rejects credentials,
 nonstandard ports, unrelated hosts and unexpected paths, and normalizes the
-portal base while dropping pasted query/fragment navigation. The generated
-shortcut supplies the explicitly entered account and installation destination.
-Custom company redirect domains must use their underlying AWS-hosted portal URL.
-Validation happens before installation reservation/download authorization.
-Browser tests intercept the external handoff; live SSO role selection and
-destination preservation still require qualification with real AWS sign-in.
+portal base while dropping pasted query/fragment navigation. The Step 1 link
+supplies only the explicitly entered `account_id`. Custom company redirect
+domains must use their underlying AWS-hosted portal URL. Validation happens
+before installation reservation/download authorization. Browser tests verify
+the Step 1 portal link, direct CloudFormation **Open AWS** handoff, and reload
+persistence while intercepting external AWS requests; live SSO sign-in and
+role selection still require qualification with real AWS sign-in.
 
 Commercial licensing, trials, and Stripe billing are managed separately in your
 MAR account at [multiagentreviewer.com/account](https://multiagentreviewer.com/account)

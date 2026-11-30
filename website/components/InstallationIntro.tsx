@@ -190,11 +190,24 @@ export default function InstallationIntro({
               if (approval && "url" in approval) {
                 setHandoffURL(approval.url);
                 setPopupBlocked(Boolean(launch.blocked));
-                // The validated SSO approval names the portal the guide shows.
-                if (launch.mode === "sso")
-                  setSSOPortal(new URL(approval.url).origin);
               } else setApprovalExpired(Boolean(approval));
+              if (
+                launch.mode === "sso" &&
+                typeof launch.portalUrl === "string"
+              ) {
+                try {
+                  setSSOPortal(
+                    parseAWSSSO(launch.portalUrl, launch.accountId).portal,
+                  );
+                } catch {
+                  setSSOPortal("");
+                }
+              } else {
+                setSSOPortal("");
+              }
               setWizardStep(launch.step);
+            } else {
+              setSSOPortal("");
             }
           }
         }
@@ -339,8 +352,7 @@ export default function InstallationIntro({
       // The server stores validated display selections; setup/download tokens
       // remain scoped authorizations and never enter installation display data.
       const target = `https://${region}.console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/create/review?${parameters}`;
-      const handoff = sso ? awsSSOConsoleURL(sso, target) : target;
-      setHandoffURL(handoff);
+      setHandoffURL(target);
       setSavedInstallation({
         id: release.installation_id,
         status: "unlinked",
@@ -363,7 +375,8 @@ export default function InstallationIntro({
           accountId: awsAccountId.trim(),
           admin: profile.login,
           mode: awsSignIn === "sso" ? "sso" : "console",
-          approval: handoff,
+          ...(sso ? { portalUrl: sso.portal } : {}),
+          approval: target,
           approvedAt: Date.now(),
           blocked: !awsTab || awsTab.closed,
         });
@@ -375,7 +388,7 @@ export default function InstallationIntro({
         "",
         `/install?installation=${release.installation_id}&step=continue`,
       );
-      if (awsTab && !awsTab.closed) awsTab.location.replace(handoff);
+      if (awsTab && !awsTab.closed) awsTab.location.replace(target);
     } catch (error) {
       awsTab?.close();
       if (error instanceof ExistingInstallation) setExistingId(error.id);
@@ -426,7 +439,17 @@ export default function InstallationIntro({
         recovery={!continueSetup}
       />
     );
-  if (wizardStep && workspace)
+  if (wizardStep && workspace) {
+    const validatedSSO =
+      awsSignIn === "sso"
+        ? (() => {
+            try {
+              return parseAWSSSO(ssoPortal, awsAccountId);
+            } catch {
+              return null;
+            }
+          })()
+        : null;
     return (
       <InstallationWizard
         step={wizardStep}
@@ -456,19 +479,14 @@ export default function InstallationIntro({
               : awsSignIn === "sso"
                 ? "sso"
                 : "console",
-          portalHost:
-            awsSignIn === "sso"
-              ? (() => {
-                  try {
-                    return new URL(ssoPortal.trim()).host;
-                  } catch {
-                    return undefined;
-                  }
-                })()
-              : undefined,
+          portalHost: validatedSSO
+            ? new URL(validatedSSO.portal).host
+            : undefined,
+          portalURL: validatedSSO ? awsSSOConsoleURL(validatedSSO) : undefined,
         }}
       />
     );
+  }
   return (
     <section className="setup installation-setup">
       <a className="back" href={signIn ? "/" : "/account#installations"}>

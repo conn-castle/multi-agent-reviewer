@@ -38,6 +38,7 @@ export type WizardContext = {
   admin: string;
   mode: "console" | "sso" | null;
   portalHost?: string;
+  portalURL?: string;
 };
 
 // The overall installation steps, shared with the private AWS setup pages.
@@ -171,10 +172,26 @@ function GuideSteps({ context }: { context: WizardContext }) {
       <li>
         {context.mode === "sso" ? (
           <>
-            Sign in through your AWS access portal
-            {context.portalHost ? ` (${context.portalHost})` : ""}, choose
-            account <strong>{context.accountId}</strong> and a role that can
-            create CloudFormation stacks and IAM roles.
+            {context.portalURL ? (
+              <a
+                href={context.portalURL}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Sign in through your AWS access portal
+                {context.portalHost ? ` (${context.portalHost})` : ""}{" "}
+                <span aria-hidden="true">↗</span>
+                <span className="sr-only"> (opens in a new tab)</span>
+              </a>
+            ) : (
+              <>
+                Sign in through your AWS access portal
+                {context.portalHost ? ` (${context.portalHost})` : ""}
+              </>
+            )}
+            , choose account <strong>{context.accountId}</strong> and a role
+            that can create CloudFormation stacks and IAM roles. Already signed
+            in? Skip to <strong>Open AWS</strong>.
           </>
         ) : (
           <>
@@ -184,9 +201,12 @@ function GuideSteps({ context }: { context: WizardContext }) {
         )}
       </li>
       <li>
-        On <strong>Quick create stack</strong>, keep the prefilled details,
-        acknowledge the IAM permissions and choose <strong>Create stack</strong>
-        .
+        On <strong>Quick create stack</strong>, verify account{" "}
+        <strong>{context.accountId}</strong> and your deployment role in the
+        top-right AWS account menu (if another session is active, switch to that
+        account and reopen <strong>Open AWS</strong> from here), keep the
+        prefilled details, acknowledge the IAM permissions and choose{" "}
+        <strong>Create stack</strong>.
       </li>
       <li>
         When the setup stack shows <strong>CREATE_COMPLETE</strong>, come back
