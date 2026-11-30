@@ -981,3 +981,712 @@ test("Defect 4: lock-free buckets with RoleARN stacks exit cleanly and delete bu
   const summary = JSON.parse(logs.find((l) => l.includes('"action": "executed"')));
   assert.deepEqual(summary.retainedLockedBuckets, []);
 });
+
+test("starter-fix: tolerates initial ROLLBACK_FAILED and UPDATE_ROLLBACK_FAILED polls before DELETE_IN_PROGRESS and finishes cleanup", async () => {
+  const stackRoleArns = {
+    MultiAgentReviewer: "arn:aws:iam::111122223333:role/DeploymentRole",
+    MultiAgentReviewerLifecycle: "arn:aws:iam::111122223333:role/DeploymentRole",
+    MarAssets: "arn:aws:iam::111122223333:role/AssetsDeploymentRole",
+  };
+  const ssm = ["/multi-agent-reviewer/setup/identity", "/multi-agent-reviewer/management/config"];
+  const base = baseHarness({ ssm, stackRoleArns });
+  const calls = [];
+  let createdRoleName = null;
+  const pollsAfterDelete = {
+    MultiAgentReviewer: 0,
+    MultiAgentReviewerLifecycle: 0,
+  };
+  const deleteRequested = new Set();
+
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "iam create-role") {
+      createdRoleName = args[args.indexOf("--role-name") + 1];
+      return { Role: { RoleName: createdRoleName, Arn: `arn:aws:iam::111122223333:role/${createdRoleName}` } };
+    }
+    if (cmd === "cloudformation list-stack-resources") {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            { LogicalResourceId: "Control", ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: "MultiAgentReviewerLifecycle", ResourceStatus: "CREATE_COMPLETE" },
+            { LogicalResourceId: "RecoveryCache", ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "mar-recovery-cache", ResourceStatus: "CREATE_COMPLETE" },
+            { LogicalResourceId: "PreUpdateVault", ResourceType: "AWS::Backup::BackupVault", PhysicalResourceId: "mar-preupdate-vault", ResourceStatus: "CREATE_COMPLETE" },
+            { LogicalResourceId: "RecoveryKey", ResourceType: "AWS::KMS::Key", PhysicalResourceId: "key-123", ResourceStatus: "CREATE_COMPLETE" },
+            { LogicalResourceId: "PhaseWorker", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "MultiAgentReviewerLifecycle-PhaseWorker", ResourceStatus: "CREATE_COMPLETE" },
+            { LogicalResourceId: "AlarmFailureErrors7340BB18", ResourceType: "AWS::CloudWatch::Alarm", ResourceStatus: "CREATE_FAILED" },
+          ],
+        };
+      }
+    }
+    if (cmd === "cloudformation delete-stack") {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewer" || name === "MultiAgentReviewerLifecycle") {
+        deleteRequested.add(name);
+        return {};
+      }
+    }
+    if (cmd === "cloudformation describe-stacks") {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        if (!deleteRequested.has(name)) {
+          return { Stacks: [{ StackName: name, StackStatus: "ROLLBACK_FAILED", RoleARN: stackRoleArns[name] }] };
+        }
+        pollsAfterDelete[name]++;
+        if (pollsAfterDelete[name] <= 2) {
+          return { Stacks: [{ StackName: name, StackStatus: "ROLLBACK_FAILED", RoleARN: stackRoleArns[name] }] };
+        }
+        if (pollsAfterDelete[name] === 3) {
+          return { Stacks: [{ StackName: name, StackStatus: "DELETE_IN_PROGRESS", RoleARN: stackRoleArns[name] }] };
+        }
+        throw makeError(`Stack with id ${name} does not exist`, "ValidationError");
+      }
+      if (name === "MultiAgentReviewer") {
+        if (!deleteRequested.has(name)) {
+          return { Stacks: [{ StackName: name, StackStatus: "UPDATE_ROLLBACK_FAILED", RoleARN: stackRoleArns[name] }] };
+        }
+        pollsAfterDelete[name]++;
+        if (pollsAfterDelete[name] === 1) {
+          return { Stacks: [{ StackName: name, StackStatus: "UPDATE_ROLLBACK_FAILED", RoleARN: stackRoleArns[name] }] };
+        }
+        if (pollsAfterDelete[name] === 2) {
+          return { Stacks: [{ StackName: name, StackStatus: "DELETE_IN_PROGRESS", RoleARN: stackRoleArns[name] }] };
+        }
+        return { Stacks: [{ StackName: name, StackStatus: "DELETE_COMPLETE", RoleARN: stackRoleArns[name] }] };
+      }
+    }
+    return base.aws(args);
+  };
+
+  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+    maxWaitAttempts: 10,
+    preDeleteGraceAttempts: 4,
+  });
+
+  assert.equal(pollsAfterDelete.MultiAgentReviewerLifecycle, 4);
+  assert.equal(pollsAfterDelete.MultiAgentReviewer, 3);
+  assert.ok(calls.some((a) => `${a[0]} ${a[1]}` === "s3api delete-bucket" && a.includes("mar-artifacts-bucket")));
+  assert.ok(calls.some((a) => `${a[0]} ${a[1]}` === "ssm delete-parameters"));
+  assert.ok(calls.some((a) => `${a[0]} ${a[1]}` === "iam delete-role" && a.includes(createdRoleName)));
+  assert.equal(calls.some((a) => a.includes("--retain-resources")), false);
+});
+
+test("starter-fix: ROLLBACK_FAILED transitioning to DELETE_FAILED (with or without DELETE_IN_PROGRESS) fails immediately and cleans up temp role", async () => {
+  for (const sawDeleting of [true, false]) {
+    const stackRoleArns = {
+      MultiAgentReviewerLifecycle: "arn:aws:iam::111122223333:role/DeploymentRole",
+    };
+    const base = baseHarness({ ssm: [], stackRoleArns });
+    const calls = [];
+    let createdRoleName = null;
+    let deleted = false;
+    let lifecyclePolls = 0;
+
+    const aws = (args) => {
+      calls.push(args);
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "iam create-role") {
+        createdRoleName = args[args.indexOf("--role-name") + 1];
+        return { Role: { RoleName: createdRoleName, Arn: `arn:aws:iam::111122223333:role/${createdRoleName}` } };
+      }
+      if (cmd === "cloudformation list-stack-resources" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            {
+              LogicalResourceId: "RecoveryCache",
+              ResourceType: "AWS::S3::Bucket",
+              PhysicalResourceId: "mar-recovery-cache",
+              ResourceStatus: "DELETE_FAILED",
+              ResourceStatusReason: "Bucket is not empty",
+            },
+          ],
+        };
+      }
+      if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        deleted = true;
+        return {};
+      }
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        if (!deleted) {
+          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_FAILED", RoleARN: stackRoleArns.MultiAgentReviewerLifecycle }] };
+        }
+        lifecyclePolls++;
+        if (sawDeleting && lifecyclePolls === 1) {
+          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS", RoleARN: stackRoleArns.MultiAgentReviewerLifecycle }] };
+        }
+        return {
+          Stacks: [{
+            StackName: "MultiAgentReviewerLifecycle",
+            StackStatus: "DELETE_FAILED",
+            StackStatusReason: "Bucket is not empty",
+            RoleARN: stackRoleArns.MultiAgentReviewerLifecycle,
+          }],
+        };
+      }
+      return base.aws(args);
+    };
+
+    await assert.rejects(
+      () =>
+        uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+          aws,
+          sleep: async () => {},
+          log: () => {},
+          maxWaitAttempts: 10,
+          preDeleteGraceAttempts: 5,
+        }),
+      /RecoveryCache \(AWS::S3::Bucket\): Bucket is not empty/,
+    );
+
+    assert.equal(lifecyclePolls, sawDeleting ? 2 : 1);
+    assert.equal(calls.some((a) => a.includes("--retain-resources")), false);
+    assert.ok(calls.some((a) => `${a[0]} ${a[1]}` === "iam delete-role" && a.includes(createdRoleName)));
+  }
+});
+
+test("starter-fix: stalled ROLLBACK_FAILED fails fast after preDeleteGraceAttempts without waiting maxWaitAttempts or calling --retain-resources", async () => {
+  const stackRoleArns = {
+    MultiAgentReviewerLifecycle: "arn:aws:iam::111122223333:role/DeploymentRole",
+  };
+  const base = baseHarness({ ssm: [], stackRoleArns });
+  const calls = [];
+  let createdRoleName = null;
+  let deleted = false;
+  let lifecyclePolls = 0;
+
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "iam create-role") {
+      createdRoleName = args[args.indexOf("--role-name") + 1];
+      return { Role: { RoleName: createdRoleName, Arn: `arn:aws:iam::111122223333:role/${createdRoleName}` } };
+    }
+    if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+      deleted = true;
+      return {};
+    }
+    if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+      if (!deleted) {
+        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_FAILED", RoleARN: stackRoleArns.MultiAgentReviewerLifecycle }] };
+      }
+      lifecyclePolls++;
+      return {
+        Stacks: [{
+          StackName: "MultiAgentReviewerLifecycle",
+          StackStatus: "ROLLBACK_FAILED",
+          StackStatusReason: "Stuck in rollback",
+          RoleARN: stackRoleArns.MultiAgentReviewerLifecycle,
+        }],
+      };
+    }
+    return base.aws(args);
+  };
+
+  await assert.rejects(
+    () =>
+      uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+        aws,
+        sleep: async () => {},
+        log: () => {},
+        maxWaitAttempts: 20,
+        preDeleteGraceAttempts: 3,
+      }),
+    /remained in ROLLBACK_FAILED and did not transition to DELETE_IN_PROGRESS: Stuck in rollback/,
+  );
+
+  assert.equal(lifecyclePolls, 4);
+  assert.equal(calls.some((a) => a.includes("--retain-resources")), false);
+  assert.ok(calls.some((a) => `${a[0]} ${a[1]}` === "iam delete-role" && a.includes(createdRoleName)));
+});
+
+test("starter-fix: DELETE_FAILED retries --retain-resources once only for all-CloudWatch-Alarm failures and deletes alarms", async () => {
+  // 1. All DELETE_FAILED resources are AWS::CloudWatch::Alarm (one with PhysicalResourceId, one without) -> recovers.
+  {
+    const base = baseHarness({ ssm: [] });
+    const calls = [];
+    let deleteCount = 0;
+    let pollAfterRetry = 0;
+    let retainedArgs = null;
+
+    const aws = (args) => {
+      calls.push(args);
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "cloudformation list-stack-resources" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        if (deleteCount === 0) {
+          return {
+            StackResourceSummaries: [
+              {
+                LogicalResourceId: "AlarmFailureErrors7340BB18",
+                ResourceType: "AWS::CloudWatch::Alarm",
+                PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
+                ResourceStatus: "CREATE_COMPLETE",
+              },
+              {
+                LogicalResourceId: "AlarmReplayErrorsE5FF364B",
+                ResourceType: "AWS::CloudWatch::Alarm",
+                PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmReplayErrorsE5FF364B-XYZ",
+                ResourceStatus: "CREATE_COMPLETE",
+              },
+              {
+                LogicalResourceId: "AlarmAlreadyDeleted123",
+                ResourceType: "AWS::CloudWatch::Alarm",
+                PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmAlreadyDeleted123-OK",
+                ResourceStatus: "CREATE_COMPLETE",
+              },
+              {
+                LogicalResourceId: "AlarmNewlySkipped456",
+                ResourceType: "AWS::CloudWatch::Alarm",
+                PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmNewlySkipped456-SKP",
+                ResourceStatus: "CREATE_COMPLETE",
+              },
+            ],
+          };
+        }
+        return {
+          StackResourceSummaries: [
+            {
+              LogicalResourceId: "AlarmFailureErrors7340BB18",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
+              ResourceStatus: "DELETE_FAILED",
+              ResourceStatusReason: "AccessDenied deleting alarm",
+            },
+            {
+              LogicalResourceId: "AlarmReplayErrorsE5FF364B",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              ResourceStatus: "DELETE_FAILED",
+              ResourceStatusReason: "AccessDenied deleting alarm",
+            },
+            {
+              LogicalResourceId: "AlarmAlreadyDeleted123",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmAlreadyDeleted123-OK",
+              ResourceStatus: "DELETE_COMPLETE",
+            },
+            {
+              LogicalResourceId: "AlarmNewlySkipped456",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmNewlySkipped456-SKP",
+              ResourceStatus: "DELETE_SKIPPED",
+            },
+          ],
+        };
+      }
+      if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        deleteCount++;
+        if (args.includes("--retain-resources")) {
+          retainedArgs = args.slice(args.indexOf("--retain-resources") + 1);
+        }
+        return {};
+      }
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        if (deleteCount === 0) {
+          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "CREATE_COMPLETE" }] };
+        }
+        if (deleteCount === 1) {
+          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
+        }
+        pollAfterRetry++;
+        if (pollAfterRetry === 1) {
+          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
+        }
+        if (pollAfterRetry === 2) {
+          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS" }] };
+        }
+        throw makeError("Stack with id MultiAgentReviewerLifecycle does not exist", "ValidationError");
+      }
+      return base.aws(args);
+    };
+
+    await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+      aws,
+      sleep: async () => {},
+      log: () => {},
+      maxWaitAttempts: 10,
+      preDeleteGraceAttempts: 3,
+    });
+
+    assert.equal(deleteCount, 2);
+    assert.deepEqual(retainedArgs, ["AlarmFailureErrors7340BB18", "AlarmReplayErrorsE5FF364B"]);
+    const cwIdx = calls.findIndex((a) => `${a[0]} ${a[1]}` === "cloudwatch delete-alarms");
+    const retainIdx = calls.findIndex((a) => a.includes("--retain-resources"));
+    assert.ok(cwIdx >= 0 && retainIdx > cwIdx, "expected cloudwatch delete-alarms before --retain-resources");
+    assert.deepEqual(calls[cwIdx], [
+      "cloudwatch",
+      "delete-alarms",
+      "--alarm-names",
+      "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
+      "MultiAgentReviewerLifecycle-AlarmReplayErrorsE5FF364B-XYZ",
+      "MultiAgentReviewerLifecycle-AlarmNewlySkipped456-SKP",
+    ]);
+  }
+
+  // 2. Mixed alarm + non-alarm (AWS::EC2::VPC) DELETE_FAILED -> never calls --retain-resources and rejects.
+  {
+    const base = baseHarness({ ssm: [] });
+    const calls = [];
+    let appDeleted = false;
+
+    const aws = (args) => {
+      calls.push(args);
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "cloudformation list-stack-resources" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewer") {
+        if (!appDeleted) return base.aws(args);
+        return {
+          StackResourceSummaries: [
+            {
+              LogicalResourceId: "AlarmWebhookErrorsCC6079D6",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              PhysicalResourceId: "MultiAgentReviewer-AlarmWebhookErrors",
+              ResourceStatus: "DELETE_FAILED",
+              ResourceStatusReason: "Alarm failure",
+            },
+            {
+              LogicalResourceId: "Vpc",
+              ResourceType: "AWS::EC2::VPC",
+              PhysicalResourceId: "vpc-123",
+              ResourceStatus: "DELETE_FAILED",
+              ResourceStatusReason: "VPC has dependencies",
+            },
+          ],
+        };
+      }
+      if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewer") {
+        appDeleted = true;
+        return {};
+      }
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewer" && appDeleted) {
+        return { Stacks: [{ StackName: "MultiAgentReviewer", StackStatus: "DELETE_FAILED" }] };
+      }
+      return base.aws(args);
+    };
+
+    await assert.rejects(
+      () =>
+        uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+          aws,
+          sleep: async () => {},
+          log: () => {},
+        }),
+      /Vpc \(AWS::EC2::VPC\): VPC has dependencies/,
+    );
+    assert.equal(calls.some((a) => a.includes("--retain-resources")), false);
+  }
+
+  // 3. Second DELETE_FAILED after --retain-resources -> does NOT loop and rejects with resource details.
+  {
+    const base = baseHarness({ ssm: [] });
+    const calls = [];
+    let deleteCount = 0;
+
+    const aws = (args) => {
+      calls.push(args);
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "cloudformation list-stack-resources" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            {
+              LogicalResourceId: "AlarmFailureErrors7340BB18",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
+              ResourceStatus: "DELETE_FAILED",
+              ResourceStatusReason: "Still stuck",
+            },
+          ],
+        };
+      }
+      if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        deleteCount++;
+        return {};
+      }
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle" && deleteCount > 0) {
+        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
+      }
+      return base.aws(args);
+    };
+
+    let lifecycleRetryPolls = 0;
+    const wrappedAws = (args) => {
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle" && deleteCount === 2) {
+        lifecycleRetryPolls++;
+        if (lifecycleRetryPolls === 1) {
+          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS" }] };
+        }
+        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
+      }
+      return aws(args);
+    };
+
+    await assert.rejects(
+      () =>
+        uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+          aws: wrappedAws,
+          sleep: async () => {},
+          log: () => {},
+          maxWaitAttempts: 10,
+          preDeleteGraceAttempts: 3,
+        }),
+      /entered DELETE_FAILED after --retain-resources: AlarmFailureErrors7340BB18 \(AWS::CloudWatch::Alarm\): Still stuck/,
+    );
+    assert.equal(deleteCount, 2);
+  }
+});
+
+test("starter-fix: IMPORT_ROLLBACK_FAILED, CREATE_FAILED, and stale ROLLBACK_IN_PROGRESS snapshot transitions work cleanly", async () => {
+  // 1. IMPORT_ROLLBACK_FAILED and CREATE_FAILED fail fast after preDeleteGraceAttempts.
+  for (const status of ["IMPORT_ROLLBACK_FAILED", "CREATE_FAILED"]) {
+    const base = baseHarness({ ssm: [] });
+    let deleted = false;
+    let polls = 0;
+    const aws = (args) => {
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        deleted = true;
+        return {};
+      }
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        if (!deleted) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: status }] };
+        polls++;
+        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: status, StackStatusReason: "Stuck" }] };
+      }
+      return base.aws(args);
+    };
+
+    await assert.rejects(
+      () =>
+        uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+          aws,
+          sleep: async () => {},
+          log: () => {},
+          maxWaitAttempts: 20,
+          preDeleteGraceAttempts: 2,
+        }),
+      new RegExp(`remained in ${status} and did not transition to DELETE_IN_PROGRESS: Stuck`),
+    );
+    assert.equal(polls, 3);
+  }
+
+  // 2. Stale ROLLBACK_IN_PROGRESS snapshot refreshed to ROLLBACK_FAILED before delete-stack tolerates grace polls.
+  {
+    const base = baseHarness({ ssm: [] });
+    let snapshotDone = false;
+    let deleted = false;
+    let polls = 0;
+    const aws = (args) => {
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "ssm get-parameters-by-path") {
+        snapshotDone = true;
+        return base.aws(args);
+      }
+      if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        deleted = true;
+        return {};
+      }
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        if (!snapshotDone) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_IN_PROGRESS" }] };
+        if (!deleted) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_FAILED" }] };
+        polls++;
+        if (polls === 1) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_FAILED" }] };
+        if (polls === 2) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS" }] };
+        throw makeError("Stack with id MultiAgentReviewerLifecycle does not exist", "ValidationError");
+      }
+      return base.aws(args);
+    };
+
+    await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+      aws,
+      sleep: async () => {},
+      log: () => {},
+      maxWaitAttempts: 10,
+      preDeleteGraceAttempts: 3,
+    });
+    assert.equal(polls, 3);
+  }
+});
+
+test("starter-fix: cleans up DELETE_SKIPPED alarms before delete-stack, aborts before --retain-resources on alarm failure, and surfaces non-DELETE_FAILED retry errors", async () => {
+  // 1. DELETE_SKIPPED alarms from an earlier retain retry are deleted before cloudformation delete-stack.
+  {
+    const base = baseHarness({ ssm: [] });
+    const calls = [];
+    const aws = (args) => {
+      calls.push(args);
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "cloudformation list-stack-resources" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            {
+              LogicalResourceId: "AlarmFailureErrors7340BB18",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              PhysicalResourceId: "MultiAgentReviewerLifecycle-SkippedAlarm-1",
+              ResourceStatus: "DELETE_SKIPPED",
+            },
+            {
+              LogicalResourceId: "Control",
+              ResourceType: "AWS::DynamoDB::Table",
+              PhysicalResourceId: "MultiAgentReviewerLifecycle",
+              ResourceStatus: "DELETE_FAILED",
+            },
+          ],
+        };
+      }
+      return base.aws(args);
+    };
+
+    await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+      aws,
+      sleep: async () => {},
+      log: () => {},
+    });
+
+    const cwIdx = calls.findIndex((a) => `${a[0]} ${a[1]}` === "cloudwatch delete-alarms");
+    const delStackIdx = calls.findIndex(
+      (a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack" && a.includes("MultiAgentReviewerLifecycle"),
+    );
+    assert.ok(cwIdx >= 0 && delStackIdx > cwIdx);
+    assert.deepEqual(calls[cwIdx], [
+      "cloudwatch",
+      "delete-alarms",
+      "--alarm-names",
+      "MultiAgentReviewerLifecycle-SkippedAlarm-1",
+    ]);
+  }
+
+  // 1b. DELETE_SKIPPED alarms from snapshot are still deleted even if stack disappears before deleteStack runs.
+  {
+    const base = baseHarness({ ssm: [] });
+    const calls = [];
+    let snapshotDone = false;
+    const aws = (args) => {
+      calls.push(args);
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "ssm get-parameters-by-path") {
+        snapshotDone = true;
+        return base.aws(args);
+      }
+      if (cmd === "cloudformation list-stack-resources" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            {
+              LogicalResourceId: "AlarmFailureErrors7340BB18",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              PhysicalResourceId: "MultiAgentReviewerLifecycle-SkippedAlarm-Vanished",
+              ResourceStatus: "DELETE_SKIPPED",
+            },
+          ],
+        };
+      }
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle" && snapshotDone) {
+        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_COMPLETE" }] };
+      }
+      return base.aws(args);
+    };
+
+    await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+      aws,
+      sleep: async () => {},
+      log: () => {},
+    });
+
+    const cwDelete = calls.find((a) => `${a[0]} ${a[1]}` === "cloudwatch delete-alarms");
+    assert.deepEqual(cwDelete, [
+      "cloudwatch",
+      "delete-alarms",
+      "--alarm-names",
+      "MultiAgentReviewerLifecycle-SkippedAlarm-Vanished",
+    ]);
+  }
+
+  // 2. Alarm deletion failure before --retain-resources aborts before deleting the stack.
+  {
+    const base = baseHarness({ ssm: [] });
+    const calls = [];
+    let deleted = false;
+    const aws = (args) => {
+      calls.push(args);
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "cloudwatch delete-alarms") {
+        throw makeError("AccessDenied deleting alarms", "AccessDenied");
+      }
+      if (cmd === "cloudformation list-stack-resources" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            {
+              LogicalResourceId: "AlarmFailureErrors7340BB18",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
+              ResourceStatus: "DELETE_FAILED",
+            },
+          ],
+        };
+      }
+      if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        deleted = true;
+        return {};
+      }
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle" && deleted) {
+        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
+      }
+      return base.aws(args);
+    };
+
+    await assert.rejects(
+      () =>
+        uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+          aws,
+          sleep: async () => {},
+          log: () => {},
+        }),
+      /AccessDenied deleting alarms/,
+    );
+    assert.equal(calls.some((a) => a.includes("--retain-resources")), false);
+  }
+
+  // 3. Timeout during --retain-resources wait is not masked by list-stack-resources.
+  {
+    const base = baseHarness({ ssm: [] });
+    let deleteCount = 0;
+    const aws = (args) => {
+      const cmd = `${args[0]} ${args[1]}`;
+      if (cmd === "cloudformation list-stack-resources" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            {
+              LogicalResourceId: "AlarmFailureErrors7340BB18",
+              ResourceType: "AWS::CloudWatch::Alarm",
+              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
+              ResourceStatus: "DELETE_FAILED",
+            },
+          ],
+        };
+      }
+      if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        deleteCount++;
+        return {};
+      }
+      if (cmd === "cloudformation describe-stacks" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+        if (deleteCount === 0) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "CREATE_COMPLETE" }] };
+        if (deleteCount === 1) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
+        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS" }] };
+      }
+      return base.aws(args);
+    };
+
+    await assert.rejects(
+      () =>
+        uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+          aws,
+          sleep: async () => {},
+          log: () => {},
+          maxWaitAttempts: 2,
+          preDeleteGraceAttempts: 1,
+        }),
+      /Timed out waiting for CloudFormation stack MultiAgentReviewerLifecycle deletion/,
+    );
+  }
+});

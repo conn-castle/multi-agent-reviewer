@@ -278,7 +278,7 @@ test("packages browser metadata and matching checksums without public CLI archiv
     ["s3:PutBucketPolicy", artifactsArn],
     ["s3:PutObject", `${artifactsArn}/releases/fixture/application.json`],
     ...["CreateBackupVault", "DescribeBackupVault", "GetBackupVaultAccessPolicy", "GetBackupVaultNotifications",
-      "ListTags", "TagResource"].map(action => [`backup:${action}`, vaultArn]),
+      "ListTags", "TagResource", "UntagResource"].map(action => [`backup:${action}`, vaultArn]),
     ...["Mount", "MountCapsule"].map(action => [`backup-storage:${action}`, "*"]),
     ...["CreateGrant", "GenerateDataKey", "Decrypt", "RetireGrant", "DescribeKey"].map(action => [`kms:${action}`, keyArn]),
   ];
@@ -291,6 +291,27 @@ test("packages browser metadata and matching checksums without public CLI archiv
       assert.ok(["undefined", "string"].includes(typeof Properties[key]), `${id} ${key} is not a literal; extend this check`);
     const arn = `arn:aws:iam::111122223333:policy${Properties.Path ?? "/"}${Properties.ManagedPolicyName ?? `MultiAgentReviewer-${id}-GeneratedSuffix`}`;
     assert.ok(installerAllows(starter, "iam:CreatePolicy", arn), `installer cannot create ${id}`);
+  }
+  // The installer role can create, tag, and delete every CloudWatch alarm in application and lifecycle templates.
+  const alarmActions = ["cloudwatch:PutMetricAlarm", "cloudwatch:DeleteAlarms", "cloudwatch:TagResource", "cloudwatch:ListTagsForResource", "cloudwatch:UntagResource"];
+  for (const [stackName, resources] of [
+    ["MultiAgentReviewer", bundle.application_template.Resources],
+    ["MultiAgentReviewerLifecycle", bundle.lifecycle_template.Resources],
+  ]) {
+    const alarms = Object.entries(resources).filter(([, r]) => r.Type === "AWS::CloudWatch::Alarm");
+    assert.ok(alarms.length > 0, `expected AWS::CloudWatch::Alarm resources in ${stackName}`);
+    for (const [id, r] of alarms) {
+      const explicitName = r.Properties?.AlarmName;
+      assert.ok(
+        explicitName === undefined || (typeof explicitName === "string" && explicitName.startsWith(`${stackName}-`)),
+        `${stackName}.${id} AlarmName must be omitted or start with ${stackName}-`,
+      );
+      const alarmName = typeof explicitName === "string" ? explicitName : `${stackName}-${id}-AbCdEfGhIjKl`;
+      const alarmArn = `arn:aws:cloudwatch:us-east-1:111122223333:alarm:${alarmName}`;
+      for (const action of alarmActions) {
+        assert.ok(installerAllows(starter, action, alarmArn), `installer cannot ${action} ${stackName}.${id} (${alarmArn})`);
+      }
+    }
   }
   const bootstrap = bundle.bootstrap_template;
   assert.ok(bootstrap, "browser bootstrap template");
@@ -517,7 +538,7 @@ test("installer can create, use and clean up the asset notification role within 
  const role=`arn:aws:iam::${account}:role/MarAssets-BucketNotificationsHandler050a0587b754454-afu4N4D0TbmV`;
  const actions=["iam:CreateRole","iam:GetRole","iam:TagRole","iam:UntagRole","iam:UpdateAssumeRolePolicy","iam:PassRole",
   "iam:AttachRolePolicy","iam:DetachRolePolicy","iam:ListAttachedRolePolicies",
-  "iam:PutRolePolicy","iam:GetRolePolicy","iam:ListRolePolicies","iam:DeleteRolePolicy","iam:DeleteRole"];
+  "iam:PutRolePolicy","iam:GetRolePolicy","iam:ListRolePolicies","iam:ListRoleTags","iam:DeleteRolePolicy","iam:DeleteRole"];
  for(const action of actions){
   assert.ok(installerAllows(template,action,role,{account}),`installer cannot ${action} the asset notification role`);
   for(const other of [`arn:aws:iam::${account}:role/CustomerRole`,`arn:aws:iam::${account}:role/team/MarAssets-NotificationRole`,
@@ -538,7 +559,7 @@ for(const [description,roles,actions] of [
   "MultiAgentReviewerLifecycle-WorkflowRole21EC4257-fgHFbVVHkGlW",
  ],["iam:CreateRole","iam:GetRole","iam:TagRole","iam:UntagRole","iam:UpdateAssumeRolePolicy","iam:PassRole",
   "iam:AttachRolePolicy","iam:DetachRolePolicy","iam:ListAttachedRolePolicies",
-  "iam:PutRolePolicy","iam:GetRolePolicy","iam:ListRolePolicies","iam:DeleteRolePolicy","iam:DeleteRole"]],
+  "iam:PutRolePolicy","iam:GetRolePolicy","iam:ListRolePolicies","iam:ListRoleTags","iam:DeleteRolePolicy","iam:DeleteRole"]],
  ["updates lifecycle role settings",[
   "MultiAgentReviewerLifecyc-PhaseWorkerRole8D1F0A2B-LF2Eh6PoJ8TP",
   "MultiAgentReviewerLifecyc-BackupServiceRole3CD57978-2sIyyrCd2lnG",
@@ -571,7 +592,7 @@ test("installer can create a lifecycle backup vault and read its readiness witho
  // Required vault-create dependencies and provider read operations, excluding
  // optional notification/lock configuration and destructive operations.
  const required=[
-  ...["backup:CreateBackupVault","backup:DescribeBackupVault","backup:PutBackupVaultAccessPolicy","backup:TagResource","backup:ListTags",
+  ...["backup:CreateBackupVault","backup:DescribeBackupVault","backup:PutBackupVaultAccessPolicy","backup:TagResource","backup:UntagResource","backup:ListTags",
    "backup:GetBackupVaultAccessPolicy","backup:GetBackupVaultNotifications"].map(action=>[action,vault]),
   ...["backup-storage:Mount","backup-storage:MountCapsule"].map(action=>[action,"*"]),
   ...["kms:CreateGrant","kms:GenerateDataKey","kms:Decrypt","kms:RetireGrant","kms:DescribeKey"].map(action=>[action,key]),
@@ -732,4 +753,92 @@ test("new installer binds the selected AWS account and enforces account-global u
  const statements=r.StatusRole.Properties.Policies.flatMap(p=>p.PolicyDocument.Statement);
  assert.deepEqual(statements.flatMap(s=>[s.Action]).flat().sort(),["ssm:GetParameter","ssm:PutParameter","events:DisableRule"].sort());
  assert.deepEqual(r.InstallerRole.Properties.AssumeRolePolicyDocument.Statement[0].Principal,{Service:"codebuild.amazonaws.com"});
+});
+
+test("installer grants scoped CloudWatch alarm permissions, tag-read parity, and fits IAM/CFN size limits", () => {
+  const template = browserStarter();
+  const account = "111122223333";
+  const region = "us-east-1";
+
+  // CloudWatch DescribeAlarms on * and negative check for unrelated CloudWatch/SNS actions.
+  assert.equal(installerAllows(template, "cloudwatch:DescribeAlarms", "*", { account, region }), true);
+  assert.equal(installerAllows(template, "cloudwatch:PutDashboard", "*", { account, region }), false);
+  for (const snsAction of ["sns:CreateTopic", "sns:Publish", "sns:Subscribe"]) {
+    assert.equal(installerAllows(template, snsAction, "*", { account, region }), false);
+    assert.equal(
+      installerAllows(template, snsAction, `arn:aws:sns:${region}:${account}:MultiAgentReviewer-Topic`, { account, region }),
+      false,
+    );
+  }
+
+  // Scoped CloudWatch alarm permissions across all MAR stack prefixes and strict negative isolation.
+  const alarmActions = [
+    "cloudwatch:PutMetricAlarm",
+    "cloudwatch:DeleteAlarms",
+    "cloudwatch:TagResource",
+    "cloudwatch:ListTagsForResource",
+    "cloudwatch:UntagResource",
+  ];
+  const allowedAlarmArns = [
+    `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewer-AlarmWebhookErrorsCC6079D6-1A2B3C4D5E6F`,
+    `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-1A2B3C4D5E6F`,
+    `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerLifecyc-AlarmFailureErrors7340BB18-1A2B3C4D5E6F`,
+  ];
+  const deniedAlarmArns = [
+    `arn:aws:cloudwatch:${region}:${account}:alarm:OtherApp-Alarm`,
+    `arn:aws:cloudwatch:${region}:222233334444:alarm:MultiAgentReviewer-Alarm`,
+    `arn:aws:cloudwatch:us-west-2:${account}:alarm:MultiAgentReviewer-Alarm`,
+    `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerOther-Alarm`,
+    `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerLifecycleOther-Alarm`,
+    `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerLifecycOther-Alarm`,
+  ];
+  for (const action of alarmActions) {
+    for (const arn of allowedAlarmArns) {
+      assert.equal(installerAllows(template, action, arn, { account, region }), true, `${action} must allow ${arn}`);
+    }
+    for (const arn of deniedAlarmArns) {
+      assert.equal(installerAllows(template, action, arn, { account, region }), false, `${action} must deny ${arn}`);
+    }
+  }
+
+  // Parity actions: iam:ListRoleTags, ssm:ListTagsForResource, backup:UntagResource.
+  assert.equal(
+    installerAllows(template, "iam:ListRoleTags", `arn:aws:iam::${account}:role/MultiAgentReviewer-WebhookRole-123`, { account, region }),
+    true,
+  );
+  assert.equal(
+    installerAllows(template, "iam:ListRoleTags", `arn:aws:iam::${account}:role/OtherApp-Role`, { account, region }),
+    false,
+  );
+  assert.equal(
+    installerAllows(template, "iam:ListRoleTags", "arn:aws:iam::222233334444:role/MultiAgentReviewer-WebhookRole-123", { account, region }),
+    false,
+  );
+
+  assert.equal(
+    installerAllows(template, "ssm:ListTagsForResource", `arn:aws:ssm:${region}:${account}:parameter/multi-agent-reviewer/license/installation`, { account, region }),
+    true,
+  );
+  for (const deniedParam of [
+    `arn:aws:ssm:${region}:${account}:parameter/other/secret`,
+    `arn:aws:ssm:${region}:${account}:parameter/multi-agent-reviewer-other/secret`,
+    `arn:aws:ssm:${region}:222233334444:parameter/multi-agent-reviewer/license/installation`,
+    `arn:aws:ssm:us-west-2:${account}:parameter/multi-agent-reviewer/license/installation`,
+  ]) {
+    assert.equal(
+      installerAllows(template, "ssm:ListTagsForResource", deniedParam, { account, region }),
+      false,
+      `ssm:ListTagsForResource must deny ${deniedParam}`,
+    );
+  }
+  assert.equal(installerAllows(template, "backup:UntagResource", "*", { account, region }), true);
+
+  // Guardrails: single CustomerInstallation inline policy within IAM 10,240-byte limit & CFN S3 1 MiB limit.
+  const policies = template.Resources.InstallerRole.Properties.Policies;
+  assert.equal(policies.length, 1);
+  assert.equal(policies[0].PolicyName, "CustomerInstallation");
+  const policyNonWs = JSON.stringify(policies[0].PolicyDocument).replace(/\s+/g, "");
+  assert.ok(Buffer.byteLength(policyNonWs, "utf8") < 10240, `CustomerInstallation policy too large: ${Buffer.byteLength(policyNonWs, "utf8")} bytes`);
+  const templateBytes = Buffer.byteLength(JSON.stringify(template), "utf8");
+  assert.ok(templateBytes < 1048576, `starter template exceeds 1 MiB S3 limit: ${templateBytes} bytes`);
 });

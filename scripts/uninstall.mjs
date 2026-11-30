@@ -211,23 +211,60 @@ function listSsmParameters(call, path) {
   return names.sort();
 }
 
+const FAILED_STACK_STATUS = /^(?:CREATE_FAILED|UPDATE_FAILED|DELETE_FAILED|ROLLBACK_FAILED|UPDATE_ROLLBACK_FAILED|IMPORT_ROLLBACK_FAILED)$/;
+
 async function waitUntilAbsent(checkFn, description, { sleep, maxAttempts = 60, intervalMs = 5000 }) {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const stillPresent = await checkFn();
+    const stillPresent = await checkFn(attempt);
     if (!stillPresent) return;
     if (attempt + 1 < maxAttempts) await sleep(intervalMs);
   }
   throw new Error(`Timed out waiting for ${description} deletion`);
 }
 
-async function waitStackDeleted(call, stackName, deps) {
+async function waitStackDeleted(call, stackName, initialStatus = "", deps) {
+  const maxAttempts = deps.maxAttempts ?? 60;
+  const graceAttempts = Math.min(
+    deps.preDeleteGraceAttempts ?? 6,
+    Math.max(1, maxAttempts - 1),
+  );
+  let sawNonFailedTransition = false;
   await waitUntilAbsent(
-    async () => {
+    async (attempt) => {
       try {
         const stack = describeStackSafe(call, stackName);
-        if (!stack) return false;
-        if (/DELETE_FAILED|ROLLBACK_FAILED/.test(stack.StackStatus ?? "")) {
-          throw new Error(`Stack ${stackName} entered ${stack.StackStatus}`);
+        if (!stack || stack.StackStatus === "DELETE_COMPLETE") return false;
+        const status = stack.StackStatus ?? "";
+        if (
+          status === "DELETE_IN_PROGRESS" ||
+          (status !== initialStatus && !FAILED_STACK_STATUS.test(status))
+        ) {
+          sawNonFailedTransition = true;
+        }
+        if (FAILED_STACK_STATUS.test(status)) {
+          const canTolerateInitial =
+            FAILED_STACK_STATUS.test(initialStatus) &&
+            !sawNonFailedTransition &&
+            status === initialStatus &&
+            attempt < graceAttempts &&
+            attempt + 1 < maxAttempts;
+          if (canTolerateInitial) {
+            return true;
+          }
+          const stalled =
+            FAILED_STACK_STATUS.test(initialStatus) &&
+            !sawNonFailedTransition &&
+            status === initialStatus;
+          const reason = stack.StackStatusReason ? `: ${stack.StackStatusReason}` : "";
+          const err = new Error(
+            stalled
+              ? `Stack ${stackName} remained in ${status} and did not transition to DELETE_IN_PROGRESS${reason}`
+              : `Stack ${stackName} entered ${status}${reason}`,
+          );
+          err.stackStatus = status;
+          err.stackStatusReason = stack.StackStatusReason;
+          err.stalled = stalled;
+          throw err;
         }
         return true;
       } catch (error) {
@@ -720,18 +757,35 @@ async function createTempDeletionRole(call, { account, partition, sleep, rolePro
   return created?.Role?.Arn ?? `arn:${partition}:iam::${account}:role/${roleName}`;
 }
 
-async function deleteStack(call, stackName, snapshot, roleArn, deps) {
-  if (!snapshot?.exists) return;
+function extractAlarmName(physicalResourceId) {
+  if (!physicalResourceId) return "";
+  const marker = ":alarm:";
+  const idx = physicalResourceId.lastIndexOf(marker);
+  return idx >= 0 ? physicalResourceId.slice(idx + marker.length) : physicalResourceId;
+}
+
+function deleteAlarms(call, alarmNames) {
+  const unique = Array.from(new Set(alarmNames.map(extractAlarmName).filter(Boolean)));
+  for (let i = 0; i < unique.length; i += 100) {
+    const batch = unique.slice(i, i + 100);
+    if (batch.length > 0) {
+      ignoreSyncNotFound(() => call(["cloudwatch", "delete-alarms", "--alarm-names", ...batch]));
+    }
+  }
+}
+
+async function invokeDeleteStack(call, stackName, roleArn, extraArgs, deps) {
   const args = ["cloudformation", "delete-stack", "--stack-name", stackName];
   if (roleArn) args.push("--role-arn", roleArn);
+  if (extraArgs.length > 0) args.push(...extraArgs);
   const maxAttempts = roleArn ? (deps.maxRolePropagateAttempts ?? 6) : 1;
   const delayMs = deps.rolePropagateDelayMs ?? 5000;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       call(args);
-      break;
+      return true;
     } catch (error) {
-      if (isNotFound(error)) return;
+      if (isNotFound(error)) return false;
       if (roleArn && attempt + 1 < maxAttempts && isTransientRoleError(error)) {
         await deps.sleep(delayMs);
         continue;
@@ -739,7 +793,141 @@ async function deleteStack(call, stackName, snapshot, roleArn, deps) {
       throw error;
     }
   }
-  await waitStackDeleted(call, stackName, deps);
+  return true;
+}
+
+async function deleteStack(call, stackName, snapshot, roleArn, deps) {
+  if (!snapshot?.exists) return;
+  const skippedAlarmNames = (snapshot.resources ?? [])
+    .filter(
+      (r) =>
+        r.ResourceType === "AWS::CloudWatch::Alarm" &&
+        r.ResourceStatus === "DELETE_SKIPPED" &&
+        r.PhysicalResourceId,
+    )
+    .map((r) => r.PhysicalResourceId);
+  if (skippedAlarmNames.length > 0) {
+    deleteAlarms(call, skippedAlarmNames);
+  }
+  let initialStatus = snapshot?.stack?.StackStatus ?? "";
+  try {
+    const currentStack = describeStackSafe(call, stackName);
+    if (!currentStack || currentStack.StackStatus === "DELETE_COMPLETE") return;
+    if (currentStack.StackStatus) {
+      initialStatus = currentStack.StackStatus;
+    }
+  } catch (error) {
+    if (isNotFound(error)) return;
+    throw error;
+  }
+  const initiated = await invokeDeleteStack(call, stackName, roleArn, [], deps);
+  if (!initiated) return;
+  try {
+    await waitStackDeleted(call, stackName, initialStatus, deps);
+  } catch (error) {
+    if (error?.stackStatus !== "DELETE_FAILED") {
+      throw error;
+    }
+    let resources = [];
+    try {
+      resources = listStackResourcesSafe(call, stackName);
+    } catch (listError) {
+      if (isNotFound(listError)) return;
+      throw error;
+    }
+    const failedResources = resources.filter((r) => r.ResourceStatus === "DELETE_FAILED");
+    const detailText = failedResources
+      .map(
+        (r) =>
+          `${r.LogicalResourceId ?? "unknown"} (${r.ResourceType ?? "unknown"}): ${r.ResourceStatusReason ?? "DELETE_FAILED"}`,
+      )
+      .join("; ");
+    if (
+      failedResources.length === 0 ||
+      !failedResources.every((r) => r.ResourceType === "AWS::CloudWatch::Alarm")
+    ) {
+      throw new Error(
+        detailText ? `Stack ${stackName} entered DELETE_FAILED: ${detailText}` : error.message,
+      );
+    }
+    const retainLogicalIds = failedResources.map((r) => r.LogicalResourceId).filter(Boolean);
+    if (retainLogicalIds.length === 0) {
+      throw new Error(
+        detailText ? `Stack ${stackName} entered DELETE_FAILED: ${detailText}` : error.message,
+      );
+    }
+    const snapshotAlarmByLogicalId = new Map(
+      byType(snapshot.resources ?? [], "AWS::CloudWatch::Alarm").map((r) => [r.logicalId, r.physicalId]),
+    );
+    const newlySkippedAlarmNames = resources
+      .filter(
+        (r) =>
+          r.ResourceType === "AWS::CloudWatch::Alarm" &&
+          r.ResourceStatus === "DELETE_SKIPPED",
+      )
+      .map(
+        (r) =>
+          r.PhysicalResourceId || snapshotAlarmByLogicalId.get(r.LogicalResourceId) || "",
+      );
+    const alarmNames = [
+      ...failedResources.map(
+        (r) => r.PhysicalResourceId || snapshotAlarmByLogicalId.get(r.LogicalResourceId) || "",
+      ),
+      ...newlySkippedAlarmNames,
+    ];
+    if (deps.log) {
+      deps.log(
+        JSON.stringify(
+          {
+            action: "retain-failed-alarms",
+            stack: stackName,
+            logicalIds: retainLogicalIds,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+    // Delete the alarms before --retain-resources removes the stack so an
+    // alarm-deletion failure leaves the stack intact and retryable.
+    deleteAlarms(call, alarmNames);
+    const retried = await invokeDeleteStack(
+      call,
+      stackName,
+      roleArn,
+      ["--retain-resources", ...retainLogicalIds],
+      deps,
+    );
+    if (retried) {
+      try {
+        await waitStackDeleted(call, stackName, "DELETE_FAILED", deps);
+      } catch (retryError) {
+        if (retryError?.stackStatus !== "DELETE_FAILED") {
+          throw retryError;
+        }
+        let retryFailed = [];
+        try {
+          retryFailed = listStackResourcesSafe(call, stackName).filter(
+            (r) => r.ResourceStatus === "DELETE_FAILED",
+          );
+        } catch (listErr) {
+          if (isNotFound(listErr)) return;
+          throw retryError;
+        }
+        const retryDetail = retryFailed
+          .map(
+            (r) =>
+              `${r.LogicalResourceId ?? "unknown"} (${r.ResourceType ?? "unknown"}): ${r.ResourceStatusReason ?? "DELETE_FAILED"}`,
+          )
+          .join("; ");
+        throw new Error(
+          retryDetail
+            ? `Stack ${stackName} entered DELETE_FAILED after --retain-resources: ${retryDetail}`
+            : retryError.message,
+        );
+      }
+    }
+  }
 }
 
 function buildPlan({
@@ -809,6 +997,7 @@ function buildPlan({
       tables: byType(appResources, "AWS::DynamoDB::Table").map((r) => r.physicalId),
       machines: byType(appResources, "AWS::StepFunctions::StateMachine").map((r) => r.physicalId),
       ecsClusters: byType(appResources, "AWS::ECS::Cluster").map((r) => r.physicalId),
+      alarms: byType(appResources, "AWS::CloudWatch::Alarm").map((r) => r.physicalId),
       logGroups: byType(appResources, "AWS::Logs::LogGroup").map((r) => r.physicalId),
       auroraFinalSnapshot: finalSnapshotId ? `final-snapshot:${finalSnapshotId}` : skipFinalSnapshot ? "skip-final-snapshot" : "unspecified",
     };
@@ -826,6 +1015,7 @@ function buildPlan({
       backupVaults: byType(lifecycleResources, "AWS::Backup::BackupVault").map((r) => r.physicalId),
       kmsKeys: byType(lifecycleResources, "AWS::KMS::Key").map((r) => r.physicalId),
       lambdas: byType(lifecycleResources, "AWS::Lambda::Function").map((r) => r.physicalId),
+      alarms: byType(lifecycleResources, "AWS::CloudWatch::Alarm").map((r) => r.physicalId),
       logGroups: Array.from(
         new Set([
           ...byType(lifecycleResources, "AWS::Logs::LogGroup").map((r) => r.physicalId),
@@ -851,8 +1041,10 @@ export async function uninstall(options, deps = {}) {
   const call = (args) => aws(args, { region: options.region, profile: options.profile });
   const waitOpts = {
     sleep,
+    log,
     maxAttempts: deps.maxWaitAttempts ?? 60,
     intervalMs: deps.waitIntervalMs ?? 5000,
+    preDeleteGraceAttempts: deps.preDeleteGraceAttempts ?? 6,
     maxRolePropagateAttempts: deps.maxRolePropagateAttempts ?? 6,
     rolePropagateDelayMs: deps.rolePropagateDelayMs ?? 5000,
   };
