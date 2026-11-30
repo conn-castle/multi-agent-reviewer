@@ -365,7 +365,10 @@ On narrow screens, stack table fields without shrinking the text.
   refresh. Changing use retains shared seats, paid subscription and original trial.
   Subscription cancellation remains an explicit Billing action. Disconnect requires confirmation and revokes only that connection.
   Reconnect begins in the affected customer AWS dashboard and repeats automatic
-  browser linking; retain billing, GitHub/provider setup and AWS resources.
+  browser linking; retain billing, GitHub/provider setup and AWS resources. After
+  uninstalling MAR from AWS, a disconnected installation offers a confirmed Remove
+  action that tombstones the entry and releases that AWS account destination for
+  a fresh install while retaining shared seats, billing and trial dates.
 - **Account settings:** Show the signed-in account and link to installation-specific
   use settings. There is no account-wide use declaration. Shared commercial trial
   and payment history survive use changes, disconnects and reconnects; no change

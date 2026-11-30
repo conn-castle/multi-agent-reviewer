@@ -373,3 +373,151 @@ test("signed-out installation page links back to home instead of account", async
   await expect(page.getByRole("link", { name: "← Back to home", exact: true })).toHaveAttribute("href", "/");
   await expect(page.getByRole("link", { name: "← Your installations", exact: true })).toHaveCount(0);
 });
+
+for (const status of ["connected", "disconnected"]) {
+  test(`repair and recovery link for ${status} installation shows dashboard and uninstall removal guidance without crashing`, async ({ page }) => {
+    await api(page);
+    const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
+    await page.route("**/api/account/installations", (route) =>
+      route.fulfill({
+        json: {
+          installations: [
+            {
+              id,
+              label: "AWS installation",
+              status,
+              use: "commercial",
+              revision: 1,
+              created_at: "2026-10-21T12:00:00Z",
+              aws_stage: "aws_complete",
+              selection,
+              cleanup_available: false,
+              details: {
+                github_account: { id: 42, login: "installed-org", type: "Organization" },
+                dashboard_url: dashboard,
+              },
+            },
+          ],
+        },
+      }),
+    );
+    await page.goto(origin + `/install?installation=${id}`);
+    await expect(page).toHaveURL(origin + `/install?installation=${id}`);
+    await expect(page.getByRole("link", { name: "Open AWS dashboard →", exact: true })).toHaveAttribute("href", dashboard);
+    await expect(page.getByRole("heading", { name: "Uninstalled MAR from AWS?", exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Manage in Installations", exact: true })).toHaveAttribute("href", "/account#installations");
+  });
+}
+
+test("continue link for disconnected installation does not auto-redirect to deleted dashboard and offers removal guidance", async ({ page }) => {
+  await api(page);
+  const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
+  await page.route("**/api/account/installations", (route) =>
+    route.fulfill({
+      json: {
+        installations: [
+          {
+            id,
+            label: "AWS installation",
+            status: "disconnected",
+            use: "commercial",
+            revision: 1,
+            created_at: "2026-10-21T12:00:00Z",
+            aws_stage: "aws_complete",
+            selection,
+            cleanup_available: false,
+            details: {
+              github_account: { id: 42, login: "installed-org", type: "Organization" },
+              dashboard_url: dashboard,
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto(origin + `/install?installation=${id}&step=continue`);
+  await expect(page).toHaveURL(origin + `/install?installation=${id}&step=continue`);
+  await expect(page.getByRole("heading", { name: "Manage or remove this installation.", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open AWS dashboard →", exact: true })).toHaveAttribute("href", dashboard);
+  await expect(page.getByRole("link", { name: "Manage in Installations", exact: true })).toHaveAttribute("href", "/account#installations");
+});
+
+test("continue link for connection_incomplete installation with dashboard_url shows repair copy instead of dashboard link recovery", async ({ page }) => {
+  await api(page);
+  const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
+  await page.route("**/api/account/installations", (route) =>
+    route.fulfill({
+      json: {
+        installations: [
+          {
+            id,
+            label: "AWS installation",
+            status: "connection_incomplete",
+            use: "commercial",
+            revision: 1,
+            created_at: "2026-10-21T12:00:00Z",
+            aws_stage: "aws_complete",
+            selection,
+            cleanup_available: false,
+            details: {
+              github_account: { id: 42, login: "installed-org", type: "Organization" },
+              dashboard_url: dashboard,
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto(origin + `/install?installation=${id}&step=continue`);
+  await expect(page.getByRole("heading", { name: "Repair or remove this installation.", exact: true })).toBeVisible();
+  await expect(page.getByText(/Open the existing AWS dashboard if MAR is still deployed, or disconnect and remove this saved entry/)).toBeVisible();
+  await expect(page.getByText(/Recover your dashboard link\.|has not reported its dashboard address yet/)).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Open AWS dashboard →", exact: true })).toHaveAttribute("href", dashboard);
+  await expect(page.getByText(/open Installations, choose Disconnect, and then choose Remove/)).toBeVisible();
+});
+
+test("cleanup-available unfinished installation offers Clean up setup instead of Disconnect then Remove", async ({ page }) => {
+  await api(page);
+  const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
+  let withDashboard = false;
+  await page.route("**/api/account/installations", (route) =>
+    route.fulfill({
+      json: {
+        installations: [
+          {
+            id,
+            label: "AWS installation",
+            status: "connection_incomplete",
+            use: "commercial",
+            revision: 1,
+            created_at: "2026-10-21T12:00:00Z",
+            aws_stage: "aws_complete",
+            selection,
+            cleanup_available: true,
+            ...(withDashboard
+              ? {
+                  details: {
+                    github_account: { id: 42, login: "installed-org", type: "Organization" },
+                    dashboard_url: dashboard,
+                  },
+                }
+              : {}),
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto(origin + `/install?installation=${id}&step=continue`);
+  await expect(page.getByRole("heading", { name: "Recover your dashboard link.", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Clean up setup", exact: true })).toHaveAttribute("href", `/install?installation=${id}&step=cleanup`);
+  await expect(page.getByRole("link", { name: "Manage in Installations", exact: true })).toHaveAttribute("href", "/account#installations");
+  await expect(page.getByText(/open Clean up setup to release this AWS account ID/)).toBeVisible();
+  await expect(page.getByText(/choose Disconnect/)).toHaveCount(0);
+
+  withDashboard = true;
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Repair or remove this installation.", exact: true })).toBeVisible();
+  await expect(page.getByText(/clean up this unfinished setup if you already uninstalled it from AWS/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "Clean up setup", exact: true })).toHaveAttribute("href", `/install?installation=${id}&step=cleanup`);
+  await expect(page.getByText(/choose Disconnect/)).toHaveCount(0);
+});

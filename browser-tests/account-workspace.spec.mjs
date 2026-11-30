@@ -1245,6 +1245,7 @@ test("installation disconnect confirms, reconciles 503 failures, and updates sta
     { installation_id: installation.id, confirmed: true },
   ]);
   await expect(page.getByRole("button", { name: "Disconnect Personal AWS", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Remove Personal AWS", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: /^Disconnected\. View details/ })).toBeVisible();
 });
 
@@ -1651,4 +1652,68 @@ test("#billing Licensed GitHub seats table stacks cleanly at mobile width withou
   expect(metrics.rects[3].x).toBeGreaterThanOrEqual(metrics.rects[0].right - 1);
   expect(metrics.rects[3].right).toBeLessThanOrEqual(390);
   expect(metrics.statusPaddingBottom).toBeGreaterThanOrEqual(14);
+});
+
+test("disconnected installation removal requires checkbox confirmation, reconciles failures, and removes row on success", async ({ page }) => {
+  const connected = {
+    ...installation,
+    id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
+    label: "Active AWS",
+    status: "connected",
+    cleanup_available: false,
+  };
+  let current = [
+    {
+      ...installation,
+      status: "disconnected",
+      revision: 3,
+      cleanup_available: false,
+      selection: { administrator: { id: 77, login: "setup-admin" }, awsAccountId: "012345678901", region: "us-east-1" },
+    },
+    connected,
+  ];
+  await savedInstallations(page, current);
+  await page.route("**/api/account/installations", (route) =>
+    route.fulfill({ json: { installations: current } }),
+  );
+  const removals = [];
+  let attempt = 0;
+  await page.route("**/api/account/installations/remove", async (route) => {
+    const payload = route.request().postDataJSON();
+    removals.push(payload);
+    attempt++;
+    if (attempt === 1) {
+      return route.fulfill({ status: 503, json: { message: "Removal storage unavailable." } });
+    }
+    current = current.filter((item) => item.id !== payload.installation_id);
+    return route.fulfill({ json: { installations: current } });
+  });
+
+  await page.goto(origin + "/account#installations");
+  const removeBtn = page.getByRole("button", { name: "Remove AWS account 012345678901, us-east-1", exact: true });
+  await expect(removeBtn).toBeVisible();
+  await expect(page.getByRole("button", { name: "Remove Active AWS", exact: true })).toHaveCount(0);
+
+  await removeBtn.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("link", { name: /Uninstall guide/ })).toHaveAttribute("href", "/docs/manage#uninstall");
+  const confirmButton = dialog.getByRole("button", { name: "Remove installation", exact: true });
+  await expect(confirmButton).toBeDisabled();
+  await dialog.getByRole("checkbox", { name: "I have removed MAR’s AWS resources for this installation.", exact: true }).check();
+  await expect(confirmButton).toBeEnabled();
+
+  await confirmButton.click();
+  await expect(dialog.getByRole("alert")).toContainText("Removal storage unavailable.");
+  await expect(dialog.getByRole("alert")).toContainText("still Disconnected");
+  await expect(dialog).toBeVisible();
+
+  await confirmButton.click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("status")).toContainText("Installation removed from MAR.");
+  await expect(removeBtn).toHaveCount(0);
+  expect(removals).toEqual([
+    { installation_id: installation.id, revision: 3, confirmed: true },
+    { installation_id: installation.id, revision: 3, confirmed: true },
+  ]);
 });

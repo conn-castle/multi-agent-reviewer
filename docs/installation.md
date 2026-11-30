@@ -164,14 +164,17 @@ Review [multiagentreviewer.com](https://multiagentreviewer.com), the
   partial-period credit or refund. Failed renewals enter a **14-day payment
   recovery** window while keeping covered access active before pausing new
   commercial reviews.
-- **Disconnect & account deletion:** In
+- **Disconnect, Remove & account deletion:** In
   [multiagentreviewer.com/account](https://multiagentreviewer.com/account),
   **Disconnect** revokes an installation's MAR account key while preserving AWS
-  resources, history, GitHub selections, and trial dates. **Account settings →
-  Delete MAR account** permanently deletes your website account, saved GitHub
-  selections, and sign-in profile once all connected installations are
-  disconnected, unfinished setups are removed, and any active subscription is
-  ended (leaving AWS resources intact).
+  resources, history, GitHub selections, and trial dates so you can reconnect
+  anytime. After deleting MAR's AWS resources, **Remove** on a disconnected
+  installation clears the saved entry and releases that AWS account ID for a
+  fresh install (preserving GitHub selections, billing, and trial dates).
+  **Account settings → Delete MAR account** permanently deletes your website
+  account, saved GitHub selections, and sign-in profile once all connected
+  installations are disconnected, unfinished setups are removed, and any active
+  subscription is ended (leaving AWS resources intact).
 
 ## Configure reviews
 
@@ -343,10 +346,12 @@ buckets, ECR repositories, EFS/KMS resources, and backup vaults; and deletes
 `/multi-agent-reviewer/*` SSM parameters. The script fails loudly if preexisting
 S3 object versions still carry `COMPLIANCE` Object Lock retention.
 
-Also **Disconnect** (or remove an unfinished setup) in
-[multiagentreviewer.com/account](https://multiagentreviewer.com/account) and
-delete the private GitHub App in GitHub developer settings if it is no longer
-needed. See [architecture](architecture.md#runtime-installation-and-retention).
+Also choose **Disconnect** and then **Remove** (or **Clean up setup** for an
+unfinished setup) in
+[multiagentreviewer.com/account#installations](https://multiagentreviewer.com/account#installations)
+to release the AWS account ID for a fresh install, and delete the private
+GitHub App in GitHub developer settings if it is no longer needed. See
+[architecture](architecture.md#runtime-installation-and-retention).
 
 ## Further reference
 

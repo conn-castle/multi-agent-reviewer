@@ -159,8 +159,8 @@ export default function InstallationIntro({
           );
           if (
             !installation ||
-            (!continueSetup && installation.status !== "unlinked") ||
             (!continueSetup &&
+              installation.status === "unlinked" &&
               !["commercial", "noncommercial"].includes(installation.use))
           )
             throw new Error(
@@ -410,14 +410,22 @@ export default function InstallationIntro({
   );
   if (
     workspace &&
-    continueSetup &&
     savedInstallation &&
-    (!savedInstallation.selection ||
-      ["connected", "disconnected", "connection_incomplete"].includes(
-        savedInstallation.status,
-      ))
+    ((continueSetup &&
+      (!savedInstallation.selection ||
+        ["connected", "disconnected", "connection_incomplete"].includes(
+          savedInstallation.status,
+        ))) ||
+      (!continueSetup &&
+        (!savedInstallation.selection ||
+          savedInstallation.status !== "unlinked")))
   )
-    return <InstallationAccess installation={savedInstallation} />;
+    return (
+      <InstallationAccess
+        installation={savedInstallation}
+        recovery={!continueSetup}
+      />
+    );
   if (wizardStep && workspace)
     return (
       <InstallationWizard

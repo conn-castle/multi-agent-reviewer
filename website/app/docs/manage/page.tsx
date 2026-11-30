@@ -94,14 +94,19 @@ export default function ManageGuide() {
           <strong>Resume review</strong> on paused GitHub checks.
         </li>
         <li>
-          <strong>Disconnect &amp; Delete MAR account:</strong> In{" "}
+          <strong>Disconnect, Remove &amp; Delete MAR account:</strong> In{" "}
           <strong>Installations</strong>, <strong>Disconnect</strong> revokes an
           installation’s MAR account key while leaving AWS resources, review
-          history, GitHub selections, and trial dates intact. Under{" "}
-          <strong>Account settings</strong>, <strong>Delete MAR account</strong>{" "}
-          permanently deletes your website account, saved GitHub selections, and
-          sign-in profile after all connected installations are disconnected,
-          unfinished setups are removed, and any active subscription is ended.
+          history, GitHub selections, and trial dates intact so you can
+          reconnect anytime. Once an installation is disconnected and its AWS
+          resources are removed, <strong>Remove</strong> clears the saved entry
+          and releases that AWS account ID for a fresh install while keeping
+          your GitHub selections, billing, and original trial dates unchanged.
+          Under <strong>Account settings</strong>,{" "}
+          <strong>Delete MAR account</strong> permanently deletes your website
+          account, saved GitHub selections, and sign-in profile after all
+          connected installations are disconnected, unfinished setups are
+          removed, and any active subscription is ended.
         </li>
       </ul>
       <p>
@@ -205,10 +210,13 @@ export default function ManageGuide() {
         </li>
       </ul>
       <p>
-        After removing AWS resources, use <strong>Disconnect</strong> (or{" "}
-        <strong>Clean up setup</strong>) in{" "}
-        <a href="/account#installations">Installations</a> and delete the
-        private GitHub App in GitHub settings if it is no longer needed.
+        After removing AWS resources, open{" "}
+        <a href="/account#installations">Installations</a> and choose{" "}
+        <strong>Disconnect</strong> and then <strong>Remove</strong> (for a
+        previously connected installation) or <strong>Clean up setup</strong>{" "}
+        (for an unfinished setup) to release that AWS account ID for a fresh
+        install. Delete the private GitHub App in GitHub settings if it is no
+        longer needed.
       </p>
     </Guide>
   );

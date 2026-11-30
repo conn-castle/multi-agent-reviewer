@@ -122,8 +122,12 @@ export default function TroubleshootingGuide() {
           preserve verified backups of history, artifacts, and configuration,
           and follow the{" "}
           <a href="/docs/manage#uninstall">uninstall procedure</a> using{" "}
-          <code>scripts/uninstall.mjs</code>. The installer refuses to overwrite
-          an existing installation.
+          <code>scripts/uninstall.mjs</code>. Then open{" "}
+          <a href="/account#installations">Installations</a> and choose{" "}
+          <strong>Disconnect</strong> and then <strong>Remove</strong> (or{" "}
+          <strong>Clean up setup</strong> for an unfinished setup) so MAR
+          releases the saved AWS account ID for a fresh install. The installer
+          refuses to overwrite an existing installation.
         </dd>
       </dl>
       <p className="docs-callout">

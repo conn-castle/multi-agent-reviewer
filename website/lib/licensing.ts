@@ -313,6 +313,41 @@ function cleanupAvailable(value: Installation) {
   );
 }
 
+const terminalLinkStatuses: readonly Link["status"][] = [
+  "failed",
+  "expired",
+  "denied",
+  "delivered",
+];
+
+function awaitingReconnectDelivery(
+  value: Installation,
+  pending: Saved<Link> | null,
+  now: number,
+) {
+  return Boolean(
+    value.status === "disconnected" &&
+    value.pending &&
+    pending &&
+    pending.data.expires > now &&
+    !terminalLinkStatuses.includes(pending.data.status),
+  );
+}
+
+// Removal (tombstone + destination release) is allowed for unfinished setups
+// and for explicitly disconnected installations with no active reconnect attempt.
+function removable(
+  value: Installation,
+  pending: Saved<Link> | null,
+  now: number,
+) {
+  return (
+    cleanupAvailable(value) ||
+    (value.status === "disconnected" &&
+      !awaitingReconnectDelivery(value, pending, now))
+  );
+}
+
 export class Licensing {
   readonly deps: LicensingDependencies;
   constructor(deps: LicensingDependencies) {
@@ -542,7 +577,7 @@ export class Licensing {
           const previous = await this.link(existing.data.pending);
           if (
             previous.data.expires > this.deps.now() &&
-            !["failed", "expired", "denied"].includes(previous.data.status)
+            !terminalLinkStatuses.includes(previous.data.status)
           )
             error(
               409,
@@ -998,19 +1033,17 @@ export class Licensing {
         const pending = saved.data.pending
           ? await this.store.get<Link>(`link/${saved.data.pending}`)
           : null;
-        const awaitingDelivery =
-          saved.data.status === "disconnected" &&
-          pending &&
-          pending.data.expires > this.deps.now() &&
-          !["failed", "expired", "denied", "delivered"].includes(
-            pending.data.status,
-          );
+        const awaitingDelivery = awaitingReconnectDelivery(
+          saved.data,
+          pending,
+          this.deps.now(),
+        );
         const status = awaitingDelivery
           ? "pending"
           : saved.data.status === "pending" &&
               (!pending ||
                 pending.data.expires <= this.deps.now() ||
-                ["failed", "expired", "denied"].includes(pending.data.status))
+                terminalLinkStatuses.includes(pending.data.status))
             ? "connection_incomplete"
             : saved.data.status;
         return {
@@ -1086,9 +1119,16 @@ export class Licensing {
         );
       const installation = saved!.data;
       const removing = removalRevision !== undefined;
-      if (removing) assertCurrentInstallation(installation);
       if (installation.status === "removed") {
-        if (removing) return;
+        if (removing) {
+          assertInstallationRecord(installation);
+          if (
+            removalRevision !== saved!.version &&
+            removalRevision !== saved!.version - 1
+          )
+            conflict();
+          return;
+        }
         error(
           404,
           "installation_not_found",
@@ -1096,11 +1136,19 @@ export class Licensing {
         );
       }
       if (removing) {
-        if (!cleanupAvailable(installation))
+        if (installation.status === "disconnected")
+          assertInstallationRecord(installation);
+        else assertCurrentInstallation(installation);
+      }
+      const pendingLink = installation.pending
+        ? await this.store.get<Link>(`link/${installation.pending}`)
+        : null;
+      if (removing) {
+        if (!removable(installation, pendingLink, this.deps.now()))
           error(
             409,
             "setup_connected",
-            "This installation has already connected. Manage it from its AWS dashboard.",
+            "Disconnect this installation before removing it, or manage it from its AWS dashboard.",
           );
         if (saved!.version !== removalRevision) conflict();
       } else if (
@@ -1115,30 +1163,46 @@ export class Licensing {
         );
         if (!record)
           throw new Error("The connected key registration is missing.");
-        writes.push(
-          change(record.pk, { ...record.data, status: "disconnected" }, record),
-        );
-        const queueKey = `000000000000000/revoke/${record.data.keyId}`;
-        const queue = await this.store.get("license-maintenance", queueKey);
-        writes.push(
-          change(
-            "license-maintenance",
-            { revoke: record.data.keyId },
-            queue,
-            queueKey,
-          ),
-        );
-      }
-      if (installation.pending) {
-        const pending = await this.link(installation.pending);
-        writes.push(
-          change(pending.pk, { ...pending.data, status: "denied" }, pending),
-        );
-        if (pending.data.keyHash) {
-          const candidate = await this.store.get<Registration>(
-            `license-key/${pending.data.keyHash}`,
+        if (!["disconnected", "retired"].includes(record.data.status)) {
+          writes.push(
+            change(
+              record.pk,
+              { ...record.data, status: "disconnected" },
+              record,
+            ),
           );
-          if (candidate) {
+          const queueKey = `000000000000000/revoke/${record.data.keyId}`;
+          const queue = await this.store.get("license-maintenance", queueKey);
+          writes.push(
+            change(
+              "license-maintenance",
+              { revoke: record.data.keyId },
+              queue,
+              queueKey,
+            ),
+          );
+        }
+      }
+      if (pendingLink) {
+        if (!terminalLinkStatuses.includes(pendingLink.data.status)) {
+          writes.push(
+            change(
+              pendingLink.pk,
+              { ...pendingLink.data, status: "denied" },
+              pendingLink,
+            ),
+          );
+        }
+        let queueRevokeLink = false;
+        if (pendingLink.data.keyHash) {
+          const candidate = await this.store.get<Registration>(
+            `license-key/${pendingLink.data.keyHash}`,
+          );
+          if (!candidate) {
+            queueRevokeLink = pendingLink.data.status !== "delivered";
+          } else if (
+            !["disconnected", "retired"].includes(candidate.data.status)
+          ) {
             writes.push(
               change(
                 candidate.pk,
@@ -1157,6 +1221,38 @@ export class Licensing {
               ),
             );
           }
+        } else if (["issuing", "failed"].includes(pendingLink.data.status)) {
+          queueRevokeLink = true;
+        }
+        if (queueRevokeLink && pendingLink.data.owner) {
+          // Wait past both link expiry and a full lock lease (120s) so an
+          // in-flight lost-lease keys.create() settles before sweeping Clerk.
+          // Clearing installation.pending atomically prevents re-queuing.
+          const dueAt = Math.max(
+            pendingLink.data.expires,
+            this.deps.now() + 120_000,
+          );
+          const queueKey = `${String(dueAt).padStart(15, "0")}/revoke-link/${pendingLink.data.id}`;
+          writes.push(
+            change(
+              "license-maintenance",
+              {
+                revokeLink: {
+                  link: pendingLink.data.id,
+                  installation: installation.id,
+                  account: pendingLink.data.account ?? installation.account,
+                  owner: pendingLink.data.owner,
+                },
+              },
+              null,
+              queueKey,
+            ),
+          );
+        }
+        const linkJobKey = `${String(pendingLink.data.expires).padStart(15, "0")}/${pendingLink.data.id}`;
+        const linkJob = await this.store.get("license-maintenance", linkJobKey);
+        if (linkJob) {
+          writes.push(change("license-maintenance", null, linkJob, linkJobKey));
         }
       }
       const { pending: _pending, ...rest } = installation;
@@ -1179,11 +1275,16 @@ export class Licensing {
             `account/${account.id}`,
             `aws-account/${installation.selection.awsAccountId}`,
           );
-          if (!index || index.data.installation !== id)
-            throw new Error(
-              "Installation destination does not match its setup.",
-            );
-          writes.push(change(index.pk, null, index, index.sk));
+          const expectsIndex = installation.release?.installer_interface === 5;
+          if (expectsIndex) {
+            if (!index || index.data.installation !== id)
+              throw new Error(
+                "Installation destination does not match its setup.",
+              );
+            writes.push(change(index.pk, null, index, index.sk));
+          } else if (index?.data.installation === id) {
+            writes.push(change(index.pk, null, index, index.sk));
+          }
         }
       }
       await this.store.save(writes, lease);
@@ -1194,11 +1295,16 @@ export class Licensing {
     let processed = 0;
     let deferred = 0;
     const failures: unknown[] = [];
-    const jobs = await this.store.list<{ link?: string; revoke?: string }>(
-      "license-maintenance",
-      "",
-      50,
-    );
+    const jobs = await this.store.list<{
+      link?: string;
+      revoke?: string;
+      revokeLink?: {
+        link: string;
+        installation: string;
+        account: string;
+        owner: string;
+      };
+    }>("license-maintenance", "", 50);
     for (let job of jobs) {
       if (Date.now() + 15_000 > deadline) break;
       if (Number(job.sk.split("/")[0]) > this.deps.now()) break;
@@ -1223,6 +1329,32 @@ export class Licensing {
           await this.deps.keys.revoke(job.data.revoke);
           await this.store.save([change(job.pk, null, job, job.sk)]);
           processed++;
+          continue;
+        }
+        if (job.data.revokeLink) {
+          const target = job.data.revokeLink;
+          const finished = await this.store.lock(
+            target.installation,
+            this.deps.now,
+            async (lease) => {
+              for (const key of await this.deps.keys.list(target.owner)) {
+                if (
+                  !key.revoked &&
+                  key.claims.mar_link_id === target.link &&
+                  key.claims.mar_installation_id === target.installation &&
+                  key.claims.mar_account_id === target.account
+                ) {
+                  if (Date.now() + 15_000 > deadline) return false;
+                  await this.store.held(lease);
+                  await this.deps.keys.revoke(key.id);
+                }
+              }
+              await this.store.save([change(job.pk, null, job, job.sk)], lease);
+              processed++;
+              return true;
+            },
+          );
+          if (!finished) deferred++;
           continue;
         }
         if (!job.data.link)
@@ -1285,7 +1417,11 @@ export class Licensing {
           JSON.stringify({
             level: "error",
             event: "license_maintenance_job_failed",
-            job_type: job.data.revoke ? "revoke" : "link",
+            job_type: job.data.revoke
+              ? "revoke"
+              : job.data.revokeLink
+                ? "revoke_link"
+                : "link",
             job_id: hash(job.sk),
             error_code:
               failure instanceof AccountError ? failure.code : undefined,

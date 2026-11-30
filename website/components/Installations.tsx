@@ -146,9 +146,14 @@ export default function Installations({
   const [disconnecting, setDisconnecting] = useState<Installation | null>(null),
     [disconnectError, setDisconnectError] = useState(""),
     [disconnectBusy, setDisconnectBusy] = useState(false);
+  const [removing, setRemoving] = useState<Installation | null>(null),
+    [removeError, setRemoveError] = useState(""),
+    [removeBusy, setRemoveBusy] = useState(false),
+    [removeConfirmed, setRemoveConfirmed] = useState(false);
   const modal = useRef<HTMLDialogElement>(null);
   const progressModal = useRef<HTMLDialogElement>(null);
   const disconnectModal = useRef<HTMLDialogElement>(null);
+  const removeModal = useRef<HTMLDialogElement>(null);
   const [viewing, setViewing] = useState<Installation | null>(null);
   const viewingID = viewing?.id;
   const updateViewedProgress = useCallback(
@@ -209,6 +214,74 @@ export default function Installations({
     else if (!disconnecting && disconnectModal.current?.open)
       disconnectModal.current?.close();
   }, [disconnecting]);
+  useEffect(() => {
+    if (removing && !removeModal.current?.open)
+      removeModal.current?.showModal();
+    else if (!removing && removeModal.current?.open)
+      removeModal.current?.close();
+  }, [removing]);
+  async function removeInstallation() {
+    if (!removing || removeBusy || !removeConfirmed) return;
+    setRemoveBusy(true);
+    setRemoveError("");
+    try {
+      const response = await fetch("/api/account/installations/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          installation_id: removing.id,
+          revision: removing.revision,
+          confirmed: true,
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
+      });
+      const value = await readJSONResponse(
+        response,
+        "Removing this installation could not be confirmed.",
+        validInstallations,
+      );
+      setItems(value.installations);
+      onChange?.(value.installations);
+      setRemoving(null);
+      onNotice?.(
+        "Installation removed from MAR. You can now install MAR in that AWS account again.",
+      );
+    } catch (failure) {
+      const reason =
+        failure instanceof Error
+          ? failure.message
+          : "Removing this installation could not be confirmed.";
+      try {
+        const saved = await readInstallations();
+        setItems(saved);
+        onChange?.(saved);
+        const current = saved.find((item) => item.id === removing.id);
+        if (!current) {
+          setRemoving(null);
+          onNotice?.(
+            "Installation removed from MAR. You can now install MAR in that AWS account again.",
+          );
+        } else if (current.status !== "disconnected") {
+          setRemoving(current);
+          setRemoveError(
+            `${reason} We checked your saved installation: its status is now ${installationStatus(current.status, current.aws_stage)}. Close this dialog and disconnect it before removing.`,
+          );
+        } else {
+          setRemoving(current);
+          setRemoveError(
+            `${reason} We checked your saved installation: it is still Disconnected. Try removing it again.`,
+          );
+        }
+      } catch {
+        setRemoveError(
+          `${reason} We also couldn’t check the saved installation status. Try removing it again shortly.`,
+        );
+      }
+    } finally {
+      setRemoveBusy(false);
+    }
+  }
   async function disconnect() {
     if (!disconnecting || disconnectBusy) return;
     setDisconnectBusy(true);
@@ -546,6 +619,20 @@ export default function Installations({
                             Disconnect
                           </button>
                         )}
+                        {item.status === "disconnected" && (
+                          <button
+                            type="button"
+                            className="installation-remove installation-disconnect"
+                            aria-label={`Remove ${installationIdentity(item)}`}
+                            onClick={() => {
+                              setRemoveError("");
+                              setRemoveConfirmed(false);
+                              setRemoving(item);
+                            }}
+                          >
+                            Remove
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -851,6 +938,96 @@ export default function Installations({
                 onClick={() => void disconnect()}
               >
                 {disconnectBusy ? "Disconnecting…" : "Disconnect installation"}
+              </button>
+            </div>
+          </>
+        )}
+      </dialog>
+      <dialog
+        ref={removeModal}
+        aria-labelledby="installation-remove-title"
+        onClose={() => {
+          if (!removeBusy) setRemoving(null);
+        }}
+        onClick={(event) => {
+          if (removeBusy || event.target !== event.currentTarget) return;
+          const bounds = event.currentTarget.getBoundingClientRect();
+          if (
+            event.clientX < bounds.left ||
+            event.clientX > bounds.right ||
+            event.clientY < bounds.top ||
+            event.clientY > bounds.bottom
+          )
+            setRemoving(null);
+        }}
+        onCancel={(event) => {
+          if (removeBusy) event.preventDefault();
+          else setRemoving(null);
+        }}
+      >
+        {removing && (
+          <>
+            <div className="dialog-header">
+              <h2 id="installation-remove-title">
+                Remove{" "}
+                {removing.selection?.awsAccountId
+                  ? `AWS account ${removing.selection.awsAccountId}`
+                  : removing.label}
+                ?
+              </h2>
+              <button
+                className="close"
+                aria-label="Close remove dialog"
+                disabled={removeBusy}
+                onClick={() => setRemoving(null)}
+              >
+                ×
+              </button>
+            </div>
+            <p className="muted">
+              This removes the saved installation from MAR and frees{" "}
+              {removing.selection?.awsAccountId
+                ? `AWS account ${removing.selection.awsAccountId}`
+                : "this AWS account"}{" "}
+              for a fresh install. Only do this after deleting MAR’s stacks and
+              resources in AWS.{" "}
+              <a href="/docs/manage#uninstall" target="_blank" rel="noopener">
+                Uninstall guide <span aria-hidden="true">↗</span>
+                <span className="sr-only"> (opens in a new tab)</span>
+              </a>
+            </p>
+            <p className="muted">
+              This does not delete AWS resources. Your selected GitHub accounts,
+              billing, and original commercial trial dates remain unchanged.
+            </p>
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={removeConfirmed}
+                disabled={removeBusy}
+                onChange={(event) => setRemoveConfirmed(event.target.checked)}
+              />
+              I have removed MAR’s AWS resources for this installation.
+            </label>
+            {removeError && (
+              <div className="field-error" role="alert">
+                {removeError}
+              </div>
+            )}
+            <div className="dialog-actions">
+              <button disabled={removeBusy} onClick={() => setRemoving(null)}>
+                Cancel
+              </button>
+              <button
+                className="danger-button"
+                disabled={
+                  removeBusy ||
+                  !removeConfirmed ||
+                  removing.status !== "disconnected"
+                }
+                onClick={() => void removeInstallation()}
+              >
+                {removeBusy ? "Removing…" : "Remove installation"}
               </button>
             </div>
           </>

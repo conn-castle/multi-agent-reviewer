@@ -672,11 +672,16 @@ removing the saved MAR entry. The same guide remains available at its URL after
 removal, including on reload. Older setups without saved AWS destination metadata can select their AWS region to
 find their resources without claiming MAR knows their AWS destination.
 
-Removal is owner-scoped, revision-checked and serialized with connection claims.
-It cancels pending connections, removes membership and destination reservation,
-and retains a tombstone so old setup URLs, download grants and progress reports
-cannot revive the entry. Existing AWS resources, billing and trial history are
-unchanged. A fresh setup receives a new installation ID after deliberate cleanup.
+Removal (`POST /api/account/installations/remove`) is owner-scoped,
+revision-checked, and serialized with connection claims. It supports both
+unfinished setups (`Clean up setup`) and previously connected installations that
+have been explicitly disconnected with no active reconnect attempt (`Remove`
+after AWS teardown). It cancels pending connections, removes membership and
+destination reservation (`aws-account/<awsAccountId>`), and retains a
+`removed` tombstone so old setup URLs, download grants, and progress reports
+cannot revive the entry. Existing AWS resources, billing, GitHub selections,
+and trial history are unchanged. A fresh setup receives a new installation ID
+after deliberate removal or cleanup.
 
 ## Independent upgrades after setup
 
