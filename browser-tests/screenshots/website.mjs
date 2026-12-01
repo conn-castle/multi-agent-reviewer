@@ -284,12 +284,9 @@ export async function websiteCases() {
       await visit();
       await capture('default', page.getByRole('heading', { name: 'Remove the saved setup from MAR' }));
       if (name === 'not-reported') {
-        const options = page.getByRole('group', { name: 'Did you choose Create stack in AWS?' });
-        for (const [label, state] of [['No, I only opened AWS', 'no'], ['Yes', 'yes'], ['I’m not sure', 'unsure']]) {
-          const radio = options.getByRole('radio', { name: label, exact: true });
-          await radio.check();
-          await capture('aws-stack-created-' + state, radio);
-        }
+        const toggle = page.getByText('Created resources in AWS? View AWS cleanup steps', { exact: true });
+        await toggle.click();
+        await capture('aws-steps-expanded', page.getByRole('heading', { name: 'Delete the MAR stacks', exact: true }));
       }
       await page.getByRole('checkbox', { name: /responsible for cleaning up/ }).check();
       await mock('/api/account/installations/remove', { status: 503, json: { message: 'Removal could not be confirmed. Your saved setup is retained.' } });

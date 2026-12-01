@@ -252,11 +252,19 @@ test("cleanup gives scoped AWS instructions, retains failed removal, and keeps t
  await page.setViewportSize({width:390,height:844});const state=await api(page);state.saved=true;
  await page.goto(`${origin}/install?installation=${id}&step=cleanup`);
  await expect(page.getByRole("heading",{name:"Clean up an unfinished setup.",exact:true})).toBeVisible();
- await expect(page.getByRole("link",{name:"Open the setup stack in AWS ↗",exact:true})).toHaveAttribute("href",/us-east-1.*MultiAgentReviewerSetup/);
+ await expect(page.getByRole("radio")).toHaveCount(0);
  await expect(page.getByLabel("Cleanup destination").getByText(selection.awsAccountId,{exact:true})).toBeVisible();
- await expect(page.getByRole("button",{name:"Remove setup from MAR",exact:true})).toBeDisabled();
- await page.getByRole("radio",{name:"No, I only opened AWS",exact:true}).check();
  await expect(page.getByRole("heading",{name:"You can remove this saved setup.",exact:true})).toBeVisible();
+ const awsStepsToggle=page.getByText("Created resources in AWS? View AWS cleanup steps",{exact:true});
+ await expect(awsStepsToggle).toBeVisible();
+ const setupStackLink=page.getByRole("link",{name:"Open the setup stack in AWS ↗",exact:true});
+ await expect(setupStackLink).toBeHidden();
+ await expect(page.getByRole("heading",{name:"Delete the MAR stacks",exact:true})).toBeHidden();
+ await awsStepsToggle.click();
+ await expect(setupStackLink).toBeVisible();
+ await expect(setupStackLink).toHaveAttribute("href",/us-east-1.*MultiAgentReviewerSetup/);
+ await expect(page.getByRole("heading",{name:"Delete the MAR stacks",exact:true})).toBeVisible();
+ await expect(page.getByRole("button",{name:"Remove setup from MAR",exact:true})).toBeDisabled();
  await page.getByRole("checkbox",{name:/I understand that I’m responsible/}).check();state.removeStatus=503;
  await page.getByRole("button",{name:"Remove setup from MAR",exact:true}).click();await expect(page.getByRole("alert")).toContainText("could not be confirmed");expect(state.removed).toBe(false);
  state.removeStatus=200;await page.getByRole("button",{name:"Remove setup from MAR",exact:true}).click();
@@ -293,7 +301,9 @@ test("AWS-reported setup always shows resource cleanup instructions",async({page
  const state=await api(page);state.saved=true;state.report("installing");
  await page.goto(`${origin}/install?installation=${id}&step=cleanup`);
  await expect(page.getByText("AWS reported progress for this setup. Follow these cleanup steps before starting again.",{exact:true})).toBeVisible();
- await expect(page.getByRole("radio",{name:"No, I only opened AWS",exact:true})).toHaveCount(0);
+ await expect(page.getByRole("radio")).toHaveCount(0);
+ await expect(page.getByText("Created resources in AWS? View AWS cleanup steps",{exact:true})).toHaveCount(0);
+ await expect(page.getByRole("link",{name:"Open the setup stack in AWS ↗",exact:true})).toBeVisible();
  await expect(page.getByRole("heading",{name:"Delete the MAR stacks",exact:true})).toBeVisible();
 });
 

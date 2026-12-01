@@ -766,29 +766,26 @@
 .cleanup-layout .summary {
   align-self: start;
 }
-.cleanup-started {
-  border: 0;
-  padding: 0 0 24px;
-  margin: 0 0 24px;
-  border-bottom: 1px solid var(--line);
+.cleanup-no-resources p {
+  color: var(--muted);
+  margin-bottom: 0;
 }
-.cleanup-started legend {
-  font-size: 18px;
-  font-weight: 600;
-  margin-bottom: 16px;
+.cleanup-aws-steps {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
 }
-.cleanup-started .confirm {
-  margin: 12px 0;
+.installation-cleanup .cleanup-aws-steps {
+  margin-top: 20px;
 }
 .cleanup-steps {
   padding-left: 24px;
   margin: 28px 0;
 }
-.cleanup-steps > li {
+.installation-cleanup .cleanup-steps > li {
   padding-left: 8px;
   margin: 0 0 32px;
 }
-.cleanup-steps li::marker {
+.cleanup-steps > li::marker {
   font-weight: 600;
   color: var(--coral);
 }
@@ -804,11 +801,11 @@
   font-weight: 600;
   color: var(--coral);
 }
-.installation-cleanup details p,
-.installation-cleanup details ul {
+.installation-cleanup details > p,
+.installation-cleanup details > ul {
   margin-top: 16px;
 }
-.installation-cleanup details li {
+.installation-cleanup details ul li {
   margin-bottom: 12px;
 }
 .cleanup-remove {

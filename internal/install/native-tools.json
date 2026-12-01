@@ -18,9 +18,9 @@
       "payload_sha256": "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d"
     },
     "claude": {
-      "version": "2.1.332",
-      "url": "https://downloads.claude.ai/claude-code-releases/2.1.332/linux-x64/claude",
-      "sha256": "a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026",
+      "version": "2.1.333",
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.333/linux-x64/claude",
+      "sha256": "d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/claude/claude",
@@ -28,8 +28,8 @@
         "PATH": "/opt/providers/claude:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "DISABLE_AUTOUPDATER": "1"
       },
-      "max_download_bytes": 402653184,
-      "max_extracted_bytes": 402653184,
+      "max_download_bytes": 536870912,
+      "max_extracted_bytes": 536870912,
       "max_files": 1
     },
     "antigravity": {
