@@ -2,9 +2,9 @@
   "schema": 1,
   "providers": {
     "codex": {
-      "version": "0.172.0",
-      "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-x64.tgz",
-      "sha256": "48a5ee5dba98c7745a48b8d72af84f91880fec5856269627328fd564f60d41a7",
+      "version": "0.173.0",
+      "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.173.0-linux-x64.tgz",
+      "sha256": "5e39afd7defd0a5b685fa2f44768a9d6df2ea758eb5e77a28acdf8e2cc465137",
       "format": "tar.gz",
       "member": "package/vendor/x86_64-unknown-linux-musl/",
       "destination": "/opt/providers/codex/vendor",
@@ -15,12 +15,12 @@
       "max_download_bytes": 234881024,
       "max_extracted_bytes": 671088640,
       "max_files": 256,
-      "payload_sha256": "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d"
+      "payload_sha256": "fd23df981d9e8453e0ce40dd40017ea0d171bc46d78e47dde3ce793ee31d9d63"
     },
     "claude": {
-      "version": "2.1.333",
-      "url": "https://downloads.claude.ai/claude-code-releases/2.1.333/linux-x64/claude",
-      "sha256": "d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b",
+      "version": "2.1.335",
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/linux-x64/claude",
+      "sha256": "bddfd8542422b9ffa26d9d21e5cad439fa825a211ec471cbe36b79ba51fbd848",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/claude/claude",
@@ -33,9 +33,9 @@
       "max_files": 1
     },
     "antigravity": {
-      "version": "1.5.20-6722198040346624",
-      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz",
-      "sha256": "7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb",
+      "version": "1.5.23-4790387785728000",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-x64/cli_linux_x64.tar.gz",
+      "sha256": "c393f8dbcfc97c1b240b7475500ae18779e84036169b388fabd13f19e29f955c",
       "format": "tar.gz",
       "member": "antigravity",
       "destination": "/opt/providers/antigravity/agy",
@@ -46,12 +46,12 @@
       "max_download_bytes": 134217728,
       "max_extracted_bytes": 402653184,
       "max_files": 64,
-      "payload_sha256": "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48"
+      "payload_sha256": "df8abb2cbdec63537fef6ff2dc4b9cc5791b5de73630dfcc0e6c83339d18d6c9"
     },
     "grok": {
-      "version": "1.0.96",
-      "url": "https://x.ai/cli/grok-1.0.96-linux-x86_64",
-      "sha256": "1b4b99dd057eed06065988c046f3045bb3da27f698cc9a2e5d1f934b08f5ea1f",
+      "version": "1.0.100",
+      "url": "https://x.ai/cli/grok-1.0.100-linux-x86_64",
+      "sha256": "0d124621fd4e6fa9267fb9983779c037d9df0a4b47b0acc23724c9cae5924cba",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/grok/grok",
