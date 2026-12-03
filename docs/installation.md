@@ -306,8 +306,8 @@ S3 lifecycle rules automatically expire temporary prefixes in `MarAssets/Artifac
 
 In `MultiAgentReviewerLifecycle`, the `RecoveryCache` bucket expires
 `operations/` objects after 30 days (noncurrent after 7 days) while preserving
-`initialization/`. `MarAssets/Images` ECR retains up to 45 `v*`-tagged images
-and up to 9 untagged images, and `ApplyBuildLogs` retains CodeBuild logs for 30
+`initialization/`. `MarAssets/Images` ECR retains up to 27 `v*`-tagged images
+and up to 1 untagged image, and `ApplyBuildLogs` retains CodeBuild logs for 30
 days.
 
 Review findings and evidence under `runs/`, `ecs-stop-reports/`, and

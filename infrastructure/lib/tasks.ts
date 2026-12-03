@@ -525,6 +525,8 @@ export function createLifecycleSQL(
     lifecycleTable: string;
     lifecycleCache: string;
     lifecycleKey: string;
+    activeLifecycleKey: string;
+    hasLifecycleKey: cdk.CfnCondition;
     cluster: ecs.Cluster;
     vpc: ec2.Vpc;
     droppedCapabilities: readonly string[];
@@ -553,7 +555,7 @@ export function createLifecycleSQL(
   for (const [name, value] of Object.entries({
     MAR_LIFECYCLE_TABLE: props.lifecycleTable,
     MAR_LIFECYCLE_CACHE: props.lifecycleCache,
-    MAR_LIFECYCLE_KEY: props.lifecycleKey,
+    MAR_LIFECYCLE_KEY: props.activeLifecycleKey,
     MAR_AWS_ACCOUNT: scope.account,
   }))
     sqlContainer.addEnvironment(name, value);
@@ -581,12 +583,36 @@ export function createLifecycleSQL(
       ],
     }),
   );
-  lifecycleSQL.definition.taskRole.addToPrincipalPolicy(
-    new iam.PolicyStatement({
-      actions: ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"],
-      resources: [props.lifecycleKey],
-    }),
+  const sqlKeyPolicy = new iam.Policy(scope, "LifecycleSQLLifecycleKeyPolicy", {
+    roles: [lifecycleSQL.definition.taskRole],
+    statements: [
+      new iam.PolicyStatement({
+        actions: ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"],
+        resources: [props.lifecycleKey],
+      }),
+    ],
+  });
+  const sqlKeyCfnPolicy = sqlKeyPolicy.node.defaultChild as iam.CfnPolicy;
+  const nilKmsKeyArn = scope.formatArn({
+    service: "kms",
+    resource: "key",
+    resourceName: "00000000-0000-0000-0000-000000000000",
+  });
+  sqlKeyCfnPolicy.addPropertyOverride(
+    "PolicyDocument.Statement.0.Effect",
+    cdk.Fn.conditionIf(props.hasLifecycleKey.logicalId, "Allow", "Deny"),
   );
+  sqlKeyCfnPolicy.addPropertyOverride(
+    "PolicyDocument.Statement.0.Resource",
+    cdk.Fn.conditionIf(
+      props.hasLifecycleKey.logicalId,
+      props.lifecycleKey,
+      nilKmsKeyArn,
+    ),
+  );
+  (
+    lifecycleSQL.definition.node.defaultChild as cdk.CfnResource
+  ).addResourceDependency(sqlKeyCfnPolicy);
   const lifecycleSQLBinding = {
     Cluster: props.cluster.clusterArn,
     Definition: lifecycleSQL.definition.taskDefinitionArn,

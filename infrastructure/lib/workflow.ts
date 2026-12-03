@@ -913,6 +913,7 @@ export function createStopOnlyRulesAndRecorder(
     completionPrefixes: string[];
     lifecycleTable: string;
     lifecycleKey: string;
+    hasLifecycleKey: cdk.CfnCondition;
   },
 ) {
   // Use the same family/group bindings for EventBridge and the log-only
@@ -1037,6 +1038,7 @@ export function createStopOnlyRulesAndRecorder(
     ]),
     lifecycleTable: props.lifecycleTable,
     lifecycleKey: props.lifecycleKey,
+    hasLifecycleKey: props.hasLifecycleKey,
   });
 }
 

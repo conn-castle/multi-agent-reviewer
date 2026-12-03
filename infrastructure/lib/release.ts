@@ -98,12 +98,12 @@ export function releaseStacks(app: cdk.App): {
         rulePriority: 1,
         tagStatus: ecr.TagStatus.TAGGED,
         tagPrefixList: ["v"],
-        maxImageCount: 45,
+        maxImageCount: 27,
       },
       {
         rulePriority: 2,
         tagStatus: ecr.TagStatus.UNTAGGED,
-        maxImageCount: 9,
+        maxImageCount: 1,
       },
     ],
   });

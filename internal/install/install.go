@@ -374,6 +374,9 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			if opts.CatalogURL != "" {
 				parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("CatalogURL"), ParameterValue: aws.String(opts.CatalogURL)})
 			}
+			if templateHasParameter(b.LifecycleTemplate, "LegacyRecoveryKey") {
+				parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("LegacyRecoveryKey"), ParameterValue: aws.String("false")})
+			}
 			if _, err = ensureStack(ctx, cfn, &cloudformation.CreateStackInput{StackName: aws.String("MultiAgentReviewerLifecycle"), TemplateURL: aws.String(templateURL), Parameters: parameters, Capabilities: []cfntypes.Capability{cfntypes.CapabilityCapabilityIam}}, bundleID, false, initialLogging...); err != nil {
 				return err
 			}

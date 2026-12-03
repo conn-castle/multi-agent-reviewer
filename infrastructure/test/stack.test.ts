@@ -1151,9 +1151,43 @@ test("management reads history only as a provisioned read-only role, never with 
       resources[management].Properties.Code.ImageUri["Fn::Join"][1].at(-1),
     ),
   );
-  expect(custom.DependsOn).toEqual(
-    expect.arrayContaining([cluster, writer, roleOf(provisioner)]),
+  const historyKeyPolicy = idOf(
+    (r) =>
+      (r.Type === "AWS::IAM::Policy" &&
+        r.Properties?.PolicyName?.startsWith(
+          "HistoryReaderLifecycleKeyPolicy",
+        )) ||
+      (r.Type === "AWS::IAM::Policy" &&
+        JSON.stringify(r.Properties?.PolicyDocument ?? {}).includes(
+          "kms:Decrypt",
+        ) &&
+        !JSON.stringify(r.Properties?.PolicyDocument ?? {}).includes(
+          "kms:ViaService",
+        ) &&
+        JSON.stringify(r.Properties?.Roles ?? []).includes(
+          roleOf(provisioner),
+        )),
   );
+  const sqlKeyPolicy = idOf(
+    (r) =>
+      r.Type === "AWS::IAM::Policy" &&
+      JSON.stringify(r.Properties?.PolicyDocument ?? {}).includes(
+        "kms:GenerateDataKey",
+      ) &&
+      !JSON.stringify(r.Properties?.PolicyDocument ?? {}).includes(
+        "kms:ViaService",
+      ) &&
+      JSON.stringify(r.Properties?.Roles ?? []).includes("LifecycleSQL"),
+  );
+  expect(custom.DependsOn).toEqual(
+    expect.arrayContaining([
+      cluster,
+      writer,
+      roleOf(provisioner),
+      historyKeyPolicy,
+    ]),
+  );
+  expect(sql[1].DependsOn).toEqual(expect.arrayContaining([sqlKeyPolicy]));
   expect(resources[management].DependsOn).toEqual(
     expect.arrayContaining([provisioning]),
   );

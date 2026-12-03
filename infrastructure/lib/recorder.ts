@@ -18,6 +18,7 @@ interface RecorderProps {
   families: Record<string, number>;
   lifecycleTable: string;
   lifecycleKey: string;
+  hasLifecycleKey: cdk.CfnCondition;
 }
 
 export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
@@ -108,26 +109,54 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
             resources: [table],
             conditions: keys("lifecycle-writer"),
           }),
-          // AWS does not document the minimum for item writes; match the other lifecycle writers.
-          // https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/encryption.usagenotes.html
-          new iam.PolicyStatement({
-            actions: [
-              "kms:Decrypt",
-              "kms:Encrypt",
-              "kms:GenerateDataKey",
-              "kms:DescribeKey",
-            ],
-            resources: [props.lifecycleKey],
-            conditions: {
-              StringEquals: {
-                "kms:ViaService": `dynamodb.${scope.region}.amazonaws.com`,
-              },
-            },
-          }),
         ],
       }),
     },
   });
+  // AWS does not document the minimum for item writes; match the other lifecycle writers.
+  // https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/encryption.usagenotes.html
+  const recorderKeyPolicy = new iam.Policy(
+    scope,
+    "ReviewRecorderLifecycleKeyPolicy",
+    {
+      roles: [role],
+      statements: [
+        new iam.PolicyStatement({
+          actions: [
+            "kms:Decrypt",
+            "kms:Encrypt",
+            "kms:GenerateDataKey",
+            "kms:DescribeKey",
+          ],
+          resources: [props.lifecycleKey],
+          conditions: {
+            StringEquals: {
+              "kms:ViaService": `dynamodb.${scope.region}.amazonaws.com`,
+            },
+          },
+        }),
+      ],
+    },
+  );
+  const recorderKeyCfnPolicy = recorderKeyPolicy.node
+    .defaultChild as iam.CfnPolicy;
+  const nilKmsKeyArn = scope.formatArn({
+    service: "kms",
+    resource: "key",
+    resourceName: "00000000-0000-0000-0000-000000000000",
+  });
+  recorderKeyCfnPolicy.addPropertyOverride(
+    "PolicyDocument.Statement.0.Effect",
+    cdk.Fn.conditionIf(props.hasLifecycleKey.logicalId, "Allow", "Deny"),
+  );
+  recorderKeyCfnPolicy.addPropertyOverride(
+    "PolicyDocument.Statement.0.Resource",
+    cdk.Fn.conditionIf(
+      props.hasLifecycleKey.logicalId,
+      props.lifecycleKey,
+      nilKmsKeyArn,
+    ),
+  );
   const recorder = new lambda.DockerImageFunction(scope, "ReviewRecorder", {
     role,
     code: lambda.DockerImageCode.fromEcr(props.repository, {
@@ -150,10 +179,12 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
       }),
     },
   });
-  (recorder.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
+  const recorderFn = recorder.node.defaultChild as lambda.CfnFunction;
+  recorderFn.addPropertyOverride(
     "Code.ImageUri",
     props.repository.repositoryUriForDigest(props.digest),
   );
+  recorderFn.addResourceDependency(recorderKeyCfnPolicy);
   new lambda.CfnEventSourceMapping(scope, "ReviewRecorderQueueMapping", {
     functionName: recorder.functionName,
     eventSourceArn: queue.queueArn,

@@ -76,6 +76,7 @@ export interface ManagementResources {
   lifecycleTable: string;
   lifecycleCache: string;
   lifecycleKey: string;
+  hasLifecycleKey: cdk.CfnCondition;
   lifecycleSQL: StageTask;
   lifecycleSQLBinding: {
     Cluster: string;
@@ -300,6 +301,16 @@ export function createManagement(
     scope,
     "/multi-agent-reviewer/lifecycle/key",
   );
+  const hasLifecycleKey = new cdk.CfnCondition(scope, "HasLifecycleKey", {
+    expression: cdk.Fn.conditionNot(
+      cdk.Fn.conditionEquals(lifecycleKey, "none"),
+    ),
+  });
+  const activeLifecycleKey = cdk.Fn.conditionIf(
+    hasLifecycleKey.logicalId,
+    lifecycleKey,
+    "none",
+  ).toString();
   const { lifecycleSQL, lifecycleSQLBinding } = createLifecycleSQL(scope, {
     trustedImage: props.trustedImage,
     publishSg: props.publishSg,
@@ -308,6 +319,8 @@ export function createManagement(
     lifecycleTable,
     lifecycleCache,
     lifecycleKey,
+    activeLifecycleKey,
+    hasLifecycleKey,
     cluster: props.cluster,
     vpc: props.vpc,
     droppedCapabilities: props.droppedCapabilities,
@@ -327,7 +340,7 @@ export function createManagement(
         MAR_HANDLER_MODE: "lifecycle-schema-provision",
         MAR_LIFECYCLE_TABLE: lifecycleTable,
         MAR_LIFECYCLE_CACHE: lifecycleCache,
-        MAR_LIFECYCLE_KEY: lifecycleKey,
+        MAR_LIFECYCLE_KEY: activeLifecycleKey,
         MAR_AWS_ACCOUNT: scope.account,
       },
       logGroup: new logs.LogGroup(scope, "HistoryReaderProvisionerLogs", {
@@ -434,11 +447,38 @@ export function createManagement(
       ],
     }),
   );
-  historyReaderProvisioner.addToRolePolicy(
-    new iam.PolicyStatement({
-      actions: ["kms:Decrypt"],
-      resources: [lifecycleKey],
-    }),
+  const historyReaderKeyPolicy = new iam.Policy(
+    scope,
+    "HistoryReaderLifecycleKeyPolicy",
+    {
+      roles: [historyReaderProvisioner.role!],
+      statements: [
+        new iam.PolicyStatement({
+          actions: ["kms:Decrypt"],
+          resources: [lifecycleKey],
+        }),
+      ],
+    },
+  );
+  const historyReaderKeyCfnPolicy = historyReaderKeyPolicy.node
+    .defaultChild as iam.CfnPolicy;
+  const nilKmsKeyArn = scope.formatArn({
+    service: "kms",
+    resource: "key",
+    resourceName: "00000000-0000-0000-0000-000000000000",
+  });
+  historyReaderKeyCfnPolicy.addPropertyOverride(
+    "PolicyDocument.Statement.0.Effect",
+    cdk.Fn.conditionIf(hasLifecycleKey.logicalId, "Allow", "Deny"),
+  );
+  historyReaderKeyCfnPolicy.addPropertyOverride(
+    "PolicyDocument.Statement.0.Resource",
+    cdk.Fn.conditionIf(hasLifecycleKey.logicalId, lifecycleKey, nilKmsKeyArn),
+  );
+  // Keep HistoryReaderLifecycleKeyPolicy unconditional (conditioning only its KMS
+  // statement) so keyless installs never skip Custom::HistoryReader via DependsOn.
+  (historyReader.node.defaultChild as cdk.CfnResource).addResourceDependency(
+    historyReaderKeyCfnPolicy,
   );
   const management = new lambda.DockerImageFunction(scope, "Management", {
     code: lambda.DockerImageCode.fromEcr(props.repository, {
@@ -943,6 +983,7 @@ export function createManagement(
     lifecycleTable,
     lifecycleCache,
     lifecycleKey,
+    hasLifecycleKey,
     lifecycleSQL,
     lifecycleSQLBinding,
     historyReaderProvisioner,

@@ -25,7 +25,7 @@ export function bootstrapTemplate(application) {
     if (fn.Type !== 'AWS::Lambda::Function' || fn.Properties.PackageType !== 'Image') throw new Error('Bootstrap requires permanent image functions');
     const role = ref(fn.Properties.Role);
     ref(fn.Properties.LoggingConfig.LogGroup);
-    const [policyID, policy] = one('AWS::IAM::Policy', (_, r) => r.Properties.Roles?.some(r => r.Ref === role));
+    const [policyID, policy] = one('AWS::IAM::Policy', (_, r) => !r.Condition && !JSON.stringify(r.Properties?.PolicyDocument ?? {}).includes('"HasLifecycleKey"') && r.Properties.Roles?.some(r => r.Ref === role));
     const management = output === 'ManagementUrl';
     policy.Properties.PolicyDocument.Statement = management ? [
       { Effect: 'Allow', Action: ['ssm:GetParameter', 'ssm:GetParameters'], Resource: [

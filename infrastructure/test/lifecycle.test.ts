@@ -278,7 +278,7 @@ test("the update stack pins function and state machine logging", () => {
 
 test("update resources retain data and the update page has one URL", () => {
   const t = template();
-  for (const r of Object.values(t.Resources) as any[]) {
+  for (const [id, r] of Object.entries(t.Resources) as [string, any][]) {
     if (
       [
         "AWS::DynamoDB::Table",
@@ -290,7 +290,9 @@ test("update resources retain data and the update page has one URL", () => {
         "AWS::Lambda::Alias",
       ].includes(r.Type)
     )
-      expect(r.DeletionPolicy).toBe("Retain");
+      expect(r.DeletionPolicy).toBe(
+        id.startsWith("PreUpdateVaultV2") ? "RetainExceptOnCreate" : "Retain",
+      );
     if (r.Type === "AWS::DynamoDB::Table")
       expect(r.Properties.TimeToLiveSpecification).toEqual({
         AttributeName: "expires",
@@ -343,18 +345,28 @@ test("update resources retain data and the update page has one URL", () => {
 
 test("retained backup vault names are valid and distinct across same-name stack incarnations", () => {
   const resources = template().Resources;
-  const vaults = Object.entries(resources).filter(
-    ([, r]: any) => r.Type === "AWS::Backup::BackupVault",
-  );
-  expect(vaults).toHaveLength(1);
-  const [id, vault] = vaults[0] as [string, any];
+  const vaults = Object.entries(resources)
+    .filter(([, r]: any) => r.Type === "AWS::Backup::BackupVault")
+    .sort(([a], [b]) => a.localeCompare(b));
+  expect(vaults).toHaveLength(2);
+  const [legacyEntry, v2Entry] = vaults as [string, any][];
+  const [id, vault] = legacyEntry;
+  const [v2Id, vaultV2] = v2Entry;
   expect(id).toBe("PreUpdateVault08CD257C");
+  expect(vault.Condition).toBe("HasLegacyRecoveryKey");
   expect(vault.DeletionPolicy).toBe("Retain");
   expect(vault.UpdateReplacePolicy).toBe("Retain");
   const key = vault.Properties.EncryptionKeyArn["Fn::GetAtt"][0];
   expect(resources[key].Type).toBe("AWS::KMS::Key");
+  expect(resources[key].Condition).toBe("HasLegacyRecoveryKey");
   expect(resources[key].DeletionPolicy).toBe("Retain");
   expect(resources[key].UpdateReplacePolicy).toBe("Retain");
+
+  expect(v2Id).toMatch(/^PreUpdateVaultV2/);
+  expect(vaultV2.Condition).toBe("NotLegacyRecoveryKey");
+  expect(vaultV2.DeletionPolicy).toBe("RetainExceptOnCreate");
+  expect(vaultV2.UpdateReplacePolicy).toBe("Retain");
+  expect(vaultV2.Properties.EncryptionKeyArn).toBeUndefined();
 
   // Interpret the synthesized intrinsics with CFN semantics; do not reconstruct
   // the naming algorithm in the assertion. These UUIDs share every early part.
@@ -375,20 +387,22 @@ test("retained backup vault names are valid and distinct across same-name stack 
     }
     throw Error(`Unsupported vault name expression: ${JSON.stringify(value)}`);
   };
-  const names = [
-    "51af3dc0-c28b-11f0-b8e9-0affdf13ea79",
-    "51af3dc0-c28b-11f0-b8e9-0affdf13ea80",
-  ].map((uuid) =>
-    evaluate(
-      vault.Properties.BackupVaultName,
-      `arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/${uuid}`,
-    ),
-  );
-  for (const name of names) {
-    expect(name).toMatch(/^[a-zA-Z0-9_-]{2,50}$/);
-    expect(name.length).toBeLessThanOrEqual(50);
+  for (const candidate of [vault, vaultV2]) {
+    const names = [
+      "51af3dc0-c28b-11f0-b8e9-0affdf13ea79",
+      "51af3dc0-c28b-11f0-b8e9-0affdf13ea80",
+    ].map((uuid) =>
+      evaluate(
+        candidate.Properties.BackupVaultName,
+        `arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/${uuid}`,
+      ),
+    );
+    for (const name of names) {
+      expect(name).toMatch(/^[a-zA-Z0-9_-]{2,50}$/);
+      expect(name.length).toBeLessThanOrEqual(50);
+    }
+    expect(names[0]).not.toBe(names[1]);
   }
-  expect(names[0]).not.toBe(names[1]);
 });
 
 test("update stack dependency graph is deployable and every event target uses the active alias", () => {
@@ -517,6 +531,11 @@ function literal(v: any, refs: Record<string, string> = {}): any {
       return literal(v["Fn::Split"][1], refs).split(v["Fn::Split"][0]);
     if (v["Fn::Select"])
       return literal(v["Fn::Select"][1], refs)[Number(v["Fn::Select"][0])];
+    if (v["Fn::If"]) {
+      const [cond, whenTrue, whenFalse] = v["Fn::If"];
+      const branch = refs[`__cond:${cond}`] === "false" ? whenFalse : whenTrue;
+      return literal(branch, refs);
+    }
   }
   return v;
 }
@@ -571,6 +590,24 @@ const permits = (
     !statements.some((s) => s.Effect === "Deny" && matching(s)) &&
     statements.some((s) => s.Effect === "Allow" && matching(s))
   );
+};
+const resolveLegacyKey = (v: any, enabled: boolean): any => {
+  if (Array.isArray(v)) return v.map((item) => resolveLegacyKey(item, enabled));
+  if (v && typeof v === "object") {
+    if (
+      Array.isArray(v["Fn::If"]) &&
+      v["Fn::If"][0] === "HasLegacyRecoveryKey"
+    ) {
+      return resolveLegacyKey(
+        enabled ? v["Fn::If"][1] : v["Fn::If"][2],
+        enabled,
+      );
+    }
+    return Object.fromEntries(
+      Object.entries(v).map(([k, val]) => [k, resolveLegacyKey(val, enabled)]),
+    );
+  }
+  return v;
 };
 
 test("updates use an Assets role scoped to the active physical bucket", () => {
@@ -796,10 +833,12 @@ test("backups run with the configured backup role into the retained update vault
     )!;
   const backupRole = resourceID("AWSBackupRole", "AWS::IAM::Role");
   const key = resourceID("RecoveryKey", "AWS::KMS::Key");
-  const vault = resourceID("PreUpdateVault", "AWS::Backup::BackupVault");
+  const vault = "PreUpdateVault08CD257C";
+  const vaultV2 = resourceID("PreUpdateVaultV2", "AWS::Backup::BackupVault");
   expect(backupRole).toBeDefined();
   expect(key).toBeDefined();
-  expect(vault).toBeDefined();
+  expect(resources[vault]).toBeDefined();
+  expect(vaultV2).toBeDefined();
   expect(env.MAR_BACKUP_ROLE).toEqual({
     "Fn::GetAtt": [backupRole, "Arn"],
   });
@@ -821,18 +860,31 @@ test("backups run with the configured backup role into the retained update vault
     const [role] = Properties.BackupSelection.IamRoleArn["Fn::GetAtt"];
     named("MultiAgentReviewer", role, app[role]);
   }
-  expect(env.MAR_LIFECYCLE_KEY).toEqual({ "Fn::GetAtt": [key, "Arn"] });
-  expect(env.MAR_LIFECYCLE_VAULT).toEqual({
-    "Fn::GetAtt": [vault, "BackupVaultName"],
+  expect(env.MAR_LIFECYCLE_KEY).toEqual({
+    "Fn::If": ["HasLegacyRecoveryKey", { "Fn::GetAtt": [key, "Arn"] }, "none"],
   });
-  expect(resources[vault].Properties.EncryptionKeyArn).toEqual(
-    env.MAR_LIFECYCLE_KEY,
-  );
+  expect(env.MAR_LIFECYCLE_VAULT).toEqual({
+    "Fn::If": [
+      "HasLegacyRecoveryKey",
+      { "Fn::GetAtt": [vault, "BackupVaultName"] },
+      { "Fn::GetAtt": [vaultV2, "BackupVaultName"] },
+    ],
+  });
+  expect(resources[vault].Properties.EncryptionKeyArn).toEqual({
+    "Fn::GetAtt": [key, "Arn"],
+  });
+  expect(resources[vaultV2].Properties.EncryptionKeyArn).toBeUndefined();
   const statements = policiesFor(resources, worker.Role["Fn::GetAtt"][0]);
   expect(
     statements.find((s: any) => actions(s).includes("backup:StartBackupJob"))
       .Resource,
-  ).toEqual({ "Fn::GetAtt": [vault, "BackupVaultArn"] });
+  ).toEqual({
+    "Fn::If": [
+      "HasLegacyRecoveryKey",
+      { "Fn::GetAtt": [vault, "BackupVaultArn"] },
+      { "Fn::GetAtt": [vaultV2, "BackupVaultArn"] },
+    ],
+  });
   const pass = statements.find(
     (s: any) =>
       actions(s).includes("iam:PassRole") &&
@@ -2466,11 +2518,28 @@ test("the update worker can read the templates it uploads for CloudFormation", (
       action,
       allowed: true,
     });
-  const key =
+  const sseDefault =
     resources[cache].Properties.BucketEncryption
-      .ServerSideEncryptionConfiguration[0].ServerSideEncryptionByDefault
-      .KMSMasterKeyID["Fn::GetAtt"][0];
-  expect(permits(worker, "kms:Decrypt", `reference:${key}:Arn`)).toBe(true);
+      .ServerSideEncryptionConfiguration[0].ServerSideEncryptionByDefault;
+  expect(sseDefault).toEqual({ SSEAlgorithm: "AES256" });
+  const key = Object.keys(resources).find(
+    (id) =>
+      id.startsWith("RecoveryKey") && resources[id].Type === "AWS::KMS::Key",
+  )!;
+  expect(
+    permits(
+      resolveLegacyKey(worker, true),
+      "kms:Decrypt",
+      `reference:${key}:Arn`,
+    ),
+  ).toBe(true);
+  expect(
+    permits(
+      resolveLegacyKey(worker, false),
+      "kms:Decrypt",
+      `reference:${key}:Arn`,
+    ),
+  ).toBe(false);
   expect(
     permits(
       worker,
@@ -2634,11 +2703,15 @@ test("the deployment role reaches resources under the names CloudFormation gives
     expect({ type, count: ids.length }).toEqual({ type, count: 1 });
     return ids[0];
   };
+  const vaultIds = Object.keys(resources)
+    .filter((id) => resources[id].Type === "AWS::Backup::BackupVault")
+    .sort();
+  expect(vaultIds).toHaveLength(2);
   const region = "us-east-1:111122223333";
   const cases: { arn: string; actions: string[]; unrelated: string }[] = [
     {
-      // This stack's own vault, and no other pre-update vault.
-      arn: `reference:${only("AWS::Backup::BackupVault")}:BackupVaultArn`,
+      // This stack's own legacy and V2 pre-update vaults, and no other pre-update vault.
+      arn: `reference:${vaultIds[0]}:BackupVaultArn`,
       actions: [
         "backup:DescribeBackupVault",
         "backup:GetBackupVaultAccessPolicy",
@@ -2648,6 +2721,19 @@ test("the deployment role reaches resources under the names CloudFormation gives
         "backup:UntagResource",
       ],
       unrelated: `arn:aws:backup:${region}:backup-vault:mar-preupdate-4bdb3220-e0a8-11f1-aec3-0e928ef0d7c3`,
+    },
+    {
+      arn: `arn:aws:backup:${region}:backup-vault:mar-preupd-4bdb3220-e0a8-11f1-aec3-0e928ef0d7c3`,
+      actions: [
+        "backup:CreateBackupVault",
+        "backup:DescribeBackupVault",
+        "backup:GetBackupVaultAccessPolicy",
+        "backup:GetBackupVaultNotifications",
+        "backup:ListTags",
+        "backup:TagResource",
+        "backup:UntagResource",
+      ],
+      unrelated: `arn:aws:backup:${region}:backup-vault:mar-other-4bdb3220-e0a8-11f1-aec3-0e928ef0d7c3`,
     },
     {
       arn: `arn:aws:events:${region}:rule/MultiAgentReviewerLifecyc-NativeExecutionReceipts01-82udJAIEvDBE`,
@@ -2735,11 +2821,18 @@ test("the deployment role reaches resources under the names CloudFormation gives
     "kms:GetKeyPolicy",
     "kms:GetKeyRotationStatus",
     "kms:ListResourceTags",
-  ])
-    expect({ action, allowed: permits(deployment, action, key) }).toEqual({
+  ]) {
+    expect({
+      action,
+      allowed: permits(resolveLegacyKey(deployment, true), action, key),
+    }).toEqual({
       action,
       allowed: true,
     });
+    expect(permits(resolveLegacyKey(deployment, false), action, key)).toBe(
+      false,
+    );
+  }
   for (const action of [
     "kms:PutKeyPolicy",
     "kms:TagResource",
@@ -2747,7 +2840,9 @@ test("the deployment role reaches resources under the names CloudFormation gives
     "kms:DisableKey",
     "kms:ScheduleKeyDeletion",
   ])
-    expect(permits(deployment, action, key)).toBe(false);
+    expect(permits(resolveLegacyKey(deployment, true), action, key)).toBe(
+      false,
+    );
 
   // Stack-tag updates reach the rest of the application network and its
   // event source mappings, and only resources tagged with the application.
@@ -3005,7 +3100,7 @@ test("the artifacts bucket keeps Object Lock enabled without default retention a
           tagStatus: "tagged",
           tagPrefixList: ["v"],
           countType: "imageCountMoreThan",
-          countNumber: 45,
+          countNumber: 27,
         },
         action: { type: "expire" },
       },
@@ -3014,7 +3109,7 @@ test("the artifacts bucket keeps Object Lock enabled without default retention a
         selection: {
           tagStatus: "untagged",
           countType: "imageCountMoreThan",
-          countNumber: 9,
+          countNumber: 1,
         },
         action: { type: "expire" },
       },
@@ -3070,11 +3165,7 @@ test("lifecycle stack emits baseline CloudWatch alarms without SNS or explicit a
     ([, r]) => r.Type === "AWS::CloudWatch::Alarm",
   );
   expect(alarms.map(([id]) => id.replace(/[A-F0-9]{8}$/, "")).sort()).toEqual([
-    "AlarmFailureErrors",
-    "AlarmPhaseWorkerErrors",
-    "AlarmReplayErrors",
     "AlarmWorkflowFailed",
-    "AlarmWorkflowTimedOut",
   ]);
   for (const [, alarm] of alarms) {
     expect(alarm.Properties.AlarmName).toBeUndefined();

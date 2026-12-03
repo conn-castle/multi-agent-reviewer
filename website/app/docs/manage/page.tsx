@@ -170,8 +170,8 @@ export default function ManageGuide() {
         while allowing your AWS account administrators to manage or delete
         objects. Temporary prefixes (<code>snapshots/</code>,{" "}
         <code>status-queue/</code>, <code>releases/</code>), update operation
-        caches, CodeBuild logs (30 days), and ECR images (45 <code>v*</code>
-        -tagged, 9 untagged) expire automatically through lifecycle rules.
+        caches, CodeBuild logs (30 days), and ECR images (27 <code>v*</code>
+        -tagged, 1 untagged) expire automatically through lifecycle rules.
         Recover backups into separate resources and verify the data before any
         cutover.
       </p>

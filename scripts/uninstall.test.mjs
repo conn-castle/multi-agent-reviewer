@@ -1690,3 +1690,551 @@ test("starter-fix: cleans up DELETE_SKIPPED alarms before delete-stack, aborts b
     );
   }
 });
+
+test("cleans orphaned legacy mar-preupdate-* vault + RecoveryKey and mar-preupd-* vaults after R_final retirement", async () => {
+  const lifecycleStackId =
+    "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/51af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const orphanVault = "mar-preupdate-51af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const orphanVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${orphanVault}`;
+  const unrelatedPrefixedVault = "mar-preupdate-manual-archive";
+  const unrelatedPrefixedVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${unrelatedPrefixedVault}`;
+  const unrelatedPrefixedKeyArn = "arn:aws:kms:us-east-1:111122223333:key/manual-archive-key";
+  const v2Vault = "mar-preupd-51af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const v2VaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${v2Vault}`;
+  const orphanKeyId = "99999999-aaaa-bbbb-cccc-dddddddddddd";
+  const orphanKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${orphanKeyId}`;
+  const taggedKeyId = "88888888-aaaa-bbbb-cccc-dddddddddddd";
+  const base = baseHarness({ ssm: [] });
+  const calls = [];
+  let lifecycleDeleted = false;
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+      lifecycleDeleted = true;
+    }
+    if (cmd === "cloudformation describe-stacks" && !lifecycleDeleted) {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        return { Stacks: [{ StackName: name, StackId: lifecycleStackId, StackStatus: "CREATE_COMPLETE" }] };
+      }
+    }
+    if (cmd === "cloudformation list-stack-resources") {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            { LogicalResourceId: "Control", ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: "MultiAgentReviewerLifecycle" },
+            { LogicalResourceId: "RecoveryCache", ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "mar-recovery-cache" },
+            { LogicalResourceId: "PreUpdateVaultV2", ResourceType: "AWS::Backup::BackupVault", PhysicalResourceId: v2Vault },
+            { LogicalResourceId: "PhaseWorker", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "MultiAgentReviewerLifecycle-PhaseWorker" },
+          ],
+        };
+      }
+    }
+    if (cmd === "backup list-backup-vaults") {
+      return {
+        BackupVaultList: [
+          { BackupVaultName: orphanVault, BackupVaultArn: orphanVaultArn, EncryptionKeyArn: orphanKeyArn },
+          { BackupVaultName: v2Vault, BackupVaultArn: v2VaultArn },
+          { BackupVaultName: unrelatedPrefixedVault, BackupVaultArn: unrelatedPrefixedVaultArn, EncryptionKeyArn: unrelatedPrefixedKeyArn },
+          { BackupVaultName: "unrelated-vault", BackupVaultArn: "arn:aws:backup:us-east-1:111122223333:backup-vault:unrelated-vault", EncryptionKeyArn: "arn:aws:kms:us-east-1:111122223333:key/keep-me" },
+        ],
+      };
+    }
+    if (cmd === "backup list-tags") {
+      const resourceArn = args[args.indexOf("--resource-arn") + 1];
+      if (resourceArn === orphanVaultArn) {
+        return {
+          Tags: {
+            "aws:cloudformation:stack-name": "MultiAgentReviewerLifecycle",
+            "aws:cloudformation:logical-id": "PreUpdateVault08CD257C",
+          },
+        };
+      }
+      return { Tags: { Application: "Other" } };
+    }
+    if (cmd === "backup describe-backup-vault") {
+      const vaultName = args[args.indexOf("--backup-vault-name") + 1];
+      if (vaultName === orphanVault) return { BackupVaultName: vaultName, EncryptionKeyArn: orphanKeyArn };
+      return { BackupVaultName: vaultName };
+    }
+    if (cmd === "kms list-keys") {
+      return { Keys: [{ KeyId: taggedKeyId }, { KeyId: "other-key" }] };
+    }
+    if (cmd === "kms list-resource-tags") {
+      const keyId = args[args.indexOf("--key-id") + 1];
+      if (keyId === orphanKeyId) {
+        return {
+          Tags: [
+            { TagKey: "aws:cloudformation:stack-name", TagValue: "MultiAgentReviewerLifecycle" },
+            { TagKey: "aws:cloudformation:logical-id", TagValue: "RecoveryKey1234ABCD" },
+          ],
+        };
+      }
+      if (keyId === taggedKeyId) {
+        return { Tags: [{ TagKey: "aws:cloudformation:stack-id", TagValue: lifecycleStackId }] };
+      }
+      return { Tags: [] };
+    }
+    if (cmd === "kms describe-key") {
+      const keyId = args[args.indexOf("--key-id") + 1];
+      return { KeyMetadata: { KeyId: keyId.split("/").pop(), KeyManager: "CUSTOMER", KeyState: "Enabled" } };
+    }
+    return base.aws(args);
+  };
+
+  const plan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.ok(plan.lifecycle.backupVaults.includes(v2Vault));
+  assert.ok(plan.lifecycle.backupVaults.includes(orphanVault));
+  assert.equal(plan.lifecycle.backupVaults.includes(unrelatedPrefixedVault), false);
+  assert.equal(plan.lifecycle.kmsKeys.length, 2);
+  assert.equal(plan.lifecycle.kmsKeys.includes("manual-archive-key"), false);
+
+  calls.length = 0;
+  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  const deletedVaults = calls
+    .filter((a) => `${a[0]} ${a[1]}` === "backup delete-backup-vault")
+    .map((a) => a[a.indexOf("--backup-vault-name") + 1]);
+  assert.ok(deletedVaults.includes(v2Vault));
+  assert.ok(deletedVaults.includes(orphanVault));
+  assert.equal(deletedVaults.includes(unrelatedPrefixedVault), false);
+  const scheduledKeys = calls
+    .filter((a) => `${a[0]} ${a[1]}` === "kms schedule-key-deletion")
+    .map((a) => a[a.indexOf("--key-id") + 1]);
+  assert.equal(scheduledKeys.length, 2);
+  assert.ok(!scheduledKeys.includes("keep-me"));
+  assert.ok(!scheduledKeys.includes("manual-archive-key"));
+  assert.ok(!scheduledKeys.includes("other-key"));
+});
+
+test("handles zero-KMS fresh installs with kmsKeys: [] cleanly", async () => {
+  const lifecycleStackId =
+    "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/61af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const v2Vault = "mar-preupd-61af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const base = baseHarness({ ssm: [] });
+  const calls = [];
+  let lifecycleDeleted = false;
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+      lifecycleDeleted = true;
+    }
+    if (cmd === "cloudformation describe-stacks" && !lifecycleDeleted) {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        return { Stacks: [{ StackName: name, StackId: lifecycleStackId, StackStatus: "CREATE_COMPLETE" }] };
+      }
+    }
+    if (cmd === "cloudformation list-stack-resources") {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            { LogicalResourceId: "Control", ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: "MultiAgentReviewerLifecycle" },
+            { LogicalResourceId: "RecoveryCache", ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "mar-recovery-cache" },
+            { LogicalResourceId: "PreUpdateVaultV2", ResourceType: "AWS::Backup::BackupVault", PhysicalResourceId: v2Vault },
+          ],
+        };
+      }
+    }
+    if (cmd === "backup describe-backup-vault") {
+      const vaultName = args[args.indexOf("--backup-vault-name") + 1];
+      if (vaultName.startsWith("mar-preupdate-")) {
+        throw makeError("Backup vault not found", "ResourceNotFoundException");
+      }
+      return { BackupVaultName: vaultName };
+    }
+    return base.aws(args);
+  };
+
+  const plan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.deepEqual(plan.lifecycle.backupVaults, [v2Vault]);
+  assert.deepEqual(plan.lifecycle.kmsKeys, []);
+  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.equal(calls.some((a) => `${a[0]} ${a[1]}` === "kms schedule-key-deletion"), false);
+  assert.ok(
+    calls.some((a) => `${a[0]} ${a[1]}` === "backup delete-backup-vault" && a[a.indexOf("--backup-vault-name") + 1] === v2Vault),
+  );
+});
+
+test("discoverLifecycleOrphans prefilters via describe-key before list-resource-tags and tolerates AccessDeniedException on unrelated CMKs", async () => {
+  const lifecycleStackId =
+    "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/71af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const v2Vault = "mar-preupd-71af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const awsBackupKeyArn = "arn:aws:kms:us-east-1:111122223333:key/aws-backup-key";
+  const awsManagedKeyId = "aws-managed-key";
+  const pendingDeletionKeyId = "pending-deletion-key";
+  const describeDeniedKeyId = "describe-denied-key";
+  const invalidStateKeyId = "invalid-state-key";
+  const tagsDeniedKeyId = "tags-denied-key";
+  const unrelatedCmkId = "unrelated-cmk";
+  const orphanMarKeyId = "orphan-mar-cmk";
+
+  const base = baseHarness({ ssm: [] });
+  const calls = [];
+  let lifecycleDeleted = false;
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+      lifecycleDeleted = true;
+    }
+    if (cmd === "cloudformation describe-stacks" && !lifecycleDeleted) {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        return { Stacks: [{ StackName: name, StackId: lifecycleStackId, StackStatus: "CREATE_COMPLETE" }] };
+      }
+    }
+    if (cmd === "cloudformation list-stack-resources") {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            { LogicalResourceId: "Control", ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: "MultiAgentReviewerLifecycle" },
+            { LogicalResourceId: "RecoveryCache", ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "mar-recovery-cache" },
+            { LogicalResourceId: "PreUpdateVaultV2", ResourceType: "AWS::Backup::BackupVault", PhysicalResourceId: v2Vault },
+          ],
+        };
+      }
+    }
+    if (cmd === "backup list-backup-vaults") {
+      return {
+        BackupVaultList: [{ BackupVaultName: v2Vault, EncryptionKeyArn: awsBackupKeyArn }],
+      };
+    }
+    if (cmd === "backup describe-backup-vault") {
+      const vaultName = args[args.indexOf("--backup-vault-name") + 1];
+      if (vaultName.startsWith("mar-preupdate-")) {
+        throw makeError("Backup vault not found", "ResourceNotFoundException");
+      }
+      return { BackupVaultName: vaultName, EncryptionKeyArn: awsBackupKeyArn };
+    }
+    if (cmd === "kms list-keys") {
+      return {
+        Keys: [
+          { KeyId: awsManagedKeyId },
+          { KeyId: pendingDeletionKeyId },
+          { KeyId: describeDeniedKeyId },
+          { KeyId: invalidStateKeyId },
+          { KeyId: tagsDeniedKeyId },
+          { KeyId: unrelatedCmkId },
+          { KeyId: orphanMarKeyId },
+        ],
+      };
+    }
+    if (cmd === "kms describe-key") {
+      const keyRef = args[args.indexOf("--key-id") + 1];
+      const keyId = keyRef.split("/").pop();
+      if (keyId === "aws-backup-key" || keyId === awsManagedKeyId) {
+        return { KeyMetadata: { KeyId: keyId, KeyManager: "AWS", KeyState: "Enabled" } };
+      }
+      if (keyId === pendingDeletionKeyId) {
+        return { KeyMetadata: { KeyId: keyId, KeyManager: "CUSTOMER", KeyState: "PendingDeletion" } };
+      }
+      if (keyId === describeDeniedKeyId) {
+        throw makeError("User is not authorized to perform: kms:DescribeKey", "AccessDeniedException");
+      }
+      if (keyId === invalidStateKeyId) {
+        throw makeError("Key is pending import", "KMSInvalidStateException");
+      }
+      return { KeyMetadata: { KeyId: keyId, KeyManager: "CUSTOMER", KeyState: "Enabled" } };
+    }
+    if (cmd === "kms list-resource-tags") {
+      const keyId = args[args.indexOf("--key-id") + 1];
+      if (keyId === tagsDeniedKeyId) {
+        throw makeError("User is not authorized to perform: kms:ListResourceTags", "AccessDeniedException");
+      }
+      if (keyId === orphanMarKeyId) {
+        const markerIdx = args.indexOf("--marker");
+        if (markerIdx < 0) {
+          return { Tags: [{ TagKey: "Name", TagValue: "page-1" }], Truncated: true, NextMarker: "tag-page-2" };
+        }
+        return { Tags: [{ TagKey: "aws:cloudformation:stack-id", TagValue: lifecycleStackId }], Truncated: false };
+      }
+      return { Tags: [] };
+    }
+    return base.aws(args);
+  };
+
+  const plan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.deepEqual(plan.lifecycle.kmsKeys, [orphanMarKeyId]);
+
+  const tagQueriedKeys = calls
+    .filter((a) => `${a[0]} ${a[1]}` === "kms list-resource-tags")
+    .map((a) => a[a.indexOf("--key-id") + 1]);
+  assert.equal(tagQueriedKeys.includes(awsManagedKeyId), false);
+  assert.equal(tagQueriedKeys.includes(pendingDeletionKeyId), false);
+  assert.equal(tagQueriedKeys.includes(describeDeniedKeyId), false);
+  assert.equal(tagQueriedKeys.includes(invalidStateKeyId), false);
+  assert.equal(tagQueriedKeys.includes(tagsDeniedKeyId), true);
+  assert.equal(tagQueriedKeys.includes(unrelatedCmkId), true);
+  assert.equal(tagQueriedKeys.includes(orphanMarKeyId), true);
+
+  const orphanDescribeIdx = calls.findIndex(
+    (a) => `${a[0]} ${a[1]}` === "kms describe-key" && a[a.indexOf("--key-id") + 1] === orphanMarKeyId,
+  );
+  const orphanTagsIdx = calls.findIndex(
+    (a) => `${a[0]} ${a[1]}` === "kms list-resource-tags" && a[a.indexOf("--key-id") + 1] === orphanMarKeyId,
+  );
+  assert.ok(orphanDescribeIdx >= 0 && orphanTagsIdx > orphanDescribeIdx);
+
+  calls.length = 0;
+  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  const scheduledKeys = calls
+    .filter((a) => `${a[0]} ${a[1]}` === "kms schedule-key-deletion")
+    .map((a) => a[a.indexOf("--key-id") + 1]);
+  assert.deepEqual(scheduledKeys, [orphanMarKeyId]);
+
+  // Non-AccessDenied errors during KMS tag scan still fail loudly.
+  lifecycleDeleted = false;
+  await assert.rejects(
+    () =>
+      uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
+        aws: (args) => {
+          if (`${args[0]} ${args[1]}` === "kms list-resource-tags" && args[args.indexOf("--key-id") + 1] === unrelatedCmkId) {
+            throw makeError("Internal KMS failure", "KMSInternalException");
+          }
+          return aws(args);
+        },
+        sleep: async () => {},
+        log: () => {},
+      }),
+    /Internal KMS failure/,
+  );
+});
+
+test("enforces strict ownership for untagged vaults/CMKs, allows user tags, ignores unrelated ListTags AccessDenied, and fails pre-teardown on discovery blockers", async () => {
+  const lifecycleStackId =
+    "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/81af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const v2Vault = "mar-preupd-81af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const currentStackLegacyVault = "mar-preupdate-81af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const currentStackLegacyVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${currentStackLegacyVault}`;
+  const untaggedUuidVault = "mar-preupdate-99999999-1111-2222-3333-444444444444";
+  const untaggedUuidVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${untaggedUuidVault}`;
+  const untaggedVaultKeyId = "aaaaaaaa-1111-2222-3333-444444444444";
+  const untaggedVaultKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${untaggedVaultKeyId}`;
+  const nonUuidDeniedVault = "mar-preupd-manual";
+  const nonUuidDeniedVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${nonUuidDeniedVault}`;
+  const blockedTagVault = "mar-preupdate-66666666-1111-2222-3333-444444444444";
+  const blockedTagVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${blockedTagVault}`;
+  const deniedOwnedKeyVault = "mar-preupd-55555555-1111-2222-3333-444444444444";
+  const deniedOwnedKeyVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${deniedOwnedKeyVault}`;
+  const deniedOwnedKeyId = "cccccccc-1111-2222-3333-444444444444";
+  const deniedOwnedKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${deniedOwnedKeyId}`;
+  const deniedDescribeKeyVault = "mar-preupd-33333333-1111-2222-3333-444444444444";
+  const deniedDescribeKeyVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${deniedDescribeKeyVault}`;
+  const deniedDescribeKeyId = "eeeeeeee-1111-2222-3333-444444444444";
+  const deniedDescribeKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${deniedDescribeKeyId}`;
+  const otherAppVaultKeyId = "dddddddd-1111-2222-3333-444444444444";
+  const otherAppVaultKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${otherAppVaultKeyId}`;
+  const taggedOwnedVault = "mar-preupdate-44444444-1111-2222-3333-444444444444";
+  const taggedOwnedVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${taggedOwnedVault}`;
+
+  const base = baseHarness({ ssm: [] });
+  const calls = [];
+  let lifecycleDeleted = false;
+  let includeCurrentCandidateInList = true;
+  let blockVaultTags = false;
+  let blockOwnedKeyTags = false;
+  let blockOwnedKeyDescribe = false;
+
+  const aws = (args) => {
+    calls.push(args);
+    const cmd = `${args[0]} ${args[1]}`;
+    if (cmd === "cloudformation delete-stack" && args[args.indexOf("--stack-name") + 1] === "MultiAgentReviewerLifecycle") {
+      lifecycleDeleted = true;
+    }
+    if (cmd === "cloudformation describe-stacks" && !lifecycleDeleted) {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        return { Stacks: [{ StackName: name, StackId: lifecycleStackId, StackStatus: "CREATE_COMPLETE" }] };
+      }
+    }
+    if (cmd === "cloudformation list-stack-resources") {
+      const name = args[args.indexOf("--stack-name") + 1];
+      if (name === "MultiAgentReviewerLifecycle") {
+        return {
+          StackResourceSummaries: [
+            { LogicalResourceId: "Control", ResourceType: "AWS::DynamoDB::Table", PhysicalResourceId: "MultiAgentReviewerLifecycle" },
+            { LogicalResourceId: "RecoveryCache", ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "mar-recovery-cache" },
+            { LogicalResourceId: "PreUpdateVaultV2", ResourceType: "AWS::Backup::BackupVault", PhysicalResourceId: v2Vault },
+          ],
+        };
+      }
+    }
+    if (cmd === "backup list-backup-vaults") {
+      return {
+        BackupVaultList: [
+          ...(includeCurrentCandidateInList
+            ? [{ BackupVaultName: currentStackLegacyVault, BackupVaultArn: currentStackLegacyVaultArn, EncryptionKeyArn: untaggedVaultKeyArn }]
+            : []),
+          { BackupVaultName: untaggedUuidVault, BackupVaultArn: untaggedUuidVaultArn, EncryptionKeyArn: otherAppVaultKeyArn },
+          { BackupVaultName: nonUuidDeniedVault, BackupVaultArn: nonUuidDeniedVaultArn },
+          { BackupVaultName: taggedOwnedVault, BackupVaultArn: taggedOwnedVaultArn, EncryptionKeyArn: otherAppVaultKeyArn },
+          ...(blockVaultTags ? [{ BackupVaultName: blockedTagVault, BackupVaultArn: blockedTagVaultArn }] : []),
+          ...(blockOwnedKeyTags
+            ? [{ BackupVaultName: deniedOwnedKeyVault, BackupVaultArn: deniedOwnedKeyVaultArn, EncryptionKeyArn: deniedOwnedKeyArn }]
+            : []),
+          ...(blockOwnedKeyDescribe
+            ? [{ BackupVaultName: deniedDescribeKeyVault, BackupVaultArn: deniedDescribeKeyVaultArn, EncryptionKeyArn: deniedDescribeKeyArn }]
+            : []),
+        ],
+      };
+    }
+    if (cmd === "backup list-tags") {
+      const resourceArn = args[args.indexOf("--resource-arn") + 1];
+      if (resourceArn === currentStackLegacyVaultArn) return { Tags: { CostCenter: "123" } };
+      if (resourceArn === untaggedUuidVaultArn) return { Tags: {} };
+      if (resourceArn === nonUuidDeniedVaultArn || resourceArn === blockedTagVaultArn) {
+        throw makeError("Access denied listing backup tags", "AccessDeniedException");
+      }
+      if (resourceArn === taggedOwnedVaultArn) {
+        return {
+          Tags: {
+            "aws:cloudformation:stack-name": "MultiAgentReviewerLifecycle",
+            "aws:cloudformation:logical-id": "PreUpdateVault08CD257C",
+          },
+        };
+      }
+      if (resourceArn === deniedOwnedKeyVaultArn || resourceArn === deniedDescribeKeyVaultArn) {
+        return {
+          Tags: {
+            "aws:cloudformation:stack-name": "MultiAgentReviewerLifecycle",
+            "aws:cloudformation:logical-id": "PreUpdateVault08CD257C",
+          },
+        };
+      }
+      return { Tags: {} };
+    }
+    if (cmd === "backup describe-backup-vault") {
+      const vaultName = args[args.indexOf("--backup-vault-name") + 1];
+      if (!includeCurrentCandidateInList && vaultName === currentStackLegacyVault) {
+        throw makeError("Access denied describing candidate vault", "AccessDeniedException");
+      }
+      if (vaultName === currentStackLegacyVault) return { BackupVaultName: vaultName, EncryptionKeyArn: untaggedVaultKeyArn };
+      if (vaultName === taggedOwnedVault) return { BackupVaultName: vaultName, EncryptionKeyArn: otherAppVaultKeyArn };
+      if (vaultName === deniedOwnedKeyVault) return { BackupVaultName: vaultName, EncryptionKeyArn: deniedOwnedKeyArn };
+      if (vaultName === deniedDescribeKeyVault) return { BackupVaultName: vaultName, EncryptionKeyArn: deniedDescribeKeyArn };
+      return { BackupVaultName: vaultName };
+    }
+    if (cmd === "kms list-keys") {
+      return {
+        Keys: [
+          { KeyId: untaggedVaultKeyId },
+          { KeyId: otherAppVaultKeyId },
+          ...(blockOwnedKeyTags ? [{ KeyId: deniedOwnedKeyId }] : []),
+          ...(blockOwnedKeyDescribe ? [{ KeyId: deniedDescribeKeyId }] : []),
+        ],
+      };
+    }
+    if (cmd === "kms describe-key") {
+      const keyRef = args[args.indexOf("--key-id") + 1];
+      const keyId = keyRef.split("/").pop();
+      if (keyId === deniedDescribeKeyId) {
+        throw makeError("Access denied describing KMS key", "AccessDeniedException");
+      }
+      return { KeyMetadata: { KeyId: keyId, KeyManager: "CUSTOMER", KeyState: "Enabled" } };
+    }
+    if (cmd === "kms list-resource-tags") {
+      const keyId = args[args.indexOf("--key-id") + 1];
+      if (keyId === otherAppVaultKeyId) {
+        return { Tags: [{ TagKey: "Application", TagValue: "SharedBackupCMK" }] };
+      }
+      if (keyId === deniedOwnedKeyId) {
+        throw makeError("Access denied listing KMS resource tags", "AccessDeniedException");
+      }
+      return { Tags: [{ TagKey: "CostCenter", TagValue: "123" }] };
+    }
+    return base.aws(args);
+  };
+
+  // Current stack's own vault with Org/user CostCenter tag IS cleaned; untagged foreign UUID vault & untagged CMKs are skipped cleanly into unverifiedOrphans;
+  // AccessDenied on non-UUID mar-preupd-manual does not block; otherAppVaultKeyId is inspected only once across vaultKeySources and kms list-keys.
+  const plan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.ok(plan.lifecycle.backupVaults.includes(v2Vault));
+  assert.ok(plan.lifecycle.backupVaults.includes(currentStackLegacyVault));
+  assert.ok(plan.lifecycle.backupVaults.includes(taggedOwnedVault));
+  assert.equal(plan.lifecycle.backupVaults.includes(untaggedUuidVault), false);
+  assert.equal(plan.lifecycle.backupVaults.includes(nonUuidDeniedVault), false);
+  assert.deepEqual(plan.lifecycle.kmsKeys, []);
+  assert.deepEqual(plan.lifecycle.blockedOrphans, []);
+  assert.ok(plan.lifecycle.unverifiedOrphans.some((m) => m.includes(untaggedUuidVault)));
+  assert.ok(plan.lifecycle.unverifiedOrphans.some((m) => m.includes(untaggedVaultKeyId)));
+  const otherKeyTagCalls = calls.filter(
+    (a) => `${a[0]} ${a[1]}` === "kms list-resource-tags" && a[a.indexOf("--key-id") + 1] === otherAppVaultKeyId,
+  );
+  assert.equal(otherKeyTagCalls.length, 1);
+
+  // AccessDenied describing absent candidate vault (not in list-backup-vaults) is tolerated cleanly.
+  includeCurrentCandidateInList = false;
+  const absentCandidatePlan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.deepEqual(absentCandidatePlan.lifecycle.blockedOrphans, []);
+
+  // AccessDenied on UUID vault ListTags or owned vault CMK DescribeKey / ListResourceTags populates blockedOrphans
+  // and fails --execute BEFORE deleting any CloudFormation stacks or Backup vaults (preserving discovery evidence).
+  blockVaultTags = true;
+  blockOwnedKeyTags = true;
+  blockOwnedKeyDescribe = true;
+  calls.length = 0;
+  const blockedPlan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
+    aws,
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.equal(blockedPlan.lifecycle.blockedOrphans.length, 3);
+  assert.ok(blockedPlan.lifecycle.blockedOrphans.some((m) => m.includes(blockedTagVault)));
+  assert.ok(blockedPlan.lifecycle.blockedOrphans.some((m) => m.includes(deniedOwnedKeyId)));
+  assert.ok(blockedPlan.lifecycle.blockedOrphans.some((m) => m.includes(deniedDescribeKeyId)));
+  const deniedDescribeCalls = calls.filter(
+    (a) => `${a[0]} ${a[1]}` === "kms describe-key" && a[a.indexOf("--key-id") + 1].includes(deniedDescribeKeyId),
+  );
+  assert.equal(deniedDescribeCalls.length, 1);
+
+  calls.length = 0;
+  lifecycleDeleted = false;
+  await assert.rejects(
+    () =>
+      uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+        aws,
+        sleep: async () => {},
+        log: () => {},
+      }),
+    /AccessDenied listing backup tags.*AccessDenied listing KMS resource tags.*AccessDenied describing KMS key/s,
+  );
+  assert.equal(calls.some((a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack"), false);
+  assert.equal(calls.some((a) => `${a[0]} ${a[1]}` === "backup delete-backup-vault"), false);
+});

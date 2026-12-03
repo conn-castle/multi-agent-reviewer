@@ -43,6 +43,11 @@ function literal(v: any, refs: Record<string, string> = {}): any {
       return literal(v["Fn::Split"][1], refs).split(v["Fn::Split"][0]);
     if (v["Fn::Select"])
       return literal(v["Fn::Select"][1], refs)[Number(v["Fn::Select"][0])];
+    if (v["Fn::If"]) {
+      const [cond, whenTrue, whenFalse] = v["Fn::If"];
+      const branch = refs[`__cond:${cond}`] === "false" ? whenFalse : whenTrue;
+      return literal(branch, refs);
+    }
   }
   return v;
 }
@@ -393,5 +398,307 @@ test("two-release bridge: History RDS and secret resources keep Retain policies 
 
   for (const [type, count] of Object.entries(expectedCounts)) {
     expect(seenCounts[type]).toBe(count);
+  }
+});
+
+test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares R_final KMS retirement + zero-KMS fresh installs", () => {
+  const { application, lifecycle } = synthRelease();
+  const account = "111122223333";
+  const region = "us-east-1";
+
+  // 1. LegacyRecoveryKey parameter defaults to "true" so .58/.59 upgrades keep RecoveryKey & PreUpdateVault08CD257C for 1 bridge hop.
+  expect(lifecycle.Parameters.LegacyRecoveryKey).toEqual({
+    Type: "String",
+    AllowedValues: ["true", "false"],
+    Default: "true",
+  });
+  expect(lifecycle.Conditions.HasLegacyRecoveryKey).toEqual({
+    "Fn::Equals": [{ Ref: "LegacyRecoveryKey" }, "true"],
+  });
+  expect(lifecycle.Conditions.NotLegacyRecoveryKey).toEqual({
+    "Fn::Equals": [{ Ref: "LegacyRecoveryKey" }, "false"],
+  });
+
+  const legacyKeyId = Object.keys(lifecycle.Resources).find(
+    (id) =>
+      id.startsWith("RecoveryKey") &&
+      lifecycle.Resources[id].Type === "AWS::KMS::Key",
+  )!;
+  expect(lifecycle.Resources[legacyKeyId].Condition).toBe(
+    "HasLegacyRecoveryKey",
+  );
+  expect(lifecycle.Resources.PreUpdateVault08CD257C.Condition).toBe(
+    "HasLegacyRecoveryKey",
+  );
+  const vaultV2Id = Object.keys(lifecycle.Resources).find(
+    (id) =>
+      id.startsWith("PreUpdateVaultV2") &&
+      lifecycle.Resources[id].Type === "AWS::Backup::BackupVault",
+  )!;
+  expect(lifecycle.Resources[vaultV2Id].Condition).toBe("NotLegacyRecoveryKey");
+  expect(lifecycle.Resources[vaultV2Id].DeletionPolicy).toBe(
+    "RetainExceptOnCreate",
+  );
+  expect(lifecycle.Resources[vaultV2Id].UpdateReplacePolicy).toBe("Retain");
+  expect(
+    lifecycle.Resources[vaultV2Id].Properties.EncryptionKeyArn,
+  ).toBeUndefined();
+  expect(lifecycle.Outputs.LifecycleKey.Condition).toBe("HasLegacyRecoveryKey");
+
+  // Every policy referencing RecoveryKey stays unconditional (so DependsOn never skips keyless compute)
+  // while gating Statement[0].Effect ("Allow" vs "Deny") and Resource via Fn::If(HasLegacyRecoveryKey, ...).
+  const fnLegacyPolicyId = Object.keys(lifecycle.Resources).find(
+    (id) =>
+      id.startsWith("LifecycleFunctionsLegacyKeyPolicy") &&
+      lifecycle.Resources[id].Type === "AWS::IAM::Policy",
+  )!;
+  for (const fnId of ["ControlHTTP", "PhaseWorker", "Failure", "Replay"]) {
+    expect(lifecycle.Resources[fnId].Condition).toBeUndefined();
+    expect(lifecycle.Resources[fnId].DependsOn).toContain(fnLegacyPolicyId);
+  }
+  const evaluateIf = (value: any, conditions: Record<string, boolean>): any => {
+    if (Array.isArray(value))
+      return value.map((item) => evaluateIf(item, conditions));
+    if (value && typeof value === "object") {
+      if (Array.isArray(value["Fn::If"])) {
+        const [condName, ifTrue, ifFalse] = value["Fn::If"];
+        if (condName in conditions) {
+          return evaluateIf(
+            conditions[condName] ? ifTrue : ifFalse,
+            conditions,
+          );
+        }
+      }
+      return Object.fromEntries(
+        Object.entries(value).map(([k, v]) => [k, evaluateIf(v, conditions)]),
+      );
+    }
+    return value;
+  };
+
+  for (const resource of Object.values<any>(lifecycle.Resources)) {
+    if (
+      resource.Type === "AWS::IAM::Policy" &&
+      JSON.stringify(resource.Properties).includes(legacyKeyId)
+    ) {
+      expect(resource.Condition).toBeUndefined();
+      for (const stmt of resource.Properties.PolicyDocument.Statement) {
+        expect(stmt.Effect).toEqual({
+          "Fn::If": ["HasLegacyRecoveryKey", "Allow", "Deny"],
+        });
+        expect(stmt.Resource["Fn::If"][0]).toBe("HasLegacyRecoveryKey");
+      }
+      const evaluatedStmts = evaluateIf(
+        resource.Properties.PolicyDocument.Statement,
+        {
+          HasLegacyRecoveryKey: false,
+        },
+      );
+      expect(
+        evaluatedStmts.map((stmt: any) => ({
+          Effect: stmt.Effect,
+          Resource: literal(stmt.Resource),
+        })),
+      ).toEqual(
+        evaluatedStmts.map(() => ({
+          Effect: "Deny",
+          Resource: expect.stringMatching(
+            /:key\/00000000-0000-0000-0000-000000000000$/,
+          ),
+        })),
+      );
+    }
+  }
+
+  // Control DynamoDB table keeps RecoveryKey when HasLegacyRecoveryKey=true and switches to AWS-owned when false;
+  // RecoveryCache S3 bucket uses S3-managed encryption.
+  const controlTable = Object.values<any>(lifecycle.Resources).find(
+    (r) => r.Type === "AWS::DynamoDB::Table",
+  )!;
+  expect(controlTable.Properties.SSESpecification).toEqual({
+    "Fn::If": [
+      "HasLegacyRecoveryKey",
+      {
+        KMSMasterKeyId: { "Fn::GetAtt": [legacyKeyId, "Arn"] },
+        SSEEnabled: true,
+        SSEType: "KMS",
+      },
+      { SSEEnabled: false },
+    ],
+  });
+  const recoveryCache = Object.values<any>(lifecycle.Resources).find(
+    (r) => r.Type === "AWS::S3::Bucket",
+  )!;
+  expect(
+    recoveryCache.Properties.BucketEncryption.ServerSideEncryptionConfiguration,
+  ).toEqual([{ ServerSideEncryptionByDefault: { SSEAlgorithm: "AES256" } }]);
+
+  // 2. Application stack handles /multi-agent-reviewer/lifecycle/key == "none" via HasLifecycleKey,
+  // with unconditional IAM policies so keyless compute DependsOn never skips resources.
+  const keyParam = Object.keys(application.Parameters).find((id) =>
+    id.includes("lifecyclekey"),
+  )!;
+  expect(application.Conditions.HasLifecycleKey).toEqual({
+    "Fn::Not": [{ "Fn::Equals": [{ Ref: keyParam }, "none"] }],
+  });
+  const appPolicyIds = new Set<string>();
+  for (const [id, resource] of Object.entries<any>(application.Resources)) {
+    if (
+      resource.Type === "AWS::IAM::Policy" &&
+      JSON.stringify(resource.Properties).includes("kms:")
+    ) {
+      appPolicyIds.add(id);
+      expect(resource.Condition).toBeUndefined();
+      for (const stmt of resource.Properties.PolicyDocument.Statement) {
+        expect(stmt.Effect).toEqual({
+          "Fn::If": ["HasLifecycleKey", "Allow", "Deny"],
+        });
+        expect(stmt.Resource["Fn::If"][0]).toBe("HasLifecycleKey");
+      }
+      const evaluatedStmts = evaluateIf(
+        resource.Properties.PolicyDocument.Statement,
+        {
+          HasLifecycleKey: false,
+        },
+      );
+      expect(
+        evaluatedStmts.map((stmt: any) => ({
+          Effect: stmt.Effect,
+          Resource: literal(stmt.Resource),
+        })),
+      ).toEqual(
+        evaluatedStmts.map(() => ({
+          Effect: "Deny",
+          Resource: expect.stringMatching(
+            /:key\/00000000-0000-0000-0000-000000000000$/,
+          ),
+        })),
+      );
+    }
+  }
+  expect(appPolicyIds.size).toBe(4);
+  for (const [prefix, resourceType, policyPrefix] of [
+    [
+      "HistoryReader",
+      "Custom::HistoryReader",
+      "HistoryReaderLifecycleKeyPolicy",
+    ],
+    [
+      "LifecycleSQL",
+      "AWS::ECS::TaskDefinition",
+      "LifecycleSQLLifecycleKeyPolicy",
+    ],
+    [
+      "ReviewRecorder",
+      "AWS::Lambda::Function",
+      "ReviewRecorderLifecycleKeyPolicy",
+    ],
+  ]) {
+    const fnId = Object.keys(application.Resources).find(
+      (id) =>
+        id.startsWith(prefix) &&
+        application.Resources[id].Type === resourceType,
+    )!;
+    const policyId = Object.keys(application.Resources).find((id) =>
+      id.startsWith(policyPrefix),
+    )!;
+    expect(application.Resources[fnId].Condition).toBeUndefined();
+    expect(application.Resources[fnId].DependsOn).toContain(policyId);
+  }
+  const dynamoPolicyId = Object.keys(application.Resources).find((id) =>
+    id.startsWith("LifecycleKeyDynamoPolicy"),
+  )!;
+  for (const fnPrefix of ["Webhook", "Management"]) {
+    const fnId = Object.keys(application.Resources).find(
+      (id) =>
+        id.startsWith(fnPrefix) &&
+        application.Resources[id].Type === "AWS::Lambda::Function",
+    )!;
+    expect(application.Resources[fnId].Condition).toBeUndefined();
+    expect(application.Resources[fnId].DependsOn).toContain(dynamoPolicyId);
+  }
+
+  // 3. R_bridge DeploymentRole allows creating/reading PreUpdateVaultV2 (mar-preupd-*),
+  // restricts backup:DeleteBackupVault strictly to this stack's PreUpdateVaultV2, and permits DynamoDB/Backup KMS rollback actions.
+  const deploymentRoleId = Object.keys(lifecycle.Resources).find(
+    (id) =>
+      id.startsWith("DeploymentRole") &&
+      lifecycle.Resources[id].Type === "AWS::IAM::Role",
+  )!;
+  const stackUuid = "61af3dc0-c28b-11f0-b8e9-0affdf13ea79";
+  const stackRefs = {
+    "AWS::StackId": `arn:aws:cloudformation:${region}:${account}:stack/MultiAgentReviewerLifecycle/${stackUuid}`,
+  };
+  const thisV2Vault = `arn:aws:backup:${region}:${account}:backup-vault:mar-preupd-${stackUuid}`;
+  const deployment = policiesFor(lifecycle.Resources, deploymentRoleId);
+  const v2Vault = `arn:aws:backup:${region}:${account}:backup-vault:mar-preupd-51af3dc0-c28b-11f0-b8e9-0affdf13ea79`;
+  const otherVault = `arn:aws:backup:${region}:${account}:backup-vault:mar-other-51af3dc0-c28b-11f0-b8e9-0affdf13ea79`;
+  for (const action of [
+    "backup:CreateBackupVault",
+    "backup:DescribeBackupVault",
+    "backup:GetBackupVaultAccessPolicy",
+    "backup:GetBackupVaultNotifications",
+    "backup:ListTags",
+    "backup:TagResource",
+    "backup:UntagResource",
+  ]) {
+    expect(permits(deployment, action, v2Vault, {}, stackRefs)).toBe(true);
+    expect(permits(deployment, action, otherVault, {}, stackRefs)).toBe(false);
+  }
+  expect(
+    permits(deployment, "backup:DeleteBackupVault", thisV2Vault, {}, stackRefs),
+  ).toBe(true);
+  expect(
+    permits(deployment, "backup:DeleteBackupVault", v2Vault, {}, stackRefs),
+  ).toBe(false);
+  const legacyVaultByName = `arn:aws:backup:${region}:${account}:backup-vault:mar-preupdate-51af3dc0-c28b-11f0-b8e9-0affdf13ea79`;
+  expect(
+    permits(
+      deployment,
+      "backup:DeleteBackupVault",
+      legacyVaultByName,
+      {},
+      stackRefs,
+    ),
+  ).toBe(false);
+  for (const kmsAction of [
+    "kms:CreateGrant",
+    "kms:Encrypt",
+    "kms:ReEncryptFrom",
+    "kms:ReEncryptTo",
+    "kms:GenerateDataKeyWithoutPlaintext",
+  ]) {
+    expect(
+      permits(
+        deployment,
+        kmsAction,
+        `arn:aws:kms:${region}:${account}:key/1234`,
+        {
+          "kms:ViaService": `dynamodb.${region}.amazonaws.com`,
+        },
+      ),
+    ).toBe(true);
+  }
+
+  // 4. Verify .58 -> R_bridge resource mutations and alarm deletions are permitted by DeploymentRole.
+  const controlId = Object.keys(lifecycle.Resources).find(
+    (id) =>
+      id.startsWith("Control") &&
+      lifecycle.Resources[id].Type === "AWS::DynamoDB::Table",
+  )!;
+  const legacyVaultArn = `reference:PreUpdateVault08CD257C:BackupVaultArn`;
+  for (const [action, resource] of [
+    ["dynamodb:UpdateTable", `reference:${controlId}:Arn`],
+    [
+      "s3:PutEncryptionConfiguration",
+      `reference:${Object.keys(lifecycle.Resources).find((id) => id.startsWith("RecoveryCache") && lifecycle.Resources[id].Type === "AWS::S3::Bucket")!}:Arn`,
+    ],
+    [
+      "cloudwatch:DeleteAlarms",
+      `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-1234`,
+    ],
+    ["backup:DescribeBackupVault", legacyVaultArn],
+  ] as const) {
+    expect(permits(deployment, action, resource)).toBe(true);
   }
 });

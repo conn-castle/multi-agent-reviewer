@@ -217,7 +217,11 @@ func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameter
 		outputs[aws.ToString(output.OutputKey)] = aws.ToString(output.OutputValue)
 	}
 	release, identityErr := releaseidentity.Read(retained.Parameters)
-	if identityErr != nil || !managed || !strings.HasPrefix(aws.ToString(retained.StackId), "arn:aws:cloudformation:"+cfg.Region+":"+st.Binding.Account+":stack/MultiAgentReviewerLifecycle/") || outputs["ReleaseID"] != release || outputs["LifecycleTable"] != controls.Table || outputs["LifecycleCache"] != controls.Cache || outputs["LifecycleKey"] != controls.Key {
+	wantKeyOutput := controls.Key
+	if wantKeyOutput == "none" {
+		wantKeyOutput = ""
+	}
+	if identityErr != nil || !managed || !strings.HasPrefix(aws.ToString(retained.StackId), "arn:aws:cloudformation:"+cfg.Region+":"+st.Binding.Account+":stack/MultiAgentReviewerLifecycle/") || outputs["ReleaseID"] != release || outputs["LifecycleTable"] != controls.Table || outputs["LifecycleCache"] != controls.Cache || outputs["LifecycleKey"] != wantKeyOutput {
 		return failure.New("setup reporting lifecycle identity differs from the retained controls")
 	}
 	if retained.StackStatus != "CREATE_COMPLETE" && retained.StackStatus != "UPDATE_COMPLETE" && retained.StackStatus != "UPDATE_ROLLBACK_COMPLETE" {

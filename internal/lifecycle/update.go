@@ -1053,11 +1053,34 @@ func (u Updater) inspect(ctx context.Context, c StackChange, o *Operation) (stri
 var dataStores = []string{"AWS::ECR::Repository", "AWS::RDS::DBCluster", "AWS::DynamoDB::Table", "AWS::DynamoDB::GlobalTable", "AWS::S3::Bucket", "AWS::EFS::FileSystem", "AWS::KMS::Key", "AWS::Backup::BackupVault", "AWS::SecretsManager::Secret"}
 
 // DataStoreChanges refuses a plan that removes or might replace a data store.
+// During the two-release KMS retirement on MultiAgentReviewerLifecycle, removing
+// RecoveryKey and legacy PreUpdateVault08CD257C is allowed only when
+// PreUpdateVaultV2 is added in the same change set.
 func DataStoreChanges(stack string, changes []ct.Change) error {
+	retiringLegacyKey := false
+	if stack == LifecycleStack {
+		for _, change := range changes {
+			r := change.ResourceChange
+			if r != nil && r.Action == ct.ChangeActionAdd &&
+				aws.ToString(r.ResourceType) == "AWS::Backup::BackupVault" &&
+				strings.HasPrefix(aws.ToString(r.LogicalResourceId), "PreUpdateVaultV2") {
+				retiringLegacyKey = true
+				break
+			}
+		}
+	}
 	for _, change := range changes {
 		r := change.ResourceChange
 		if r == nil || !slices.Contains(dataStores, aws.ToString(r.ResourceType)) {
 			continue
+		}
+		if retiringLegacyKey && r.Action == ct.ChangeActionRemove && r.PolicyAction == ct.PolicyActionRetain {
+			id := aws.ToString(r.LogicalResourceId)
+			kind := aws.ToString(r.ResourceType)
+			if (kind == "AWS::KMS::Key" && strings.HasPrefix(id, "RecoveryKey")) ||
+				(kind == "AWS::Backup::BackupVault" && id == "PreUpdateVault08CD257C") {
+				continue
+			}
 		}
 		if r.Action == ct.ChangeActionRemove || (r.Action == ct.ChangeActionModify && r.Replacement != ct.ReplacementFalse) {
 			verb := "remove"

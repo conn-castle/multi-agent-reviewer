@@ -2153,3 +2153,78 @@ func TestChangeParametersOmitsUndeployedTemplateParameter(t *testing.T) {
 		t.Fatalf("parameters = %+v, %v, want only deployed LogLevel carried forward", got, err)
 	}
 }
+
+func TestDataStoreChangesLegacyKeyRetirementBridge(t *testing.T) {
+	addVaultV2 := ct.Change{ResourceChange: &ct.ResourceChange{
+		Action:            ct.ChangeActionAdd,
+		ResourceType:      aws.String("AWS::Backup::BackupVault"),
+		LogicalResourceId: aws.String("PreUpdateVaultV2ABC12345"),
+	}}
+	removeKey := ct.Change{ResourceChange: &ct.ResourceChange{
+		Action:            ct.ChangeActionRemove,
+		ResourceType:      aws.String("AWS::KMS::Key"),
+		LogicalResourceId: aws.String("RecoveryKey1234ABCD"),
+		PolicyAction:      ct.PolicyActionRetain,
+	}}
+	removeLegacyVault := ct.Change{ResourceChange: &ct.ResourceChange{
+		Action:            ct.ChangeActionRemove,
+		ResourceType:      aws.String("AWS::Backup::BackupVault"),
+		LogicalResourceId: aws.String("PreUpdateVault08CD257C"),
+		PolicyAction:      ct.PolicyActionRetain,
+	}}
+
+	// Allowed on MultiAgentReviewerLifecycle when PreUpdateVaultV2 is added in the same change set and PolicyAction is Retain.
+	if err := DataStoreChanges(LifecycleStack, []ct.Change{addVaultV2, removeKey, removeLegacyVault}); err != nil {
+		t.Fatalf("expected legacy RecoveryKey + PreUpdateVault retirement with PreUpdateVaultV2 Add to be allowed, got: %v", err)
+	}
+
+	// Refused when PolicyAction is Delete or missing even with PreUpdateVaultV2 Add.
+	for _, unsafe := range []ct.Change{
+		{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionRemove, ResourceType: aws.String("AWS::KMS::Key"), LogicalResourceId: aws.String("RecoveryKey1234ABCD"), PolicyAction: ct.PolicyActionDelete}},
+		{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionRemove, ResourceType: aws.String("AWS::KMS::Key"), LogicalResourceId: aws.String("RecoveryKey1234ABCD")}},
+		{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionRemove, ResourceType: aws.String("AWS::Backup::BackupVault"), LogicalResourceId: aws.String("PreUpdateVault08CD257C"), PolicyAction: ct.PolicyActionDelete}},
+		{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionRemove, ResourceType: aws.String("AWS::Backup::BackupVault"), LogicalResourceId: aws.String("PreUpdateVault08CD257C")}},
+	} {
+		if err := DataStoreChanges(LifecycleStack, []ct.Change{addVaultV2, unsafe}); err == nil {
+			t.Fatalf("expected non-Retain removal of %s to be refused", aws.ToString(unsafe.ResourceChange.LogicalResourceId))
+		}
+	}
+
+	// Refused without PreUpdateVaultV2 Add.
+	if err := DataStoreChanges(LifecycleStack, []ct.Change{removeKey}); err == nil {
+		t.Fatal("expected removing RecoveryKey without PreUpdateVaultV2 Add to be refused")
+	}
+	if err := DataStoreChanges(LifecycleStack, []ct.Change{removeLegacyVault}); err == nil {
+		t.Fatal("expected removing PreUpdateVault08CD257C without PreUpdateVaultV2 Add to be refused")
+	}
+
+	// Refused on non-lifecycle stacks even with PreUpdateVaultV2 present.
+	if err := DataStoreChanges("MultiAgentReviewer", []ct.Change{addVaultV2, removeKey}); err == nil {
+		t.Fatal("expected removing KMS key in MultiAgentReviewer to be refused")
+	}
+
+	// Other lifecycle data stores (DynamoDB Control table, S3 RecoveryCache, or PreUpdateVaultV2 itself) remain protected.
+	for _, forbidden := range []ct.Change{
+		{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionRemove, ResourceType: aws.String("AWS::DynamoDB::Table"), LogicalResourceId: aws.String("Control")}},
+		{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionRemove, ResourceType: aws.String("AWS::S3::Bucket"), LogicalResourceId: aws.String("RecoveryCache")}},
+		{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionRemove, ResourceType: aws.String("AWS::Backup::BackupVault"), LogicalResourceId: aws.String("PreUpdateVaultV2ABC12345")}},
+	} {
+		if err := DataStoreChanges(LifecycleStack, []ct.Change{addVaultV2, forbidden}); err == nil {
+			t.Fatalf("expected removing %s to remain refused even with PreUpdateVaultV2 Add", aws.ToString(forbidden.ResourceChange.LogicalResourceId))
+		}
+	}
+}
+
+func TestChangeParametersPreservesLegacyRecoveryKey(t *testing.T) {
+	template := []byte(`{"Parameters":{"LegacyRecoveryKey":{"Type":"String","Default":"true"}}}`)
+	// Existing .58/.59 stack without LegacyRecoveryKey omits it so CFN uses template default "true".
+	got, err := changeParameters(template, nil, nil, "")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected LegacyRecoveryKey omitted when absent from stack, got %+v %v", got, err)
+	}
+	// Stack that already has LegacyRecoveryKey (true or false) preserves it via UsePreviousValue.
+	got, err = changeParameters(template, []ct.Parameter{{ParameterKey: aws.String("LegacyRecoveryKey"), ParameterValue: aws.String("false")}}, nil, "")
+	if err != nil || len(got) != 1 || aws.ToString(got[0].ParameterKey) != "LegacyRecoveryKey" || !aws.ToBool(got[0].UsePreviousValue) {
+		t.Fatalf("expected LegacyRecoveryKey UsePreviousValue=true, got %+v %v", got, err)
+	}
+}

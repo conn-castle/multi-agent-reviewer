@@ -377,7 +377,7 @@ Persistent resources are retained on removal/replacement, and Aurora has deletio
 protection and seven-day point-in-time backups. The settings table has
 point-in-time recovery, and saved CLI credentials on EFS have daily AWS Backup
 recovery points kept 30 days. `MultiAgentReviewer` deploys 9 CloudWatch alarms
-and `MultiAgentReviewerLifecycle` deploys 5 CloudWatch alarms (without SNS
+and `MultiAgentReviewerLifecycle` deploys 1 CloudWatch alarm (without SNS
 subscriptions), `MultiAgentReviewerLifecycle` DynamoDB items use an `expires`
 TTL, and `ApplyBuildLogs` keeps CodeBuild logs for 30 days.
 
@@ -392,7 +392,7 @@ account administrators to delete objects or buckets. Automatic S3 lifecycle
 rules expire `snapshots/` and `status-queue/` (14 days current / 1 day
 noncurrent) and `releases/` (30 days current / 7 days noncurrent), `RecoveryCache`
 expires `operations/` (30 days current / 7 days noncurrent), and `MarAssets/Images`
-ECR retains up to 45 `v*`-tagged images and 9 untagged images. Clean teardown is
+ECR retains up to 27 `v*`-tagged images and 1 untagged image. Clean teardown is
 handled by `scripts/uninstall.mjs` (`--plan`, `--execute`,
 `--cleanup-setup-only`).
 

@@ -1495,3 +1495,22 @@ func TestBrowserPhaseRejectsOversizedCatalogURL(t *testing.T) {
 		t.Fatalf("expected invalid_arguments for >160-char CatalogURL, got %v", err)
 	}
 }
+
+func TestBrowserPhasePassesLegacyRecoveryKeyFalseOnFreshInstall(t *testing.T) {
+	b := localRelease(t)
+	b.ApplicationTemplate = applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL", "LogLevel"))
+	b.BootstrapTemplate = b.ApplicationTemplate
+	b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL", "LogLevel", "LegacyRecoveryKey"})
+	routeDestination(t, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	seedPrivateProviders(t, &b)
+	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
+	cloud.lifecycleCatalogDefault = "https://multiagentreviewer.com/api/releases"
+	useAWS(t, cloud)
+	opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
+	if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if got := cloud.lifecycleParameters["LegacyRecoveryKey"]; got != "false" {
+		t.Fatalf("LegacyRecoveryKey = %q, want %q", got, "false")
+	}
+}

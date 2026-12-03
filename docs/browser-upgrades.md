@@ -116,7 +116,8 @@ complete. See [How the update waits](#how-the-update-waits).
 
 3. **Back up.** AWS Backup starts on-demand backups of the Aurora review history
    cluster and the `ManagementAuth` settings table together, into the lifecycle
-   stack's retained `mar-preupdate-*` vault. Each recovery point is deleted by
+   stack's retained `mar-preupd-*` vault (or legacy `mar-preupdate-*` vault on
+   upgraded installations). Each recovery point is deleted by
    AWS Backup after 30 days. Both must complete before any change set runs.
    While they run, MAR checks each change set as CloudFormation finishes it and
    refuses the update if one would remove or replace a data store: an Aurora
@@ -167,7 +168,7 @@ function, which receives these EventBridge events, ends the wait:
 
 - CloudFormation stack status changes of the three stacks (Update, and the
   failure step waiting for a stack to settle);
-- AWS Backup job state changes in the `mar-preupdate-*` vault (Back up);
+- AWS Backup job state changes in the `mar-preupd-*` (or legacy `mar-preupdate-*`) vault (Back up);
 - RDS events of the review history database, such as its resume from
   auto-pause (Pause reviews, Back up, Check, Resume and the failure step);
 - the image job's success, recorded by the workflow (Back up waiting for the

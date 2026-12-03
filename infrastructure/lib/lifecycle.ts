@@ -47,24 +47,64 @@ export class LifecycleStack extends cdk.Stack {
       maxLength: 160,
       default: "https://multiagentreviewer.com/api/releases",
     });
+    const legacyRecoveryKey = new cdk.CfnParameter(this, "LegacyRecoveryKey", {
+      type: "String",
+      allowedValues: ["true", "false"],
+      default: "true",
+    });
+    const hasLegacyRecoveryKey = new cdk.CfnCondition(
+      this,
+      "HasLegacyRecoveryKey",
+      {
+        expression: cdk.Fn.conditionEquals(
+          legacyRecoveryKey.valueAsString,
+          "true",
+        ),
+      },
+    );
+    const notLegacyRecoveryKey = new cdk.CfnCondition(
+      this,
+      "NotLegacyRecoveryKey",
+      {
+        expression: cdk.Fn.conditionEquals(
+          legacyRecoveryKey.valueAsString,
+          "false",
+        ),
+      },
+    );
     const key = new kms.Key(this, "RecoveryKey", {
       enableKeyRotation: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
+    (key.node.defaultChild as kms.CfnKey).cfnOptions.condition =
+      hasLegacyRecoveryKey;
     const table = new dynamodb.Table(this, "Control", {
       tableName: "MultiAgentReviewerLifecycle",
       partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
       sortKey: { name: "sk", type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
-      encryption: dynamodb.TableEncryption.CUSTOMER_MANAGED,
-      encryptionKey: key,
+      encryption: dynamodb.TableEncryption.DEFAULT,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
       timeToLiveAttribute: "expires",
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
+    // Legacy stacks stay on RecoveryKey during the bridge release so rollback
+    // never needs DynamoDB KMS permissions absent on older deployment roles;
+    // fresh installs (LegacyRecoveryKey=false) use AWS-owned encryption ($0/mo).
+    (table.node.defaultChild as dynamodb.CfnTable).addPropertyOverride(
+      "SSESpecification",
+      cdk.Fn.conditionIf(
+        hasLegacyRecoveryKey.logicalId,
+        {
+          KMSMasterKeyId: key.keyArn,
+          SSEEnabled: true,
+          SSEType: "KMS",
+        },
+        { SSEEnabled: false },
+      ),
+    );
     const cache = new s3.Bucket(this, "RecoveryCache", {
-      encryption: s3.BucketEncryption.KMS,
-      encryptionKey: key,
+      encryption: s3.BucketEncryption.S3_MANAGED,
       versioned: true,
       lifecycleRules: [
         {
@@ -94,6 +134,38 @@ export class LifecycleStack extends cdk.Stack {
       encryptionKey: key,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
+    (vault.node.defaultChild as backup.CfnBackupVault).cfnOptions.condition =
+      hasLegacyRecoveryKey;
+    const vaultV2 = new backup.BackupVault(this, "PreUpdateVaultV2", {
+      // Fresh installs use AWS-managed vault encryption under a distinct prefix
+      // so two-release upgrades from legacy RecoveryKey stacks never collide.
+      backupVaultName: cdk.Fn.join("", [
+        "mar-preupd-",
+        cdk.Fn.select(2, cdk.Fn.split("/", this.stackId)),
+      ]),
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+    });
+    const vaultV2Cfn = vaultV2.node.defaultChild as backup.CfnBackupVault;
+    vaultV2Cfn.cfnOptions.condition = notLegacyRecoveryKey;
+    // Retain on normal deletion/retirement, but allow rollback cleanup if
+    // initial creation of PreUpdateVaultV2 fails later in the same update.
+    vaultV2Cfn.cfnOptions.deletionPolicy =
+      cdk.CfnDeletionPolicy.RETAIN_EXCEPT_ON_CREATE;
+    const activeLifecycleKey = cdk.Fn.conditionIf(
+      hasLegacyRecoveryKey.logicalId,
+      key.keyArn,
+      "none",
+    ).toString();
+    const activeVaultName = cdk.Fn.conditionIf(
+      hasLegacyRecoveryKey.logicalId,
+      vault.backupVaultName,
+      vaultV2.backupVaultName,
+    ).toString();
+    const activeVaultArn = cdk.Fn.conditionIf(
+      hasLegacyRecoveryKey.logicalId,
+      vault.backupVaultArn,
+      vaultV2.backupVaultArn,
+    ).toString();
     const arn = (service: string, resource: string) =>
       `arn:${this.partition}:${service}:${service === "iam" ? "" : this.region}:${this.account}:${resource}`;
     // Match CloudFormation's existing generated names; explicit names would
@@ -151,8 +223,8 @@ export class LifecycleStack extends cdk.Stack {
     const env = {
       MAR_LIFECYCLE_TABLE: table.tableName,
       MAR_LIFECYCLE_CACHE: cache.bucketName,
-      MAR_LIFECYCLE_KEY: key.keyArn,
-      MAR_LIFECYCLE_VAULT: vault.backupVaultName,
+      MAR_LIFECYCLE_KEY: activeLifecycleKey,
+      MAR_LIFECYCLE_VAULT: activeVaultName,
       MAR_AWS_ACCOUNT: this.account,
       MAR_CATALOG_URL: catalogURL.valueAsString,
     };
@@ -187,7 +259,6 @@ export class LifecycleStack extends cdk.Stack {
         loggingConfig: { logGroup: log.logGroupName },
       });
       table.grantReadWriteData(role);
-      key.grantEncryptDecrypt(role);
       f.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
       // Published versions snapshot configuration and logging settings via the
       // aspect below. Changing Description replaces the version when any change.
@@ -209,6 +280,43 @@ export class LifecycleStack extends cdk.Stack {
       worker = fn("PhaseWorker", "lifecycle-worker", 840),
       failure = fn("Failure", "lifecycle-failure", 840),
       replay = fn("Replay", "lifecycle-replay", 300);
+    const fnLegacyKeyPolicy = new iam.Policy(
+      this,
+      "LifecycleFunctionsLegacyKeyPolicy",
+      {
+        roles: [http.role, worker.role, failure.role, replay.role],
+        statements: [
+          new iam.PolicyStatement({
+            actions: [
+              "kms:Decrypt",
+              "kms:Encrypt",
+              "kms:ReEncrypt*",
+              "kms:GenerateDataKey*",
+              "kms:DescribeKey",
+            ],
+            resources: [key.keyArn],
+          }),
+        ],
+      },
+    );
+    const fnLegacyKeyCfnPolicy = fnLegacyKeyPolicy.node
+      .defaultChild as iam.CfnPolicy;
+    const nilKmsKeyArn = arn("kms", "key/00000000-0000-0000-0000-000000000000");
+    fnLegacyKeyCfnPolicy.addPropertyOverride(
+      "PolicyDocument.Statement.0.Effect",
+      cdk.Fn.conditionIf(hasLegacyRecoveryKey.logicalId, "Allow", "Deny"),
+    );
+    fnLegacyKeyCfnPolicy.addPropertyOverride(
+      "PolicyDocument.Statement.0.Resource",
+      cdk.Fn.conditionIf(
+        hasLegacyRecoveryKey.logicalId,
+        key.keyArn,
+        nilKmsKeyArn,
+      ),
+    );
+    for (const fnItem of [http, worker, failure, replay]) {
+      fnItem.f.addResourceDependency(fnLegacyKeyCfnPolicy);
+    }
     const machineArn = arn(
       "states",
       "stateMachine:MultiAgentReviewerLifecycle",
@@ -578,7 +686,7 @@ export class LifecycleStack extends cdk.Stack {
         "UpdateBackupEvents",
         "aws.backup",
         ["Backup Job State Change"],
-        { backupVaultName: [vault.backupVaultName] },
+        { backupVaultName: [activeVaultName] },
       ],
       [
         "UpdateHistoryEvents",
@@ -768,14 +876,46 @@ export class LifecycleStack extends cdk.Stack {
         ),
       ],
     });
-    key.grantEncryptDecrypt(backupRole);
-    backupRole.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["kms:CreateGrant", "kms:DescribeKey"],
-        resources: [key.keyArn],
-        conditions: { Bool: { "kms:GrantIsForAWSResource": "true" } },
-      }),
+    const backupLegacyKeyPolicy = new iam.Policy(
+      this,
+      "AWSBackupRoleLegacyKeyPolicy",
+      {
+        roles: [backupRole],
+        statements: [
+          new iam.PolicyStatement({
+            actions: [
+              "kms:Decrypt",
+              "kms:Encrypt",
+              "kms:ReEncrypt*",
+              "kms:GenerateDataKey*",
+              "kms:DescribeKey",
+            ],
+            resources: [key.keyArn],
+          }),
+          new iam.PolicyStatement({
+            actions: ["kms:CreateGrant", "kms:DescribeKey"],
+            resources: [key.keyArn],
+            conditions: { Bool: { "kms:GrantIsForAWSResource": "true" } },
+          }),
+        ],
+      },
     );
+    const backupLegacyKeyCfnPolicy = backupLegacyKeyPolicy.node
+      .defaultChild as iam.CfnPolicy;
+    for (const stmtIdx of [0, 1]) {
+      backupLegacyKeyCfnPolicy.addPropertyOverride(
+        `PolicyDocument.Statement.${stmtIdx}.Effect`,
+        cdk.Fn.conditionIf(hasLegacyRecoveryKey.logicalId, "Allow", "Deny"),
+      );
+      backupLegacyKeyCfnPolicy.addPropertyOverride(
+        `PolicyDocument.Statement.${stmtIdx}.Resource`,
+        cdk.Fn.conditionIf(
+          hasLegacyRecoveryKey.logicalId,
+          key.keyArn,
+          nilKmsKeyArn,
+        ),
+      );
+    }
     worker.f.addPropertyOverride(
       "Environment.Variables.MAR_BACKUP_ROLE",
       backupRole.roleArn,
@@ -792,7 +932,7 @@ export class LifecycleStack extends cdk.Stack {
     worker.role.addToPolicy(
       new iam.PolicyStatement({
         actions: ["backup:StartBackupJob"],
-        resources: [vault.backupVaultArn],
+        resources: [activeVaultArn],
       }),
     );
     // DescribeBackupJob has no resource-level authorization.
@@ -1082,7 +1222,8 @@ export class LifecycleStack extends cdk.Stack {
       "backup:TagResource",
       "backup:UntagResource",
     ];
-    // The application's daily credentials backup plan and its vault.
+    // The application's daily credentials backup plan, its vault, and the V2
+    // pre-update vault created during two-release KMS retirement.
     allow(
       [
         "backup:GetBackupPlan",
@@ -1098,14 +1239,31 @@ export class LifecycleStack extends cdk.Stack {
       [
         arn("backup", "backup-plan:*"),
         arn("backup", "backup-vault:mar-auth-*"),
+        arn("backup", "backup-vault:mar-preupd-*"),
+      ],
+    );
+    // Permit rollback cleanup of only this stack's PreUpdateVaultV2
+    // (derived deterministically from stack UUID so DeploymentRole never
+    // references conditional PreUpdateVaultV2 when HasLegacyRecoveryKey=true)
+    // while keeping DeleteBackupVault denied elsewhere.
+    allow(
+      ["backup:DeleteBackupVault"],
+      [
+        arn(
+          "backup",
+          cdk.Fn.join("", [
+            "backup-vault:mar-preupd-",
+            cdk.Fn.select(2, cdk.Fn.split("/", this.stackId)),
+          ]),
+        ),
       ],
     );
     // This stack's pre-update vault: the update functions use its name, which
     // CloudFormation reads from the vault whenever it updates them.
-    allow(vaultAccess, [vault.backupVaultArn]);
-    // CloudFormation's AWS::Backup::BackupVault handlers also need these.
+    allow(vaultAccess, [activeVaultArn]);
+    // CloudFormation's AWS::Backup::BackupVault and DynamoDB Table handlers also need these.
     // backup-storage actions have no resource-level form. Key use is allowed
-    // only through AWS Backup; reading key metadata is not conditioned, as in
+    // only through AWS Backup and DynamoDB; reading key metadata is not conditioned, as in
     // AWS's own AWSBackupFullAccess policy.
     allow(["backup-storage:Mount", "backup-storage:MountCapsule"], ["*"]);
     allow(["kms:DescribeKey"], [arn("kms", "key/*")]);
@@ -1113,14 +1271,20 @@ export class LifecycleStack extends cdk.Stack {
       new iam.PolicyStatement({
         actions: [
           "kms:CreateGrant",
-          "kms:GenerateDataKey",
+          "kms:Encrypt",
           "kms:Decrypt",
+          "kms:ReEncrypt*",
+          "kms:GenerateDataKey",
+          "kms:GenerateDataKeyWithoutPlaintext",
           "kms:RetireGrant",
         ],
         resources: [arn("kms", "key/*")],
         conditions: {
           StringEquals: {
-            "kms:ViaService": `backup.${this.region}.amazonaws.com`,
+            "kms:ViaService": [
+              `backup.${this.region}.amazonaws.com`,
+              `dynamodb.${this.region}.amazonaws.com`,
+            ],
           },
         },
       }),
@@ -1393,9 +1557,36 @@ export class LifecycleStack extends cdk.Stack {
     );
     // CloudFormation's AWS::KMS::Key handler reads these. The role cannot
     // change the key's policy, tags or state.
-    allow(
-      ["kms:GetKeyPolicy", "kms:GetKeyRotationStatus", "kms:ListResourceTags"],
-      [key.keyArn],
+    const deploymentLegacyKeyPolicy = new iam.Policy(
+      this,
+      "DeploymentRoleLegacyKeyPolicy",
+      {
+        roles: [deploymentRole],
+        statements: [
+          new iam.PolicyStatement({
+            actions: [
+              "kms:GetKeyPolicy",
+              "kms:GetKeyRotationStatus",
+              "kms:ListResourceTags",
+            ],
+            resources: [key.keyArn],
+          }),
+        ],
+      },
+    );
+    const deploymentLegacyKeyCfnPolicy = deploymentLegacyKeyPolicy.node
+      .defaultChild as iam.CfnPolicy;
+    deploymentLegacyKeyCfnPolicy.addPropertyOverride(
+      "PolicyDocument.Statement.0.Effect",
+      cdk.Fn.conditionIf(hasLegacyRecoveryKey.logicalId, "Allow", "Deny"),
+    );
+    deploymentLegacyKeyCfnPolicy.addPropertyOverride(
+      "PolicyDocument.Statement.0.Resource",
+      cdk.Fn.conditionIf(
+        hasLegacyRecoveryKey.logicalId,
+        key.keyArn,
+        nilKmsKeyArn,
+      ),
     );
     worker.role.addToPolicy(
       new iam.PolicyStatement({
@@ -1478,7 +1669,7 @@ export class LifecycleStack extends cdk.Stack {
         child.addResourceDependency(replay.active);
     for (const [name, value] of Object.entries({
       cache: cache.bucketName,
-      key: key.keyArn,
+      key: activeLifecycleKey,
       url: url.attrFunctionUrl,
       replay: replay.arn,
     }))
@@ -1492,8 +1683,8 @@ export class LifecycleStack extends cdk.Stack {
         url: url.attrFunctionUrl,
         table: table.tableName,
         cache: cache.bucketName,
-        key: key.keyArn,
-        vault: vault.backupVaultName,
+        key: activeLifecycleKey,
+        vault: activeVaultName,
         machine: machine.attrArn,
         controllerDigest: digest.valueAsString,
         replay: replay.arn,
@@ -1502,46 +1693,24 @@ export class LifecycleStack extends cdk.Stack {
     new cdk.CfnOutput(this, "LifecycleUrl", { value: url.attrFunctionUrl });
     new cdk.CfnOutput(this, "LifecycleTable", { value: table.tableName });
     new cdk.CfnOutput(this, "LifecycleCache", { value: cache.bucketName });
-    new cdk.CfnOutput(this, "LifecycleKey", { value: key.keyArn });
+    const lifecycleKeyOutput = new cdk.CfnOutput(this, "LifecycleKey", {
+      value: key.keyArn,
+    });
+    lifecycleKeyOutput.condition = hasLegacyRecoveryKey;
 
-    for (const [alarmId, fnRef] of [
-      ["AlarmPhaseWorkerErrors", worker.f.ref],
-      ["AlarmFailureErrors", failure.f.ref],
-      ["AlarmReplayErrors", replay.f.ref],
-    ] as const) {
-      new cloudwatch.Alarm(this, alarmId, {
-        metric: new cloudwatch.Metric({
-          namespace: "AWS/Lambda",
-          metricName: "Errors",
-          dimensionsMap: { FunctionName: fnRef },
-          period: cdk.Duration.minutes(5),
-          statistic: "Sum",
-        }),
-        evaluationPeriods: 1,
-        threshold: 1,
-        comparisonOperator:
-          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      });
-    }
-    for (const [alarmId, metricName] of [
-      ["AlarmWorkflowFailed", "ExecutionsFailed"],
-      ["AlarmWorkflowTimedOut", "ExecutionsTimedOut"],
-    ] as const) {
-      new cloudwatch.Alarm(this, alarmId, {
-        metric: new cloudwatch.Metric({
-          namespace: "AWS/States",
-          metricName,
-          dimensionsMap: { StateMachineArn: machine.attrArn },
-          period: cdk.Duration.minutes(5),
-          statistic: "Sum",
-        }),
-        evaluationPeriods: 1,
-        threshold: 1,
-        comparisonOperator:
-          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      });
-    }
+    new cloudwatch.Alarm(this, "AlarmWorkflowFailed", {
+      metric: new cloudwatch.Metric({
+        namespace: "AWS/States",
+        metricName: "ExecutionsFailed",
+        dimensionsMap: { StateMachineArn: machine.attrArn },
+        period: cdk.Duration.minutes(5),
+        statistic: "Sum",
+      }),
+      evaluationPeriods: 1,
+      threshold: 1,
+      comparisonOperator:
+        cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
   }
 }

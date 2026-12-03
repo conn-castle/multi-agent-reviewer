@@ -230,6 +230,7 @@ export class ReviewerStack extends cdk.Stack {
         completionPrefixes: workflow.completionPrefixes,
         lifecycleTable: mgmt.lifecycleTable,
         lifecycleKey: mgmt.lifecycleKey,
+        hasLifecycleKey: mgmt.hasLifecycleKey,
       },
     );
 
@@ -274,6 +275,8 @@ export class ReviewerStack extends cdk.Stack {
       githubInstallationId: props.githubInstallationId,
     });
 
+    const dynamoKeyRoles: iam.IRole[] = [];
+    const dynamoKeyTargets: Construct[] = [];
     for (const child of this.node.findAll()) {
       if (
         child instanceof lambda.DockerImageFunction &&
@@ -299,22 +302,10 @@ export class ReviewerStack extends cdk.Stack {
               "/multi-agent-reviewer/lifecycle/replay",
             ),
           );
-        child.addToRolePolicy(
-          new iam.PolicyStatement({
-            actions: [
-              "kms:Decrypt",
-              "kms:Encrypt",
-              "kms:GenerateDataKey",
-              "kms:DescribeKey",
-            ],
-            resources: [mgmt.lifecycleKey],
-            conditions: {
-              StringEquals: {
-                "kms:ViaService": `dynamodb.${this.region}.amazonaws.com`,
-              },
-            },
-          }),
-        );
+        if (child.role) {
+          dynamoKeyRoles.push(child.role);
+          dynamoKeyTargets.push(child);
+        }
         child.addToRolePolicy(
           new iam.PolicyStatement({
             actions: [
@@ -366,22 +357,8 @@ export class ReviewerStack extends cdk.Stack {
           "MAR_LIFECYCLE_TABLE",
           mgmt.lifecycleTable,
         );
-        child.taskRole.addToPrincipalPolicy(
-          new iam.PolicyStatement({
-            actions: [
-              "kms:Decrypt",
-              "kms:Encrypt",
-              "kms:GenerateDataKey",
-              "kms:DescribeKey",
-            ],
-            resources: [mgmt.lifecycleKey],
-            conditions: {
-              StringEquals: {
-                "kms:ViaService": `dynamodb.${this.region}.amazonaws.com`,
-              },
-            },
-          }),
-        );
+        dynamoKeyRoles.push(child.taskRole);
+        dynamoKeyTargets.push(child);
         child.taskRole.addToPrincipalPolicy(
           new iam.PolicyStatement({
             actions: [
@@ -426,6 +403,49 @@ export class ReviewerStack extends cdk.Stack {
           }),
         );
       }
+    }
+    const dynamoKeyPolicy = new iam.Policy(this, "LifecycleKeyDynamoPolicy", {
+      roles: dynamoKeyRoles,
+      statements: [
+        new iam.PolicyStatement({
+          actions: [
+            "kms:Decrypt",
+            "kms:Encrypt",
+            "kms:GenerateDataKey",
+            "kms:DescribeKey",
+          ],
+          resources: [mgmt.lifecycleKey],
+          conditions: {
+            StringEquals: {
+              "kms:ViaService": `dynamodb.${this.region}.amazonaws.com`,
+            },
+          },
+        }),
+      ],
+    });
+    const dynamoKeyCfnPolicy = dynamoKeyPolicy.node
+      .defaultChild as iam.CfnPolicy;
+    const nilKmsKeyArn = this.formatArn({
+      service: "kms",
+      resource: "key",
+      resourceName: "00000000-0000-0000-0000-000000000000",
+    });
+    dynamoKeyCfnPolicy.addPropertyOverride(
+      "PolicyDocument.Statement.0.Effect",
+      cdk.Fn.conditionIf(mgmt.hasLifecycleKey.logicalId, "Allow", "Deny"),
+    );
+    dynamoKeyCfnPolicy.addPropertyOverride(
+      "PolicyDocument.Statement.0.Resource",
+      cdk.Fn.conditionIf(
+        mgmt.hasLifecycleKey.logicalId,
+        mgmt.lifecycleKey,
+        nilKmsKeyArn,
+      ),
+    );
+    for (const target of dynamoKeyTargets) {
+      (target.node.defaultChild as cdk.CfnResource).addResourceDependency(
+        dynamoKeyCfnPolicy,
+      );
     }
     for (const caller of [mgmt.management, workflow.webhook])
       caller.addToRolePolicy(

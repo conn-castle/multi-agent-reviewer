@@ -14,8 +14,8 @@ const productionContext = JSON.parse(
 // the IAM grants for Prepare, Review, Normalize, Consolidate, and Publish results.
 // Regenerate them only for an intended change outside the recorder.
 const baseline = {
-  default: "3daeeae38aef3a340f0dd874761def8c9987cc6f60b62fc5207ebe3ca6cc60df",
-  canary: "6477e9b5daeab93c9f86b48004c8307cba4ac4cf29b5b8232fffccd8052f5959",
+  default: "e0cc3ca76d2af92fce2a79617de9bce3c881fb9da594262ed30e2fb12b345b0e",
+  canary: "b8253e28e0d27c698fbd7b36e8fc4206df5c14bdf0acb1313066dce77957d743",
 };
 
 function synth(canary: boolean) {
@@ -87,7 +87,7 @@ test.each([false, true])(
       createHash("sha256").update(JSON.stringify(compared)).digest("hex"),
     ).toBe(baseline[canary ? "canary" : "default"]);
     const added = ids.filter((id) => id.startsWith("ReviewRecorder"));
-    expect(added).toHaveLength(10);
+    expect(added).toHaveLength(11);
     const get = (prefix: string, type: string) => {
       const found = added.filter(
         (id) => id.startsWith(prefix) && resources[id].Type === type,
@@ -253,6 +253,25 @@ test.each([false, true])(
         "dynamodb:DeleteItem",
         "dynamodb:GetItem",
         "dynamodb:PutItem",
+      ].sort(),
+    );
+    const [keyPolicyId, keyPolicy] = get(
+      "ReviewRecorderLifecycleKeyPolicy",
+      "AWS::IAM::Policy",
+    );
+    expect(fn.DependsOn).toContain(keyPolicyId);
+    expect(keyPolicy.Condition).toBeUndefined();
+    expect(keyPolicy.Properties.PolicyDocument.Statement).toEqual([
+      expect.objectContaining({
+        Effect: { "Fn::If": ["HasLifecycleKey", "Allow", "Deny"] },
+      }),
+    ]);
+    expect(
+      keyPolicy.Properties.PolicyDocument.Statement.flatMap(
+        (s: { Action: string | string[] }) => s.Action,
+      ).sort(),
+    ).toEqual(
+      [
         "kms:Decrypt",
         "kms:Encrypt",
         "kms:GenerateDataKey",

@@ -91,6 +91,7 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 				{Name: aws.String("MAR_SQL_RECEIPT"), Value: aws.String(receipt)},
 				{Name: aws.String("MAR_LIFECYCLE_OPERATION"), Value: aws.String(o.MigrationToken)},
 				{Name: aws.String("MAR_INIT_STACK_ARN"), Value: aws.String(b.AppStack)},
+				{Name: aws.String("MAR_LIFECYCLE_KEY"), Value: aws.String(a.Cache.KeyARN)},
 			}
 			request := &ecs.RunTaskInput{
 				Cluster:        aws.String(task.Cluster),

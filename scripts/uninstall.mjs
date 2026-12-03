@@ -930,6 +930,392 @@ async function deleteStack(call, stackName, snapshot, roleArn, deps) {
   }
 }
 
+function kmsKeyIdFromRef(ref) {
+  const s = String(ref ?? "");
+  if (!s) return "";
+  const idx = s.lastIndexOf("/");
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+const MAR_PREUPDATE_UUID_VAULT_RE =
+  /^mar-preupd(?:ate)?-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isAwsAccessDenied(error) {
+  if (!error) return false;
+  if (error.awsCode && /AccessDenied/i.test(error.awsCode)) return true;
+  const text = `${error.message ?? ""} ${error.stderr ?? ""}`;
+  return /AccessDeniedException/i.test(text);
+}
+
+function isKmsAccessDenied(error) {
+  return isAwsAccessDenied(error);
+}
+
+function isKmsInvalidKeyState(error) {
+  if (!error) return false;
+  if (error.awsCode && /^(NotFoundException|KMSInvalidStateException)$/i.test(error.awsCode)) {
+    return true;
+  }
+  const text = `${error.message ?? ""} ${error.stderr ?? ""}`;
+  return /(NotFoundException|KMSInvalidStateException)/i.test(text);
+}
+
+function isKmsSkippableKeyError(error) {
+  return isKmsAccessDenied(error) || isKmsInvalidKeyState(error);
+}
+
+function isBackupNotFoundError(error) {
+  if (!error) return false;
+  if (error.awsCode && /^(ResourceNotFound|NotFound)/i.test(error.awsCode)) return true;
+  const text = `${error.message ?? ""} ${error.stderr ?? ""}`;
+  return /(ResourceNotFoundException|not found)/i.test(text);
+}
+
+function listAllBackupTags(call, resourceArn) {
+  const tags = {};
+  if (!resourceArn) return { tags, accessDenied: false, notFound: false };
+  let nextToken;
+  do {
+    const args = ["backup", "list-tags", "--resource-arn", resourceArn];
+    if (nextToken) args.push("--next-token", nextToken);
+    let out;
+    try {
+      out = ignoreSyncNotFound(() => call(args));
+    } catch (error) {
+      if (isBackupNotFoundError(error)) {
+        return { tags: null, accessDenied: false, notFound: true };
+      }
+      if (isAwsAccessDenied(error)) {
+        return { tags: null, accessDenied: true, notFound: false };
+      }
+      throw error;
+    }
+    if (!out) return { tags: null, accessDenied: false, notFound: true };
+    Object.assign(tags, out.Tags ?? {});
+    nextToken = out.NextToken;
+  } while (nextToken);
+  return { tags, accessDenied: false, notFound: false };
+}
+
+function listAllKmsResourceTags(call, keyRef) {
+  const tags = [];
+  let marker;
+  do {
+    const args = ["kms", "list-resource-tags", "--key-id", keyRef];
+    if (marker) args.push("--marker", marker);
+    let out;
+    try {
+      out = ignoreSyncNotFound(() => call(args));
+    } catch (error) {
+      if (isKmsInvalidKeyState(error)) {
+        return { tags: null, accessDenied: false, notFoundOrInvalid: true };
+      }
+      if (isKmsAccessDenied(error)) {
+        return { tags: null, accessDenied: true, notFoundOrInvalid: false };
+      }
+      throw error;
+    }
+    if (!out) return { tags: null, accessDenied: false, notFoundOrInvalid: true };
+    for (const tag of out.Tags ?? []) {
+      tags.push(tag);
+    }
+    marker = out.Truncated ? out.NextMarker : undefined;
+  } while (marker);
+  return { tags, accessDenied: false, notFoundOrInvalid: false };
+}
+
+function isLifecycleOwnedKeyTags(tags, lifecycleStackId) {
+  if (!Array.isArray(tags)) return false;
+  if (
+    lifecycleStackId &&
+    tags.some((t) => t?.TagKey === "aws:cloudformation:stack-id" && t?.TagValue === lifecycleStackId)
+  ) {
+    return true;
+  }
+  const matchesStackName = tags.some(
+    (t) => t?.TagKey === "aws:cloudformation:stack-name" && t?.TagValue === STACKS.lifecycle,
+  );
+  const matchesLogicalId = tags.some(
+    (t) => t?.TagKey === "aws:cloudformation:logical-id" && /^RecoveryKey/.test(t?.TagValue ?? ""),
+  );
+  return matchesStackName && matchesLogicalId;
+}
+
+function isBackupVaultNameForCurrentStack(name, stackUuid) {
+  return Boolean(stackUuid) && (name === `mar-preupdate-${stackUuid}` || name === `mar-preupd-${stackUuid}`);
+}
+
+function hasConflictingKeyTags(tags, lifecycleStackId) {
+  if (!Array.isArray(tags)) return false;
+  const stackNameTag = tags.find((t) => t?.TagKey === "aws:cloudformation:stack-name")?.TagValue;
+  for (const tag of tags) {
+    const key = tag?.TagKey;
+    const value = tag?.TagValue;
+    if (!key) continue;
+    if (key === "aws:cloudformation:stack-id") {
+      if (lifecycleStackId && value !== lifecycleStackId) return true;
+      if (!lifecycleStackId && stackNameTag !== STACKS.lifecycle) return true;
+    } else if (key === "aws:cloudformation:stack-name") {
+      if (value !== STACKS.lifecycle) return true;
+    } else if (key === "aws:cloudformation:logical-id") {
+      if (!/^RecoveryKey/.test(String(value ?? ""))) return true;
+    }
+  }
+  return false;
+}
+
+function isLifecycleOwnedVaultTags(tags, lifecycleStackId) {
+  if (!tags || typeof tags !== "object") return false;
+  if (lifecycleStackId && tags["aws:cloudformation:stack-id"] === lifecycleStackId) {
+    return true;
+  }
+  return (
+    tags["aws:cloudformation:stack-name"] === STACKS.lifecycle &&
+    /^PreUpdateVault/.test(tags["aws:cloudformation:logical-id"] ?? "")
+  );
+}
+
+function hasConflictingVaultTags(tags, lifecycleStackId) {
+  if (!tags || typeof tags !== "object") return false;
+  for (const [key, value] of Object.entries(tags)) {
+    if (key === "aws:cloudformation:stack-id") {
+      if (lifecycleStackId && value !== lifecycleStackId) return true;
+      if (!lifecycleStackId && tags["aws:cloudformation:stack-name"] !== STACKS.lifecycle) return true;
+    } else if (key === "aws:cloudformation:stack-name") {
+      if (value !== STACKS.lifecycle) return true;
+    } else if (key === "aws:cloudformation:logical-id") {
+      if (!/^PreUpdateVault/.test(String(value ?? ""))) return true;
+    }
+  }
+  return false;
+}
+
+function discoverLifecycleOrphans(call, lifecycleSnapshot) {
+  const lifecycleStackId = lifecycleSnapshot?.stack?.StackId ?? "";
+  const stackUuid = lifecycleStackId.split("/")[2] ?? "";
+  const stackResources = lifecycleSnapshot?.resources ?? [];
+  const stackVaults = byType(stackResources, "AWS::Backup::BackupVault").map((r) => r.physicalId);
+  const stackKeyIds = byType(stackResources, "AWS::KMS::Key").map((r) => r.physicalId);
+
+  const vaultSet = new Set(stackVaults);
+  const candidateStackVaults = stackUuid
+    ? [`mar-preupdate-${stackUuid}`, `mar-preupd-${stackUuid}`]
+    : [];
+  const vaultKeySources = new Map();
+  const blockedOrphans = [];
+  const unverifiedOrphans = [];
+  const recordVaultKey = (keyArn, vaultName) => {
+    if (keyArn && !vaultKeySources.has(keyArn)) {
+      vaultKeySources.set(keyArn, vaultName);
+    }
+  };
+
+  const listedVaults = [];
+  const listedVaultNames = new Set();
+  let vaultToken;
+  do {
+    const args = ["backup", "list-backup-vaults"];
+    if (vaultToken) args.push("--next-token", vaultToken);
+    const out = ignoreSyncNotFound(() => call(args));
+    if (!out) break;
+    for (const v of out.BackupVaultList ?? []) {
+      const name = v?.BackupVaultName;
+      if (!name) continue;
+      listedVaultNames.add(name);
+      listedVaults.push(v);
+    }
+    vaultToken = out.NextToken;
+  } while (vaultToken);
+
+  for (const candidateName of candidateStackVaults) {
+    if (vaultSet.has(candidateName)) continue;
+    let desc;
+    try {
+      desc = ignoreSyncNotFound(
+        () => call(["backup", "describe-backup-vault", "--backup-vault-name", candidateName]),
+        /not found/i,
+      );
+    } catch (error) {
+      if (isAwsAccessDenied(error)) {
+        if (listedVaultNames.has(candidateName)) {
+          blockedOrphans.push(
+            `Backup vault ${candidateName}: AccessDenied describing stack candidate backup vault`,
+          );
+        }
+        continue;
+      }
+      throw error;
+    }
+    if (desc) {
+      vaultSet.add(candidateName);
+      recordVaultKey(desc.EncryptionKeyArn, candidateName);
+    }
+  }
+
+  for (const v of listedVaults) {
+    const name = v?.BackupVaultName;
+    if (!name || !/^mar-preupd(?:ate)?-/.test(name)) continue;
+    if (vaultSet.has(name)) {
+      recordVaultKey(v.EncryptionKeyArn, name);
+      continue;
+    }
+    if (!v.BackupVaultArn) continue;
+    const isCurrentStackCandidate = isBackupVaultNameForCurrentStack(name, stackUuid);
+    const tagResult = listAllBackupTags(call, v.BackupVaultArn);
+    if (tagResult.notFound) continue;
+    if (tagResult.accessDenied) {
+      if (isCurrentStackCandidate || MAR_PREUPDATE_UUID_VAULT_RE.test(name)) {
+        blockedOrphans.push(
+          `Backup vault ${name} (${v.BackupVaultArn}): AccessDenied listing backup tags`,
+        );
+      }
+      continue;
+    }
+    if (isLifecycleOwnedVaultTags(tagResult.tags, lifecycleStackId)) {
+      vaultSet.add(name);
+      recordVaultKey(v.EncryptionKeyArn, name);
+      continue;
+    }
+    if (isCurrentStackCandidate && !hasConflictingVaultTags(tagResult.tags, lifecycleStackId)) {
+      vaultSet.add(name);
+      recordVaultKey(v.EncryptionKeyArn, name);
+      continue;
+    }
+    if (
+      MAR_PREUPDATE_UUID_VAULT_RE.test(name) &&
+      !hasConflictingVaultTags(tagResult.tags, lifecycleStackId)
+    ) {
+      unverifiedOrphans.push(
+        `Backup vault ${name} (${v.BackupVaultArn}): missing CloudFormation ownership tags; skipped deletion`,
+      );
+    }
+  }
+
+  for (const vaultName of Array.from(vaultSet)) {
+    let desc;
+    try {
+      desc = ignoreSyncNotFound(
+        () => call(["backup", "describe-backup-vault", "--backup-vault-name", vaultName]),
+        /not found/i,
+      );
+    } catch (error) {
+      if (isAwsAccessDenied(error)) {
+        vaultSet.delete(vaultName);
+        blockedOrphans.push(
+          `Backup vault ${vaultName}: AccessDenied describing backup vault`,
+        );
+        continue;
+      }
+      throw error;
+    }
+    recordVaultKey(desc?.EncryptionKeyArn, vaultName);
+  }
+
+  const seenKeyIds = new Set(stackKeyIds.map(kmsKeyIdFromRef).filter(Boolean));
+  const extraKmsKeys = [];
+  const describeActiveCustomerKey = (ref) => {
+    const normalized = kmsKeyIdFromRef(ref);
+    if (!normalized || seenKeyIds.has(normalized)) {
+      return { meta: null, accessDenied: false };
+    }
+    let desc;
+    try {
+      desc = ignoreSyncNotFound(
+        () => call(["kms", "describe-key", "--key-id", ref]),
+        /NotFoundException/i,
+      );
+    } catch (error) {
+      if (isKmsAccessDenied(error)) {
+        seenKeyIds.add(normalized);
+        return { meta: null, accessDenied: true };
+      }
+      if (isKmsInvalidKeyState(error)) {
+        return { meta: null, accessDenied: false };
+      }
+      throw error;
+    }
+    const meta = desc?.KeyMetadata;
+    if (!meta) return { meta: null, accessDenied: false };
+    if (meta.KeyManager && meta.KeyManager !== "CUSTOMER") {
+      seenKeyIds.add(normalized);
+      return { meta: null, accessDenied: false };
+    }
+    if (meta.KeyState === "PendingDeletion") {
+      seenKeyIds.add(normalized);
+      return { meta: null, accessDenied: false };
+    }
+    return { meta, accessDenied: false };
+  };
+  const addIfLifecycleOwnedActiveKey = (ref, { ownedVaultName } = {}) => {
+    const normalized = kmsKeyIdFromRef(ref);
+    const keyDesc = describeActiveCustomerKey(ref);
+    if (keyDesc.accessDenied) {
+      if (ownedVaultName) {
+        blockedOrphans.push(
+          `KMS key ${normalized || ref} (encryption key of backup vault ${ownedVaultName}): AccessDenied describing KMS key`,
+        );
+      }
+      return;
+    }
+    const meta = keyDesc.meta;
+    if (!meta) return;
+    seenKeyIds.add(normalized);
+    const tagResult = listAllKmsResourceTags(call, meta.KeyId || ref);
+    if (tagResult.notFoundOrInvalid) return;
+    if (tagResult.accessDenied) {
+      if (ownedVaultName) {
+        blockedOrphans.push(
+          `KMS key ${meta.KeyId || ref} (encryption key of backup vault ${ownedVaultName}): AccessDenied listing KMS resource tags`,
+        );
+      }
+      return;
+    }
+    if (isLifecycleOwnedKeyTags(tagResult.tags, lifecycleStackId)) {
+      extraKmsKeys.push(meta.KeyId || ref);
+      return;
+    }
+    if (ownedVaultName && !hasConflictingKeyTags(tagResult.tags, lifecycleStackId)) {
+      unverifiedOrphans.push(
+        `KMS key ${meta.KeyId || ref} (encryption key of backup vault ${ownedVaultName}): missing CloudFormation ownership tags; skipped key deletion`,
+      );
+    }
+  };
+
+  for (const [keyArn, vaultName] of vaultKeySources.entries()) {
+    addIfLifecycleOwnedActiveKey(keyArn, { ownedVaultName: vaultName });
+  }
+
+  if (lifecycleStackId) {
+    let keyMarker;
+    do {
+      const args = ["kms", "list-keys"];
+      if (keyMarker) args.push("--marker", keyMarker);
+      let out;
+      try {
+        out = ignoreSyncNotFound(() => call(args));
+      } catch (error) {
+        if (isKmsAccessDenied(error)) break;
+        throw error;
+      }
+      if (!out) break;
+      for (const entry of out.Keys ?? []) {
+        const keyId = entry?.KeyId;
+        const normalized = kmsKeyIdFromRef(keyId);
+        if (!keyId || seenKeyIds.has(normalized)) continue;
+        addIfLifecycleOwnedActiveKey(keyId);
+      }
+      keyMarker = out.Truncated ? out.NextMarker : undefined;
+    } while (keyMarker);
+  }
+
+  return {
+    backupVaults: Array.from(vaultSet),
+    kmsKeys: extraKmsKeys,
+    blockedOrphans,
+    unverifiedOrphans,
+  };
+}
+
 function buildPlan({
   account,
   region,
@@ -938,6 +1324,10 @@ function buildPlan({
   ssmParams,
   finalSnapshotId,
   skipFinalSnapshot,
+  extraLifecycleBackupVaults = [],
+  extraLifecycleKmsKeys = [],
+  blockedLifecycleOrphans = [],
+  unverifiedLifecycleOrphans = [],
 }) {
   const setupResources = snapshots.setup.resources;
   const setupBuckets = byType(setupResources, "AWS::S3::Bucket").map((r) => r.physicalId);
@@ -1012,8 +1402,20 @@ function buildPlan({
         ]),
       ),
       buckets: byType(lifecycleResources, "AWS::S3::Bucket").map((r) => r.physicalId),
-      backupVaults: byType(lifecycleResources, "AWS::Backup::BackupVault").map((r) => r.physicalId),
-      kmsKeys: byType(lifecycleResources, "AWS::KMS::Key").map((r) => r.physicalId),
+      backupVaults: Array.from(
+        new Set([
+          ...byType(lifecycleResources, "AWS::Backup::BackupVault").map((r) => r.physicalId),
+          ...extraLifecycleBackupVaults,
+        ]),
+      ),
+      kmsKeys: Array.from(
+        new Set([
+          ...byType(lifecycleResources, "AWS::KMS::Key").map((r) => r.physicalId),
+          ...extraLifecycleKmsKeys,
+        ]),
+      ),
+      blockedOrphans: blockedLifecycleOrphans,
+      unverifiedOrphans: unverifiedLifecycleOrphans,
       lambdas: byType(lifecycleResources, "AWS::Lambda::Function").map((r) => r.physicalId),
       alarms: byType(lifecycleResources, "AWS::CloudWatch::Alarm").map((r) => r.physicalId),
       logGroups: Array.from(
@@ -1064,6 +1466,9 @@ export async function uninstall(options, deps = {}) {
     assets: options.cleanupSetupOnly ? { exists: false, stack: null, resources: [] } : snapshotStack(call, STACKS.assets),
   };
   const ssmParams = listSsmParameters(call, SSM_PREFIX);
+  const lifecycleOrphans = options.cleanupSetupOnly
+    ? { backupVaults: [], kmsKeys: [], blockedOrphans: [], unverifiedOrphans: [] }
+    : discoverLifecycleOrphans(call, snapshots.lifecycle);
   const plan = buildPlan({
     account,
     region: options.region,
@@ -1072,6 +1477,10 @@ export async function uninstall(options, deps = {}) {
     ssmParams,
     finalSnapshotId: options.finalSnapshotId,
     skipFinalSnapshot: options.skipFinalSnapshot,
+    extraLifecycleBackupVaults: lifecycleOrphans.backupVaults,
+    extraLifecycleKmsKeys: lifecycleOrphans.kmsKeys,
+    blockedLifecycleOrphans: lifecycleOrphans.blockedOrphans,
+    unverifiedLifecycleOrphans: lifecycleOrphans.unverifiedOrphans,
   });
 
   if (options.mode === "plan") {
@@ -1088,6 +1497,10 @@ export async function uninstall(options, deps = {}) {
     throw new Error(
       "Aurora DB clusters exist; specify either --final-snapshot-id <id> or --skip-final-snapshot with --execute",
     );
+  }
+
+  if (!options.cleanupSetupOnly && (plan.lifecycle.blockedOrphans ?? []).length > 0) {
+    throw new Error(plan.lifecycle.blockedOrphans.join("; "));
   }
 
   const targetedSnapshots = options.cleanupSetupOnly

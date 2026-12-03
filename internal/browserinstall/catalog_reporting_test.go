@@ -124,3 +124,76 @@ func TestSetupReportingReadsInstalledLifecycleCatalog(t *testing.T) {
 		})
 	}
 }
+
+func TestReadAndReportLifecycleAllowsZeroKMSFreshInstall(t *testing.T) {
+	const installed = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const appStack = "arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/1"
+	const controlStack = "arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewerLifecycle/1"
+	for _, tc := range []struct {
+		name           string
+		controlsKey    string
+		lifecycleKeyOp string
+		wantInvalid    bool
+		wantMismatch   bool
+	}{
+		{name: "none sentinel with absent output", controlsKey: "none"},
+		{name: "empty key fails closed", controlsKey: "", wantInvalid: true},
+		{name: "none sentinel rejects unexpected output", controlsKey: "none", lifecycleKeyOp: `<member><OutputKey>LifecycleKey</OutputKey><OutputValue>arn:aws:kms:us-east-1:123456789012:key/stray</OutputValue></member>`, wantMismatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, _ := json.Marshal(lifecycle.State{Binding: lifecycle.Binding{Account: "123456789012", AppStack: appStack, Installed: installed, Version: "v1.0.0"}, AdmissionOpen: true})
+			controls, _ := json.Marshal(lifecycleOutput{URL: "https://controls.example", Table: "lifecycle", Cache: "cache", Key: tc.controlsKey})
+			cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
+			cfg.HTTPClient = catalogReportHTTP(func(r *http.Request) (*http.Response, error) {
+				body, status, contentType := "{}", 200, "application/x-amz-json-1.0"
+				switch r.Header.Get("X-Amz-Target") {
+				case "AmazonSSM.GetParameter":
+					raw, _ := json.Marshal(map[string]any{"Parameter": map[string]string{"Value": string(controls)}})
+					body = string(raw)
+				case "DynamoDB_20120810.GetItem":
+					raw, _ := io.ReadAll(r.Body)
+					if !strings.Contains(string(raw), "availability") {
+						encoded, _ := json.Marshal(map[string]any{"Item": map[string]any{"data": map[string]string{"S": string(state)}}})
+						body = string(encoded)
+					}
+				case "DynamoDB_20120810.Query":
+					body = `{"Count":0}`
+				case "DynamoDB_20120810.TransactWriteItems":
+					status = 400
+					body = `{"__type":"ValidationException","message":"stop"}`
+				default:
+					_ = r.ParseForm()
+					if r.Form.Get("Action") == "DescribeStacks" {
+						contentType = "text/xml"
+						outputs := `<member><OutputKey>LifecycleTable</OutputKey><OutputValue>lifecycle</OutputValue></member><member><OutputKey>LifecycleCache</OutputKey><OutputValue>cache</OutputValue></member>` + tc.lifecycleKeyOp
+						body = fmt.Sprintf(`<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewerLifecycle</StackName><StackId>%s</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><OutputValue/><ParameterValue>%s</ParameterValue></member><member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>https://fixture.example/releases</ParameterValue></member></Parameters><Outputs><member><OutputKey>ReleaseID</OutputKey><OutputValue>%s</OutputValue></member>%s</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, controlStack, installed, installed, outputs)
+					} else {
+						status = 503
+					}
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{contentType}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+			previous := http.DefaultTransport
+			http.DefaultTransport = cfg.HTTPClient.(catalogReportHTTP)
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			out, err := readLifecycle(context.Background(), ssm.NewFromConfig(cfg))
+			if tc.wantInvalid {
+				if err == nil {
+					t.Fatalf("expected readLifecycle to reject invalid empty key, got out=%+v", out)
+				}
+				return
+			}
+			if err != nil || out.Key != tc.controlsKey {
+				t.Fatalf("readLifecycle: out=%+v err=%v", out, err)
+			}
+			err = reportLifecycle(context.Background(), cfg, ssm.NewFromConfig(cfg), nil)
+			if tc.wantMismatch {
+				if err == nil || !strings.Contains(err.Error(), "differs from the retained controls") {
+					t.Fatalf("expected identity mismatch error, got %v", err)
+				}
+			} else if err == nil || strings.Contains(err.Error(), "differs from the retained controls") || strings.Contains(err.Error(), "outputs are invalid") {
+				t.Fatalf("unexpected lifecycle identity/outputs failure: %v", err)
+			}
+		})
+	}
+}
