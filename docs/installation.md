@@ -285,6 +285,31 @@ an older snapshot over current lifecycle control state, reactivate expired
 sessions or revoked permissions, or overwrite live storage. Same-account backups
 are not cross-account disaster recovery.
 
+### Restore drills with mandatory teardown
+
+Run backup restore drills through `scripts/restore-drill.mjs` so teardown is
+always part of the drill, including on verification failures and interrupted
+runs (`SIGINT`, `SIGTERM`, `SIGHUP`):
+
+```bash
+# Plan a restore drill against the latest available Aurora snapshot (read-only)
+node scripts/restore-drill.mjs --plan --region <aws-region> --latest-snapshot
+
+# Execute the drill (restores Serverless v2 min-0 Aurora + optional DynamoDB backup, verifies, then tears down)
+node scripts/restore-drill.mjs --execute --region <aws-region> --latest-snapshot
+
+# Inspect or clean up drill resources left behind after a hard kill (SIGKILL) or expired session
+node scripts/restore-drill.mjs --cleanup --plan --region <aws-region>
+node scripts/restore-drill.mjs --cleanup --execute --region <aws-region>
+```
+
+Drill resources use the `mar-restore-drill-<id>` prefix and `mar:restore-drill=true`
+tag, run as auto-pausing Serverless v2 (`db.serverless`, `MinCapacity=0`), record
+a receipt under `.agent-layer/working/restore-drills/<id>.json` before creating
+AWS resources, and always run teardown in `finally` before exiting. Cleanup only
+targets drill-prefixed, drill-tagged non-stack resources and never modifies live
+installation resources or source snapshots.
+
 ### Review-file protection
 
 The versioned artifacts bucket in `MarAssets` enables S3 Object Lock

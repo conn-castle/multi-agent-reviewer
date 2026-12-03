@@ -352,7 +352,10 @@ checks pass and records the new release only if every stack is at it.
   are until the status can be read.
 
 The page links to the workflow execution in the AWS console. Restore from a
-pre-update backup into new resources; never restore over live data.
+pre-update backup into new resources; never restore over live data. For restore
+drills, use `scripts/restore-drill.mjs` so restored Serverless v2 clusters and
+tables are always torn down on completion, failure, or interruption (and sweep
+hard-killed runs with `--cleanup`).
 
 ## Requests while paused
 
