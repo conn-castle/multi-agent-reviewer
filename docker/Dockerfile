@@ -56,8 +56,8 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM scratch AS gh-archive
-ADD --checksum=sha256:a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033 \
-    https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz \
+ADD --checksum=sha256:1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d \
+    https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz \
     /gh.tgz
 
 FROM runtime-deps AS trusted
@@ -69,8 +69,8 @@ ADD --checksum=sha256:90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34e
 RUN --mount=type=bind,from=gh-archive,source=/gh.tgz,target=/tmp/gh.tgz,readonly \
     set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
-    install -m 0555 /tmp/gh_2.106.0_linux_amd64/bin/gh /usr/local/bin/gh; \
-    rm -rf /tmp/gh_2.106.0_linux_amd64
+    install -m 0555 /tmp/gh_2.106.1_linux_amd64/bin/gh /usr/local/bin/gh; \
+    rm -rf /tmp/gh_2.106.1_linux_amd64
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
