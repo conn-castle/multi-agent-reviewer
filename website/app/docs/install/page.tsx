@@ -36,6 +36,12 @@ export default function InstallGuide() {
       path="/docs/install"
       title="Install MAR in AWS"
       description="Prepare AWS, connect the GitHub account that owns your repositories, then finish setup in your own MAR dashboard."
+      sections={[
+        { id: "before-you-start", label: "Before you start" },
+        { id: "approve-aws-setup", label: "1. Prepare AWS" },
+        { id: "connect-github", label: "2. Connect GitHub" },
+        { id: "finish-setup", label: "3. Finish setup" },
+      ]}
     >
       <h2 id="before-you-start">Before you start</h2>
       <p>
@@ -83,14 +89,20 @@ export default function InstallGuide() {
         </li>
       </ol>
       <figure>
-        <img
-          src={createStackScreenshot.src}
-          width={createStackScreenshot.width}
-          height={createStackScreenshot.height}
-          alt="The IAM acknowledgment checkbox and Create stack button in AWS CloudFormation."
-        />
-        {/* Phones show the checkbox and buttons from the same screenshot at
-            full size; the screenshot's description already covers them. */}
+        <a
+          href={createStackScreenshot.src}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <img
+            src={createStackScreenshot.src}
+            width={createStackScreenshot.width}
+            height={createStackScreenshot.height}
+            alt="The IAM acknowledgment checkbox and Create stack button in AWS CloudFormation."
+          />
+        </a>
+        {/* Show the checkbox and buttons from the same screenshot at full
+            size inline; the screenshot's description already covers them. */}
         <div
           className="docs-capture-detail"
           aria-hidden="true"
@@ -133,9 +145,27 @@ export default function InstallGuide() {
             I acknowledge that AWS CloudFormation might create IAM resources
           </strong>
           , then choose <strong>Create stack</strong>, not Create change set.
-          AWS may mention custom role names, depending on the release.
+          AWS may mention custom role names, depending on the release.{" "}
+          <a
+            className="docs-capture-zoom"
+            href={createStackScreenshot.src}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Open full-size screenshot ↗
+          </a>
         </figcaption>
       </figure>
+      <p className="docs-callout">
+        <strong>Heads up:</strong> A <code>CREATE_COMPLETE</code> setup stack
+        only confirms AWS created the setup controls. Use{" "}
+        <strong>Outputs → ContinueSetup</strong> on{" "}
+        <code>MultiAgentReviewerSetup</code> to confirm the overall stage.{" "}
+        <a href="/docs/troubleshooting#check-cloudformation">
+          Check CloudFormation and resume progress
+        </a>
+        .
+      </p>
       <h3>What the IAM acknowledgment authorizes</h3>
       <p>
         CloudFormation creates IAM roles and policies in your AWS account for
@@ -203,17 +233,8 @@ export default function InstallGuide() {
         complete, continue to your workspace, configure the reviewers and
         connect the required provider accounts.
       </p>
-      <p className="docs-callout">
-        A <code>CREATE_COMPLETE</code> setup stack only confirms AWS created the
-        setup controls. Use <strong>Outputs → ContinueSetup</strong> on{" "}
-        <code>MultiAgentReviewerSetup</code> to confirm the overall stage.{" "}
-        <a href="/docs/troubleshooting#check-cloudformation">
-          Check CloudFormation and resume progress
-        </a>
-        .
-      </p>
       <p>
-        <a href="/docs/reviews#first-review">Run your first review</a>.
+        Next: <a href="/docs/reviews#first-review">Run your first review →</a>
       </p>
     </Guide>
   );

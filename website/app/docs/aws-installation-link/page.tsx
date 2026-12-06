@@ -13,6 +13,15 @@ export default function AWSInstallationLink() {
       path="/docs/aws-installation-link"
       title="Understand the AWS installation link"
       description="Open AWS takes you to a prefilled CloudFormation form. Sign in to the selected AWS account and approve Create stack to begin."
+      sections={[
+        { id: "what-the-link-contains", label: "What the link contains" },
+        {
+          id: "verify-the-aws-destination",
+          label: "Verify the destination",
+        },
+        { id: "keep-the-link-private", label: "Keep the link private" },
+        { id: "expired-link", label: "If access expires" },
+      ]}
     >
       <h2 id="what-the-link-contains">What the link contains</h2>
       <p>

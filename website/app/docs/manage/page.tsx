@@ -13,6 +13,14 @@ export default function ManageGuide() {
       path="/docs/manage"
       title="Manage your installation"
       description="Use your MAR website account to find installations and manage billing. Use each installation’s own dashboard for reviews, provider connections, and settings."
+      sections={[
+        { id: "find-your-dashboard", label: "Find your dashboard" },
+        { id: "manage-access", label: "GitHub and provider access" },
+        { id: "billing", label: "Billing, seats, and lifecycle" },
+        { id: "updates", label: "Update an installation" },
+        { id: "data", label: "Preserve installation data" },
+        { id: "uninstall", label: "Uninstall MAR cleanly" },
+      ]}
     >
       <h2 id="find-your-dashboard">Find your dashboard</h2>
       <p>

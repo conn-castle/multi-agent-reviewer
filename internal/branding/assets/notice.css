@@ -11,10 +11,17 @@
   margin-bottom: 24px;
   font-size: 16px;
 }
-.notice strong {
+.notice > strong,
+.notice > div > strong:first-child,
+.notice > span > strong:first-child {
   display: block;
   font-weight: 600;
   margin-bottom: 5px;
+}
+.notice p strong {
+  display: inline;
+  font-weight: 600;
+  margin: 0;
 }
 .notice > svg {
   width: 22px;

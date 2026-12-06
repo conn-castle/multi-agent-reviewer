@@ -33,6 +33,34 @@ export default function Privacy() {
         </p>
       </div>
 
+      <nav className="legal-toc" aria-label="On this page">
+        <p className="legal-toc-heading">Contents</p>
+        <ol>
+          <li>
+            <a href="#privacy-who-we-are">Who operates MAR</a>
+          </li>
+          <li>
+            <a href="#privacy-boundary">
+              What stays in your AWS account and what goes to AI providers
+            </a>
+          </li>
+          <li>
+            <a href="#privacy-collected">Information we collect and store</a>
+          </li>
+          <li>
+            <a href="#privacy-cookies">Cookies and essential storage</a>
+          </li>
+          <li>
+            <a href="#privacy-sharing">Service providers and data sharing</a>
+          </li>
+          <li>
+            <a href="#privacy-retention">
+              Retention, your choices, and deletion
+            </a>
+          </li>
+        </ol>
+      </nav>
+
       <section aria-labelledby="privacy-who-we-are">
         <h2 id="privacy-who-we-are">1. Who operates MAR</h2>
         <p>

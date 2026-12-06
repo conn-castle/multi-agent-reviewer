@@ -13,6 +13,21 @@ export default function AWSSetup() {
       path="/docs/aws-setup"
       title="Recommended AWS setup"
       description="Use a dedicated AWS member account for MAR and name it after the GitHub account that owns the repositories you want to review."
+      sections={[
+        {
+          id: "personal-and-organization-repositories",
+          label: "Personal & organization repos",
+        },
+        {
+          id: "create-the-member-account",
+          label: "Create the member account",
+        },
+        { id: "before-installing", label: "Before installing" },
+        {
+          id: "rename-an-existing-account",
+          label: "Rename an existing account",
+        },
+      ]}
     >
       <h2 id="personal-and-organization-repositories">
         Personal and organization repositories

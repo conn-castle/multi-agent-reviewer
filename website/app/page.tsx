@@ -30,8 +30,10 @@ export default function Home() {
                 fill="none"
                 stroke="currentColor"
                 strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
               >
-                <path d="M7 17 17 7M7 7h10v10" />
+                <path d="M5 12h14m-6-6 6 6-6 6" />
               </svg>
             </a>
             <a className="text-link" href="/docs">
@@ -266,15 +268,23 @@ export default function Home() {
               Free<span>for non-commercial projects</span>
             </div>
             <p>Browser installation. Full dashboard. All reviewers.</p>
-            <a href="/get-started?purpose=noncommercial">Get started free ↗</a>
+            <a href="/get-started?purpose=noncommercial">
+              Start free <span aria-hidden="true">→</span>
+            </a>
           </article>
           <article className="price-option">
             <h3>Commercial use</h3>
             <div className="price-value">
-              $5<span>/ GitHub account / month</span>
+              $5<span>per GitHub account / month</span>
             </div>
             <p>The full product. No minimum spend.</p>
-            <a href="/get-started?purpose=commercial">Try it for 14 days ↗</a>
+            <p className="price-example">
+              Example: 10 active PR authors = $50/month. Read-only viewers and
+              Dependabot are free.
+            </p>
+            <a href="/get-started?purpose=commercial">
+              Start 14-day trial <span aria-hidden="true">→</span>
+            </a>
           </article>
         </div>
         <p className="trial-note">

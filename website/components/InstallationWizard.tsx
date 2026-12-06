@@ -2,11 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ActionIcon,
   currentStateCheck,
   installationAttention,
   installationSteps,
-  WaitIcon,
   RefreshStatus,
   StepEstimate,
   serverNow,
@@ -19,6 +17,7 @@ import type {
   InstallationStage,
 } from "../lib/installation-status";
 import { confirmedInstallationSteps } from "../lib/installation-progress";
+import { isDashboardURL } from "../lib/installation-details";
 import {
   awsSetupConsoleURL,
   awsStackConsoleURL,
@@ -143,17 +142,15 @@ function Journey({
         </div>
         {view.action && (
           <dl className="journey-guidance">
-            <div>
+            <div className="journey-guidance-action">
               <dt>Your action</dt>
               <dd>
-                <ActionIcon />
                 <span>{view.action}</span>
               </dd>
             </div>
-            <div>
+            <div className="journey-guidance-next">
               <dt>What happens next</dt>
               <dd>
-                <WaitIcon />
                 <span>{view.next}</span>
               </dd>
             </div>
@@ -403,7 +400,7 @@ const reported: Record<Exclude<InstallationStage, "needs_attention">, View> = {
     title: "Preparing your MAR dashboard.",
     description:
       "AWS has started your installation. Next, it verifies the administrator and creates the dashboard where you’ll manage MAR.",
-    action: "None.",
+    action: "Nothing to do right now — AWS is working automatically.",
     next: "Connect GitHub, then finish setup in your MAR dashboard.",
   },
   installing: {
@@ -413,7 +410,7 @@ const reported: Record<Exclude<InstallationStage, "needs_attention">, View> = {
     title: "Preparing your MAR dashboard.",
     description:
       "AWS is verifying the administrator and creating the dashboard where you’ll manage MAR.",
-    action: "None.",
+    action: "Nothing to do right now — AWS is working automatically.",
     next: "Connect GitHub, then finish setup in your MAR dashboard.",
   },
   // Completion belongs to the step that just finished, until Continue.
@@ -455,7 +452,7 @@ const reported: Record<Exclude<InstallationStage, "needs_attention">, View> = {
     title: "Finishing setup in AWS.",
     description:
       "Your dashboard and GitHub connection are ready. AWS is now creating the remaining resources MAR needs to run reviews.",
-    action: "None.",
+    action: "Nothing to do right now — AWS is working automatically.",
     next: "This page shows when AWS confirms setup is complete.",
   },
   aws_complete: {
@@ -532,6 +529,7 @@ function LaunchedJourney({
     [opening, setOpening] = useState(false),
     [stage, setStage] = useState(""),
     [checkedAt, setCheckedAt] = useState(0),
+    [dashboardLookupRetry, setDashboardLookupRetry] = useState(0),
     [waitingSince, setWaitingSince] = useState<number | null>(null),
     // The token-free dashboard origin of a handoff this tab verified. It is
     // only a destination, kept after the handoff itself expires, and never
@@ -539,12 +537,30 @@ function LaunchedJourney({
     [dashboard, setDashboard] = useState<{
       installation: string;
       origin: string;
-    } | null>(null);
+    } | null>(null),
+    // Validated dashboard URL reported to MAR's website once the installation
+    // finishes linking, scoped per installation so it never leaks across IDs.
+    [reportedDashboard, setReportedDashboard] = useState<{
+      installation: string;
+      url: string;
+    } | null>(() =>
+      isDashboardURL(installation.details?.dashboard_url)
+        ? {
+            installation: installation.id,
+            url: installation.details!.dashboard_url,
+          }
+        : null,
+    );
   const latest = useRef<Ticket | null>(null),
     generation = useRef(0),
     // The status generation when Continue asked to revalidate, if pending.
     continueRequested = useRef<number | null>(null),
-    openingTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    openingTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined),
+    dashboardLookup = useRef<{
+      installation: string;
+      controller: AbortController;
+    } | null>(null),
+    pendingDashboardLookup = useRef(false);
   const launch =
     typeof window === "undefined" ? null : readLaunch(installation.id);
   // A stopped or uncommitted navigation never returns here; Continue becomes
@@ -726,10 +742,10 @@ function LaunchedJourney({
       done: 0,
       busy: false,
       title: handoffURL
-        ? "Approve setup in the AWS tab."
+        ? "Waiting for AWS approval…"
         : "Continue your saved AWS setup.",
       description: handoffURL
-        ? "Sign in to AWS and choose Create stack, then return here. No AWS report has arrived yet, so this page can’t confirm that setup has started."
+        ? "Finish approving Create stack in your AWS tab, then return here. No AWS report has arrived yet, so this page can’t confirm that setup has started."
         : "Your setup is saved, but AWS hasn’t reported progress yet. If you already chose Create stack, check that setup in AWS. If you haven’t, review your saved details to reopen approval.",
       action: handoffURL
         ? "Finish signing in to AWS and choose Create stack."
@@ -737,12 +753,93 @@ function LaunchedJourney({
       next: "Once you start installation, it may take a few minutes for progress to appear here.",
     };
   else view = last!;
+  useEffect(() => {
+    const initialUrl = installation.details?.dashboard_url;
+    setReportedDashboard(
+      isDashboardURL(initialUrl)
+        ? { installation: installation.id, url: initialUrl }
+        : null,
+    );
+  }, [installation.id, installation.details?.dashboard_url]);
   const dashboardOrigin =
     dashboard?.installation === installation.id ? dashboard.origin : null;
+  const reportedDashboardURL =
+    reportedDashboard?.installation === installation.id
+      ? reportedDashboard.url
+      : null;
+  useEffect(() => {
+    return () => {
+      pendingDashboardLookup.current = false;
+      dashboardLookup.current?.controller.abort();
+      dashboardLookup.current = null;
+    };
+  }, [installation.id]);
+  useEffect(() => {
+    if (stage !== "aws_complete" || dashboardOrigin || reportedDashboardURL) {
+      pendingDashboardLookup.current = false;
+      dashboardLookup.current?.controller.abort();
+      dashboardLookup.current = null;
+      return;
+    }
+    if (dashboardLookup.current?.installation === installation.id) {
+      pendingDashboardLookup.current = true;
+      return;
+    }
+    dashboardLookup.current?.controller.abort();
+    pendingDashboardLookup.current = false;
+    const controller = new AbortController();
+    const targetId = installation.id;
+    let found = false;
+    dashboardLookup.current = { installation: targetId, controller };
+    fetch("/api/account/installations", {
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (controller.signal.aborted || !Array.isArray(data?.installations))
+          return;
+        const match = data.installations.find(
+          (item: { id?: unknown }) => item?.id === targetId,
+        );
+        const url = match?.details?.dashboard_url;
+        if (isDashboardURL(url)) {
+          found = true;
+          setReportedDashboard({ installation: targetId, url });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (dashboardLookup.current?.controller !== controller) return;
+        dashboardLookup.current = null;
+        if (
+          !controller.signal.aborted &&
+          !found &&
+          pendingDashboardLookup.current
+        ) {
+          pendingDashboardLookup.current = false;
+          setDashboardLookupRetry((n) => n + 1);
+        }
+      });
+  }, [
+    stage,
+    dashboardOrigin,
+    reportedDashboardURL,
+    installation.id,
+    checkedAt,
+    dashboardLookupRetry,
+  ]);
+  const resolvedDashboardURL = dashboardOrigin
+    ? `${dashboardOrigin}/`
+    : reportedDashboardURL;
   const completeWithDashboard =
-    progress?.stage === "aws_complete" && dashboardOrigin !== null;
+    progress?.stage === "aws_complete" && resolvedDashboardURL !== null;
   if (completeWithDashboard)
-    view = { ...view, action: "Continue to your workspace." };
+    view = {
+      ...view,
+      action: "Open your MAR dashboard to connect your review providers.",
+    };
   const handoff = !error && !status.stale && handoffStages.includes(stage);
   if (handoff && !ready) {
     view = {
@@ -852,8 +949,14 @@ function LaunchedJourney({
         )}
       {completeWithDashboard ? (
         <div className="journey-actions">
-          <a className="button" href={`${dashboardOrigin}/`}>
-            Continue to your workspace →
+          <a
+            className="button"
+            href={resolvedDashboardURL}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Open your MAR dashboard <span aria-hidden="true">↗</span>
+            <span className="sr-only"> (opens in a new tab)</span>
           </a>
         </div>
       ) : (
@@ -886,15 +989,19 @@ function LaunchedJourney({
             className="button"
             disabled={opening || (!ready && !paused)}
             aria-describedby={
-              ready || paused || !launch ? undefined : "install-continue-note"
+              ready || paused
+                ? undefined
+                : launch
+                  ? "install-continue-note"
+                  : "install-handoff-fallback"
             }
             onClick={open}
           >
             {opening
               ? "Opening AWS…"
               : stage === "confirm_installation"
-                ? "Continue →"
-                : "Continue to GitHub setup →"}
+                ? "Continue ↗"
+                : "Continue to GitHub setup ↗"}
           </button>
           {ready && !opening && (
             <p className="quiet-note">
@@ -914,6 +1021,12 @@ function LaunchedJourney({
               arrives here.
             </p>
           )}
+          {!ready && !paused && !launch && (
+            <p className="disabled-hint">
+              Direct link unavailable in this tab — use Open the setup stack in
+              AWS below.
+            </p>
+          )}
         </div>
       )}
       {waiting && !late && (
@@ -925,7 +1038,11 @@ function LaunchedJourney({
       {/* The late-link notice belongs to a fresh GitHub setup report; a stale
           or failed check keeps its timer but shows its own explanation. */}
       {(invalid || lapsed || (late && handoff) || (handoff && !launch)) && (
-        <div className="notice" role={invalid || lapsed ? "alert" : "status"}>
+        <div
+          id="install-handoff-fallback"
+          className="notice journey-notice"
+          role={invalid || lapsed ? "alert" : "status"}
+        >
           <p>
             {lapsed
               ? "Your private setup link expired before it opened, so this page won’t open it."
@@ -933,9 +1050,9 @@ function LaunchedJourney({
                 ? "MAR couldn’t verify the AWS setup link for this browser, so it won’t open it."
                 : late
                   ? "Your private setup link hasn’t arrived yet. This page keeps checking."
-                  : "This tab doesn’t have the setup key from the start of this installation, so it can’t verify your private setup link."}{" "}
-            You can open the setup stack in AWS, choose <strong>Outputs</strong>{" "}
-            and use the <strong>ContinueSetup</strong> link.
+                  : "For security, the direct setup link only works in the browser tab where you started."}{" "}
+            Open the setup stack in AWS, go to <strong>Outputs</strong>, and
+            choose the <strong>ContinueSetup</strong> link.
           </p>
           <div className="journey-actions">{stackLink}</div>
         </div>

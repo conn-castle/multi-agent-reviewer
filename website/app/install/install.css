@@ -180,6 +180,9 @@
   .installation-setup .install-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .installation-setup .summary {
+    order: -1;
+  }
 }
 @media (max-width: 550px) {
   .setup.installation-setup {
@@ -188,12 +191,17 @@
   .installation-setup .install-steps {
     gap: 8px 16px;
   }
-  .installation-setup .install-lookup-row {
-    flex-direction: column;
-  }
   .installation-setup h1 {
     font-size: 36px;
   }
+}
+@media (max-width: 380px) {
+  .installation-setup .install-lookup-row {
+    flex-direction: column;
+  }
+}
+.installation-setup .notice {
+  display: block;
 }
 .installation-setup .notice > .button {
   margin-top: 24px;
@@ -210,9 +218,23 @@
   font: inherit;
   max-width: 100%;
 }
-.installation-setup button:disabled {
-  opacity: 0.55;
+.installation-setup input::placeholder {
+  color: #7c8377;
+  font-style: italic;
+}
+.installation-setup button:disabled,
+.installation-setup .button:not(.secondary):disabled {
+  background: #dde1d7;
+  border-color: #c5cbbd;
+  color: #4a5146;
+  opacity: 1;
   cursor: not-allowed;
+}
+.installation-setup .disabled-hint {
+  margin: 10px 0 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #5c4338;
 }
 /* Inline field errors sit under their input without the alert box. An
    invisible copy keeps the message's wrapping height, with the live alert over
@@ -530,31 +552,36 @@
 }
 .journey-guidance > div {
   display: grid;
-  grid-template-columns: 150px minmax(0, 1fr);
+  grid-template-columns: 160px minmax(0, 1fr);
   gap: 20px;
-  padding: 16px 0;
+  padding: 14px 0 14px 14px;
+  border-left: 3px solid transparent;
+}
+.journey-guidance > div.journey-guidance-action {
+  border-left-color: var(--coral);
+}
+.journey-guidance > div.journey-guidance-next {
+  border-left-color: #9cb893;
 }
 .journey-guidance > div + div {
   border-top: 1px solid var(--line);
 }
 .journey-guidance dt {
-  font-size: 14px;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   color: var(--muted);
-  font-weight: 600;
-  padding-top: 2px;
+  font-weight: 650;
+  padding-top: 3px;
+}
+.journey-guidance > div.journey-guidance-action dt {
+  color: var(--coral);
 }
 .journey-guidance dd {
-  display: flex;
-  gap: 12px;
-  align-items: flex-start;
-  font-size: 17px;
+  display: block;
+  font-size: 16px;
   line-height: 1.55;
   margin: 0;
-}
-.journey-guidance svg {
-  flex: none;
-  margin-top: 2px;
-  color: var(--coral);
 }
 .journey-spinner {
   width: 19px;
@@ -596,8 +623,19 @@
   max-width: 760px;
   margin: 16px 0 0;
 }
-.journey .notice {
+.journey .notice,
+.journey .journey-notice {
   margin-top: 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+}
+.journey .journey-notice p {
+  margin: 0;
+}
+.journey .journey-notice .journey-actions {
+  margin: 0;
 }
 .journey-help {
   border-top: 1px solid var(--line);
@@ -699,7 +737,8 @@
   margin-top: 40px;
 }
 .account-workspace .installation-setup .summary {
-  background: var(--surface);
+  background: #fffefa;
+  border: 1px solid var(--line);
 }
 .account-workspace .installation-setup .button {
   text-decoration: none;
@@ -710,12 +749,65 @@
   }
 }
 
+.install-signed-out-flow {
+  display: grid;
+  gap: 24px;
+  max-width: 760px;
+  margin-top: 28px;
+}
+.install-prereqs {
+  padding: 26px 28px;
+  border: 1px solid #cbd3c0;
+  border-radius: 10px;
+  background: #f7f9f2;
+}
+.install-prereqs-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-bottom: 16px;
+}
+.install-prereqs h2 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.3;
+}
+.install-time-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 11px;
+  border-radius: 100px;
+  border: 1px solid #d2dbbf;
+  background: white;
+  color: var(--green);
+  font-size: 13px;
+  font-weight: 600;
+}
+.install-prereq-list {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 10px;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.install-prereq-list strong {
+  color: var(--ink);
+}
 .install-sign-in,
 .installation-access {
-  max-width: 720px;
-  padding: 32px 0;
-  border-top: 1px solid var(--line);
-  margin-top: 32px;
+  max-width: 760px;
+  padding: 28px 30px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fffefa;
+  margin-top: 28px;
+}
+.install-signed-out-flow .install-sign-in {
+  margin-top: 0;
 }
 .install-sign-in p,
 .installation-access p {
@@ -808,6 +900,30 @@
 .installation-cleanup details ul li {
   margin-bottom: 12px;
 }
+.cleanup-warning {
+  padding: 14px 16px;
+  border: 1px solid #eadbbe;
+  border-left: 3px solid #a77d35;
+  border-radius: 6px;
+  background: #fffaf0;
+  color: var(--ink);
+}
+.cleanup-receipt {
+  padding: 24px 26px;
+  border: 1px solid #c4d4b7;
+  border-left: 4px solid var(--green);
+  border-radius: 8px;
+  background: #f4f8f0;
+  margin-bottom: 24px;
+}
+.cleanup-receipt h2 {
+  margin: 0 0 8px;
+  color: var(--green);
+}
+.cleanup-receipt p {
+  margin: 0 0 18px;
+  color: var(--ink);
+}
 .cleanup-remove {
   border-top: 1px solid var(--line);
   margin-top: 32px;
@@ -843,14 +959,93 @@
   margin-bottom: 12px;
 }
 
-.installation-setup .install-sign-in-field {
-  max-width: 420px;
-  margin-top: 12px;
+.installation-setup .install-signin-methods {
+  border: 0;
+  padding: 0;
+  margin: 16px 0 0;
+  min-width: 0;
+}
+.installation-setup .install-signin-methods legend {
+  font-size: 16px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.installation-setup .install-signin-help {
+  margin: 0 0 12px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.installation-setup .install-signin-help code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  background: #f1f3eb;
+  padding: 0.05em 0.3em;
+  border-radius: 4px;
+}
+.installation-setup .install-signin-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.installation-setup .signin-card {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 14px 15px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  cursor: pointer;
+  transition:
+    border-color 0.12s ease,
+    background-color 0.12s ease;
+}
+.installation-setup .signin-card:hover {
+  border-color: #b7bdb0;
+  background: #fdfcf9;
+}
+.installation-setup .signin-card.selected {
+  border-color: var(--coral);
+  background: var(--soft);
+}
+.installation-setup .signin-card input {
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  accent-color: var(--coral);
+}
+.installation-setup .signin-card-body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.installation-setup .signin-card-body strong {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink);
+}
+.installation-setup .signin-card.selected .signin-card-body strong {
+  color: var(--coral);
+}
+.installation-setup .signin-card-body span {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.installation-setup .install-sso-portal-field {
+  margin-top: 16px;
+}
+@media (max-width: 620px) {
+  .installation-setup .install-signin-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 @media (width > 550px) {
   /* Wide enough for the full example portal URL placeholder. */
   .installation-setup .install-sso-portal-field {
-    max-width: 420px;
+    max-width: 460px;
   }
 }
 

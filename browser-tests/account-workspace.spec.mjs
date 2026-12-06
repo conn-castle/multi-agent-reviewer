@@ -1161,11 +1161,11 @@ test("installation list distinguishes installed accounts from the shared install
     const row = table.getByRole("row").filter({ hasText: item.selection.awsAccountId });
     await expect(row.getByText("@" + item.details.github_account.login, { exact: true })).toBeVisible();
     await expect(row.getByText("Setup admin: @setup-admin", { exact: true })).toBeVisible();
-    const manage = row.getByRole("link", { name: "Manage →", exact: true });
+    const manage = row.getByRole("link", { name: "Manage ↗", exact: true });
     await expect(manage).toHaveAttribute("href", item.details.dashboard_url);
   }
   await page.route(organization.details.dashboard_url, route => route.fulfill({ contentType: "text/html", body: "<h1>Organization workspace</h1>" }));
-  await table.getByRole("row").filter({ hasText: "012345678902" }).getByRole("link", { name: "Manage →", exact: true }).click();
+  await table.getByRole("row").filter({ hasText: "012345678902" }).getByRole("link", { name: "Manage ↗", exact: true }).click();
   await expect(page).toHaveURL(organization.details.dashboard_url);
   await expect(page.getByRole("heading", { name: "Organization workspace" })).toBeVisible();
 });

@@ -13,6 +13,13 @@ export default function TroubleshootingGuide() {
       path="/docs/troubleshooting"
       title="Troubleshoot setup"
       description="Use the original AWS account and Region to find the saved setup, current stack status, and next action."
+      sections={[
+        { id: "check-cloudformation", label: "Check CloudFormation status" },
+        { id: "stack-roles", label: "What the MAR stacks do" },
+        { id: "continue-or-repair", label: "Continue, repair, or reinstall" },
+        { id: "expired-access", label: "Recover expired access" },
+        { id: "get-help", label: "Get help with a failure" },
+      ]}
     >
       <h2 id="check-cloudformation">Check the current CloudFormation status</h2>
       <ol>

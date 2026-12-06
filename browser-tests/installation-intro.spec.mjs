@@ -100,9 +100,9 @@ test("AWS approval saves one identifiable setup, resumes after reload, and compl
  await page.getByRole("button",{name:"Open AWS ↗",exact:true}).click();
  const aws=await popup;await expect(aws).toHaveURL(/console\.aws\.amazon\.com/);
  expect(decodeURIComponent(aws.url())).toContain("param_ExpectedAWSAccount=012345678901");const params=new URLSearchParams(new URL(aws.url()).hash.split("?")[1]);expect(params.get("param_ReleaseSHA256")).toBe("c".repeat(64));expect(params.has("param_BundleSHA256")).toBe(false);const sealed=handoff(params.get("param_SetupToken"));await aws.close();
- await expect(page.getByRole("heading",{name:"Approve setup in the AWS tab.",exact:true})).toBeVisible();
+ await expect(page.getByRole("heading",{name:"Waiting for AWS approval…",exact:true})).toBeVisible();
  expect(state.starts).toEqual([{use:"noncommercial",confirmed:true,admin_id:123,region:"us-east-1",aws_account_id:"012345678901"}]);
- await page.reload();await expect(page.getByRole("heading",{name:"Approve setup in the AWS tab.",exact:true})).toBeVisible();expect(state.starts).toHaveLength(1);
+ await page.reload();await expect(page.getByRole("heading",{name:"Waiting for AWS approval…",exact:true})).toBeVisible();expect(state.starts).toHaveLength(1);
  state.report("installing");await page.getByRole("button",{name:"Refresh status",exact:true}).click();
  await expect(page.getByRole("heading",{name:"Preparing your MAR dashboard.",exact:true})).toBeVisible();
  await expect(page.getByRole("progressbar")).toBeVisible();
@@ -111,7 +111,7 @@ test("AWS approval saves one identifiable setup, resumes after reload, and compl
  state.report("github_setup");state.progress.handoff=sealed.valid;await page.getByRole("button",{name:"Refresh status",exact:true}).click();
  await expect(page.getByRole("heading",{name:"Your MAR dashboard is ready.",exact:true})).toBeVisible();
  await expect(page.getByText("Step 1 of 3 · Prepare AWS",{exact:true})).toBeVisible();
- await expect(page.getByRole("button",{name:"Continue to GitHub setup →",exact:true})).toBeEnabled();
+ await expect(page.getByRole("button",{name:"Continue to GitHub setup ↗",exact:true})).toBeEnabled();
  await expect(page.getByText(/approve App creation on GitHub/)).toBeVisible();
  const checked=state.reads;await page.clock.fastForward(60000);expect(state.reads).toBe(checked);
  await expect(page).toHaveURL(`${origin}/install?installation=${id}&step=continue`);
@@ -145,8 +145,8 @@ test("the AWS access portal field aligns with the other AWS fields on phones", a
   await page.goto(origin + "/install");
   await details(page);
   await page
-    .getByRole("combobox", { name: "How do you sign in to AWS?", exact: true })
-    .selectOption("sso");
+    .getByRole("radio", { name: /AWS access portal \(SSO\)/ })
+    .check();
 
   const account = await page
     .getByRole("textbox", { name: "AWS account ID", exact: true })
@@ -159,7 +159,7 @@ test("the AWS access portal field aligns with the other AWS fields on phones", a
 
 test("invalid SSO details and duplicate AWS destinations retain the form and offer the existing setup",async({page})=>{
  const state=await api(page);await page.goto(origin+"/install");await details(page);
- await page.getByRole("combobox",{name:"How do you sign in to AWS?",exact:true}).selectOption("sso");
+ await page.getByRole("radio",{name:/AWS access portal \(SSO\)/}).check();
  await page.getByRole("textbox",{name:"AWS access portal URL",exact:true}).fill("https://attacker.example/start");
  await page.getByRole("button",{name:"Continue",exact:true}).click();expect(state.starts).toHaveLength(0);await expect(page.getByRole("alert")).toBeVisible();
  await page.getByRole("textbox",{name:"AWS access portal URL",exact:true}).fill("https://example.awsapps.com/start");
@@ -175,7 +175,7 @@ test("invalid SSO details and duplicate AWS destinations retain the form and off
  await expect(page.getByRole("button",{name:"Open AWS ↗",exact:true})).toHaveCount(1);
  expect(state.starts).toHaveLength(0);
  await page.getByRole("button",{name:"Edit details",exact:true}).click();
- await page.getByRole("combobox",{name:"How do you sign in to AWS?",exact:true}).selectOption("console");
+ await page.getByRole("radio",{name:/AWS console \(IAM user or root\)/}).check();
  await page.getByRole("button",{name:"Continue",exact:true}).click();
  await page.route("**/api/account/install",r=>r.fulfill({status:409,json:{error:"installation_exists",installation_id:id,message:"This AWS account already has a saved setup. Continue that installation."}}));
  await page.getByRole("button",{name:"Open AWS ↗",exact:true}).click();
@@ -188,7 +188,7 @@ test("SSO Option 3 links Step 1 to the portal account selector, opens Quick Crea
  await context.route("https://*.console.aws.amazon.com/**",r=>r.fulfill({body:"AWS approval boundary",contentType:"text/html"}));
  await page.goto(origin+"/install");
  await details(page);
- await page.getByRole("combobox",{name:"How do you sign in to AWS?",exact:true}).selectOption("sso");
+ await page.getByRole("radio",{name:/AWS access portal \(SSO\)/}).check();
  await page.getByRole("textbox",{name:"AWS access portal URL",exact:true}).fill("https://example.awsapps.com/start");
  await page.getByRole("button",{name:"Continue",exact:true}).click();
 
@@ -218,7 +218,7 @@ test("SSO Option 3 links Step 1 to the portal account selector, opens Quick Crea
 
  await expect(page).toHaveURL(`${origin}/install?installation=${id}&step=continue`);
  await page.reload();
- await expect(page.getByRole("heading",{name:"Approve setup in the AWS tab.",exact:true})).toBeVisible();
+ await expect(page.getByRole("heading",{name:"Waiting for AWS approval…",exact:true})).toBeVisible();
  await expect(step1Link).toBeVisible();
  await expect(step1Link).toHaveAttribute("href",expectedPortalHref);
  await expect(page.getByRole("button",{name:"Open AWS ↗",exact:true})).toHaveCount(1);
@@ -240,7 +240,7 @@ test("SSO launch without portalUrl renders Step 1 as plain text while keeping Op
   sessionStorage.setItem("mar-install-launch:"+id,JSON.stringify({token,region:"us-east-1",release,step:3,accountId:"012345678901",admin:"fixture",mode:"sso",approval,approvedAt:Date.now()}));
  },{id,token,release,approval});
  await page.goto(`${origin}/install?installation=${id}&step=continue`);
- await expect(page.getByRole("heading",{name:"Approve setup in the AWS tab.",exact:true})).toBeVisible();
+ await expect(page.getByRole("heading",{name:"Waiting for AWS approval…",exact:true})).toBeVisible();
  await expect(page.getByText(/Sign in through your AWS access portal/)).toBeVisible();
  await expect(page.getByRole("link",{name:/Sign in through your AWS access portal/})).toHaveCount(0);
  await expect(page.getByText(/Already signed in\? Skip to Open AWS\./)).toBeVisible();
@@ -270,6 +270,7 @@ test("cleanup gives scoped AWS instructions, retains failed removal, and keeps t
  state.removeStatus=200;await page.getByRole("button",{name:"Remove setup from MAR",exact:true}).click();
  await expect(page.getByRole("heading",{name:"Setup removed from MAR.",exact:true})).toBeVisible();
  await page.reload();await expect(page.getByRole("heading",{name:"Setup removed from MAR.",exact:true})).toBeVisible();
+ await page.getByText("Still need to clean up AWS? View AWS cleanup steps",{exact:true}).click();
  await expect(page.getByRole("heading",{name:"Remove resources AWS kept",exact:true})).toBeVisible();
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
 });
@@ -279,7 +280,7 @@ test("only a fresh authenticated handoff for this browser enables Continue and i
  await page.addInitScript(({id,token})=>{if(location.pathname==="/install")sessionStorage.setItem("mar-install-launch:"+id,JSON.stringify({token,region:"us-east-1",release:"a".repeat(64),step:3,accountId:"012345678901",admin:"fixture",mode:"console"}))},{id,token});
  state.report("github_setup");state.progress.handoff=sealed.invalid.tampered;
  await page.goto(`${origin}/install?installation=${id}&step=continue`);
- const proceed=page.getByRole("button",{name:"Continue to GitHub setup →",exact:true});
+ const proceed=page.getByRole("button",{name:"Continue to GitHub setup ↗",exact:true});
  for(const invalid of Object.values(sealed.invalid)){
   state.report("github_setup");state.progress.handoff=invalid;
   await page.getByRole("button",{name:"Refresh status",exact:true}).click();
@@ -414,7 +415,7 @@ test("returning after GitHub completion continues directly to the AWS dashboard"
  await context.route("https://*.lambda-url.*.on.aws/**",r=>r.fulfill({body:"AWS dashboard sign-in boundary",contentType:"text/html"}));
  await page.goto(`${origin}/install?installation=${id}&step=continue`);
  await expect(page.getByText("Step 2 of 3 · Connect GitHub",{exact:true})).toBeVisible();
- await page.getByRole("button",{name:"Continue →",exact:true}).click();
+ await page.getByRole("button",{name:"Continue ↗",exact:true}).click();
  await expect(page).toHaveURL(new URL(sealed.url).origin+"/");expect(context.pages()).toHaveLength(1);
 });
 
@@ -603,4 +604,84 @@ test("cleanup-available unfinished installation offers Clean up setup instead of
   await expect(page.getByText(/clean up this unfinished setup if you already uninstalled it from AWS/)).toBeVisible();
   await expect(page.getByRole("link", { name: "Clean up setup", exact: true })).toHaveAttribute("href", `/install?installation=${id}&step=cleanup`);
   await expect(page.getByText(/choose Disconnect/)).toHaveCount(0);
+});
+
+test("aws_complete resolves reported dashboard_url in a fresh tab and queues Refresh status lookups", async ({ page }) => {
+  await api(page);
+  const dashboard = "https://workspace456.lambda-url.us-east-1.on.aws/";
+  let reportedDashboard = false;
+  let installationsRequests = 0;
+  let releaseHeldLookup;
+  const heldLookup = new Promise((resolve) => {
+    releaseHeldLookup = resolve;
+  });
+  const now = new Date().toISOString();
+  await page.route("**/api/account/installations", async (route) => {
+    const requestNumber = ++installationsRequests;
+    const isInitialDashboardLookup = requestNumber === 2;
+    if (isInitialDashboardLookup) await heldLookup;
+    const includeDashboard = !isInitialDashboardLookup && reportedDashboard;
+    return route.fulfill({
+      json: {
+        installations: [
+          {
+            id,
+            label: "AWS installation",
+            status: "unlinked",
+            use: "commercial",
+            revision: 1,
+            created_at: "2026-10-21T12:00:00Z",
+            aws_stage: "aws_complete",
+            selection,
+            cleanup_available: false,
+            ...(includeDashboard
+              ? {
+                  details: {
+                    github_account: { id: 42, login: "installed-org", type: "Organization" },
+                    dashboard_url: dashboard,
+                  },
+                }
+              : {}),
+          },
+        ],
+      },
+    });
+  });
+  await page.route(`**/api/account/installations/${id}/progress`, (route) =>
+    route.fulfill({
+      json: {
+        server_time: now,
+        progress: {
+          stage: "aws_complete",
+          completed_steps: 3,
+          sequence: 9,
+          observed_at: now,
+          received_at: now,
+        },
+      },
+    }),
+  );
+
+  // Without reported dashboard_url, falls back to AWS setup stack link while initial lookup is in flight.
+  await page.goto(origin + `/install?installation=${id}&step=continue`);
+  await expect(page.getByRole("heading", { name: "Your AWS resources are ready.", exact: true })).toBeVisible();
+  await expect.poll(() => installationsRequests).toBeGreaterThanOrEqual(2);
+  await expect(page.getByRole("link", { name: "Open the setup stack in AWS ↗", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /Open your MAR dashboard/ })).toHaveCount(0);
+
+  // Clicking Refresh status while the first dashboard lookup is still pending queues a follow-up lookup
+  // that runs automatically when the first empty response finishes and promotes the direct dashboard CTA.
+  const lookupsBefore = installationsRequests;
+  reportedDashboard = true;
+  const refreshButton = page.getByRole("button", { name: "Refresh status", exact: true });
+  const refreshResponse = page.waitForResponse(`**/api/account/installations/${id}/progress`);
+  await refreshButton.click();
+  await refreshResponse;
+  await expect(refreshButton).toHaveAttribute("aria-disabled", "false");
+  releaseHeldLookup();
+  await expect.poll(() => installationsRequests).toBeGreaterThan(lookupsBefore);
+  const dashLink = page.getByRole("link", { name: "Open your MAR dashboard (opens in a new tab)", exact: true });
+  await expect(dashLink).toBeVisible();
+  await expect(dashLink).toHaveAttribute("href", dashboard);
+  await expect(dashLink).toHaveAttribute("target", "_blank");
 });

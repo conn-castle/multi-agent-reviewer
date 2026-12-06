@@ -6,6 +6,7 @@ import { contactTopics } from "../lib/contact";
 export default function ContactForm() {
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
+  const [topic, setTopic] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   return (
@@ -54,7 +55,12 @@ export default function ContactForm() {
     >
       <div className="contact-field-row">
         <label className="contact-field">
-          <span>Name</span>
+          <span>
+            Name{" "}
+            <span className="required-mark" aria-hidden="true">
+              *
+            </span>
+          </span>
           <input
             type="text"
             name="name"
@@ -66,7 +72,12 @@ export default function ContactForm() {
           />
         </label>
         <label className="contact-field">
-          <span>Email</span>
+          <span>
+            Email{" "}
+            <span className="required-mark" aria-hidden="true">
+              *
+            </span>
+          </span>
           <input
             type="email"
             name="email"
@@ -78,23 +89,35 @@ export default function ContactForm() {
         </label>
       </div>
       <label className="contact-field">
-        <span>What can we help with?</span>
+        <span>
+          What can we help with?{" "}
+          <span className="required-mark" aria-hidden="true">
+            *
+          </span>
+        </span>
         <select
           name="topic"
           required
-          defaultValue=""
+          value={topic}
+          data-empty={topic === "" ? "true" : "false"}
+          onChange={(event) => setTopic(event.target.value)}
           disabled={sending || sent}
         >
           <option value="" disabled>
             Select a topic
           </option>
-          {contactTopics.map((topic) => (
-            <option key={topic}>{topic}</option>
+          {contactTopics.map((item) => (
+            <option key={item}>{item}</option>
           ))}
         </select>
       </label>
       <label className="contact-field">
-        <span>Message</span>
+        <span>
+          Message{" "}
+          <span className="required-mark" aria-hidden="true">
+            *
+          </span>
+        </span>
         <textarea
           name="message"
           rows={7}
@@ -130,7 +153,15 @@ export default function ContactForm() {
       </div>
       <div className="contact-submit-row">
         <button className="button" type="submit" disabled={sending || sent}>
-          {sending ? "Sending…" : sent ? "Message sent" : "Send message"}
+          {sending ? (
+            "Sending…"
+          ) : sent ? (
+            "Message sent"
+          ) : (
+            <>
+              Send message <span aria-hidden="true">→</span>
+            </>
+          )}
         </button>
         <p
           className="contact-form-status"
@@ -140,6 +171,9 @@ export default function ContactForm() {
           {message}
         </p>
       </div>
+      <p className="contact-reply-note">
+        All fields are required. We typically reply within 1–2 business days.
+      </p>
     </form>
   );
 }

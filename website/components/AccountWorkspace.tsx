@@ -309,7 +309,7 @@ export default function AccountWorkspace({
                 ? panelBadge.label
                 : subscriptionExpired
                   ? "Expired"
-                  : "None"}
+                  : "Not subscribed"}
             </dd>
           </div>
           {subscriptionActive && billingSummary.reusableSeats > 0 && (

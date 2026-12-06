@@ -142,6 +142,7 @@ export default function BillingSection({
   const [dialogError, setDialogError] = useState("");
   const [lookupLogin, setLookupLogin] = useState("");
   const [quoteResult, setQuoteResult] = useState<QuoteResult | null>(null);
+  const [clientNowMs, setClientNowMs] = useState<number | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   const applySummary = useCallback(
@@ -193,6 +194,44 @@ export default function BillingSection({
   const effectiveTrial = summary?.trial ??
     trial ?? { status: "trial_not_started" };
   const effectiveStatus = summary?.licenseStatus ?? effectiveTrial.status;
+  const trialEndMs =
+    effectiveStatus === "trial_active" && effectiveTrial.trial_ends_at
+      ? Date.parse(effectiveTrial.trial_ends_at)
+      : Number.NaN;
+  const hasValidTrialEnd = Number.isFinite(trialEndMs);
+
+  useEffect(() => {
+    if (!hasValidTrialEnd) {
+      setClientNowMs(null);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleNext = () => {
+      clearTimeout(timer);
+      const now = Date.now();
+      setClientNowMs(now);
+      const nextMidnight = new Date(now);
+      nextMidnight.setHours(24, 0, 0, 0);
+      let nextTick = nextMidnight.getTime();
+      if (trialEndMs > now && trialEndMs < nextTick) {
+        nextTick = trialEndMs;
+      }
+      const delay = Math.min(
+        Math.max(nextTick - now + 50, 1_000),
+        24 * 60 * 60 * 1000,
+      );
+      timer = setTimeout(scheduleNext, delay);
+    };
+    scheduleNext();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") scheduleNext();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [hasValidTrialEnd, trialEndMs]);
   const unitCents = summary?.unitAmountCents ?? 500;
   const currency = summary?.currency ?? "usd";
   const badge = statusBadge(
@@ -378,6 +417,29 @@ export default function BillingSection({
     (summary?.paidCapacity ?? 0) * unitCents,
     currency,
   );
+  const trialCountdown = (() => {
+    if (!hasValidTrialEnd || clientNowMs === null) return null;
+    const formatted = formatDate(effectiveTrial.trial_ends_at);
+    if (trialEndMs <= clientNowMs) return `Trial ended (${formatted})`;
+    const now = new Date(clientNowMs);
+    const endDate = new Date(trialEndMs);
+    const todayStart = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+    );
+    const endStart = new Date(
+      endDate.getFullYear(),
+      endDate.getMonth(),
+      endDate.getDate(),
+    );
+    const days = Math.round(
+      (endStart.getTime() - todayStart.getTime()) / (24 * 60 * 60 * 1000),
+    );
+    if (days <= 0) return `Ends today (${formatted})`;
+    if (days === 1) return `1 day left in trial · ends ${formatted}`;
+    return `${days} days left in trial · ends ${formatted}`;
+  })();
 
   return (
     <div data-account-id={accountId}>
@@ -453,6 +515,16 @@ export default function BillingSection({
         </div>
       )}
 
+      {effectiveStatus === "trial_expired" && (
+        <div className="notice warning" role="alert">
+          <div>
+            <strong>Your 14-day commercial trial has ended</strong>
+            New commercial reviews are paused until you subscribe. Your selected
+            GitHub accounts, dashboards, and review history are retained.
+          </div>
+        </div>
+      )}
+
       {effectiveStatus === "subscription_expired" && (
         <div className="notice warning" role="alert">
           <div>
@@ -514,6 +586,19 @@ export default function BillingSection({
                 ? `${summary?.paidCapacity ?? 0} paid seats × ${formatCurrency(unitCents, currency)}.`
                 : `${effectiveAccounts.length} selected GitHub accounts × ${formatCurrency(unitCents, currency)}. Non-commercial installations are free.`}
             </p>
+
+            {effectiveStatus === "trial_active" && (
+              <p className="trial-countdown">
+                {trialCountdown ? (
+                  <>
+                    <strong>{trialCountdown}</strong>. Trials never charge
+                    automatically.
+                  </>
+                ) : (
+                  "Trials never charge automatically."
+                )}
+              </p>
+            )}
 
             {summary?.scheduledQuantity !== null &&
               summary?.scheduledQuantity !== undefined &&
@@ -611,14 +696,6 @@ export default function BillingSection({
                   subscription.
                 </p>
               )}
-
-            {effectiveStatus === "trial_active" && (
-              <p className="footnote">
-                Your 14-day trial ends{" "}
-                {formatDate(effectiveTrial.trial_ends_at)}. Trials never charge
-                automatically.
-              </p>
-            )}
           </div>
         </section>
 

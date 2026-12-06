@@ -549,6 +549,7 @@ export default function Installations({
                         className={`installation-state ${item.status}`}
                         aria-label={`${installationStatus(item.status, item.aws_stage)}. View details for ${installationIdentity(item)}`}
                         aria-haspopup="dialog"
+                        title="View installation details"
                         onClick={() => setViewing(item)}
                       >
                         <StatusIcon status={item.status} />
@@ -560,16 +561,18 @@ export default function Installations({
                     </td>
                     <td data-label="Actions">
                       {item.details?.installed_version && (
-                        <p>
-                          Installed {item.details.installed_version} · Available{" "}
-                          {item.details.available_version ||
-                            "Open update to check"}
-                          <br />
+                        <div className="installation-version-meta">
+                          <span>
+                            Installed {item.details.installed_version} ·
+                            Available{" "}
+                            {item.details.available_version ||
+                              "Open update to check"}
+                          </span>
                           <small>
                             Last reported{" "}
                             {item.details.version_checked || "time unavailable"}
                           </small>
-                        </p>
+                        </div>
                       )}
                       <div className="installation-actions">
                         <a
@@ -582,14 +585,14 @@ export default function Installations({
                             "connection_incomplete",
                           ].includes(item.status)
                             ? installationAction(item) + " →"
-                            : "Manage →"}
+                            : "Manage ↗"}
                         </a>
                         {isDashboardURL(item.details?.lifecycle_url) && (
                           <a
-                            className="installation-continue"
+                            className="installation-secondary-action"
                             href={item.details!.lifecycle_url}
                           >
-                            Open update
+                            Open update <span aria-hidden="true">↗</span>
                           </a>
                         )}
                         {/* Unfinished-setup cleanup ends once AWS reports completion. */}

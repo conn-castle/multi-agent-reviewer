@@ -22,7 +22,7 @@ export default function Footer() {
           </p>
         </div>
         <nav className="footer-navigation" aria-label="Footer">
-          <a href="/docs">Documentation</a>
+          <a href="/docs">Docs</a>
           <a href="/contact">Contact</a>
         </nav>
       </div>
@@ -44,6 +44,9 @@ export default function Footer() {
           title="View source on GitHub"
         >
           <img src="/github.svg" alt="" aria-hidden="true" />
+          <span>
+            GitHub <span aria-hidden="true">↗</span>
+          </span>
         </a>
       </div>
     </footer>

@@ -13,6 +13,15 @@ export default function ReviewsGuide() {
       path="/docs/reviews"
       title="Run and recover reviews"
       description="MAR posts a Multi-Agent Review check for progress and publishes the consolidated findings as a review on the pull request."
+      sections={[
+        { id: "first-review", label: "Run your first review" },
+        { id: "automatic-reviews", label: "Automatic reviews" },
+        { id: "start-a-fresh-review", label: "Start a fresh review" },
+        { id: "licensing-and-trials", label: "Trials, seats, and pauses" },
+        { id: "resume-a-failed-review", label: "Resume a paused review" },
+        { id: "github-actions", label: "GitHub Actions minutes" },
+        { id: "no-check", label: "If no MAR check appears" },
+      ]}
     >
       <h2 id="first-review">Run your first review</h2>
       <ol>

@@ -81,9 +81,12 @@ export default function AccountHome({
           )}
         </div>
         <ol className="setup-steps" aria-label="Setup steps">
-          <li aria-current={!needsAWS ? "step" : undefined}>
+          <li
+            className={needsAWS ? "done" : undefined}
+            aria-current={!needsAWS ? "step" : undefined}
+          >
             <span className="setup-number" aria-hidden="true">
-              1
+              {needsAWS ? "✓" : "1"}
             </span>
             <div>
               <h3>Install in AWS</h3>
@@ -153,7 +156,7 @@ export default function AccountHome({
           </div>
           {needsAWS ? (
             <a className="primary" href={installationURL(installation)}>
-              Continue in AWS
+              Continue in AWS <span aria-hidden="true">↗</span>
             </a>
           ) : (
             <a
@@ -188,19 +191,21 @@ export default function AccountHome({
           </section>
         )}
       </section>
-      <section className="home-existing" aria-labelledby="existing-title">
-        <div>
-          <h2 id="existing-title">Already running MAR?</h2>
-          <p>
-            Open its AWS dashboard and choose{" "}
-            <strong>Connect MAR account</strong>. Sign in here with this account
-            and approve the connection.
-          </p>
-        </div>
-        <a href="#installations">
-          Manage installations <span aria-hidden="true">→</span>
-        </a>
-      </section>
+      {!connected && (
+        <section className="home-existing" aria-labelledby="existing-title">
+          <div>
+            <h2 id="existing-title">Already running MAR?</h2>
+            <p>
+              Open its AWS dashboard and choose{" "}
+              <strong>Connect MAR account</strong>. Sign in here with this
+              account and approve the connection.{" "}
+              <a className="home-existing-link" href="#installations">
+                Manage installations <span aria-hidden="true">→</span>
+              </a>
+            </p>
+          </div>
+        </section>
+      )}
       <p className="home-note">
         Pull request reviews run in your AWS installation and post results
         directly to GitHub. Manage review history, repositories, and provider

@@ -119,24 +119,6 @@ export function installationAttention(progress: Progress) {
         (done ? " Completed steps are kept." : ""),
   };
 }
-// Marks the user's action; the adjacent text carries the meaning.
-export function ActionIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="22"
-      height="22"
-      aria-hidden="true"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="m9 9 11 4.5-4.6 1.1-1.1 4.6zM7.6 2.6l.8 2.9M2.6 7.6l2.9.8M13.6 4.1l-2 2M6.1 11.6l-2 2" />
-    </svg>
-  );
-}
 
 export type ProgressState = {
   progress: Progress | null;
@@ -570,9 +552,11 @@ export function StepEstimate({
           <span>{label}</span>
           {measured && started === null && (
             <span>
-              {low === high
-                ? `Usually about ${low} min`
-                : `Usually about ${low}–${high} minutes`}
+              {measured <= 15
+                ? "Usually takes under a minute"
+                : low === high
+                  ? `Usually about ${low} min`
+                  : `Usually about ${low}–${high} minutes`}
             </span>
           )}
         </div>
@@ -583,6 +567,26 @@ export function StepEstimate({
   const budget = measured! * 1.5;
   const ratio = estimatedProgress(elapsed, measured!);
   const remaining = Math.max(0, Math.ceil(budget - elapsed));
+  // Short stages (e.g. setup_started at 6s) poll roughly every 10s; keep the
+  // indeterminate bar for the first minute so healthy polls never flash overdue.
+  if (measured! <= 15 && elapsed < Math.max(budget, 60)) {
+    return (
+      <div className="journey-wait">
+        <div className="journey-wait-label">
+          <span>{label}</span>
+          <span>Usually takes under a minute</span>
+        </div>
+        <div
+          className="journey-bar indeterminate"
+          role="progressbar"
+          aria-label={label}
+          aria-valuetext="Starting setup; waiting for AWS confirmation"
+        >
+          <span />
+        </div>
+      </div>
+    );
+  }
   const remainingLabel =
     remaining > 60
       ? `About ${Math.ceil(remaining / 60)} min remaining`
@@ -609,23 +613,5 @@ export function StepEstimate({
         <span style={{ width: `${Math.min(0.98, ratio) * 100}%` }} />
       </div>
     </div>
-  );
-}
-
-export function WaitIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="22"
-      height="22"
-      aria-hidden="true"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M6 3h12M6 21h12M7 3v4l10 10v4M17 3v4L7 17v4M8 7h8M8 17h8" />
-    </svg>
   );
 }

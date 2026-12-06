@@ -498,10 +498,18 @@ export default function InstallationIntro({
         walk you through AWS approval and connecting GitHub.
       </p>
       <p>
-        <a href="/docs/aws-setup" target="_blank" rel="noopener">
-          Choose and prepare your AWS account <span aria-hidden="true">↗</span>
-          <span className="sr-only"> (opens in a new tab)</span>
-        </a>
+        {signIn ? (
+          <a href="/docs/aws-setup">
+            Choose and prepare your AWS account{" "}
+            <span aria-hidden="true">→</span>
+          </a>
+        ) : (
+          <a href="/docs/aws-setup" target="_blank" rel="noopener">
+            Choose and prepare your AWS account{" "}
+            <span aria-hidden="true">↗</span>
+            <span className="sr-only"> (opens in a new tab)</span>
+          </a>
+        )}
       </p>
       {error && (
         <div className="notice" role="alert">
@@ -513,18 +521,50 @@ export default function InstallationIntro({
         </div>
       )}
       {signIn ? (
-        <div className="install-sign-in">
-          <h2>First, sign in to MAR.</h2>
-          <p>
-            Your account keeps your setup progress, so you can leave and come
-            back. Installation does not start your trial.
-          </p>
-          <a
-            className="button"
-            href={`/sign-in?${new URLSearchParams({ redirect_url: signInReturn })}`}
+        <div className="install-signed-out-flow">
+          <section
+            className="install-prereqs"
+            aria-labelledby="install-prereqs-title"
           >
-            Sign in and continue
-          </a>
+            <div className="install-prereqs-header">
+              <h2 id="install-prereqs-title">What you’ll need</h2>
+              <span className="install-time-badge">About 15–30 min</span>
+            </div>
+            <ul className="install-prereq-list">
+              <li>
+                <strong>A dedicated AWS account</strong> — its 12-digit ID, a
+                deployment Region, and permission to create CloudFormation
+                stacks and IAM roles.
+              </li>
+              <li>
+                <strong>A GitHub administrator</strong> — able to approve a
+                private GitHub App on your personal account or organization.
+              </li>
+              <li>
+                <strong>Your AI reviewer subscriptions</strong> — connect Codex,
+                Claude, Antigravity, Grok, or Muse inside your AWS dashboard
+                after setup.
+              </li>
+              <li>
+                <strong>No card required</strong> — non-commercial use is free,
+                and your 14-day commercial trial starts on your first real
+                review.
+              </li>
+            </ul>
+          </section>
+          <div className="install-sign-in">
+            <h2>First, sign in to MAR.</h2>
+            <p>
+              Your account keeps your setup progress, so you can leave and come
+              back. Installation does not start your trial.
+            </p>
+            <a
+              className="button"
+              href={`/sign-in?${new URLSearchParams({ redirect_url: signInReturn })}`}
+            >
+              Sign in and continue <span aria-hidden="true">→</span>
+            </a>
+          </div>
         </div>
       ) : !workspace ? (
         !error && <p role="status">Loading your account…</p>
@@ -693,7 +733,7 @@ export default function InstallationIntro({
                       ref={accountInput}
                       inputMode="numeric"
                       autoComplete="off"
-                      placeholder="123456789012"
+                      placeholder="12-digit AWS account ID"
                       value={awsAccountId}
                       disabled={busy || Boolean(installationId)}
                       aria-invalid={Boolean(accountError)}
@@ -732,22 +772,54 @@ export default function InstallationIntro({
                     </select>
                   </div>
                 </div>
-                <div className="install-field install-sign-in-field">
-                  <label htmlFor="installation-aws-sign-in">
-                    How do you sign in to AWS?
-                  </label>
-                  <select
-                    id="installation-aws-sign-in"
-                    value={awsSignIn}
-                    disabled={busy}
-                    onChange={(event) => setAWSSignIn(event.target.value)}
-                  >
-                    <option value="console">
-                      AWS console (IAM user or root)
-                    </option>
-                    <option value="sso">AWS access portal (SSO)</option>
-                  </select>
-                </div>
+                <fieldset className="install-signin-methods">
+                  <legend>How do you sign in to AWS?</legend>
+                  <p className="quiet-note install-signin-help">
+                    Not sure? If your company gives you an{" "}
+                    <code>*.awsapps.com/start</code> sign-in page, choose AWS
+                    access portal (SSO).
+                  </p>
+                  <div className="install-signin-grid">
+                    <label
+                      className={`signin-card${awsSignIn === "console" ? " selected" : ""}`}
+                    >
+                      <input
+                        type="radio"
+                        name="awsSignIn"
+                        value="console"
+                        checked={awsSignIn === "console"}
+                        disabled={busy}
+                        onChange={() => setAWSSignIn("console")}
+                      />
+                      <span className="signin-card-body">
+                        <strong>AWS console (IAM user or root)</strong>
+                        <span>
+                          Sign in directly at the standard AWS console with an
+                          IAM user or root credentials.
+                        </span>
+                      </span>
+                    </label>
+                    <label
+                      className={`signin-card${awsSignIn === "sso" ? " selected" : ""}`}
+                    >
+                      <input
+                        type="radio"
+                        name="awsSignIn"
+                        value="sso"
+                        checked={awsSignIn === "sso"}
+                        disabled={busy}
+                        onChange={() => setAWSSignIn("sso")}
+                      />
+                      <span className="signin-card-body">
+                        <strong>AWS access portal (SSO)</strong>
+                        <span>
+                          Sign in through AWS IAM Identity Center and pick your
+                          account and deployment role.
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+                </fieldset>
                 {awsSignIn === "sso" && (
                   <div className="install-field install-sso-portal-field">
                     <label htmlFor="installation-sso-portal">
@@ -775,10 +847,26 @@ export default function InstallationIntro({
                 <button
                   className="button"
                   disabled={busy || !ready}
+                  aria-describedby={
+                    !ready && !busy ? "install-continue-reason" : undefined
+                  }
                   onClick={review}
                 >
-                  Continue
+                  Continue <span aria-hidden="true">→</span>
                 </button>
+                {!ready && !busy && (
+                  <p id="install-continue-reason" className="disabled-hint">
+                    {installationId && !retryConfirmed
+                      ? "Confirm above that no setup stack is currently running in AWS."
+                      : !purpose
+                        ? "Choose commercial or non-commercial use above to continue."
+                        : purpose === "noncommercial" && !declared
+                          ? "Confirm the non-commercial declaration above to continue."
+                          : !profile
+                            ? "Look up your GitHub administrator account above to continue."
+                            : "Confirm the GitHub administrator checkbox above to continue."}
+                  </p>
+                )}
                 {failure}
                 <p className="quiet-note">
                   Next, review the AWS instructions. Nothing is created in AWS

@@ -189,7 +189,7 @@ export async function websiteCases() {
       cases.push(scenario('installation/create-' + (purpose || 'no-purpose') + '-' + method, path,
         async ({ page, capture, mock }) => {
           await expect(heading(page, 'Create an installation.')).toBeVisible();
-          if (method === 'sso') await page.getByLabel('How do you sign in to AWS?').selectOption(method);
+          if (method === 'sso') await page.getByRole('radio', { name: /AWS access portal \(SSO\)/ }).check();
           await capture('form', page.getByLabel(method === 'sso' ? 'AWS access portal URL' : 'AWS account ID'));
           if (!purpose) return;
           if (purpose === 'noncommercial') await page.getByRole('checkbox', { name: /only be used for non-commercial/ }).check();
@@ -225,7 +225,7 @@ export async function websiteCases() {
           } finally {
             release();
           }
-          await capture('awaiting-aws-approval', heading(page, 'Approve setup in the AWS tab.'));
+          await capture('awaiting-aws-approval', heading(page, 'Waiting for AWS approval…'));
         }, options));
     }
   }
@@ -235,7 +235,7 @@ export async function websiteCases() {
     await page.getByLabel('GitHub username', { exact: true }).fill('missing-user');
     await button(page, 'Look up account').click();
     await page.getByLabel('AWS account ID', { exact: true }).fill('1234');
-    await page.getByLabel('How do you sign in to AWS?').selectOption('sso');
+    await page.getByRole('radio', { name: /AWS access portal \(SSO\)/ }).check();
     await capture('default', page.getByText('That GitHub account could not be found.'));
   }, { profile: 'empty' }));
 

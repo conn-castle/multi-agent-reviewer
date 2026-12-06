@@ -26,6 +26,13 @@ const authElements = {
     gap: "12px",
   },
   socialButtonsBlockButtonText: { flex: "1", textAlign: "left" },
+  formButtonPrimary: {
+    borderRadius: "100px",
+    minHeight: "48px",
+    fontSize: "16px",
+    fontWeight: "600",
+    boxShadow: "none",
+  },
   lastAuthenticationStrategyBadge: {
     display: "inline-flex",
     alignItems: "center",

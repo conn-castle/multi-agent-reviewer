@@ -40,6 +40,40 @@ export default function Terms() {
         </p>
       </div>
 
+      <nav className="legal-toc" aria-label="On this page">
+        <p className="legal-toc-heading">Contents</p>
+        <ol>
+          <li>
+            <a href="#terms-agreement">Agreement and software license</a>
+          </li>
+          <li>
+            <a href="#terms-tiers">Non-commercial and commercial use</a>
+          </li>
+          <li>
+            <a href="#terms-restrictions">License restrictions</a>
+          </li>
+          <li>
+            <a href="#terms-third-party">
+              Your AWS account and third-party AI providers
+            </a>
+          </li>
+          <li>
+            <a href="#terms-billing">
+              Commercial trial, billing, seat changes, and cancellation
+            </a>
+          </li>
+          <li>
+            <a href="#terms-warranty">Disclaimer of warranties</a>
+          </li>
+          <li>
+            <a href="#terms-liability">Limitation of liability</a>
+          </li>
+          <li>
+            <a href="#terms-general">Suspension, changes, and contact</a>
+          </li>
+        </ol>
+      </nav>
+
       <section aria-labelledby="terms-agreement">
         <h2 id="terms-agreement">1. Agreement and software license</h2>
         <p>

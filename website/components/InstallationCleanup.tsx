@@ -176,13 +176,15 @@ export default function InstallationCleanup({ id }: { id: string }) {
             IDs. Some resources are deliberately retained and need the next
             step.
           </p>
-          <p>
-            If the application stack created an Aurora database, remove that
-            database before deleting the stack: turn off the cluster’s deletion
-            protection, delete its DB instances, then delete the cluster. Choose
-            whether to keep a final snapshot and save any data you need first.
-            Wait for deletion to finish so its network interfaces release the
-            stack’s security group and subnets.
+          <p className="cleanup-warning">
+            <strong>
+              If the application stack created an Aurora database:
+            </strong>{" "}
+            remove that database before deleting the stack — turn off the
+            cluster’s deletion protection, delete its DB instances, then delete
+            the cluster. Choose whether to keep a final snapshot and save any
+            data you need first. Wait for deletion to finish so its network
+            interfaces release the stack’s security group and subnets.
           </p>
           <p>
             Delete <strong>MultiAgentReviewer</strong>, then{" "}
@@ -373,80 +375,102 @@ export default function InstallationCleanup({ id }: { id: string }) {
           )}
           <div className="cleanup-layout">
             <div>
-              {setup.aws_reported && setup.status !== "removed" && (
-                <p>
-                  AWS reported progress for this setup. Follow these cleanup
-                  steps before starting again.
-                </p>
-              )}
-              {context && !setup.aws_reported && setup.status !== "removed" ? (
+              {setup.status === "removed" ? (
                 <>
-                  <div className="cleanup-no-resources">
-                    <h2>You can remove this saved setup.</h2>
+                  <div className="cleanup-receipt" role="status">
+                    <h2>Removal confirmed</h2>
                     <p>
-                      Opening AWS doesn’t create resources. If you didn’t choose
-                      Create stack, there’s nothing from this setup to delete in
-                      AWS—you can remove the saved setup below. If you chose
-                      Create stack or aren’t sure, expand the AWS cleanup steps
-                      below to check CloudFormation first.
+                      You can return to this page later if you still need to
+                      finish cleaning up AWS. Start a new installation once AWS
+                      cleanup is complete.
                     </p>
+                    <a className="button" href="/account#installations">
+                      Back to your installations{" "}
+                      <span aria-hidden="true">→</span>
+                    </a>
                   </div>
                   <details className="cleanup-aws-steps">
                     <summary>
-                      Created resources in AWS? View AWS cleanup steps
+                      Still need to clean up AWS? View AWS cleanup steps
                     </summary>
                     {awsCleanupGuide}
                   </details>
                 </>
               ) : (
-                awsCleanupGuide
-              )}
-              {setup.status !== "removed" ? (
-                <section
-                  className="cleanup-remove"
-                  aria-labelledby="remove-setup-title"
-                >
-                  <h2 id="remove-setup-title">
-                    Remove the saved setup from MAR
-                  </h2>
-                  <p>
-                    This removes the entry from your MAR account. It doesn’t
-                    delete or stop anything in AWS, change your other
-                    installations, or reset your trial. Any work already running
-                    in AWS continues until you stop it using the AWS cleanup
-                    steps above.
-                  </p>
-                  <label className="confirm">
-                    <input
-                      type="checkbox"
-                      checked={confirmed}
-                      disabled={busy}
-                      onChange={(event) => setConfirmed(event.target.checked)}
-                    />
-                    <span>
-                      I understand that I’m responsible for cleaning up any AWS
-                      resources created for this setup.
-                    </span>
-                  </label>
-                  <button
-                    className="button"
-                    disabled={!confirmed || busy}
-                    onClick={() => void remove()}
+                <>
+                  {setup.aws_reported && (
+                    <p>
+                      AWS reported progress for this setup. Follow these cleanup
+                      steps before starting again.
+                    </p>
+                  )}
+                  {context && !setup.aws_reported ? (
+                    <>
+                      <div className="cleanup-no-resources">
+                        <h2>You can remove this saved setup.</h2>
+                        <p>
+                          Opening AWS doesn’t create resources. If you didn’t
+                          choose Create stack, there’s nothing from this setup
+                          to delete in AWS—you can remove the saved setup below.
+                          If you chose Create stack or aren’t sure, expand the
+                          AWS cleanup steps below to check CloudFormation first.
+                        </p>
+                      </div>
+                      <details className="cleanup-aws-steps">
+                        <summary>
+                          Created resources in AWS? View AWS cleanup steps
+                        </summary>
+                        {awsCleanupGuide}
+                      </details>
+                    </>
+                  ) : (
+                    awsCleanupGuide
+                  )}
+                  <section
+                    className="cleanup-remove"
+                    aria-labelledby="remove-setup-title"
                   >
-                    {busy ? "Removing setup…" : "Remove setup from MAR"}
-                  </button>
-                </section>
-              ) : (
-                <div className="cleanup-remove" role="status">
-                  <p>
-                    You can return to these cleanup instructions using this
-                    page’s link. Start a new setup after AWS cleanup is
-                    complete.
-                  </p>
-                  <a className="button" href="/account#installations">
-                    Back to your installations
-                  </a>
-                </div>
+                    <h2 id="remove-setup-title">
+                      Remove the saved setup from MAR
+                    </h2>
+                    <p>
+                      This removes the entry from your MAR account. It doesn’t
+                      delete or stop anything in AWS, change your other
+                      installations, or reset your trial. Any work already
+                      running in AWS continues until you stop it using the AWS
+                      cleanup steps above.
+                    </p>
+                    <label className="confirm">
+                      <input
+                        type="checkbox"
+                        checked={confirmed}
+                        disabled={busy}
+                        onChange={(event) => setConfirmed(event.target.checked)}
+                      />
+                      <span>
+                        I understand that I’m responsible for cleaning up any
+                        AWS resources created for this setup.
+                      </span>
+                    </label>
+                    <button
+                      className="button"
+                      disabled={!confirmed || busy}
+                      aria-describedby={
+                        !confirmed && !busy
+                          ? "cleanup-remove-reason"
+                          : undefined
+                      }
+                      onClick={() => void remove()}
+                    >
+                      {busy ? "Removing setup…" : "Remove setup from MAR"}
+                    </button>
+                    {!confirmed && !busy && (
+                      <p id="cleanup-remove-reason" className="disabled-hint">
+                        Check the confirmation box above to enable removal.
+                      </p>
+                    )}
+                  </section>
+                </>
               )}
             </div>
             <aside className="summary">

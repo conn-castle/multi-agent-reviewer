@@ -26,8 +26,16 @@
   cursor: pointer;
 }
 .account-workspace button:disabled {
-  opacity: 0.5;
+  background: #dde1d7;
+  border-color: #c5cbbd;
+  color: #4a5146;
+  opacity: 1;
   cursor: not-allowed;
+}
+.account-workspace button.primary:disabled {
+  background: #dde1d7;
+  border-color: #c5cbbd;
+  color: #4a5146;
 }
 .account-workspace [hidden] {
   display: none !important;
@@ -591,7 +599,7 @@
 .account-workspace .account-name,
 .account-workspace .account-handle {
   font-size: 16px;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 .account-workspace .account-handle strong {
   font-weight: 550;
@@ -784,6 +792,20 @@
   font-size: 16px;
   color: var(--muted);
   margin: 0;
+}
+.account-workspace .trial-countdown {
+  display: inline-block;
+  margin: 14px 0 0;
+  padding: 8px 12px;
+  border: 1px solid #eadbbe;
+  border-radius: 6px;
+  background: #fff7e8;
+  color: #6b491c;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.account-workspace .trial-countdown strong {
+  color: #543813;
 }
 .account-workspace .billing-details {
   border: 1px solid var(--line);
@@ -1046,6 +1068,21 @@
 .account-workspace .setup-steps li[aria-current="step"] {
   border-color: #bd4c37;
 }
+.account-workspace .setup-steps li[aria-current="step"] .setup-number {
+  border-color: var(--coral);
+  background: var(--coral);
+  color: white;
+  font-weight: 600;
+}
+.account-workspace .setup-steps li.done {
+  border-color: #9cb893;
+}
+.account-workspace .setup-steps li.done .setup-number {
+  border-color: #bed1ac;
+  background: #eaf2e3;
+  color: var(--green);
+  font-weight: 700;
+}
 .account-workspace .setup-number {
   display: grid;
   place-items: center;
@@ -1098,22 +1135,31 @@
   margin-top: 16px;
 }
 .account-workspace .home-existing {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 32px;
-  padding: 28px 0;
+  margin-top: 20px;
+  padding: 16px 20px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f7f9f2;
 }
-.account-workspace .home-existing > div {
-  max-width: 680px;
+.account-workspace .home-existing h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0 0 4px;
 }
-.account-workspace .home-existing a {
-  flex-shrink: 0;
+.account-workspace .home-existing p {
+  font-size: 14px;
+  margin: 0;
+}
+.account-workspace .home-existing-link {
+  color: var(--coral);
+  font-weight: 500;
+  white-space: nowrap;
 }
 .account-workspace .home-note {
   color: var(--muted);
   font-size: 14px;
   border-top: 1px solid var(--line);
+  margin-top: 20px;
   padding-top: 18px;
 }
 @media (max-width: 1100px) {
@@ -1345,25 +1391,52 @@
     display: none;
   }
   .account-workspace .app-nav {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 5px;
+    display: flex;
+    flex-direction: row;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    gap: 6px;
+    padding: 0 28px 4px 0;
+    mask-image: linear-gradient(
+      to right,
+      black 0,
+      black calc(100% - 28px),
+      transparent 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to right,
+      black 0,
+      black calc(100% - 28px),
+      transparent 100%
+    );
   }
   .account-workspace .app-nav a {
-    font-size: 16px;
-    gap: 8px;
-    padding: 11px 9px;
+    flex: none;
+    white-space: nowrap;
+    font-size: 15px;
+    gap: 7px;
+    padding: 9px 12px;
+    min-height: 42px;
   }
   .account-workspace .app-nav svg {
     width: 16px;
     height: 16px;
   }
   .account-workspace .workspace-header {
-    min-height: 60px;
-    padding: 13px 20px;
+    min-height: 56px;
+    padding: 10px 20px;
   }
   .account-workspace .breadcrumb {
     font-size: 15px;
+  }
+  .account-workspace .breadcrumb > span:first-child,
+  .account-workspace .breadcrumb-separator {
+    display: none;
+  }
+  .account-workspace .breadcrumb strong {
+    display: inline;
+    font-weight: 600;
+    color: var(--ink);
   }
   .account-workspace main {
     padding: 28px 20px 40px;
@@ -1758,7 +1831,7 @@
   color: var(--muted);
 }
 .account-workspace .installation-table td {
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 .account-workspace .installation-table tbody tr:hover {
   background: #fdfbf7;
@@ -1802,13 +1875,14 @@
   min-height: 32px;
   padding: 6px;
   flex: none;
-  border-color: transparent;
-  background: transparent;
+  border-color: var(--line);
+  background: #fdfcf9;
   color: var(--muted);
 }
 .account-workspace .installation-license-edit:hover {
-  background: #f8f5ef;
-  border-color: var(--line);
+  background: var(--soft);
+  border-color: var(--coral);
+  color: var(--coral);
 }
 .account-workspace .installation-license-edit svg,
 .account-workspace .installation-aws-link svg {
@@ -1821,15 +1895,22 @@
   gap: 6px;
   align-items: center;
   min-height: 36px;
-  padding: 7px 10px;
-  border: 1px solid #ccd2c5;
+  padding: 7px 11px;
+  border: 1px solid #c0c8b8;
   border-radius: 6px;
   background: #f1f3ee;
-  color: #4f5849;
+  color: #40493b;
   font-size: 12px;
   font-weight: 600;
   line-height: 1.5;
   white-space: nowrap;
+  box-shadow: 0 1px 2px #1d211b14;
+  transition:
+    border-color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+.account-workspace .installation-state:hover {
+  box-shadow: 0 2px 6px #1d211b1f;
 }
 .account-workspace .installation-state.connected {
   background: #eef4e9;
@@ -2010,19 +2091,20 @@
     grid-column: 1/-1;
   }
   .account-workspace .installation-table td:nth-child(4) {
-    grid-column: 1;
+    grid-column: 1 / -1;
     grid-row: 3;
   }
   .account-workspace .installation-table td:nth-child(5) {
-    grid-column: 2;
-    grid-row: 3;
-    align-self: end;
+    grid-column: 1 / -1;
+    grid-row: 4;
+    justify-self: start;
+    align-self: start;
   }
   .account-workspace .installation-table td:last-child {
-    grid-row: 4;
+    grid-row: 5;
   }
   .account-workspace .installation-state {
-    white-space: normal;
+    white-space: nowrap;
     text-align: left;
   }
 }
@@ -2207,10 +2289,23 @@
 }
 
 /* The main action comes first visually and in keyboard order. */
+.account-workspace .installation-version-meta {
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #eceee5;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.account-workspace .installation-version-meta small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+}
 .account-workspace .installation-actions {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   align-items: flex-end;
 }
 .account-workspace .installation-actions .installation-continue {
@@ -2218,7 +2313,14 @@
   font-weight: 600;
   white-space: nowrap;
 }
+.account-workspace .installation-secondary-action {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  white-space: nowrap;
+}
 .account-workspace .installation-remove {
+  margin-top: 4px;
   font-size: 13px;
   color: var(--muted);
   white-space: nowrap;
@@ -2289,6 +2391,21 @@
   border-radius: inherit;
   transition: width 1s linear;
 }
+.journey-bar.indeterminate {
+  position: relative;
+}
+.journey-bar.indeterminate span {
+  width: 34%;
+  animation: journey-indeterminate 1.6s ease-in-out infinite;
+}
+@keyframes journey-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
 .journey-wait .quiet-note {
   font-size: 13px;
   margin: 8px 0 0;
@@ -2337,7 +2454,8 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .installation-spinner {
+  .installation-spinner,
+  .journey-bar.indeterminate span {
     animation: none;
   }
   .journey-bar span {

@@ -448,6 +448,30 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
   );
   assert.match(trialHtml, /Subscribe · \$5\.00 \/ month/);
   assert.match(trialHtml, /Trial active/);
+  assert.match(trialHtml, /Trials never charge automatically\./);
+  assert.doesNotMatch(trialHtml, /Trial ends/);
+
+  const unparseableTrialHtml = renderToStaticMarkup(
+    createElement(BillingSection, {
+      accountId: base.accountId,
+      accountRevision: base.accountRevision,
+      selectedAccounts: base.selectedAccounts,
+      trial: {
+        status: "trial_active",
+        trial_started_at: "2026-10-01T00:00:00.000Z",
+        trial_ends_at: "garbage",
+      },
+      initialBilling: {
+        ...base,
+        trial: {
+          status: "trial_active",
+          trial_started_at: "2026-10-01T00:00:00.000Z",
+          trial_ends_at: "garbage",
+        },
+      },
+    }),
+  );
+  assert.doesNotMatch(unparseableTrialHtml, /Trial ends —/);
 
   const paidReducedPendingHtml = renderToStaticMarkup(
     createElement(BillingSection, {

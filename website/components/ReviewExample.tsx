@@ -148,19 +148,27 @@ export default function ReviewExample() {
               role="group"
               aria-label="Inspect the example reviews"
             >
-              {(["all", ...Object.keys(originals)] as Reviewer[]).map((key) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={selected === key}
-                  onClick={() => {
-                    window.location.hash =
-                      key === "all" ? "review" : "review-" + key;
-                  }}
-                >
-                  {key === "all" ? "Consolidated" : originals[key].source}
-                </button>
-              ))}
+              {(["all", ...Object.keys(originals)] as Reviewer[]).map((key) => {
+                const count = key === "all" ? consolidated.length : 1;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    aria-pressed={selected === key}
+                    onClick={() => {
+                      window.location.hash =
+                        key === "all" ? "review" : "review-" + key;
+                    }}
+                  >
+                    <span>
+                      {key === "all" ? "Consolidated" : originals[key].source}
+                    </span>
+                    <span className="review-tab-count" aria-hidden="true">
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
             <div id="example-findings" aria-live="polite" aria-atomic="true">
               {findings.map((finding) => (
