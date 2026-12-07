@@ -173,15 +173,17 @@ select {
 .workspace-switch {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin: 0 5px 30px;
+  gap: 6px;
+  margin-bottom: 30px;
   padding: 16px 0;
   border-top: 1px solid #dfe2d7;
   border-bottom: 1px solid #dfe2d7;
+  overflow-wrap: anywhere;
 }
 .workspace-avatar {
   display: grid;
   place-items: center;
+  flex: none;
   background: #e8ecdf;
   color: #54634c;
   border: 1px solid #d9dece;
@@ -1825,6 +1827,10 @@ button.configuration-row:hover {
     padding-left: 26px;
     padding-right: 26px;
   }
+  .workspace-avatar {
+    width: 30px;
+    height: 32px;
+  }
   .workspace-switch strong {
     font-size: 13px;
   }
@@ -1910,9 +1916,7 @@ button.configuration-row:hover {
     padding: 25px 10px 18px;
   }
   .workspace-switch {
-    margin-left: 3px;
-    margin-right: 3px;
-    gap: 7px;
+    margin-inline: 6px;
   }
   .workspace-avatar {
     width: 27px;
@@ -2046,7 +2050,7 @@ button.configuration-row:hover {
     display: none;
   }
   .workspace-switch {
-    margin: 0 5px 25px;
+    margin: 0 0 25px;
   }
   .workspace-switch strong {
     font-size: 14px;

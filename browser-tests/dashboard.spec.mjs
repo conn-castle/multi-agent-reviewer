@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
+const accountNumber = "000000000000";
 let child, origin, log, directory;
 test.beforeAll(async () => {
   directory = mkdtempSync(join(tmpdir(), "dashboard-browser-"));
@@ -948,7 +949,7 @@ for (const width of [1280, 390])
       navigation.getByRole("link", { name: "Installation", exact: true }),
     ).toHaveCount(0);
     await page
-      .getByRole("button", { name: /Your AWS account 123456789012/ })
+      .getByRole("button", { name: `Your AWS account ${accountNumber}` })
       .click();
     await expect(
       page.getByRole("heading", { name: "Installation", exact: true }),
@@ -1818,6 +1819,83 @@ test("an unreadable empty result shows a failure and can be retried", async ({
   await expect(
     page.getByRole("button", { name: "Clear filters", exact: true }),
   ).toBeVisible();
+});
+
+test("the workspace account label fits in the Review settings sidebar", async ({
+  page,
+}) => {
+  const label = page
+    .getByRole("complementary", { name: "Workspace sidebar" })
+    .getByText(`MAR · ${accountNumber}`, { exact: true });
+  for (const width of [1280, 1089, 761, 760, 320]) {
+    await page.setViewportSize({ width, height: 926 });
+    await open(page, "review-settings");
+    await expect(
+      page.getByRole("heading", { name: "Review settings", exact: true }),
+    ).toBeVisible();
+    if (width <= 760)
+      await page.getByRole("button", { name: "Toggle navigation" }).click();
+    await expect(label).toBeInViewport({ ratio: 1 });
+
+    const layout = await label.evaluate(async (element, accountNumber) => {
+      await document.fonts.ready;
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const text = range.getBoundingClientRect();
+      const labelBox = element.getBoundingClientRect();
+      const workspaceSwitch = element.closest(".workspace-switch");
+      const switchStyle = getComputedStyle(workspaceSwitch);
+      const switchContentRight =
+        workspaceSwitch.getBoundingClientRect().right -
+        parseFloat(switchStyle.borderRightWidth) -
+        parseFloat(switchStyle.paddingRight);
+      const sidebar = element.closest("aside");
+      const sidebarBox = sidebar.getBoundingClientRect();
+      const style = getComputedStyle(sidebar);
+      const contentLeft =
+        sidebarBox.left +
+        parseFloat(style.borderLeftWidth) +
+        parseFloat(style.paddingLeft);
+      const contentRight =
+        sidebarBox.right -
+        parseFloat(style.borderRightWidth) -
+        parseFloat(style.paddingRight);
+      const labelLines = range.getClientRects().length;
+      const textNode = element.firstChild;
+      const accountStart = textNode.textContent.indexOf(accountNumber);
+      range.setStart(textNode, accountStart);
+      range.setEnd(textNode, accountStart + accountNumber.length);
+      return {
+        labelLines,
+        labelSpaceRemaining: switchContentRight - text.right,
+        accountLines: range.getClientRects().length,
+        interLoaded: [...document.fonts].some(
+          (face) => face.family === "Inter" && face.status === "loaded",
+        ),
+        fits:
+          text.left >= Math.max(labelBox.left, contentLeft) - 0.5 &&
+          text.right <= Math.min(labelBox.right, contentRight) + 0.5,
+      };
+    }, accountNumber);
+    expect(layout.interLoaded, `Inter loads at width ${width}`).toBe(true);
+    expect(layout.fits, `label fits at width ${width}`).toBe(true);
+    expect(
+      layout.accountLines,
+      `account number stays together at width ${width}`,
+    ).toBe(1);
+    if (width > 960 || width <= 760)
+      expect(
+        layout.labelLines,
+        `label stays on one line at width ${width}`,
+      ).toBe(1);
+    if (width > 1180 || width <= 760) {
+      // Leave room for font metrics to vary across browser environments.
+      expect(
+        layout.labelSpaceRemaining,
+        `label has room to spare at width ${width}`,
+      ).toBeGreaterThanOrEqual(3);
+    }
+  }
 });
 
 test("the sidebar review count stays on its badge within the link at every width", async ({

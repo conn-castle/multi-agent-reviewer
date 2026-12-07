@@ -31,8 +31,9 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 		t.Skip("interactive browser fixture")
 	}
 	f, cloud := connectionFixture(t)
+	const accountNumber = "000000000000"
 	f.h.Installation = func(context.Context) (branding.Installation, error) {
-		return branding.Installation{Account: "123456789012", Region: "us-east-1", Administrator: f.config.Owner.Login}, nil
+		return branding.Installation{Account: accountNumber, Region: "us-east-1", Administrator: f.config.Owner.Login}, nil
 	}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
 		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/42"}, nil
@@ -57,7 +58,7 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 			publishConnectionResult(t, c, *record.Connection)
 		}
 	}
-	f.h.Reviews = &ReviewService{History: &historyFixture{}, Executions: &reviewCloud{}, Pulls: &pullsFixture{}, Machine: "arn:aws:states:us-east-1:123456789012:stateMachine:Reviews", Bucket: "mar-artifacts"}
+	f.h.Reviews = &ReviewService{History: &historyFixture{}, Executions: &reviewCloud{}, Pulls: &pullsFixture{}, Machine: "arn:aws:states:us-east-1:" + accountNumber + ":stateMachine:Reviews", Bucket: "mar-artifacts"}
 	session := f.login(t)
 	stop := make(chan struct{})
 	var once sync.Once

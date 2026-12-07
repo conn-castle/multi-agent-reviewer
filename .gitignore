@@ -1,10 +1,14 @@
 # >>> agent-layer
-# Template hash: da23abb33a9153dcd5b73f5758249e2c97e3c28a69519060d8d1cacd730f1847
+# Template hash: 5927a41601e0fd933fc6700b0ee200b8534e58eed6140108ccc18d7bac9d76e5
 # Managed by Agent Layer. To customize, edit .agent-layer/gitignore.block
 # and re-run `al sync` to apply changes.
 
 # Optional: keep uncommented to ignore .agent-layer/ config.
 # /.agent-layer/
+# Keep working and cache ignored even when .agent-layer/ is tracked (no trailing
+# slash so symlinks in linked Git worktrees are ignored as well as directories).
+/.agent-layer/working
+/.agent-layer/cache
 # Optional: uncomment to ignore docs/agent-layer/ project memory.
 # Edit .agent-layer/gitignore.block (not .gitignore) to change this entry.
 # /docs/agent-layer/
