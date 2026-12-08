@@ -90,7 +90,7 @@ type licenseFixture struct {
 	detailsCode, detailsID string
 	detailsScope           bool
 	detailsWait            <-chan struct{}
-	installation           string
+	installation, attempt  string
 }
 
 const qaAttempt = "0c1283e7-a4d2-4757-87fa-8936d7a48189"
@@ -100,7 +100,7 @@ const qaClaim = "synthetic-claim-for-private-license-tests"
 
 func newLicenseFixture(t *testing.T) *licenseFixture {
 	t.Helper()
-	f := &licenseFixture{fixture: newFixture(t), parameters: &privateLicenseParameters{values: map[string]string{}}}
+	f := &licenseFixture{fixture: newFixture(t), parameters: &privateLicenseParameters{values: map[string]string{}}, attempt: qaAttempt}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -128,8 +128,8 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 			}
 			f.installation = input["installation_id"]
 			w.WriteHeader(201)
-			json.NewEncoder(w).Encode(licensing.Attempt{ID: qaAttempt, URL: licensing.Origin + "/connect?code=" + strings.Repeat("a", 32), Secret: qaClaim, Expires: time.Now().Add(15 * time.Minute).UTC().Format(time.RFC3339), Poll: 2})
-		case "/api/installation-links/" + qaAttempt + "/claim":
+			json.NewEncoder(w).Encode(licensing.Attempt{ID: f.attempt, URL: licensing.Origin + "/connect?code=" + strings.Repeat("a", 32), Secret: qaClaim, Expires: time.Now().Add(15 * time.Minute).UTC().Format(time.RFC3339), Poll: 2})
+		case "/api/installation-links/" + f.attempt + "/claim":
 			f.claims++
 			if f.claimRateOnce && f.claims == 1 {
 				w.Header().Set("Retry-After", "1")
@@ -183,7 +183,7 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 			}
 		case "/api/license":
 			f.reads++
-			if r.Header.Get("Authorization") != "Bearer "+qaKey || f.parameters.values[licensePrefix+"key/"+qaAttempt] != qaKey {
+			if r.Header.Get("Authorization") != "Bearer "+qaKey || f.parameters.values[licensePrefix+"key/"+f.attempt] != qaKey {
 				t.Error("license was fetched before credential was privately persisted")
 			}
 			if f.htmlFailure {
@@ -672,6 +672,79 @@ func TestWorkspaceAccountConnectionUsesExistingApprovalAndProtection(t *testing.
 	}
 }
 
+func TestConnectionReportsInstallationDetailsOnConfirmAndReconnect(t *testing.T) {
+	f := newLicenseFixture(t)
+	owner := f.login(t)
+	form := url.Values{"csrf": {csrf(t, f.request("GET", "/license", nil, owner))}, "action": {"connect"}}
+	account := licensing.InstalledAccount{ID: 555, Login: "installed-org", Type: "Organization"}
+	summary := lifecycle.Summary{
+		AdmissionOpen: true, URL: "https://syntheticupdate.lambda-url.us-east-1.on.aws/",
+		Installed: "v1.0.0", Available: "v2.0.0", Checked: "2026-11-30T00:00:00Z",
+	}
+	var readinessCalls int
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		readinessCalls++
+		return InstallationStatus{Account: account}, nil
+	}
+	f.h.UpdateSummary = func(context.Context) (lifecycle.Summary, error) { return summary, nil }
+	f.approved = true
+	for i, tc := range []struct {
+		path, attempt string
+		startStatus   int
+	}{
+		{"/license", qaAttempt, http.StatusSeeOther},
+		{"/api/workspace/account", "11111111-1111-4111-8111-111111111111", http.StatusAccepted},
+	} {
+		f.attempt = tc.attempt
+		if w := f.request("POST", tc.path, form, owner); w.Code != tc.startStatus || len(f.details) != i {
+			t.Fatalf("%s reported before confirmation or could not start: %d %s", tc.path, w.Code, w.Body.String())
+		}
+		if w := f.request("GET", tc.path, nil, owner); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Connected") {
+			t.Fatalf("%s could not confirm: %d %s", tc.path, w.Code, w.Body.String())
+		}
+		want := licensing.InstallationDetails{
+			Account: account, DashboardURL: "https://workspace123.lambda-url.us-east-1.on.aws/",
+			UpdateDetails: licensing.UpdateDetails{
+				LifecycleURL: summary.URL, InstalledVersion: summary.Installed, AvailableVersion: summary.Available, VersionChecked: summary.Checked,
+			},
+		}
+		if len(f.details) != i+1 || f.details[i] != want {
+			t.Fatalf("%s did not report installation details on confirmation: %+v", tc.path, f.details)
+		}
+		if w := f.request("GET", tc.path, nil, owner); w.Code != http.StatusOK || readinessCalls != i+1 || len(f.details) != i+1 {
+			t.Fatalf("%s status refresh failed or repeated reporting: %d %s", tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestConnectionRetriesFailedInstallationDetailsReport(t *testing.T) {
+	const path = "/api/workspace/account"
+	const warning = "Installation details could not be reported"
+	f := newLicenseFixture(t)
+	owner := f.login(t)
+	token := csrf(t, f.request("GET", "/license", nil, owner))
+	account := licensing.InstalledAccount{ID: 555, Login: "installed-org", Type: "Organization"}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{Account: account}, nil }
+	f.approved, f.detailsFailure = true, true
+	if w := f.request("POST", path, url.Values{"csrf": {token}, "action": {"connect"}}, owner); w.Code != http.StatusAccepted {
+		t.Fatalf("start connection: %d %s", w.Code, w.Body.String())
+	}
+	if w := f.request("GET", path, nil, owner); w.Code != http.StatusOK ||
+		!strings.Contains(w.Body.String(), "Connected") || !strings.Contains(w.Body.String(), warning) {
+		t.Fatalf("failed report did not preserve the connection and show a warning: %d %s", w.Code, w.Body.String())
+	}
+	f.detailsFailure = false
+	if w := f.request("GET", path, nil, owner); w.Code != http.StatusOK || strings.Contains(w.Body.String(), warning) {
+		t.Fatalf("status refresh did not recover reporting: %d %s", w.Code, w.Body.String())
+	}
+	if len(f.details) != 2 || f.details[1].Account != account {
+		t.Fatalf("account-only report was not retried: %+v", f.details)
+	}
+	if w := f.request("GET", path, nil, owner); w.Code != http.StatusOK || len(f.details) != 2 {
+		t.Fatalf("status refresh failed or repeated an acknowledged report: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *testing.T) {
 	f := newLicenseFixture(t)
 	owner := f.login(t)
@@ -794,7 +867,7 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 		t.Fatal("maintenance report published interim versions or skipped account details")
 	}
 	f.h.UpdateSummary = func(context.Context) (lifecycle.Summary, error) {
-		return lifecycle.Summary{AdmissionOpen: true, Installed: "v1.0.0", Available: "v2.0.0", Phase: "prepare", Checked: "2026-10-30T00:00:00Z"}, nil
+		return lifecycle.Summary{AdmissionOpen: true, URL: f.h.LifecycleURL, Installed: "v1.0.0", Available: "v2.0.0", Phase: "prepare", Checked: "2026-10-30T00:00:00Z"}, nil
 	}
 	read()
 	if last := f.details[len(f.details)-1]; last.InstalledVersion != "v1.0.0" || strings.Contains(last.InstalledVersion, "last verified") {

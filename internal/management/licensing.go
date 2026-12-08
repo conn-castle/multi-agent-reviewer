@@ -8,15 +8,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 )
 
 const licensePrefix = "/multi-agent-reviewer/license/"
@@ -50,6 +53,7 @@ type licenseView struct {
 	State, Message, URL, Use, Status string
 	Poll                             bool
 	RetryAfter                       int
+	detailsPending                   bool
 }
 
 type ReviewAdmissionRequest struct {
@@ -373,6 +377,7 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 			}
 			state.Cleanup = append(state.Cleanup, licensePrefix+"claim/"+attempt.ID)
 			state.KeyAttempt = attempt.ID
+			state.DetailsHash = ""
 			state.Pending = nil
 			state.AccountID = license.AccountID
 			state.Use = license.Use
@@ -385,17 +390,20 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 			if _, e = p.syncCacheReconnect(ctx, state, license, p.now()); e != nil {
 				return e
 			}
+			view = connectedLicenseView(state.Use, state.Status)
 			if _, e = p.cleanup(ctx, r); e != nil {
-				view = licenseView{State: "Connected", Message: "The connection is confirmed. Obsolete private credential cleanup needs another refresh.", Use: state.Use, Status: state.Status}
+				view.Message = "The connection is confirmed. Obsolete private credential cleanup needs another refresh."
 				return e
 			}
+			view.detailsPending = true
+			return nil
 		} else if state.KeyAttempt != "" {
 			v, e := p.viewActive(ctx, r)
 			view = v
 			return e
 		}
 		if state.Connection == "connected" {
-			view = licenseView{State: "Connected", Message: "Licensing is connected to your MAR account. Linking starts no review, purchase or trial.", Use: state.Use, Status: state.Status}
+			view = connectedLicenseView(state.Use, state.Status)
 		} else {
 			view = licenseView{State: "Connect your MAR account", Message: "Connect this installation to your MAR account. The approval link includes the code; no credentials to copy."}
 		}
@@ -428,12 +436,18 @@ func (p *LicenseConnection) viewActive(ctx context.Context, r Record) (licenseVi
 		}
 		return licenseView{}, err
 	}
+	view := connectedLicenseView(license.Use, license.Status)
+	view.detailsPending = r.License.DetailsHash == ""
+	return view, nil
+}
+
+func connectedLicenseView(use, status string) licenseView {
 	return licenseView{
 		State:   "Connected",
 		Message: "Licensing is connected to your MAR account. Linking starts no review, purchase or trial.",
-		Use:     license.Use,
-		Status:  license.Status,
-	}, nil
+		Use:     use,
+		Status:  status,
+	}
 }
 
 func disconnectedView() licenseView {
@@ -1176,6 +1190,10 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 		render(r.Context(), w, 503, page{Title: "MAR account connection", User: s.User, Owner: c.Owner, CSRF: s.CSRF, License: &view})
 		return
 	}
+	// ReportDetails can acquire the licensing lock once view has released it.
+	if view.detailsPending && !h.reportLinkedInstallationDetails(r.Context()) {
+		view.Message += " Installation details could not be reported to your MAR account. Refresh connection status or open the workspace to retry."
+	}
 	if api {
 		if start {
 			// As with the HTML redirect, a separate GET performs the first
@@ -1191,6 +1209,44 @@ func (h Handler) licenseConnection(w http.ResponseWriter, r *http.Request, c Con
 		return
 	}
 	render(r.Context(), w, 200, page{Title: "MAR account connection", CSRF: s.CSRF, User: s.User, Owner: c.Owner, License: &view})
+}
+
+func (h Handler) reportLinkedInstallationDetails(ctx context.Context) bool {
+	if h.Readiness == nil {
+		slog.WarnContext(ctx, "installation_details_report_failed", "reason", "github_readiness_unconfigured")
+		return false
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var summary *lifecycle.Summary
+	var reads sync.WaitGroup
+	reads.Go(func() {
+		summary = h.installationUpdateSummary(readCtx, 6*time.Second)
+	})
+	installed, err := h.Readiness(readCtx)
+	if err != nil || installed.Account.ID <= 0 {
+		cancel()
+		reads.Wait()
+		slog.WarnContext(ctx, "installation_details_report_failed", failureAttrs("installation_account_metadata_unavailable", err)...)
+		return false
+	}
+	reads.Wait()
+	return h.sendInstallationDetails(ctx, installed.Account, summary) == nil
+}
+
+func installationUpdateDetails(summary *lifecycle.Summary) licensing.UpdateDetails {
+	if summary == nil || !summary.AdmissionOpen || summary.URL == "" {
+		return licensing.UpdateDetails{}
+	}
+	update := licensing.UpdateDetails{LifecycleURL: summary.URL}
+	if summary.Blocker == "" && summary.Installed != "" && summary.Checked != "" {
+		// The service treats the version fields as one verified observation.
+		// An omitted offer in that observation clears the previously saved offer.
+		update.InstalledVersion = summary.Installed
+		update.AvailableVersion = summary.Available
+		update.VersionChecked = summary.Checked
+	}
+	return update
 }
 
 // ConnectSetup completes the initial account link in the trusted installer.
@@ -1336,9 +1392,9 @@ func (p *LicenseConnection) setupConnected(ctx context.Context, installation str
 	return r.License.Connection == "connected" && r.License.AccountID != "" && r.License.KeyAttempt != "", nil
 }
 
-// ReportDetails retains a delivery receipt bound to the connection and exact
-// display payload. Only changed or unacknowledged details leave customer AWS.
-func (p *LicenseConnection) ReportDetails(ctx context.Context, account licensing.InstalledAccount, updates ...licensing.UpdateDetails) error {
+// ReportDetails shares the same snapshot and delivery rules across status,
+// workspace, installer and scheduled reports.
+func (p *LicenseConnection) ReportDetails(ctx context.Context, account licensing.InstalledAccount, summary *lifecycle.Summary) error {
 	r, err := p.Store.Get(ctx, "licensing", "state")
 	if err != nil {
 		return err
@@ -1350,17 +1406,12 @@ func (p *LicenseConnection) ReportDetails(ctx context.Context, account licensing
 	if err != nil {
 		return err
 	}
-	details := licensing.InstallationDetails{Account: account, DashboardURL: origin + "/"}
-	if len(updates) == 1 {
-		details.UpdateDetails = updates[0]
-	}
-	raw, err := json.Marshal(details)
-	if err != nil {
-		return err
+	details := licensing.InstallationDetails{
+		Account: account, DashboardURL: origin + "/", UpdateDetails: installationUpdateDetails(summary),
 	}
 	detailsForReceipt := details
-	detailsForReceipt.VersionChecked = "" // Report time changes alone do not publish another payload.
-	raw, err = json.Marshal(detailsForReceipt)
+	detailsForReceipt.VersionChecked = "" // A new check time alone does not require delivery.
+	raw, err := json.Marshal(detailsForReceipt)
 	if err != nil {
 		return err
 	}

@@ -14,7 +14,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
-	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
@@ -248,8 +247,5 @@ func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameter
 	if e != nil {
 		return e
 	}
-	if !summary.AdmissionOpen || summary.Blocker != "" {
-		return connection.ReportDetails(ctx, installed.Account)
-	}
-	return connection.ReportDetails(ctx, installed.Account, licensing.UpdateDetails{LifecycleURL: summary.URL, InstalledVersion: summary.Installed, AvailableVersion: summary.Available, VersionChecked: summary.Checked})
+	return connection.ReportDetails(ctx, installed.Account, &summary)
 }

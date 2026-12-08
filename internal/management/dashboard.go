@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 )
 
 // The workspace summarizes saved connection metadata without creating a link,
@@ -54,36 +55,49 @@ func (h Handler) dashboardNext(ctx context.Context, p *page) {
 // Display reporting is separate from dashboardNext, which also runs during
 // review admission. It never starts a review or changes account readiness.
 func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
-	// Both consumers share one bounded observation; reporting gets its own
-	// original budget, so a slow catalog does not starve the independent report.
+	p.Update = h.installationUpdateSummary(ctx, 2*time.Second)
+	if !p.AccountLinked || p.Installation.Account.ID <= 0 || h.Licensing == nil || h.Licensing.Client == nil {
+		return
+	}
+	if err := h.sendInstallationDetails(ctx, p.Installation.Account, p.Update); err != nil {
+		p.AccountConnection = "Connected to your MAR account. Installation account details and dashboard link could not be updated. Reload this workspace to retry."
+		var remote *licensing.Error
+		if errors.As(err, &remote) && remote.Code == "installation_scope_required" {
+			if p.User.ID == p.Owner.ID {
+				p.AccountConnection = "Connected to your MAR account. Open Manage MAR account connection and reconnect to enable account display and direct dashboard links."
+			} else {
+				p.AccountConnection = fmt.Sprintf("Connected to your MAR account. Ask @%s to reconnect MAR to enable account display and direct dashboard links.", p.Owner.Login)
+			}
+		}
+	}
+}
+
+func (h Handler) installationUpdateSummary(ctx context.Context, timeout time.Duration) *lifecycle.Summary {
 	summaryReader := h.UpdateSummary
 	if summaryReader == nil && h.Lifecycle != nil {
 		summaryReader = h.Lifecycle.Summary
 	}
-	if summaryReader != nil {
-		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
-		summary, err := summaryReader(bounded)
-		cancel()
-		if err != nil {
-			slog.WarnContext(ctx, "installation_update_summary_failed", "error_type", fmt.Sprintf("%T", err))
-			summary.Blocker = "Update status could not be read. Open the independent update page to retry."
-			if summary.URL == "" {
-				summary.URL = h.LifecycleURL
-			}
+	if summaryReader == nil {
+		return nil
+	}
+	bounded, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	summary, err := summaryReader(bounded)
+	if err != nil {
+		slog.WarnContext(ctx, "installation_update_summary_failed", "error_type", fmt.Sprintf("%T", err))
+		summary.Blocker = "Update status could not be read. Open the independent update page to retry."
+		if summary.URL == "" {
+			summary.URL = h.LifecycleURL
 		}
-		p.Update = &summary
 	}
-	if !p.AccountLinked || p.Installation.Account.ID <= 0 || h.Licensing == nil || h.Licensing.Client == nil {
-		return
-	}
-	var update licensing.UpdateDetails
-	if p.Update != nil && p.Update.AdmissionOpen && p.Update.Blocker == "" {
-		summary := p.Update
-		update = licensing.UpdateDetails{LifecycleURL: summary.URL, InstalledVersion: summary.Installed, AvailableVersion: summary.Available, VersionChecked: summary.Checked}
-	}
+	return &summary
+}
+
+func (h Handler) sendInstallationDetails(ctx context.Context, account licensing.InstalledAccount, summary *lifecycle.Summary) error {
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := h.Licensing.ReportDetails(bounded, p.Installation.Account, update); err != nil {
+	err := h.Licensing.ReportDetails(bounded, account, summary)
+	if err != nil {
 		attrs := failureAttrs("installation_details_report_failed", err)
 		var remote *licensing.Error
 		if !errors.As(err, &remote) {
@@ -100,13 +114,6 @@ func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
 			level = slog.LevelError
 		}
 		slog.Log(ctx, level, "installation_details_report_failed", attrs...)
-		p.AccountConnection = "Connected to your MAR account. Installation account details and dashboard link could not be updated. Reload this workspace to retry."
-		if remote != nil && remote.Code == "installation_scope_required" {
-			if p.User.ID == p.Owner.ID {
-				p.AccountConnection = "Connected to your MAR account. Open Manage MAR account connection and reconnect to enable account display and direct dashboard links."
-			} else {
-				p.AccountConnection = fmt.Sprintf("Connected to your MAR account. Ask @%s to reconnect MAR to enable account display and direct dashboard links.", p.Owner.Login)
-			}
-		}
 	}
+	return err
 }

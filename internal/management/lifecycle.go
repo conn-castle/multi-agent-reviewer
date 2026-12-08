@@ -13,7 +13,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sf "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -303,8 +302,5 @@ func (h Handler) ReportLifecycle(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	if !summary.AdmissionOpen || summary.Blocker != "" {
-		return h.Licensing.ReportDetails(ctx, installed.Account)
-	}
-	return h.Licensing.ReportDetails(ctx, installed.Account, licensing.UpdateDetails{LifecycleURL: summary.URL, InstalledVersion: summary.Installed, AvailableVersion: summary.Available, VersionChecked: summary.Checked})
+	return h.Licensing.ReportDetails(ctx, installed.Account, &summary)
 }
