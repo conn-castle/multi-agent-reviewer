@@ -7808,6 +7808,12 @@ test("ReviewAdmission gets least-privilege licensing IAM while ReviewStatus, Web
       expect(JSON.stringify(authStatements[0].Condition)).not.toContain(
         '"licensing"',
       );
+      // A skipped review-limit Check saves a manual request and wakes replay.
+      expect(
+        fn.Properties.Environment.Variables.MAR_LIFECYCLE_REPLAY,
+      ).toBeDefined();
+      expect(text).toContain("MultiAgentReviewerLifecycle-Replay*");
+      expect(text).toContain("MultiAgentReviewerLifecyc-Replay*");
     }
   }
 });

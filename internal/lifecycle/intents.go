@@ -50,17 +50,24 @@ func (s Store) Accepted(ctx context.Context, i Intent) (bool, error) {
 }
 
 func (s Store) Accept(ctx context.Context, i Intent) error {
-	return s.accept(ctx, i, nil)
+	return s.accept(ctx, i, nil, true)
+}
+
+// AcceptOnce is Accept with a receipt that never expires, for deliveries whose
+// source stays actionable indefinitely (a skipped Check can be clicked years
+// later). Its delivery can start at most one request for the table's lifetime.
+func (s Store) AcceptOnce(ctx context.Context, i Intent) error {
+	return s.accept(ctx, i, nil, false)
 }
 
 // AcceptPaused couples a new browser delivery to the observed closed epoch.
 // A request prepared after reopen must see this receipt before starting, or
 // the closure check must reject this acceptance; both cannot win.
 func (s Store) AcceptPaused(ctx context.Context, i Intent, epoch int64) error {
-	return s.accept(ctx, i, &epoch)
+	return s.accept(ctx, i, &epoch, true)
 }
 
-func (s Store) accept(ctx context.Context, i Intent, pausedEpoch *int64) error {
+func (s Store) accept(ctx context.Context, i Intent, pausedEpoch *int64, expires bool) error {
 	if i.RepositoryID <= 0 || i.Pull <= 0 || i.Repository == "" || i.Delivery == "" || len(i.Delivery) > 128 || i.InstallationID <= 0 {
 		return errors.New("waiting request identity is invalid")
 	}
@@ -95,7 +102,9 @@ func (s Store) accept(ctx context.Context, i Intent, pausedEpoch *int64) error {
 		}
 		d := maintenance.Key(deliveryKey)
 		d["data"] = maintenance.S(string(mustJSON(original)))
-		d["expires"] = maintenance.N(time.Now().Add(deliveryReceiptTTL).Unix())
+		if expires {
+			d["expires"] = maintenance.N(time.Now().Add(deliveryReceiptTTL).Unix())
+		}
 		items := []types.TransactWriteItem{{Put: p}, {Put: &types.Put{TableName: aws.String(s.Table), Item: d, ConditionExpression: aws.String("attribute_not_exists(pk)")}}}
 		if pausedEpoch != nil {
 			items = append(items, types.TransactWriteItem{ConditionCheck: &types.ConditionCheck{TableName: aws.String(s.Table), Key: maintenance.Key(maintenance.Control), ConditionExpression: aws.String("admission_open=:closed AND admission_epoch=:epoch"), ExpressionAttributeValues: map[string]types.AttributeValue{":closed": &types.AttributeValueMemberBOOL{Value: false}, ":epoch": maintenance.N(*pausedEpoch)}}})

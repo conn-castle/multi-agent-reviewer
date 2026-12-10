@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -46,6 +47,8 @@ type Controller struct {
 	Authorize                func(context.Context, int64) (bool, error)
 	GitHub                   func(context.Context, string) (reviewstatus.GitHub, error)
 	Deployment               func(context.Context) (deployment.Snapshot, error)
+	// StartManualReview durably accepts a waiting manual review request.
+	StartManualReview func(context.Context, lifecycle.Intent) error
 }
 
 func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, arn string) (bool, error) {
@@ -137,6 +140,9 @@ func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionReques
 	if root.RunID == "" {
 		return "", c.withoutRoot(ctx, a)
 	}
+	if a.Identifier == reviewstatus.RunReviewAction {
+		return "", failure.New("Run review does not apply to a recoverable review")
+	}
 	r, err := c.verify(ctx, a, root)
 	if err != nil {
 		return "", err
@@ -149,16 +155,22 @@ func (c Controller) validAction(a reviewstatus.CheckActionRequest) bool {
 		a.SenderID > 0 && a.CheckID > 0 && a.Generation >= 0 &&
 		artifacts.ValidID(a.RunID) && artifacts.ValidSHA256(a.Delivery) &&
 		(a.Action == "requested_action" || a.Action == "rerequested") &&
-		(a.Action != "requested_action" || a.Identifier == reviewstatus.ResumeAction)
+		(a.Action != "requested_action" || a.Identifier == reviewstatus.ResumeAction || a.Identifier == reviewstatus.RunReviewAction)
 }
 
 func (c Controller) withoutRoot(ctx context.Context, a reviewstatus.CheckActionRequest) error {
-	// A capped head's skipped Check never gets a root: nothing ran.
-	if capped, err := c.limitReached(ctx, a.RunID); err != nil || capped {
-		if capped {
-			slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "review_limit_reached")
-		}
+	// A capped head's skipped Check never gets a root: nothing ran. Re-run or
+	// Run review on it requests a manual review instead.
+	admission, err := c.readAdmission(ctx, a.RunID)
+	if err != nil {
 		return err
+	}
+	if admission != nil && admission.Admission.Rejection == "review_limit_reached" {
+		if a.Action == "requested_action" && a.Identifier == reviewstatus.ResumeAction {
+			slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "review_limit_reached")
+			return nil
+		}
+		return c.manualReviewFromSkipped(ctx, a, *admission)
 	}
 	// The completed Check can exist before Offer registers a root. Do not
 	// record this delivery: success would drop the click, and a receipt
@@ -167,6 +179,61 @@ func (c Controller) withoutRoot(ctx context.Context, a reviewstatus.CheckActionR
 	// gets a root exhausts those retries unused.
 	slog.InfoContext(ctx, "review_resume_stale_check", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "no_recovery_root")
 	return failure.New("recovery root is not registered yet")
+}
+
+// manualReviewFromSkipped turns an authorized action on a skipped review-limit
+// Check into the same waiting manual request the workspace saves: replay
+// rechecks authorization and reviews the PR's current head. The run's stored
+// artifacts and GitHub's copy of the Check, not the webhook, identify the PR.
+// Every request from one skipped Check shares the run's delivery identity and
+// a receipt that never expires, so the Check starts at most one review. Only
+// this path writes that receipt, after Handle authorizes the sender; the
+// webhook refuses these requests while paused.
+func (c Controller) manualReviewFromSkipped(ctx context.Context, a reviewstatus.CheckActionRequest, admission cloudstage.AdmissionHandoff) error {
+	if a.Generation != 0 {
+		return failure.New("skipped Check event has a recovery generation")
+	}
+	if c.StartManualReview == nil {
+		return failure.New("manual review submission is unavailable")
+	}
+	key, err := artifacts.RunKey(a.RunID, cloudstage.StoredInputPath)
+	if err != nil {
+		return err
+	}
+	var raw bytes.Buffer
+	if _, _, err := c.Store.GetExact(ctx, c.Bucket, key, &raw, artifacts.MaxManifestBytes); err != nil {
+		return err
+	}
+	input, err := cloudstage.DecodeExecutionInput(raw.Bytes())
+	if err != nil {
+		return err
+	}
+	if input.RunID != a.RunID || input.Repository != a.Repository || input.PullNumber < 1 ||
+		admission.RepositoryID != a.RepositoryID || admission.Admission.Head != a.Head {
+		return failure.New("skipped Check event differs from its canonical review request")
+	}
+	gh, err := c.GitHub(ctx, input.Repository)
+	if err != nil {
+		return err
+	}
+	check, err := gh.ReadCheck(ctx, input.Repository, a.CheckID)
+	if err != nil {
+		return err
+	}
+	if check.ID != a.CheckID || check.App.ID != c.AppID || check.Head != admission.Admission.Head || !reviewstatus.ReviewLimitCheck(check, a.RunID) {
+		return failure.New("GitHub Check differs from canonical skipped review")
+	}
+	err = c.StartManualReview(ctx, lifecycle.Intent{RepositoryID: admission.RepositoryID, Repository: input.Repository, Pull: input.PullNumber, SenderID: a.SenderID, InstallationID: a.InstallationID, Delivery: reviewstatus.SkippedCheckDelivery(a.RunID), Kind: "manual"})
+	if errors.Is(err, lifecycle.ErrDeliveryConflict) {
+		// Another administrator already spent this Check's one request.
+		slog.InfoContext(ctx, "review_limit_manual_reused", "run_id", a.RunID, "check_id", a.CheckID)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	slog.InfoContext(ctx, "review_limit_manual_requested", "run_id", a.RunID, "check_id", a.CheckID, "pull_number", input.PullNumber, "action", a.Action)
+	return nil
 }
 
 // resume holds one verified delivery for an existing recovery root.
@@ -446,21 +513,17 @@ func resumeExecution(machine, run string, generation int64) string {
 	return executionARN(machine, fmt.Sprintf("resume-%s-%d", run, generation))
 }
 
-// limitReached reports whether admission recorded this run as a capped head.
-// An absent policy result is not a cap.
-func (c Controller) limitReached(ctx context.Context, run string) (bool, error) {
+// readAdmission decodes the run's admission record; nil means none exists.
+func (c Controller) readAdmission(ctx context.Context, run string) (*cloudstage.AdmissionHandoff, error) {
 	body, err := c.readAdmissionArtifact(ctx, run)
-	if err != nil {
-		return false, err
-	}
-	if body == nil {
-		return false, nil
+	if err != nil || body == nil {
+		return nil, err
 	}
 	h, err := cloudstage.DecodeAdmissionRecord(body, run)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return h.Admission.Rejection == "review_limit_reached", nil
+	return &h, nil
 }
 
 func (c Controller) readAdmissionArtifact(ctx context.Context, run string) ([]byte, error) {

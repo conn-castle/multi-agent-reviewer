@@ -28,6 +28,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -234,6 +235,8 @@ type fixture struct {
 	action     reviewstatus.CheckActionRequest
 	native     map[string]int
 	published  bool
+	conclusion string
+	title      string
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -287,7 +290,7 @@ func newFixture(t *testing.T) *fixture {
 		if strings.Contains(r.URL.Path, "check-runs") {
 			var id int64
 			fmt.Sscanf(r.URL.Path, "/repos/acme/repo/check-runs/%d", &id)
-			fmt.Fprintf(w, `{"id":%d,"name":"Multi-Agent Review","external_id":%q,"head_sha":%q,"app":{"id":9,"slug":"mar"}}`, id, reviewstatus.CheckExternalID(runID, id-7), manifest.HeadCommit)
+			fmt.Fprintf(w, `{"id":%d,"name":"Multi-Agent Review","status":"completed","conclusion":%q,"output":{"title":%q},"external_id":%q,"head_sha":%q,"app":{"id":9,"slug":"mar"}}`, id, f.conclusion, f.title, reviewstatus.CheckExternalID(runID, id-7), manifest.HeadCommit)
 			return
 		}
 		if f.published {
@@ -732,18 +735,81 @@ func TestRerunBeforeRootRegistrationStaysRetryable(t *testing.T) {
 	}
 }
 
-// A capped head's skipped Check never gets a recovery root. Re-run on it is
-// ignored instead of failing the serialized reporter until retries run out;
-// an ordinary run without a root stays retryable (above).
-func TestRerunOfCappedHeadIsIgnored(t *testing.T) {
+// A capped head's skipped Check never gets a recovery root. An administrator's
+// Re-run or Run review on it saves a manual review request for the PR named by
+// the run's stored input. Every delivery for one Check carries the same request
+// identity, so the lifecycle store accepts it once.
+func cappedFixture(t *testing.T) (*fixture, *[]lifecycle.Intent) {
 	f := newFixture(t)
 	f.pr.r = reviewprogress.Recovery{}
+	f.conclusion, f.title = "skipped", "Not reviewed — automatic review limit reached"
 	put(t, f.s, cloudstage.AdmissionPath, encoded(cloudstage.AdmissionHandoff{Schema: cloudstage.AdmissionSchema, InputSHA256: strings.Repeat("f", 64), RepositoryID: 42, Admission: reviewprogress.Admission{RunID: runID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Rejection: "review_limit_reached"}}))
+	saved := &[]lifecycle.Intent{}
+	f.controller.StartManualReview = func(_ context.Context, i lifecycle.Intent) error {
+		*saved = append(*saved, i)
+		return nil
+	}
+	f.action.Identifier = reviewstatus.RunReviewAction
+	return f, saved
+}
+
+func TestSkippedLimitCheckRequestsManualReview(t *testing.T) {
+	f, saved := cappedFixture(t)
 	rerun := f.action
-	rerun.Action = "rerequested"
-	arn, err := f.controller.Handle(context.Background(), rerun)
-	if err != nil || arn != "" || f.ex.starts != 0 || f.pr.receipts[rerun.Delivery] {
-		t.Fatalf("arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+	rerun.Action, rerun.Identifier, rerun.Delivery, rerun.SenderID = "rerequested", "", strings.Repeat("e", 64), 2
+	for _, a := range []reviewstatus.CheckActionRequest{f.action, rerun} {
+		if arn, err := f.controller.Handle(context.Background(), a); err != nil || arn != "" {
+			t.Fatalf("action=%s arn=%q err=%v", a.Action, arn, err)
+		}
+	}
+	want := lifecycle.Intent{RepositoryID: 42, Repository: "acme/repo", Pull: 31, SenderID: 1, InstallationID: 8, Delivery: reviewstatus.SkippedCheckDelivery(runID), Kind: "manual"}
+	again := want
+	again.SenderID = 2
+	if len(*saved) != 2 || (*saved)[0] != want || (*saved)[1] != again || len(want.Delivery) != 64 || want.Delivery == f.action.Delivery || f.ex.starts != 0 {
+		t.Fatalf("saved=%+v starts=%d", *saved, f.ex.starts)
+	}
+	// The store refusing another administrator's repeat is success, not a
+	// retry; any other failure keeps the delivery retryable.
+	injected := errors.New("lifecycle table throttled")
+	for _, c := range []struct{ store, want error }{{lifecycle.ErrDeliveryConflict, nil}, {injected, injected}} {
+		f.controller.StartManualReview = func(context.Context, lifecycle.Intent) error { return c.store }
+		if _, err := f.controller.Handle(context.Background(), f.action); !errors.Is(err, c.want) || (c.want == nil && err != nil) {
+			t.Fatalf("store=%v err=%v", c.store, err)
+		}
+	}
+}
+
+func TestSkippedLimitCheckRefusals(t *testing.T) {
+	type action = reviewstatus.CheckActionRequest
+	for name, mutate := range map[string]func(*fixture, *action){
+		"ignored: sender is not an administrator": func(f *fixture, _ *action) {
+			f.controller.Authorize = func(context.Context, int64) (bool, error) { return false, nil }
+		},
+		"ignored: Resume action":          func(_ *fixture, a *action) { a.Identifier = reviewstatus.ResumeAction },
+		"event head differs":              func(_ *fixture, a *action) { a.Head = strings.Repeat("c", 40) },
+		"event repository ID differs":     func(_ *fixture, a *action) { a.RepositoryID = 43 },
+		"event repository name differs":   func(_ *fixture, a *action) { a.Repository = "acme/other" },
+		"GitHub Check is not skipped":     func(f *fixture, _ *action) { f.conclusion = "failure" },
+		"GitHub Check is another skip":    func(f *fixture, _ *action) { f.title = "Not reviewed — no changes" },
+		"GitHub Check is another attempt": func(_ *fixture, a *action) { a.Generation, a.CheckID = 1, 8 },
+		"run was not capped":              func(f *fixture, _ *action) { delete(f.s.objects, "runs/"+runID+"/"+cloudstage.AdmissionPath) },
+		"manual submission unconfigured":  func(f *fixture, _ *action) { f.controller.StartManualReview = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, saved := cappedFixture(t)
+			a := f.action
+			mutate(f, &a)
+			arn, err := f.controller.Handle(context.Background(), a)
+			if arn != "" || (err == nil) != strings.HasPrefix(name, "ignored") || len(*saved) != 0 || f.ex.starts != 0 {
+				t.Fatalf("arn=%q err=%v saved=%+v starts=%d", arn, err, *saved, f.ex.starts)
+			}
+		})
+	}
+	// Run review never resumes a run that has a recovery root.
+	f := newFixture(t)
+	f.action.Identifier = reviewstatus.RunReviewAction
+	if arn, err := f.controller.Handle(context.Background(), f.action); arn != "" || err == nil || f.ex.starts != 0 || f.pr.r.Generation != 0 {
+		t.Fatalf("arn=%q err=%v starts=%d root=%+v", arn, err, f.ex.starts, f.pr.r)
 	}
 }
 

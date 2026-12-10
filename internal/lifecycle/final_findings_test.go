@@ -521,6 +521,32 @@ func TestDeliveryReceiptSetsThirtyDayTTLWithoutExpiringIntents(t *testing.T) {
 	}
 }
 
+// A skipped Check stays clickable indefinitely, so its one-request receipt
+// must outlive the 30-day TTL that bounds ordinary deliveries.
+func TestAcceptOnceReceiptNeverExpiresAndRefusesAnotherRequest(t *testing.T) {
+	store, api := localStore(t)
+	ctx := context.Background()
+	i := Intent{RepositoryID: 1, Repository: "owner/repo", Pull: 2, InstallationID: 3, SenderID: 4, Delivery: "skipped-check-delivery", Kind: "manual"}
+	if e := store.AcceptOnce(ctx, i); e != nil {
+		t.Fatal(e)
+	}
+	deliv, e := api.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(store.Table), Key: maintenance.Key("delivery/" + fingerprint(i.Delivery)), ConsistentRead: aws.Bool(true)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(deliv.Item) == 0 {
+		t.Fatal("delivery receipt was not written")
+	}
+	if _, hasTTL := deliv.Item["expires"]; hasTTL {
+		t.Fatalf("one-request receipt must not expire: %+v", deliv.Item)
+	}
+	other := i
+	other.SenderID = 5
+	if e := store.AcceptOnce(ctx, other); !errors.Is(e, ErrDeliveryConflict) {
+		t.Fatalf("second sender err=%v, want ErrDeliveryConflict", e)
+	}
+}
+
 func TestReplayCursorsTolerateConcurrentErrStaleAndStatusConflict(t *testing.T) {
 	store, api := localStore(t)
 	ctx := context.Background()

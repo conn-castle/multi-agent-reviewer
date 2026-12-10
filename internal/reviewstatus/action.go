@@ -2,6 +2,8 @@ package reviewstatus
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -20,6 +22,8 @@ const licenseResumeDescription = "Retry after resolving licensing access"
 const checkSummaryLimit = 65535
 
 const ResumeAction = "resume_review"
+const RunReviewAction = "run_review"
+const runReviewDescription = "Start a manual review of this PR"
 
 // CheckExternalID separates a GitHub attempt from its unchanged logical run.
 func CheckExternalID(run string, generation int64) string {
@@ -42,6 +46,22 @@ func ParseCheckExternalID(id string) (string, int64, error) {
 		return "", 0, failure.New("invalid Check recovery identity")
 	}
 	return run, generation, nil
+}
+
+// ReviewLimitCheck reports whether c is the original skipped Check posted when
+// the automatic review limit stopped run's review. Callers verify the app.
+func ReviewLimitCheck(c CheckIdentity, run string) bool {
+	return c.RunID == CheckExternalID(run, 0) && c.Name == CheckName && c.Status == "completed" &&
+		c.Conclusion == "skipped" && c.Output.Title == limitTitle
+}
+
+// SkippedCheckDelivery is the waiting-request delivery identity of every
+// manual review requested from run's skipped review-limit Check. Sharing it
+// across webhook deliveries, clicks and administrators lets the lifecycle
+// receipt start at most one review per skipped Check.
+func SkippedCheckDelivery(run string) string {
+	sum := sha256.Sum256([]byte("skipped-check-review:" + run))
+	return hex.EncodeToString(sum[:])
 }
 
 type Action struct {

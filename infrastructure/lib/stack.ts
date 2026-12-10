@@ -294,7 +294,11 @@ export class ReviewerStack extends cdk.Stack {
           );
           child.addEnvironment("MAR_CATALOG_URL", catalogURL.valueAsString);
         }
-        if (child === mgmt.management || child === workflow.webhook)
+        if (
+          child === mgmt.management ||
+          child === workflow.webhook ||
+          child === workflow.reporting
+        )
           child.addEnvironment(
             "MAR_LIFECYCLE_REPLAY",
             ssm.StringParameter.valueForStringParameter(
@@ -447,18 +451,27 @@ export class ReviewerStack extends cdk.Stack {
         dynamoKeyCfnPolicy,
       );
     }
-    for (const caller of [mgmt.management, workflow.webhook])
+    for (const caller of [
+      mgmt.management,
+      workflow.webhook,
+      workflow.reporting,
+    ])
       caller.addToRolePolicy(
         new iam.PolicyStatement({
           actions: ["lambda:InvokeFunction"],
+          // CloudFormation may truncate the stack-name prefix of the
+          // generated replay function name; grant both forms it can take.
           resources: [
+            "MultiAgentReviewerLifecycle-Replay*",
+            "MultiAgentReviewerLifecyc-Replay*",
+          ].map((resourceName) =>
             this.formatArn({
               service: "lambda",
               resource: "function",
-              resourceName: "MultiAgentReviewerLifecycle-Replay*",
+              resourceName,
               arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
             }),
-          ],
+          ),
         }),
       );
     new cdk.CfnOutput(this, "HostedOutputsParameter", {

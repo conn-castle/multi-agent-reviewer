@@ -1245,10 +1245,11 @@ func (r Reporter) reportLimit(ctx context.Context, req cloudstage.PrepareRequest
 	} else {
 		fmt.Fprintf(&summary, "Shared review checkpoint at that time: `%s`. This trigger reviewed no changes after it; a review still running then, or a later manual review, may cover them. %s\n\n", checkpoint.Head, prepare.SharedCheckpointNote)
 	}
-	fmt.Fprintf(&summary, "To review newer changes, an operator can start a manual review of PR #%d, or raise the automatic follow-up limit in review settings and push a new commit; raising the limit does not review commits already skipped. GitHub **Re-run** does not start a review.\n\n", req.PullNumber)
+	fmt.Fprintf(&summary, "To review newer changes, the MAR owner or a management administrator can choose **Run review** on this Check, re-request this Check through GitHub's Checks API, or start a manual review of PR #%d in the MAR workspace; each reviews the pull request's latest commit. Raising the automatic follow-up limit in review settings and pushing a new commit also works; raising the limit does not review commits already skipped.\n\n", req.PullNumber)
 	fmt.Fprintf(&summary, "Run `%s` · PR #%d\n\nThis Check records a skipped automatic review. It does not certify review coverage or whether the code should merge.\n", req.RunID, req.PullNumber)
 	check := Check{Name: CheckName, RunID: CheckExternalID(req.RunID, 0), Head: head, Status: "completed", Conclusion: "skipped",
 		DetailsURL: pullRequestURL(req.Repository, req.PullNumber),
+		Actions:    []Action{{Label: "Run review", Description: runReviewDescription, Identifier: RunReviewAction}},
 		Output:     Output{Title: limitTitle, Summary: summary.String()}}
 	finish := telemetry.Start(ctx, "github_check_update")
 	github, err := r.mintCheckClient(ctx, req.Repository)

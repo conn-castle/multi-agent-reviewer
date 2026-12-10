@@ -34,6 +34,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -1408,5 +1409,31 @@ func TestAdmissionModeExtractionAndDispatch(t *testing.T) {
 	var invErr messages.InvokeResponse_Error
 	if !errors.As(err, &invErr) || invErr.Type != "AdmissionFailed.invalid_request" {
 		t.Fatalf("invalid mode err = %#v (type=%s)", err, invErr.Type)
+	}
+}
+
+// The reporter that handles Check actions refuses to start without the
+// lifecycle table and replay function, so a misconfigured deployment fails at
+// startup instead of on the first Run review click.
+func TestResumeReporterRequiresManualReviewConfiguration(t *testing.T) {
+	client := sfn.New(sfn.Options{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}})
+	for _, missing := range []string{"MAR_LIFECYCLE_TABLE", "MAR_LIFECYCLE_REPLAY"} {
+		t.Run(missing, func(t *testing.T) {
+			values := map[string]string{"MAR_RESUME_AUTHORIZER": "authorizer", "MAR_LIFECYCLE_TABLE": "lifecycle", "MAR_LIFECYCLE_REPLAY": "replay"}
+			for key, value := range githubEnv {
+				values[key] = value
+			}
+			values["MAR_STATUS_QUEUE_ARN"] = "arn:aws:sqs:us-east-1:123456789012:status.fifo"
+			delete(values, missing)
+			built := false
+			handler, err := newHandler("", env(values), awsClients{SFN: client, ManualReview: func(string, string) func(context.Context, lifecycle.Intent) error {
+				built = true
+				return nil
+			}})
+			var startup *startupError
+			if handler != nil || !errors.As(err, &startup) || startup.Reason != "manual_review_unavailable" || built {
+				t.Fatalf("handler=%v err=%v built=%t", handler, err, built)
+			}
+		})
 	}
 }

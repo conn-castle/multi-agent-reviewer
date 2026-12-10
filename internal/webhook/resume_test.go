@@ -23,22 +23,23 @@ func TestSignedCheckActionsNeverStartFreshReview(t *testing.T) {
 	for _, c := range []struct {
 		action     string
 		generation int64
-	}{{"requested_action", 0}, {"rerequested", 0}, {"requested_action", 2}, {"rerequested", 2}} {
+		identifier string
+	}{{"requested_action", 0, "resume_review"}, {"rerequested", 0, ""}, {"requested_action", 2, "resume_review"}, {"rerequested", 2, ""}, {"requested_action", 0, "run_review"}} {
 		action := c.action
-		t.Run(fmt.Sprintf("%s/%d", action, c.generation), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/%d/%s", action, c.generation, c.identifier), func(t *testing.T) {
 			db := &fakeLifecycle{}
 			h := testHandler(db)
 			calls := 0
 			h.Resume = func(_ context.Context, a reviewstatus.CheckActionRequest) error {
 				calls++
-				if a.Generation != c.generation || a.SenderID != 77 || a.CheckID != 88 || a.RunID != "abcdefghijklmnop" || len(a.Delivery) != 64 {
+				if a.Generation != c.generation || a.Identifier != c.identifier || a.SenderID != 77 || a.CheckID != 88 || a.RunID != "abcdefghijklmnop" || len(a.Delivery) != 64 {
 					t.Fatalf("identity=%+v", a)
 				}
 				return nil
 			}
 			req := signedRequest("")
 			req.Headers["x-github-event"] = "check_run"
-			req.Body = `{"action":"` + action + `","requested_action":{"identifier":"resume_review"},"sender":{"id":77},"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"check_run":{"id":88,"external_id":"` + reviewstatus.CheckExternalID("abcdefghijklmnop", c.generation) + `","head_sha":"` + strings.Repeat("a", 40) + `","app":{"id":9}},"pull_requests":[{"number":999}]}`
+			req.Body = `{"action":"` + action + `","requested_action":{"identifier":"` + c.identifier + `"},"sender":{"id":77},"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"check_run":{"id":88,"external_id":"` + reviewstatus.CheckExternalID("abcdefghijklmnop", c.generation) + `","head_sha":"` + strings.Repeat("a", 40) + `","app":{"id":9}},"pull_requests":[{"number":999}]}`
 			sign := func() {
 				mac := hmac.New(sha256.New, []byte("synthetic-secret"))
 				mac.Write([]byte(req.Body))
@@ -142,5 +143,57 @@ func TestPausedCheckActionSavesCanonicalRequest(t *testing.T) {
 				t.Fatalf("paused request did not use canonical PR and authorized sender: %+v", intent)
 			}
 		})
+	}
+}
+
+// A skipped review-limit Check may start one review in total, and only an
+// administrator may spend it. The webhook cannot authorize, so a paused click
+// (here from a contributor) saves nothing; after reopen an administrator's
+// click reaches the reporter and its request is still available.
+func TestPausedSkippedCheckCannotSpendItsReview(t *testing.T) {
+	db := &fakeLifecycle{closed: true}
+	h := testHandler(db)
+	h.Store = canonicalInput{}
+	var queued []reviewstatus.CheckActionRequest
+	h.Resume = func(_ context.Context, a reviewstatus.CheckActionRequest) error {
+		queued = append(queued, a)
+		return nil
+	}
+	send := func(sender int, action, identifier, title string) int {
+		t.Helper()
+		body := fmt.Sprintf(`{"action":%q,"requested_action":{"identifier":%q},"sender":{"id":%d},"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"check_run":{"id":88,"name":"Multi-Agent Review","status":"completed","conclusion":"skipped","output":{"title":%q},"external_id":"abcdefghijklmnop","head_sha":"%s","app":{"id":9}}}`,
+			action, identifier, sender, title, strings.Repeat("a", 40))
+		req := signedBody(body, signature(body))
+		req.Headers["x-github-event"] = "check_run"
+		out, err := h.Handle(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.StatusCode
+	}
+	const limit = "Not reviewed — automatic review limit reached"
+	if code := send(66, "requested_action", "resume_review", limit); code != 200 || db.writes != 0 {
+		t.Fatalf("Resume on a skipped Check: status=%d writes=%d", code, db.writes)
+	}
+	if code := send(66, "requested_action", "run_review", "Not reviewed — no changes"); code != 200 || db.writes != 0 {
+		t.Fatalf("Run review on another Check: status=%d writes=%d", code, db.writes)
+	}
+	for _, action := range []string{"requested_action", "rerequested"} {
+		identifier := "run_review"
+		if action == "rerequested" {
+			identifier = ""
+		}
+		if code := send(66, action, identifier, limit); code != 503 || db.writes != 0 || len(queued) != 0 {
+			t.Fatalf("paused %s: status=%d writes=%d queued=%d", action, code, db.writes, len(queued))
+		}
+	}
+	db.closed = false
+	if code := send(77, "requested_action", "run_review", limit); code != 202 || len(queued) != 1 || queued[0].SenderID != 77 || db.writes != 0 {
+		t.Fatalf("reopened click: status=%d queued=%+v writes=%d", code, queued, db.writes)
+	}
+	// The reporter, having authorized sender 77, saves the Check's request.
+	authorized := lifecycle.Intent{RepositoryID: 42, Repository: "acme/widget", Pull: 79, SenderID: 77, InstallationID: 123, Delivery: reviewstatus.SkippedCheckDelivery("abcdefghijklmnop"), Kind: "manual"}
+	if err := h.Lifecycle.AcceptOnce(t.Context(), authorized); err != nil || db.writes != 1 {
+		t.Fatalf("authorized request err=%v writes=%d", err, db.writes)
 	}
 }

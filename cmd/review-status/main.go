@@ -39,6 +39,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacapacity"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
@@ -84,6 +85,31 @@ type awsClients struct {
 	SFN           reviewstatus.Executions
 	SSM           parameterClient
 	LicenseClient *licensing.Client
+	// ManualReview builds the submission for requests from skipped
+	// review-limit Checks; only the reporter that handles Check actions uses it.
+	ManualReview func(table, replay string) func(context.Context, lifecycle.Intent) error
+}
+
+// manualReview returns a submitter that saves a waiting manual review request
+// once per delivery and wakes replay, as the webhook does for pull request
+// events. cfg is not maintenance-gated: a request saved as a pause begins
+// waits for reviews to reopen.
+func manualReview(cfg aws.Config) func(table, replay string) func(context.Context, lifecycle.Intent) error {
+	return func(table, replay string) func(context.Context, lifecycle.Intent) error {
+		life := lifecycle.Store{API: dynamodb.NewFromConfig(cfg), Table: table}
+		kick := awslambda.NewFromConfig(cfg)
+		return func(ctx context.Context, intent lifecycle.Intent) error {
+			logctx.Phase(ctx, "accept_waiting_review")
+			if err := life.AcceptOnce(ctx, intent); err != nil {
+				return err
+			}
+			logctx.Phase(ctx, "wake_review_replay")
+			if _, err := kick.Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(replay), InvocationType: "Event", Payload: []byte(`{}`)}); err != nil {
+				slog.WarnContext(ctx, "waiting_request_kick_failed", logctx.CauseOf(err).Attr())
+			}
+			return nil
+		}
+	}
 }
 
 // readOnlyParameters exposes GetParameter only so ReviewAdmission can never
@@ -129,6 +155,7 @@ func main() {
 	clients := awsClients{
 		ECR: ecr.NewFromConfig(cfg), DynamoDB: dynamodb.NewFromConfig(cfg),
 		SFN: sfn.NewFromConfig(cfg), SSM: ssm.NewFromConfig(cfg), ECS: ecs.NewFromConfig(cfg), Lambda: awslambda.NewFromConfig(cfg),
+		ManualReview: manualReview(rawConfig),
 	}
 	if mode != "ecs-stopped" {
 		clients.S3 = s3.NewFromConfig(cfg)
@@ -470,7 +497,11 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 		if !ok {
 			return nil, &startupError{Reason: "recovery_executions_unavailable"}
 		}
-		controller := recovery.Controller{Store: reporter.Evidence, Progress: progress, SFN: executions, Tasks: c.ECS, Cluster: env("MAR_CLUSTER_ARN"), Machine: env("MAR_STATE_MACHINE_ARN"), Bucket: bucket, AppID: appID, InstallationID: installation, GitHub: reporter.GitHub,
+		table, replay := env("MAR_LIFECYCLE_TABLE"), env("MAR_LIFECYCLE_REPLAY")
+		if table == "" || replay == "" || c.ManualReview == nil {
+			return nil, &startupError{Reason: "manual_review_unavailable"}
+		}
+		controller := recovery.Controller{Store: reporter.Evidence, Progress: progress, SFN: executions, Tasks: c.ECS, Cluster: env("MAR_CLUSTER_ARN"), Machine: env("MAR_STATE_MACHINE_ARN"), Bucket: bucket, AppID: appID, InstallationID: installation, GitHub: reporter.GitHub, StartManualReview: c.ManualReview(table, replay),
 			Authorize: func(ctx context.Context, id int64) (bool, error) {
 				raw, _ := json.Marshal(management.PaidAuthorization{SenderID: id})
 				// Authorization only reads the current identity/grant; safe SDK retries

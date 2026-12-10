@@ -240,7 +240,7 @@ func (h Handler) authenticate(d *delivery, req events.LambdaFunctionURLRequest) 
 }
 
 func (h Handler) resumeCheckRun(d *delivery, body []byte, deliveryID string) events.LambdaFunctionURLResponse {
-	a, err := decodeCheckAction(body, deliveryID)
+	a, limit, err := decodeCheckAction(body, deliveryID)
 	if err != nil {
 		return d.reply(400, "invalid Check action")
 	}
@@ -258,14 +258,14 @@ func (h Handler) resumeCheckRun(d *delivery, body []byte, deliveryID string) eve
 		return d.fail("read_resume_admission", e, 503, "review request acceptance could not be confirmed")
 	}
 	if !open {
-		return h.savePausedCheck(d, *a)
+		return h.savePausedCheck(d, *a, limit)
 	}
 	if h.Resume == nil {
 		return d.reply(503, "review recovery is unavailable")
 	}
 	if err = h.Resume(d.ctx, *a); err != nil {
 		if errors.Is(err, maintenance.ErrPaused) {
-			return h.savePausedCheck(d, *a)
+			return h.savePausedCheck(d, *a, limit)
 		}
 		d.cause = err
 		return d.reply(503, "resume request could not be queued; redeliver from GitHub")
@@ -276,7 +276,19 @@ func (h Handler) resumeCheckRun(d *delivery, body []byte, deliveryID string) eve
 // A resume arriving while paused joins the same latest-eligible-PR catch-up
 // contract as other requests. Read its canonical saved input to identify the PR;
 // never trust a webhook-supplied PR or acknowledge before the retained write.
-func (h Handler) savePausedCheck(d *delivery, action reviewstatus.CheckActionRequest) events.LambdaFunctionURLResponse {
+// A skipped review-limit Check is different: its one manual review is spent by
+// a permanent receipt that only the reporter writes, after it confirms the
+// sender is an administrator. Saving here, before authorization, would let any
+// contributor's paused click spend or block it, so the request is refused and
+// must be repeated (or redelivered) after the update.
+func (h Handler) savePausedCheck(d *delivery, action reviewstatus.CheckActionRequest, limit bool) events.LambdaFunctionURLResponse {
+	// Each button belongs to one kind of Check; anything else is stale or forged.
+	if limit && action.Identifier == reviewstatus.ResumeAction || !limit && action.Identifier == reviewstatus.RunReviewAction {
+		return d.reply(200, "Check action ignored")
+	}
+	if limit {
+		return d.reply(503, "reviews are paused for an update; request the review from this Check again, or redeliver, after it finishes")
+	}
 	st, e := h.Lifecycle.Read(d.ctx)
 	if e != nil {
 		return d.fail("read_resume_binding", e, 503, "review request storage is unavailable")

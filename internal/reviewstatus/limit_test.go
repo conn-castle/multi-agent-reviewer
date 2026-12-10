@@ -47,12 +47,12 @@ func TestLimitReportsOneSkippedCheckOnResolvedHead(t *testing.T) {
 		t.Fatalf("checks=%+v eyes=%d", h.checks, h.eyes)
 	}
 	c := h.checks[0]
-	if c.Head != head || c.RunID != runID || c.Status != "completed" || c.Conclusion != "skipped" || len(c.Actions) != 0 || c.Output.Title != "Not reviewed — automatic review limit reached" {
+	if c.Head != head || c.RunID != runID || c.Status != "completed" || c.Conclusion != "skipped" || len(c.Actions) != 1 || c.Actions[0] != (Action{Label: "Run review", Description: "Start a manual review of this PR", Identifier: "run_review"}) || c.Output.Title != "Not reviewed — automatic review limit reached" {
 		t.Fatalf("check=%+v", c)
 	}
 	// Statements are scoped to this trigger's admission-time snapshot, which a
 	// later manual review of the same commit cannot make false.
-	for _, want := range []string{"Not reviewed by this automatic trigger", "no reviewer ran", "Shared review checkpoint at that time: `" + checkpoint + "`", "This trigger reviewed no changes after it", "a reviewer that failed or was added since then does not separately review", "does not certify review coverage"} {
+	for _, want := range []string{"Not reviewed by this automatic trigger", "no reviewer ran", "Shared review checkpoint at that time: `" + checkpoint + "`", "This trigger reviewed no changes after it", "choose **Run review** on this Check, re-request this Check through GitHub's Checks API", "a reviewer that failed or was added since then does not separately review", "does not certify review coverage"} {
 		if !strings.Contains(c.Output.Summary, want) {
 			t.Fatalf("summary lacks %q: %s", want, c.Output.Summary)
 		}
