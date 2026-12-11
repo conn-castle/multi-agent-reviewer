@@ -43,9 +43,9 @@ RUN apt-get update \
  && install -d -m 0755 /opt/providers /runtime /checkout /input /output /work /opt/mar \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
-ADD --checksum=sha256:47a06eff2ade2ea83f00e0cf8790bc9dc69a6233b905636d29e710a7d0d3be49 \
+ADD --checksum=sha256:57d92e03b85a0cffb75f67cbd3ce6c1e4abd5e2feb7605b33173d7d856681ba7 \
     --chmod=0555 \
-    https://github.com/conn-castle/agent-layer/releases/download/v1.9.0/al-linux-amd64 \
+    https://github.com/conn-castle/agent-layer/releases/download/v1.9.1/al-linux-amd64 \
     /usr/local/bin/al
 RUN install -m 0444 /dev/null /opt/mar/native-container
 WORKDIR /checkout
@@ -56,8 +56,8 @@ COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 
 FROM scratch AS gh-archive
-ADD --checksum=sha256:1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d \
-    https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz \
+ADD --checksum=sha256:3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270 \
+    https://github.com/cli/cli/releases/download/v2.107.0/gh_2.107.0_linux_amd64.tar.gz \
     /gh.tgz
 
 FROM runtime-deps AS trusted
@@ -69,8 +69,8 @@ ADD --checksum=sha256:90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34e
 RUN --mount=type=bind,from=gh-archive,source=/gh.tgz,target=/tmp/gh.tgz,readonly \
     set -eux; \
     tar -xzf /tmp/gh.tgz -C /tmp; \
-    install -m 0555 /tmp/gh_2.106.1_linux_amd64/bin/gh /usr/local/bin/gh; \
-    rm -rf /tmp/gh_2.106.1_linux_amd64
+    install -m 0555 /tmp/gh_2.107.0_linux_amd64/bin/gh /usr/local/bin/gh; \
+    rm -rf /tmp/gh_2.107.0_linux_amd64
 COPY schemas /opt/mar/schemas
 COPY --from=build --chmod=0555 /out/reviewer /usr/local/bin/reviewer
 

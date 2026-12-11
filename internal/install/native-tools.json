@@ -2,9 +2,9 @@
   "schema": 1,
   "providers": {
     "codex": {
-      "version": "0.175.0",
-      "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.175.0-linux-x64.tgz",
-      "sha256": "ed34e2289ae637f7bf2bb7a128d6598ff8e14f1ee2b6949256bedd57d16fcce7",
+      "version": "0.177.0",
+      "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.0-linux-x64.tgz",
+      "sha256": "20531632db2e9f4b9f7e6a19be6cdc443206839bd117681af97e07946461eab7",
       "format": "tar.gz",
       "member": "package/vendor/x86_64-unknown-linux-musl/",
       "destination": "/opt/providers/codex/vendor",
@@ -15,12 +15,12 @@
       "max_download_bytes": 234881024,
       "max_extracted_bytes": 671088640,
       "max_files": 256,
-      "payload_sha256": "fa832e9d70ff4dd36ae29ac1fa3bfa58f37d4a54e5c0ebfa7b05829bdadf28b0"
+      "payload_sha256": "42b62f90ba13d5ab88e4211b61af5b3bb0c7b2949fa2d5407f60953621c130b9"
     },
     "claude": {
-      "version": "2.1.341",
-      "url": "https://downloads.claude.ai/claude-code-releases/2.1.341/linux-x64/claude",
-      "sha256": "7ed575937424744e244f16560d71438c1f4e77f3d1487b24d153d2750eb4baaa",
+      "version": "2.1.345",
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.345/linux-x64/claude",
+      "sha256": "ae700e8ead0ca546017716bb07d708b13647de63e0cb9218eed14f3ec59139d6",
       "format": "raw",
       "member": "",
       "destination": "/opt/providers/claude/claude",
