@@ -484,8 +484,8 @@ Exact state-transition rules:
 - **Explicit `200` valid `License`:** Verify `license.account_id` matches the connected `state.AccountID`, then immediately overwrite `sk = "cache"` with `outcome: "license"` and `license`, clearing `denial`. If `pending_trial_start` is set and `use == "commercial"` and `status == "trial_not_started"`, flush `POST /api/license/trial-start` using the saved `operation_id` (`Idempotency-Key`) and `started_at`, then overwrite `sk = "cache"` with the returned `License` and clear `pending_trial_start` (also clear `pending_trial_start` if `use == "noncommercial"` or if the server returns `409 commercial_use_required`).
 - **Reconnect:** When the owner completes a new connection (`200` `License` with a new `key_attempt`), refresh `sk = "cache"` with `outcome: "license"` and the new `key_attempt`, clearing any prior `denial`.
 
-Owner notifications and six-hour outage reminders run centrally; they require
-no customer-side reporting endpoint. After recovery, refresh normal eligibility.
+The hosted worker reports licensing and billing health through structured logs
+and CloudWatch alarms. After recovery, refresh normal eligibility.
 Running reviews finish. Dashboard/history remain accessible. Resume uses the
 existing GitHub Check action and retries only unfinished work after authorization;
 the website does not automatically rerun reviews after payment or reconnection.

@@ -127,6 +127,11 @@ deployment bucket, and supply `LicenseWorkerBucket` and `LicenseWorkerKey` to
 CloudFormation. Those parameters are required so an update cannot silently
 omit cleanup. The worker loads the same protected Clerk parameter at runtime;
 its five-minute schedule processes durable jobs with bounded provider calls.
+The worker flags billing reconciliation as stale beyond 30 minutes by default.
+`MAR_RECONCILE_STALE_AGE_MS` accepts a positive integer in milliseconds.
+The previous `MAR_RECONCILE_ALERT_AGE_MS` override still applies when
+`MAR_RECONCILE_STALE_AGE_MS` is unset.
+
 Packaging creates local artifacts only; uploading/updating requires publication
 authorization. Local browser/native qualification does not establish hosted
 Amplify IAM or customer deployment readiness.

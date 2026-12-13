@@ -860,6 +860,8 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
     "MAR_INSTALLATION_BUCKET",
     "MAR_INSTALLATION_RELEASE_PARAMETER",
     "MAR_UPGRADE_CATALOG",
+    "MAR_CONTACT_FROM",
+    "MAR_CONTACT_TO",
     "MAR_STRIPE_PRICE_ID",
     "MAR_STRIPE_SECRET_PARAMETER",
     "MAR_STRIPE_WEBHOOK_SECRET_PARAMETER",
@@ -867,8 +869,6 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
     "MAR_LICENSE_MONITOR_URL",
     "MAR_SYNTHETIC_LICENSE_KEY_PARAMETER",
     "MAR_SYNTHETIC_LICENSE_ACCOUNT_ID",
-    "MAR_ALERT_FROM",
-    "MAR_ALERT_TO",
   ]) {
     assert.match(cfn, new RegExp(`Name:\\s*${name}|${name}:`));
   }
@@ -880,8 +880,6 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
     "LicenseWorkerThrottlesAlarm:",
     "LicenseWorkerDLQMessagesAlarm:",
     "LicenseWorkerMissingInvocationsAlarm:",
-    "LicenseMonitorSesAlertFailureMetricFilter:",
-    "LicenseMonitorSesAlertFailureAlarm:",
     "LicenseWorkerDLQName:",
     "LicenseWorkerDLQArn:",
   ]) {
@@ -889,7 +887,19 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
   }
   assert.match(cfn, /MaximumRetryAttempts:\s*0/);
   assert.match(cfn, /Timeout:\s*180/);
-  assert.match(cfn, /license_monitor_ses_alert_failed/);
+  const resourceBlocks = cfn.split(/^  (?=[A-Za-z][A-Za-z0-9]*:)/m);
+  const workerRole = resourceBlocks.find((block) =>
+    block.startsWith("LicenseWorkerRole:\n"),
+  );
+  const computeRole = resourceBlocks.find((block) =>
+    block.startsWith("HostingComputeRole:\n"),
+  );
+  assert.ok(workerRole);
+  assert.doesNotMatch(workerRole, /ses:/i);
+  assert.ok(computeRole);
+  assert.match(computeRole, /Action: ses:SendEmail/);
+  assert.match(computeRole, /ses:FromAddress: !Ref ContactFrom/);
+  assert.match(computeRole, /ses:Recipients:\s+- !Ref ContactTo/);
   assert.match(cfn, /Prefix:\s*www/);
   assert.match(cfn, /Status:\s*"301"/);
 });

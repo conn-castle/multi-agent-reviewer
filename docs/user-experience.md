@@ -430,12 +430,11 @@ payment/access denial or deliberate disconnect is distinct from a timeout.
 First-time account linking still requires the service; no prior authorization
 can be invented. Refresh after recovery and resume normal licensing enforcement.
 
-Treat a confirmed central licensing outage as a critical operational incident:
-email the product owner on detection and every six hours while it persists.
-Stop reminders on recovery. This monitoring belongs to our infrastructure, not
-a new customer AWS API or credential request. Qualify the full licensing path
-and repeating notifications during implementation; ordinary alarm transition
-notifications alone do not meet the six-hour requirement.
+Treat a confirmed central licensing outage as a critical operational incident.
+The hosted worker records outages and recovery in the central incident record
+and reports health through structured logs and CloudWatch alarms. Keep this
+monitoring in the hosted infrastructure. Qualify the full licensing path,
+including sustained failure and recovery.
 
 The installation obtains valid users from the central named-seat ledger via
 `licensed_github_ids` in the license response. Our website resolves the selected

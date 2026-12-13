@@ -167,17 +167,6 @@ Resources:
                   StringEquals:
                     kms:EncryptionContext:purpose: mar-installation-delivery
               - Effect: Allow
-                Action: ses:SendEmail
-                Resource:
-                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${MailDomain}"
-                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${ContactTo}"
-                Condition:
-                  StringEquals:
-                    ses:FromAddress: !Ref ContactFrom
-                  ForAllValues:StringEquals:
-                    ses:Recipients:
-                      - !Ref ContactTo
-              - Effect: Allow
                 Action: sqs:SendMessage
                 Resource: !GetAtt LicenseWorkerDLQ.Arn
               - Effect: Allow
@@ -216,8 +205,6 @@ Resources:
             - !Sub "https://${SourceBranch}.${WebsiteApp.DefaultDomain}"
           MAR_SYNTHETIC_LICENSE_KEY_PARAMETER: !Ref SyntheticLicenseKeyParameter
           MAR_SYNTHETIC_LICENSE_ACCOUNT_ID: !Ref SyntheticLicenseAccountId
-          MAR_ALERT_FROM: !Ref ContactFrom
-          MAR_ALERT_TO: !Ref ContactTo
   LicenseWorkerInvokeConfig:
     Type: AWS::Lambda::EventInvokeConfig
     Properties:
@@ -331,28 +318,6 @@ Resources:
       Threshold: 1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
-  LicenseMonitorSesAlertFailureMetricFilter:
-    Type: AWS::Logs::MetricFilter
-    Properties:
-      LogGroupName: !Ref LicenseWorkerLogs
-      FilterPattern: '{ $.event = "license_monitor_ses_alert_failed" }'
-      MetricTransformations:
-        - MetricName: LicenseMonitorSesAlertFailures
-          MetricNamespace: MAR/Website
-          MetricValue: "1"
-          DefaultValue: 0
-  LicenseMonitorSesAlertFailureAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmDescription: LicenseWorker failed to deliver an SES owner outage alert
-      Namespace: MAR/Website
-      MetricName: LicenseMonitorSesAlertFailures
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
   Accounts:
     Type: AWS::DynamoDB::Table
     DeletionPolicy: RetainExceptOnCreate

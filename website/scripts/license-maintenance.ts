@@ -1,5 +1,4 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { licenseFailureDetails } from "../lib/license-errors.ts";
 import { LicenseStore, change, type Saved } from "../lib/license-store.ts";
@@ -8,8 +7,7 @@ import { reconcileBillingAccounts } from "../lib/stripe-aws.ts";
 import type { ReconcileSummary } from "../lib/stripe-types.ts";
 
 export const DEFAULT_RECONCILE_MAX_AGE_MS = 15 * 60_000;
-export const DEFAULT_RECONCILE_ALERT_AGE_MS = 30 * 60_000;
-export const DEFAULT_REMINDER_INTERVAL_MS = 6 * 3_600_000;
+export const DEFAULT_RECONCILE_STALE_AGE_MS = 30 * 60_000;
 export const INCIDENT_PK = "license-monitor";
 export const INCIDENT_SK = "incident";
 
@@ -25,26 +23,17 @@ export type LicenseMonitorSignal =
   | "synthetic_license_failed";
 
 export type LicenseMonitorIncident = {
-  status: "healthy" | "outage" | "recovering";
+  status: "healthy" | "outage";
   startedAt: number | null;
-  firstEmailSentAt: number | null;
-  lastReminderSentAt: number | null;
   lastRecoveredAt: number | null;
   lastCheckedAt: number;
-  reminderCount: number;
   consecutiveFailures: number;
   activeSignals: LicenseMonitorSignal[];
-  lastAlertError: string | null;
 };
 
-export type LicenseMonitorAlert = {
-  kind: "outage" | "reminder" | "recovery";
-  incident: LicenseMonitorIncident;
-  cleanupOk: boolean;
-  reconcileSummary: ReconcileSummary | null;
-  syntheticOk: boolean;
-  syntheticReason: string | null;
-  checkedAt: number;
+// An existing record may still have the status used while retrying recovery mail.
+type StoredMonitorIncident = Omit<LicenseMonitorIncident, "status"> & {
+  status: LicenseMonitorIncident["status"] | "recovering";
 };
 
 export type SyntheticProbeResult = { ok: true } | { ok: false; reason: string };
@@ -53,15 +42,13 @@ export type LicenseMaintenanceDeps = {
   cleanup: () => Promise<{ processed: number; deferred: number }>;
   reconcile: () => Promise<ReconcileSummary>;
   probeSyntheticLicense: () => Promise<SyntheticProbeResult>;
-  getIncident: () => Promise<Saved<LicenseMonitorIncident> | null>;
+  getIncident: () => Promise<Saved<StoredMonitorIncident> | null>;
   saveIncident: (
     next: LicenseMonitorIncident,
-    previous: Saved<LicenseMonitorIncident> | null,
+    previous: Saved<StoredMonitorIncident> | null,
   ) => Promise<void>;
-  sendAlert: (alert: LicenseMonitorAlert) => Promise<void>;
   now?: () => number;
-  reconcileAlertAgeMs?: number;
-  reminderIntervalMs?: number;
+  reconcileStaleAgeMs?: number;
 };
 
 export type LicenseMaintenanceRunResult = {
@@ -69,8 +56,6 @@ export type LicenseMaintenanceRunResult = {
   cleanupResult: { processed: number; deferred: number } | null;
   reconcileSummary: ReconcileSummary | null;
   syntheticResult: SyntheticProbeResult;
-  alertSent: "outage" | "reminder" | "recovery" | null;
-  sesFailed: boolean;
 };
 
 type CachedSyntheticKey = {
@@ -88,11 +73,6 @@ export function resetSyntheticKeyCache() {
   syntheticKeyCache = undefined;
   syntheticKeyUnavailableUntil = 0;
   syntheticKeyLoading = undefined;
-}
-
-function sanitizedErrorName(error: unknown): string {
-  const name = error instanceof Error ? error.name : "UnknownError";
-  return /^[A-Za-z0-9_.:/ -]{1,100}$/.test(name) ? name : "UnknownError";
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -298,185 +278,12 @@ export async function probeSyntheticLicense(options?: {
   return { ok: true };
 }
 
-export function formatMonitorAlertEmail(alert: LicenseMonitorAlert): {
-  subject: string;
-  text: string;
-} {
-  const iso = (value: number | null) =>
-    value === null ? "none" : new Date(value).toISOString();
-  const subject =
-    alert.kind === "recovery"
-      ? "[MAR Alert] Licensing & billing monitor recovered"
-      : alert.kind === "reminder"
-        ? `[MAR Alert] Ongoing licensing & billing outage (reminder #${alert.incident.reminderCount + 1})`
-        : "[MAR Alert] Licensing & billing monitor outage detected";
-
-  const lines = [
-    `Event: ${alert.kind}`,
-    `Checked at: ${iso(alert.checkedAt)}`,
-    `Outage started at: ${iso(alert.incident.startedAt)}`,
-    `First alert sent at: ${iso(alert.incident.firstEmailSentAt)}`,
-    `Last recovered at: ${iso(alert.incident.lastRecoveredAt)}`,
-    `Consecutive failures: ${alert.incident.consecutiveFailures}`,
-    `Reminder count: ${alert.incident.reminderCount}`,
-    `Active signals: ${alert.incident.activeSignals.length > 0 ? alert.incident.activeSignals.join(", ") : "none"}`,
-    `Pairing cleanup: ${alert.cleanupOk ? "ok" : "failed"}`,
-    alert.reconcileSummary
-      ? `Billing reconciliation: checked=${alert.reconcileSummary.checked}, updated=${alert.reconcileSummary.updated}, failures=${alert.reconcileSummary.failures.length}, oldest_age_ms=${alert.reconcileSummary.oldestReconciledAgeMs ?? "none"}`
-      : "Billing reconciliation: failed",
-    alert.syntheticOk
-      ? "Synthetic license probe: ok"
-      : `Synthetic license probe: failed (${alert.syntheticReason ?? "unknown"})`,
-  ];
-
-  return { subject, text: lines.join("\n") };
-}
-
-export async function sendMonitorSesAlert(params: {
-  region: string;
-  from: string;
-  to: string;
-  alert: LicenseMonitorAlert;
-  sesClient?: SESv2Client;
-}): Promise<void> {
-  const { subject, text } = formatMonitorAlertEmail(params.alert);
-  const ownClient = !params.sesClient;
-  const client =
-    params.sesClient ??
-    new SESv2Client({
-      region: params.region,
-      maxAttempts: 1,
-      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-    });
-  try {
-    await client.send(
-      new SendEmailCommand({
-        FromEmailAddress: params.from,
-        Destination: { ToAddresses: [params.to] },
-        Content: {
-          Simple: {
-            Subject: { Charset: "UTF-8", Data: subject },
-            Body: { Text: { Charset: "UTF-8", Data: text } },
-          },
-        },
-      }),
-    );
-  } finally {
-    if (ownClient) client.destroy();
-  }
-}
-
-export function evaluateIncidentTransition(params: {
-  previous: LicenseMonitorIncident | null;
-  activeSignals: LicenseMonitorSignal[];
-  now: number;
-  reminderIntervalMs?: number;
-}): {
-  baseIncident: LicenseMonitorIncident;
-  dueAlertKind: "outage" | "reminder" | "recovery" | null;
-} {
-  const {
-    previous,
-    activeSignals,
-    now,
-    reminderIntervalMs = DEFAULT_REMINDER_INTERVAL_MS,
-  } = params;
-
-  if (activeSignals.length > 0) {
-    const isNewOutage = !previous || previous.status === "healthy";
-    const startedAt = isNewOutage ? now : (previous.startedAt ?? now);
-    const firstEmailSentAt = isNewOutage ? null : previous.firstEmailSentAt;
-    const lastReminderSentAt = isNewOutage ? null : previous.lastReminderSentAt;
-    const reminderCount = isNewOutage ? 0 : previous.reminderCount;
-    const consecutiveFailures = isNewOutage
-      ? 1
-      : previous.consecutiveFailures + 1;
-
-    const baseIncident: LicenseMonitorIncident = {
-      status: "outage",
-      startedAt,
-      firstEmailSentAt,
-      lastReminderSentAt,
-      lastRecoveredAt: previous?.lastRecoveredAt ?? null,
-      lastCheckedAt: now,
-      reminderCount,
-      consecutiveFailures,
-      activeSignals,
-      lastAlertError: previous?.lastAlertError ?? null,
-    };
-
-    const shouldSend =
-      firstEmailSentAt === null ||
-      lastReminderSentAt === null ||
-      now - lastReminderSentAt >= reminderIntervalMs;
-
-    return {
-      baseIncident,
-      dueAlertKind: shouldSend
-        ? firstEmailSentAt === null
-          ? "outage"
-          : "reminder"
-        : null,
-    };
-  }
-
-  if (
-    previous &&
-    (previous.status === "outage" || previous.status === "recovering")
-  ) {
-    if (previous.firstEmailSentAt !== null) {
-      return {
-        baseIncident: {
-          ...previous,
-          status: "recovering",
-          lastCheckedAt: now,
-          activeSignals: [],
-        },
-        dueAlertKind: "recovery",
-      };
-    }
-    return {
-      baseIncident: {
-        status: "healthy",
-        startedAt: previous.startedAt,
-        firstEmailSentAt: null,
-        lastReminderSentAt: null,
-        lastRecoveredAt: now,
-        lastCheckedAt: now,
-        reminderCount: 0,
-        consecutiveFailures: 0,
-        activeSignals: [],
-        lastAlertError: null,
-      },
-      dueAlertKind: null,
-    };
-  }
-
-  return {
-    baseIncident: {
-      status: "healthy",
-      startedAt: previous?.startedAt ?? null,
-      firstEmailSentAt: previous?.firstEmailSentAt ?? null,
-      lastReminderSentAt: previous?.lastReminderSentAt ?? null,
-      lastRecoveredAt: previous?.lastRecoveredAt ?? null,
-      lastCheckedAt: now,
-      reminderCount: previous?.reminderCount ?? 0,
-      consecutiveFailures: 0,
-      activeSignals: [],
-      lastAlertError: null,
-    },
-    dueAlertKind: null,
-  };
-}
-
 export async function runLicenseMaintenance(
   deps: LicenseMaintenanceDeps,
 ): Promise<LicenseMaintenanceRunResult> {
   const now = (deps.now ?? Date.now)();
-  const reconcileAlertAgeMs =
-    deps.reconcileAlertAgeMs ?? DEFAULT_RECONCILE_ALERT_AGE_MS;
-  const reminderIntervalMs =
-    deps.reminderIntervalMs ?? DEFAULT_REMINDER_INTERVAL_MS;
+  const reconcileStaleAgeMs =
+    deps.reconcileStaleAgeMs ?? DEFAULT_RECONCILE_STALE_AGE_MS;
 
   const [cleanupSettled, reconcileSettled, syntheticSettled] =
     await Promise.allSettled([
@@ -509,7 +316,7 @@ export async function runLicenseMaintenance(
     }
     if (
       reconcileSummary.oldestReconciledAgeMs !== null &&
-      reconcileSummary.oldestReconciledAgeMs > reconcileAlertAgeMs
+      reconcileSummary.oldestReconciledAgeMs > reconcileStaleAgeMs
     ) {
       activeSignals.push("billing_reconciliation_stale");
     }
@@ -544,12 +351,10 @@ export async function runLicenseMaintenance(
     );
   }
 
-  let previous: Saved<LicenseMonitorIncident> | null = null;
-  let incidentReadError: unknown = null;
+  let previous: Saved<StoredMonitorIncident> | null;
   try {
     previous = await deps.getIncident();
   } catch (error) {
-    incidentReadError = error;
     console.error(
       JSON.stringify({
         level: "error",
@@ -557,118 +362,60 @@ export async function runLicenseMaintenance(
         ...licenseFailureDetails(error),
       }),
     );
+    throw error;
   }
-  const { baseIncident, dueAlertKind } = evaluateIncidentTransition({
-    previous: previous?.data ?? null,
+
+  const lastIncident = previous?.data;
+  const ongoingOutage = lastIncident?.status === "outage" ? lastIncident : null;
+  const outage = activeSignals.length > 0;
+  const incident: LicenseMonitorIncident = {
+    status: outage ? "outage" : "healthy",
+    startedAt: outage
+      ? (ongoingOutage?.startedAt ?? now)
+      : (lastIncident?.startedAt ?? null),
+    lastRecoveredAt:
+      !outage && ongoingOutage ? now : (lastIncident?.lastRecoveredAt ?? null),
+    lastCheckedAt: now,
+    consecutiveFailures: outage
+      ? (ongoingOutage?.consecutiveFailures ?? 0) + 1
+      : 0,
     activeSignals,
-    now,
-    reminderIntervalMs,
-  });
-
-  let nextIncident: LicenseMonitorIncident = baseIncident;
-  let alertSent: "outage" | "reminder" | "recovery" | null = null;
-  let sesFailed = false;
-
-  if (dueAlertKind) {
-    try {
-      await deps.sendAlert({
-        kind: dueAlertKind,
-        incident: baseIncident,
-        cleanupOk: cleanupResult !== null,
-        reconcileSummary,
-        syntheticOk: syntheticResult.ok,
-        syntheticReason: syntheticResult.ok ? null : syntheticResult.reason,
-        checkedAt: now,
-      });
-      alertSent = dueAlertKind;
-      if (dueAlertKind === "recovery") {
-        nextIncident = {
-          ...baseIncident,
-          status: "healthy",
-          lastRecoveredAt: now,
-          consecutiveFailures: 0,
-          activeSignals: [],
-          lastAlertError: null,
-        };
-      } else {
-        nextIncident = {
-          ...baseIncident,
-          firstEmailSentAt: baseIncident.firstEmailSentAt ?? now,
-          lastReminderSentAt: now,
-          reminderCount: baseIncident.reminderCount + 1,
-          lastAlertError: null,
-        };
-      }
-    } catch (error) {
-      sesFailed = true;
-      nextIncident = {
-        ...baseIncident,
-        lastAlertError: sanitizedErrorName(error),
-      };
-      console.error(
-        JSON.stringify({
-          level: "error",
-          event: "license_monitor_ses_alert_failed",
-          alert_kind: dueAlertKind,
-          ...licenseFailureDetails(error),
-        }),
-      );
-    }
-  }
-
-  if (incidentReadError) {
-    throw incidentReadError;
-  }
-
-  await deps.saveIncident(nextIncident, previous);
-
-  return {
-    incident: nextIncident,
-    cleanupResult,
-    reconcileSummary,
-    syntheticResult,
-    alertSent,
-    sesFailed,
   };
+  await deps.saveIncident(incident, previous);
+
+  return { incident, cleanupResult, reconcileSummary, syntheticResult };
 }
 
-let workerClients:
-  | {
-      key: string;
-      db: DynamoDBClient;
-      ses: SESv2Client;
-    }
-  | undefined;
+let workerClient: { key: string; db: DynamoDBClient } | undefined;
 
-function getWorkerClients(region: string) {
+function getWorkerClient(region: string): DynamoDBClient {
   const key = JSON.stringify([
     region,
     process.env.AWS_ENDPOINT_URL ?? "",
     process.env.AWS_ENDPOINT_URL_DYNAMODB ?? "",
-    process.env.AWS_ENDPOINT_URL_SESV2 ?? "",
   ]);
-  if (!workerClients || workerClients.key !== key) {
-    const options = {
-      region,
-      maxAttempts: 2,
-      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-    };
-    workerClients = {
+  if (!workerClient || workerClient.key !== key) {
+    workerClient = {
       key,
-      db: new DynamoDBClient(options),
-      ses: new SESv2Client({ ...options, maxAttempts: 1 }),
+      db: new DynamoDBClient({
+        region,
+        maxAttempts: 2,
+        requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
+      }),
     };
   }
-  return workerClients;
+  return workerClient.db;
 }
 
-function parseAlertAgeMs(): number {
-  const raw = process.env.MAR_RECONCILE_ALERT_AGE_MS;
-  if (!raw) return DEFAULT_RECONCILE_ALERT_AGE_MS;
+function parseReconcileStaleAgeMs(): number {
+  const raw =
+    process.env.MAR_RECONCILE_STALE_AGE_MS ??
+    process.env.MAR_RECONCILE_ALERT_AGE_MS;
+  if (!raw) return DEFAULT_RECONCILE_STALE_AGE_MS;
   const parsed = Number(raw);
   return Number.isSafeInteger(parsed) && parsed > 0
     ? parsed
-    : DEFAULT_RECONCILE_ALERT_AGE_MS;
+    : DEFAULT_RECONCILE_STALE_AGE_MS;
 }
 
 export async function handler() {
@@ -677,8 +424,7 @@ export async function handler() {
   if (!region || !table) {
     throw new Error("License maintenance storage is not configured.");
   }
-  const { db, ses } = getWorkerClients(region);
-  const store = new LicenseStore(db, table);
+  const store = new LicenseStore(getWorkerClient(region), table);
 
   try {
     const result = await runLicenseMaintenance({
@@ -687,26 +433,19 @@ export async function handler() {
         reconcileBillingAccounts({ maxAgeMs: DEFAULT_RECONCILE_MAX_AGE_MS }),
       probeSyntheticLicense: () => probeSyntheticLicense(),
       getIncident: () =>
-        store.get<LicenseMonitorIncident>(INCIDENT_PK, INCIDENT_SK),
-      saveIncident: (next, previous) =>
-        store.save([change(INCIDENT_PK, next, previous, INCIDENT_SK)]),
-      sendAlert: async (alert) => {
-        const from = process.env.MAR_ALERT_FROM ?? process.env.MAR_CONTACT_FROM;
-        const to = process.env.MAR_ALERT_TO ?? process.env.MAR_CONTACT_TO;
-        if (!from || !to) {
-          throw new Error(
-            "License monitor alert addresses are not configured.",
-          );
-        }
-        await sendMonitorSesAlert({
-          region,
-          from,
-          to,
-          alert,
-          sesClient: ses,
-        });
+        store.get<StoredMonitorIncident>(INCIDENT_PK, INCIDENT_SK),
+      saveIncident: (next, previous) => {
+        const data = {
+          ...next,
+          // The previous worker expects explicit defaults after a rollback.
+          firstEmailSentAt: null,
+          lastReminderSentAt: null,
+          reminderCount: 0,
+          lastAlertError: null,
+        };
+        return store.save([change(INCIDENT_PK, data, previous, INCIDENT_SK)]);
       },
-      reconcileAlertAgeMs: parseAlertAgeMs(),
+      reconcileStaleAgeMs: parseReconcileStaleAgeMs(),
     });
 
     const summary = {
@@ -723,11 +462,9 @@ export async function handler() {
           }
         : null,
       synthetic: result.syntheticResult,
-      alert_sent: result.alertSent,
-      ses_failed: result.sesFailed,
     };
 
-    if (result.incident.activeSignals.length > 0 || result.sesFailed) {
+    if (result.incident.activeSignals.length > 0) {
       console.error(
         JSON.stringify({
           level: "error",

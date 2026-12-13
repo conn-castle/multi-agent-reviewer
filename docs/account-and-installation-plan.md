@@ -112,9 +112,9 @@ separate SSM path; audit every shared task policy so reviewer containers cannot
 read them even indirectly.
 
 Use a small scheduled central worker for expired pairing-key cleanup, billing
-reconciliation and outage checks/reminders. Requests remain bounded foreground
+reconciliation and a synthetic license check. Requests remain bounded foreground
 operations; no background task is left running in Amplify after returning a
-response. Durable job state makes retries and repeated emails measurable.
+response. Durable job state supports retries.
 
 ## Delivery order
 
@@ -134,7 +134,7 @@ authorize installation changes or deployment.
 | 5. Connect accounts | Choose a personal App owner or look up an organization by name in customer AWS; reuse manifest exchange, GitHub dashboard login, independent stage selections, provider sign-in and catalogs | GitHub verifies creation permission; credentials delivered directly to customer AWS; retries preserve App identity, saved choices and inheritance; readiness includes each selected stage provider |
 | 6. PR dashboard | Design/approve the deferred PR page, then implement it; Try a review navigates there | Explicit user actions, real repository/PR scope, visible review status/failures and existing Resume behavior; clicking navigation alone starts nothing |
 | 7. Commercial billing | Implement the approved account UI's purchase, additions/replacements/removals, portal, renewal recovery and purpose switching | Stripe test-mode qualification of amounts, paid capacity, recovery deadlines, cancellations and concurrent/boundary cases below |
-| 8. Review eligibility and operations | Check licensing in customer AWS before new agent work and on Resume; add central outage detection and repeating owner email | Real blocked GitHub Check → purchase/reconnect → explicit Resume with completed work preserved; outage grace and notifications demonstrated |
+| 8. Review eligibility and operations | Check licensing in customer AWS before new agent work and on Resume; add central health monitoring | Real blocked GitHub Check → purchase/reconnect → explicit Resume with completed work preserved; outage grace and health reporting demonstrated |
 
 The existing authenticated development dashboard lets linking and billing be
 qualified without waiting for a new AWS installation or pretending initial
@@ -421,11 +421,11 @@ licensing decision.
 
 Monitor an authenticated synthetic license fetch through the deployed public
 host, Clerk verification and the account store, alongside pairing/billing
-errors and reconciliation age. A central incident record records first email
-and the last successful reminder; check it on a schedule and send another every
-six hours until recovery. Test sustained failure and recovery, including SES
-failure; a one-time alarm transition is insufficient. Synthetic records never
-contain customer PR/repository data and do not create customer subscriptions.
+errors and reconciliation age. The scheduled worker records outages and
+recovery in a central incident record and reports health through structured
+logs and CloudWatch alarms. Test sustained failure and recovery. Synthetic
+records never contain customer PR/repository data and do not create customer
+subscriptions.
 
 ## Decisions and external prerequisites
 
