@@ -71,6 +71,7 @@ export type Workspace = {
   repositoriesError: boolean;
   repositoriesIncomplete: boolean;
   githubSettingsURL: string;
+  githubPermissionsURL?: string;
 };
 export type ReviewSummary = {
   id: string;

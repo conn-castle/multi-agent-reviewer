@@ -25,16 +25,31 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 		t.Fatal(err)
 	}
 	private := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	const orgSettings = "https://github.com/organizations/acme/settings/installations/2"
 	for _, test := range []struct {
-		name                                       string
+		name, settingsURL                          string
 		suspended, badPermissions, empty, rejected bool
-		paginated                                  bool
-		invalidAccount                             bool
+		personal, missingLogin, invalidAccount     bool
+		paginated, listError, mismatchedApp        bool
 	}{
-		{name: "ready"}, {name: "invalid display account", invalidAccount: true}, {name: "suspended", suspended: true}, {name: "permissions", badPermissions: true}, {name: "no repositories", empty: true}, {name: "GitHub unavailable", rejected: true}, {name: "second page repository", paginated: true},
+		{name: "organization", settingsURL: orgSettings},
+		{name: "personal", settingsURL: "https://github.com/settings/installations/2", personal: true},
+		{name: "invalid display account", settingsURL: orgSettings, invalidAccount: true},
+		{name: "organization name unavailable", missingLogin: true},
+		{name: "suspended", settingsURL: orgSettings, suspended: true},
+		{name: "permissions", settingsURL: orgSettings, badPermissions: true},
+		{name: "no repositories", settingsURL: orgSettings, empty: true},
+		{name: "GitHub unavailable", rejected: true},
+		{name: "list unavailable", settingsURL: orgSettings, listError: true},
+		{name: "wrong App", mismatchedApp: true},
+		{name: "second page repository", settingsURL: orgSettings, paginated: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			minted := false
+			accountType := "Organization"
+			if test.personal {
+				accountType = "User"
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if test.rejected {
 					w.WriteHeader(503)
@@ -54,7 +69,14 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 					if test.invalidAccount {
 						accountID = 0
 					}
-					json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"id": accountID, "login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": p, "suspended_at": suspended})
+					login, appID := "acme", 1
+					if test.missingLogin {
+						login = ""
+					}
+					if test.mismatchedApp {
+						appID = 10
+					}
+					json.NewEncoder(w).Encode(map[string]any{"id": 2, "app_id": appID, "account": map[string]any{"id": accountID, "login": login, "type": accountType}, "repository_selection": "selected", "permissions": p, "suspended_at": suspended})
 				case "/app/installations/2/access_tokens":
 					var in map[string]any
 					if json.NewDecoder(r.Body).Decode(&in) != nil {
@@ -70,6 +92,10 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 				case "/installation/repositories":
 					if r.Header.Get("Authorization") != "Bearer synthetic-installation-token" {
 						t.Error("wrong repository credential")
+					}
+					if test.listError {
+						w.WriteHeader(503)
+						return
 					}
 					total := 1
 					if test.empty {
@@ -98,23 +124,26 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 			}))
 			defer server.Close()
 			out, err := (Client{APIURL: server.URL, HTTP: server.Client()}).CheckInstallation(context.Background(), 1, 2, private)
-			if test.suspended || test.badPermissions || test.rejected {
-				if err == nil || minted {
-					t.Fatal("invalid installation accepted")
+			if out.SettingsURL != test.settingsURL {
+				t.Fatalf("installation link: got %q, want %q", out.SettingsURL, test.settingsURL)
+			}
+			if test.suspended || test.badPermissions || test.rejected || test.mismatchedApp || test.listError {
+				if err == nil || minted != test.listError || len(out.Repositories) != 0 {
+					t.Fatalf("invalid installation state: %+v, minted=%v, err=%v", out, minted, err)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if test.invalidAccount {
+			if test.invalidAccount || test.missingLogin {
 				if out.Account.ID != 0 || out.Total != 1 || len(out.Repositories) != 1 {
 					t.Fatal("display metadata changed verified repository readiness", out)
 				}
 				return
 			}
 			if test.empty {
-				if out.Total != 0 {
+				if out.Total != 0 || len(out.Repositories) != 0 {
 					t.Fatal("empty installation accepted as populated")
 				}
 				return
@@ -125,7 +154,7 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 				}
 				return
 			}
-			if out.Account.ID != 42 || out.Account.Login != "acme" || out.Account.Type != "Organization" || out.Total != 1 || out.Repositories[0].ID != 42 || out.Repositories[0].Name != "acme/widget" || out.SettingsURL != "https://github.com/organizations/acme/settings/installations/2" {
+			if out.Account.ID != 42 || out.Account.Login != "acme" || out.Account.Type != accountType || out.Total != 1 || len(out.Repositories) != 1 || out.Repositories[0].ID != 42 || out.Repositories[0].Name != "acme/widget" {
 				t.Fatal("repository guidance incorrect")
 			}
 		})
@@ -355,16 +384,21 @@ func TestInstallationCheckLogsActionRequiredOwnerChoices(t *testing.T) {
 		t.Fatal(err)
 	}
 	private := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	const installationURL = "https://github.com/organizations/acme/settings/installations/2"
+	extraPermissions := map[string]any{"app_slug": "mar-dev", "permissions": map[string]string{"checks": "write", "contents": "read", "pull_requests": "write", "issues": "write", "statuses": "read"}}
 	for _, test := range []struct {
 		name, reason, settingsURL string
 		installation              map[string]any
 		appOwner                  Owner
+		appStatus                 int
 	}{
-		{"suspended", "installation_unavailable", "https://github.com/organizations/acme/settings/installations/2", map[string]any{"suspended_at": "2026-09-08T00:00:00Z"}, Owner{}},
-		{"unapproved permission", "installation_permissions", "https://github.com/organizations/acme/settings/installations/2", map[string]any{"permissions": map[string]string{"metadata": "read"}}, Owner{}},
-		{"extra permissions", "installation_permissions_extra", "https://github.com/organizations/acme/settings/apps/mar-dev/permissions", map[string]any{"app_slug": "mar-dev", "permissions": map[string]string{"checks": "write", "contents": "read", "pull_requests": "write", "issues": "write", "statuses": "read"}}, Owner{Login: "acme", Type: "Organization"}},
-		{"personal app installed in organization", "installation_permissions_extra", "https://github.com/settings/apps/mar-dev/permissions", map[string]any{"app_slug": "mar-dev", "permissions": map[string]string{"checks": "write", "contents": "read", "pull_requests": "write", "issues": "write", "statuses": "read"}}, Owner{Login: "publisher", Type: "User"}},
-		{"other organization owns app", "installation_permissions_extra", "https://github.com/organizations/publisher/settings/apps/mar-dev/permissions", map[string]any{"app_slug": "mar-dev", "permissions": map[string]string{"checks": "write", "contents": "read", "pull_requests": "write", "issues": "write", "statuses": "read"}}, Owner{Login: "publisher", Type: "Organization"}},
+		{"suspended", "installation_unavailable", installationURL, map[string]any{"suspended_at": "2026-09-08T00:00:00Z"}, Owner{}, 0},
+		{"unapproved permission", "installation_permissions", installationURL, map[string]any{"permissions": map[string]string{"metadata": "read"}}, Owner{}, 0},
+		{"extra permissions", "installation_permissions_extra", "https://github.com/organizations/acme/settings/apps/mar-dev/permissions", extraPermissions, Owner{Login: "acme", Type: "Organization"}, 0},
+		{"personal app installed in organization", "installation_permissions_extra", "https://github.com/settings/apps/mar-dev/permissions", extraPermissions, Owner{Login: "publisher", Type: "User"}, 0},
+		{"other organization owns app", "installation_permissions_extra", "https://github.com/organizations/publisher/settings/apps/mar-dev/permissions", extraPermissions, Owner{Login: "publisher", Type: "Organization"}, 0},
+		{"app registration unavailable", "installation_permissions_extra", "", extraPermissions, Owner{}, http.StatusServiceUnavailable},
+		{"app registration has no valid owner", "installation_permissions_extra", "", extraPermissions, Owner{}, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			body := map[string]any{"id": 2, "app_id": 1, "account": map[string]any{"id": 42, "login": "acme", "type": "Organization"}, "repository_selection": "selected", "permissions": permissions()}
@@ -376,6 +410,10 @@ func TestInstallationCheckLogsActionRequiredOwnerChoices(t *testing.T) {
 				case "/app/installations/2":
 					json.NewEncoder(w).Encode(body)
 				case "/app":
+					if test.appStatus != 0 {
+						w.WriteHeader(test.appStatus)
+						return
+					}
 					json.NewEncoder(w).Encode(map[string]any{"id": 1, "slug": "mar-dev", "owner": test.appOwner})
 				default:
 					t.Errorf("unexpected endpoint %s", r.URL.Path)
@@ -388,8 +426,8 @@ func TestInstallationCheckLogsActionRequiredOwnerChoices(t *testing.T) {
 			if err == nil {
 				t.Fatal("unusable installation accepted")
 			}
-			if status.SettingsURL != test.settingsURL {
-				t.Fatalf("settings link: %q", status.SettingsURL)
+			if status.SettingsURL != installationURL || status.RecoveryURL() != test.settingsURL {
+				t.Fatalf("installation link: %q, recovery link: %q", status.SettingsURL, status.RecoveryURL())
 			}
 			records := logRecords(t, logs, "github_readiness_failed")
 			if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != test.reason {

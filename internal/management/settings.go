@@ -194,17 +194,16 @@ func settingsTargets(r *http.Request) (id, removeID string) {
 	return r.PostForm.Get("repository"), ""
 }
 
-// loadRepositories also returns the installation settings page a readiness failure can name as its fix.
-func (h Handler) loadRepositories(ctx context.Context, v *settingsView) (string, error) {
+func (h Handler) loadRepositories(ctx context.Context, v *settingsView) (InstallationStatus, error) {
 	if h.Readiness == nil {
-		return "", fail("readiness_unconfigured", "GitHub repository access cannot be checked", nil)
+		return InstallationStatus{}, fail("readiness_unconfigured", "GitHub repository access cannot be checked", nil)
 	}
 	installation, err := h.Readiness(ctx)
 	if err == nil {
 		v.Repositories = installation.Repositories
 		v.ListIncomplete, v.ListTruncated = installation.Incomplete, installation.Truncated
 	}
-	return installation.SettingsURL, err
+	return installation, err
 }
 
 func repositoryListUnavailable(ctx context.Context, v *settingsView, settingsURL string, err error) {
@@ -221,7 +220,7 @@ func (h Handler) loadSettingsRepositories(ctx context.Context, w http.ResponseWr
 	if r.Method != "GET" && id == "" && removeID == "" {
 		return true
 	}
-	settingsURL, err := h.loadRepositories(ctx, v)
+	installation, err := h.loadRepositories(ctx, v)
 	if err == nil {
 		if !v.ListIncomplete {
 			v.Inaccessible = inaccessibleOverrides(doc, v.Repositories)
@@ -229,7 +228,7 @@ func (h Handler) loadSettingsRepositories(ctx context.Context, w http.ResponseWr
 		return true
 	}
 	if id == "" && removeID == "" {
-		repositoryListUnavailable(ctx, v, settingsURL, err)
+		repositoryListUnavailable(ctx, v, installation.RecoveryURL(), err)
 		return true
 	}
 	message := readinessMessage("GitHub repository access could not be verified", err)
@@ -245,7 +244,7 @@ func (h Handler) loadSettingsRepositories(ctx context.Context, w http.ResponseWr
 		status = http.StatusBadGateway
 	}
 	readinessFailed(ctx, status, "repository_access_unverified", err)
-	render(ctx, w, status, page{Title: "Unable to continue", Message: message, Installation: InstallationStatus{SettingsURL: settingsURL}})
+	render(ctx, w, status, page{Title: "Unable to continue", Message: message, Installation: installation})
 	return false
 }
 
@@ -387,8 +386,8 @@ func (h Handler) postSettings(ctx context.Context, w http.ResponseWriter, r *htt
 		logSettingsRejection(ctx, status, rejection, rejectionErr, rejectionRepository, rejectionField)
 	}
 	if id == "" && removeID == "" {
-		if settingsURL, err := h.loadRepositories(ctx, v); err != nil {
-			repositoryListUnavailable(ctx, v, settingsURL, err)
+		if installation, err := h.loadRepositories(ctx, v); err != nil {
+			repositoryListUnavailable(ctx, v, installation.RecoveryURL(), err)
 		}
 	}
 	return status, true

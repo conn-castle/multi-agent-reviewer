@@ -144,6 +144,7 @@ type workspaceView struct {
 	RepositoriesError   bool                       `json:"repositoriesError"`
 	RepositoriesMore    bool                       `json:"repositoriesIncomplete"`
 	GitHubSettingsURL   string                     `json:"githubSettingsURL"`
+	AppPermissionsURL   *string                    `json:"githubPermissionsURL,omitempty"`
 	Installed           bool                       `json:"installed"`
 	InstallationMessage string                     `json:"installationMessage"`
 }
@@ -239,7 +240,7 @@ func (h Handler) workspaceState(ctx context.Context, c Config, session Record, p
 		users = append(users, grant.User)
 	}
 	update := p.Update
-	return &workspaceView{update, session.CSRF, doc.Revision, session.User, c.Owner, branding.InstallationFrom(ctx), workspaceDefaults(doc.Defaults), workspaceDefaults(reviewsettings.Defaults()), repositories, connections, models, catalog, users, p.AccountLinked, p.AccountConnection, p.Ready && p.AccountLinked && installed, p.GitHubMessage, p.ProviderMessage, p.GitHubFailed, p.Installation.Incomplete, p.Installation.SettingsURL, installed, installationMessage}, nil
+	return &workspaceView{update, session.CSRF, doc.Revision, session.User, c.Owner, branding.InstallationFrom(ctx), workspaceDefaults(doc.Defaults), workspaceDefaults(reviewsettings.Defaults()), repositories, connections, models, catalog, users, p.AccountLinked, p.AccountConnection, p.Ready && p.AccountLinked && installed, p.GitHubMessage, p.ProviderMessage, p.GitHubFailed, p.Installation.Incomplete, p.Installation.SettingsURL, p.Installation.PermissionsURL, installed, installationMessage}, nil
 }
 
 func workspaceProvider(name string) string {

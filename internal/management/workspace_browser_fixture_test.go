@@ -4,6 +4,7 @@ package management
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,8 +36,26 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 	f.h.Installation = func(context.Context) (branding.Installation, error) {
 		return branding.Installation{Account: accountNumber, Region: "us-east-1", Administrator: f.config.Owner.Login}, nil
 	}
+	const orgSettings = "https://github.com/organizations/acme/settings/installations/42"
+	permissionsURL := "https://github.com/settings/apps/mar-test/permissions"
+	var unknownPermissionsURL string
+	repositoryAccess := map[string]InstallationStatus{
+		"personal":            {Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/42"},
+		"organization":        {Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, SettingsURL: orgSettings},
+		"empty":               {SettingsURL: orgSettings},
+		"granted":             {Total: 1, Repositories: []Repository{{ID: 43, Name: "acme/gadget"}}, SettingsURL: orgSettings},
+		"missing-link":        {Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}},
+		"permissions":         {SettingsURL: orgSettings, PermissionsURL: &permissionsURL},
+		"permissions-unknown": {SettingsURL: orgSettings, PermissionsURL: &unknownPermissionsURL},
+		"unavailable":         {},
+	}
+	access := "personal"
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
-		return InstallationStatus{Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/42"}, nil
+		var err error
+		if access == "permissions" || access == "permissions-unknown" || access == "unavailable" {
+			err = errors.New("GitHub access failed")
+		}
+		return repositoryAccess[access], err
 	}
 	f.h.UpdateSummary = func(context.Context) (lifecycle.Summary, error) {
 		return lifecycle.Summary{Installed: "v1.0.0", Available: "v1.2.3", URL: "https://syntheticupdate.lambda-url.us-east-1.on.aws/", Action: "Review update", Ready: true}, nil
@@ -67,6 +86,15 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Lock()
 		defer requests.Unlock()
+		if mode, ok := strings.CutPrefix(r.URL.Path, "/__fixture__/repositories/"); ok {
+			if _, ok := repositoryAccess[mode]; !ok {
+				http.NotFound(w, r)
+				return
+			}
+			access = mode
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.URL.Path == "/__fixture__/account/unlink" || r.URL.Path == "/__fixture__/account/approve" {
 			record := f.store.records["licensing/state"]
 			record.License.Connection = "unlinked"

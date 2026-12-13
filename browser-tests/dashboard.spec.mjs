@@ -1258,6 +1258,92 @@ test("model refresh preserves reviewer drafts and supplies the refreshed choices
     .click();
 });
 
+test("repositories page links to GitHub access settings and recovers across refreshes", async ({
+  page,
+}) => {
+  const setAccess = async (mode) => {
+    const res = await fetch(`${origin}/__fixture__/repositories/${mode}`, { method: "POST" });
+    expect(res.status).toBe(204);
+  };
+  const orgURL = "https://github.com/organizations/acme/settings/installations/42";
+  try {
+    await open(page, "repositories");
+    const action = page.getByRole("link", { name: "Add or remove repositories in GitHub" });
+    const refresh = page.getByRole("button", { name: "Refresh repositories" });
+    const empty = page.getByText("No repositories are connected.");
+    const widget = page.getByRole("button", { name: /acme\/widget/ });
+    await expect(action).toHaveAttribute("href", "https://github.com/settings/installations/42");
+    await expect(action).toHaveAttribute("target", "_blank");
+    await expect(page.getByText(/GitHub controls which repositories/)).toBeVisible();
+    await expect(widget).toBeVisible();
+
+    await setAccess("organization");
+    await expect(refresh).toBeEnabled();
+    const refreshRequests = [];
+    const recordRefresh = (request) => {
+      const { pathname } = new URL(request.url());
+      if (request.isNavigationRequest() || pathname === "/api/workspace") {
+        refreshRequests.push(pathname);
+      }
+    };
+    page.on("request", recordRefresh);
+    await refresh.click();
+    await expect(action).toHaveAttribute("href", orgURL);
+    page.off("request", recordRefresh);
+    expect(refreshRequests).toEqual(["/api/workspace"]);
+
+    await setAccess("empty");
+    await page.setViewportSize({ width: 375, height: 700 });
+    await refresh.click();
+    await expect(page).toHaveURL(/#repositories$/);
+    await expect(empty).toBeVisible();
+    await expect(widget).toHaveCount(0);
+    await expect(action).toHaveAttribute("href", orgURL);
+    await expect(action).toBeInViewport();
+
+    await setAccess("granted");
+    await page.reload();
+    await expect(page.getByRole("button", { name: /acme\/gadget/ })).toBeVisible();
+    await expect(empty).toHaveCount(0);
+
+    await setAccess("missing-link");
+    await refresh.click();
+    await expect(page.getByRole("alert")).toContainText(
+      /ask the GitHub organization or account owner/,
+    );
+    await expect(action).toHaveCount(0);
+    await expect(widget).toBeVisible();
+
+    await setAccess("permissions");
+    await refresh.click();
+    await expect(page.getByRole("alert")).toContainText(
+      /couldn’t load the repository list.*ask your AWS operator/,
+    );
+    await expect(action).toHaveAttribute("href", orgURL);
+    await expect(page.getByRole("link", { name: "Open GitHub App permissions" })).toHaveAttribute(
+      "href",
+      "https://github.com/settings/apps/mar-test/permissions",
+    );
+    await expect(empty).toHaveCount(0);
+
+    await setAccess("unavailable");
+    await refresh.click();
+    await expect(action).toHaveCount(0);
+    await expect(page.getByRole("alert")).toHaveCount(1);
+    await expect(page.getByRole("alert")).toContainText(/couldn’t load the repository list/);
+
+    await setAccess("permissions-unknown");
+    await refresh.click();
+    await expect(action).toHaveAttribute("href", orgURL);
+    await expect(page.getByRole("link", { name: "Open GitHub App permissions" })).toHaveCount(0);
+    await page.goto(`${origin}/#setup/repositories`);
+    await expect(page.getByRole("heading", { name: "Confirm your repositories" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Manage repository access in GitHub" })).toHaveCount(0);
+  } finally {
+    await setAccess("personal");
+  }
+});
+
 test("repository blocks inherit independently and reset through the real settings store", async ({
   page,
 }) => {

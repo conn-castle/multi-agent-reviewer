@@ -2881,8 +2881,9 @@ function SecondaryPage({
   onConnectionAction,
   connectionCheckedAt,
   defaults,
-  repositories,
   onRepository,
+  onRefreshRepositories,
+  refreshingRepositories,
   onDefaultsSave,
   connections,
   readiness,
@@ -2898,8 +2899,9 @@ function SecondaryPage({
   readiness: { ready: boolean; message: string };
   connections: Record<string, boolean>;
   defaults: ReviewConfig;
-  repositories: Record<string, ConfigOverrides>;
   onRepository: (name: string) => void;
+  onRefreshRepositories: () => void;
+  refreshingRepositories: boolean;
   onDefaultsSave: (
     config: ConfigOverrides,
     revision: number,
@@ -2925,7 +2927,7 @@ function SecondaryPage({
     ],
     repositories: [
       "Repositories",
-      "Review the repositories connected through your GitHub App.",
+      "GitHub controls which repositories this workspace can access. After changing access in GitHub, return here and refresh the list.",
     ],
   };
   return (
@@ -2936,6 +2938,16 @@ function SecondaryPage({
           <h1>{titles[view][0]}</h1>
           <p>{titles[view][1]}</p>
         </div>
+        {view === "repositories" && workspace.githubSettingsURL && (
+          <a
+            className="button button-primary"
+            href={workspace.githubSettingsURL}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Add or remove repositories in GitHub <Icon name="external" />
+          </a>
+        )}
       </div>
       {view === "connections" ? (
         <>
@@ -3118,48 +3130,89 @@ function SecondaryPage({
         <>
           <div className="section-heading">
             <h2>Connected repositories</h2>
-            <span>Connected through your GitHub App</span>
+            <button
+              className="text-button"
+              disabled={refreshingRepositories}
+              onClick={onRefreshRepositories}
+            >
+              Refresh repositories
+            </button>
           </div>
-          <div className="settings-list">
-            {Object.entries(repositories).map(([n, overrides]) => (
-              <button
-                className="configuration-row repository-row"
-                key={n}
-                onClick={() => onRepository(n)}
-              >
-                <Icon name="repositories" />
-                <div className="configuration-name">
-                  <strong>{n}</strong>
-                  <span>Automatic reviews on pull request updates</span>
-                </div>
-                <span
-                  className={`inheritance-badge ${Object.keys(overrides).length ? "custom" : ""}`}
-                >
-                  {Object.keys(overrides).length
-                    ? "Repository overrides"
-                    : "Installation defaults"}
-                </span>
-                <span className="muted">
-                  {
-                    (overrides.reviewers || defaults.reviewers).filter(
-                      (r) => r.enabled,
-                    ).length
-                  }{" "}
-                  reviewers
-                </span>
-                <Icon name="chevron" />
-              </button>
-            ))}
-          </div>
-          <div className="workflow-note">
-            <Icon name="repositories" />
-            <p>
-              Your GitHub App controls repository access.
-              <br />
-              Repositories inherit installation defaults until you customize
-              their review configuration.
+          {!workspace.repositoriesError && !workspace.githubSettingsURL && (
+            <p className="workspace-error" role="alert">
+              MAR couldn’t find this workspace’s GitHub App installation
+              settings. Refresh the page. If the link is still unavailable, ask
+              the GitHub organization or account owner to open the installed
+              App’s settings.
             </p>
-          </div>
+          )}
+          {!workspace.repositoriesError && workspace.repositoriesIncomplete && (
+            <p className="workspace-error" role="status">
+              {workspace.githubMessage}
+            </p>
+          )}
+          {workspace.repositoriesError ? (
+            <div className="workspace-error" role="alert">
+              <p>
+                MAR couldn’t load the repository list. {workspace.githubMessage}
+              </p>
+              {workspace.githubPermissionsURL && (
+                <a
+                  className="text-button"
+                  href={workspace.githubPermissionsURL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open GitHub App permissions <Icon name="external" />
+                </a>
+              )}
+            </div>
+          ) : workspace.repositories.length > 0 ? (
+            <>
+              <div className="settings-list">
+                {workspace.repositories.map(({ id, name, overrides }) => (
+                  <button
+                    className="configuration-row repository-row"
+                    key={id}
+                    onClick={() => onRepository(name)}
+                  >
+                    <Icon name="repositories" />
+                    <div className="configuration-name">
+                      <strong>{name}</strong>
+                      <span>Automatic reviews on pull request updates</span>
+                    </div>
+                    <span
+                      className={`inheritance-badge ${Object.keys(overrides).length ? "custom" : ""}`}
+                    >
+                      {Object.keys(overrides).length
+                        ? "Repository overrides"
+                        : "Installation defaults"}
+                    </span>
+                    <span className="muted">
+                      {
+                        (overrides.reviewers || defaults.reviewers).filter(
+                          (r) => r.enabled,
+                        ).length
+                      }{" "}
+                      reviewers
+                    </span>
+                    <Icon name="chevron" />
+                  </button>
+                ))}
+              </div>
+              <div className="workflow-note">
+                <Icon name="repositories" />
+                <p>
+                  Repositories inherit installation defaults until you customize
+                  their review configuration.
+                </p>
+              </div>
+            </>
+          ) : (
+            !workspace.repositoriesIncomplete && (
+              <p className="muted">No repositories are connected.</p>
+            )
+          )}
         </>
       ) : null}
     </>
@@ -3248,6 +3301,8 @@ function SetupWalkthrough({
 }) {
   const workspace = useWorkspace(),
     steps = setupSteps;
+  const githubSettingsURL =
+    workspace.githubPermissionsURL ?? workspace.githubSettingsURL;
   const connected = workspace.connections
     .filter((c) => c.connected)
     .map((c) => c.provider);
@@ -4024,14 +4079,16 @@ function SetupWalkthrough({
                   ))}
                 </div>
                 <div className="repository-access-actions">
-                  {workspace.githubSettingsURL && (
+                  {githubSettingsURL && (
                     <a
                       className="text-button manage-repos"
-                      href={workspace.githubSettingsURL}
+                      href={githubSettingsURL}
                       target="_blank"
                       rel="noopener noreferrer"
                     >
-                      Manage repository access in GitHub{" "}
+                      {workspace.githubPermissionsURL
+                        ? "Open GitHub App permissions"
+                        : "Manage repository access in GitHub"}{" "}
                       <Icon name="external" />
                     </a>
                   )}
@@ -4227,18 +4284,34 @@ function App({ initial }: { initial: Workspace }) {
   const [picker, setPicker] = useState(false);
   const [flow, setFlow] = useState<ConnectionFlow | null>(null);
   const [actionError, setActionError] = useState("");
+  const secondaryRefresh = useRef<AbortController | null>(null);
+  const [refreshingWorkspace, setRefreshingWorkspace] = useState(false);
   const [toast, setToast] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
-  const repositories = Object.fromEntries(
-    snapshot.repositories.map((r) => [r.name, r.overrides]),
-  );
   const connections = Object.fromEntries(
     snapshot.connections.map((c) => [c.provider, c.connected]),
   );
-  const refresh = async () => {
-    const fresh = await request<Workspace>("/api/workspace");
-    setSnapshot(fresh);
+  const refresh = async (signal?: AbortSignal) => {
+    const fresh = await request<Workspace>("/api/workspace", undefined, signal);
+    if (!signal?.aborted) setSnapshot(fresh);
     return fresh;
+  };
+  const refreshSecondaryPage = async () => {
+    if (secondaryRefresh.current) return;
+    const controller = new AbortController();
+    secondaryRefresh.current = controller;
+    setActionError("");
+    setRefreshingWorkspace(true);
+    try {
+      await refresh(controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) setActionError(message(error));
+    } finally {
+      if (!controller.signal.aborted) {
+        secondaryRefresh.current = null;
+        setRefreshingWorkspace(false);
+      }
+    }
   };
   type CatalogResponse = { providers: NonNullable<Workspace["catalog"]> };
   const applyCatalog = (response: CatalogResponse) =>
@@ -4552,13 +4625,11 @@ function App({ initial }: { initial: Workspace }) {
   }, []);
   useEffect(() => {
     if (view === "reviews" || view === "setup") return;
-    const controller = new AbortController();
-    request<Workspace>("/api/workspace", undefined, controller.signal)
-      .then(setSnapshot)
-      .catch((error) => {
-        if (!controller.signal.aborted) setActionError(message(error));
-      });
-    return () => controller.abort();
+    void refreshSecondaryPage();
+    return () => {
+      secondaryRefresh.current?.abort();
+      secondaryRefresh.current = null;
+    };
   }, [view]);
   useEffect(() => {
     document.title = `${view === "setup" ? "Set up your reviews" : repository || navItems.find((n) => n.id === view)!.label} · MAR workspace`;
@@ -4811,13 +4882,14 @@ function App({ initial }: { initial: Workspace }) {
                 view={view}
                 readiness={readiness}
                 defaults={snapshot.defaults}
-                repositories={repositories}
                 connections={connections}
                 revision={snapshot.revision}
                 onDefaultsSave={save}
                 onRepository={(name) => {
                   location.hash = `repositories/${name}`;
                 }}
+                onRefreshRepositories={() => void refreshSecondaryPage()}
+                refreshingRepositories={refreshingWorkspace}
                 onConnectionAction={connectionAction}
                 connectionCheckedAt={Object.fromEntries(
                   snapshot.connections.map((c) => [

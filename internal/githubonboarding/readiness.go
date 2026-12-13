@@ -175,19 +175,26 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 	if err = a.request(ctx, "read_installation", "GET", fmt.Sprintf("/app/installations/%d", installationID), jwt, nil, &current, http.StatusOK); err != nil {
 		return status, err
 	}
-	// The owner fixes a suspended, unscoped or unapproved installation in its
-	// GitHub settings, so those failures still report where they are.
-	settingsURL := fmt.Sprintf("https://github.com/settings/installations/%d", installationID)
-	if current.Account.Type == "Organization" && validOwner(current.Account.Login) {
-		settingsURL = fmt.Sprintf("https://github.com/organizations/%s/settings/installations/%d", current.Account.Login, installationID)
+	if current.ID != installationID || current.AppID != appID {
+		return status, fail("installation_unavailable", "GitHub returned a different App or installation than the one configured in MAR", nil)
 	}
-	if current.ID != installationID || current.AppID != appID || current.SuspendedAt != nil {
-		return management.InstallationStatus{SettingsURL: settingsURL}, fail("installation_unavailable", "GitHub App installation is unavailable or suspended", nil)
+	// Keep the verified installation link even if repository access cannot be checked.
+	switch current.Account.Type {
+	case "User":
+		status.SettingsURL = fmt.Sprintf("https://github.com/settings/installations/%d", installationID)
+	case "Organization":
+		if validOwner(current.Account.Login) {
+			status.SettingsURL = fmt.Sprintf("https://github.com/organizations/%s/settings/installations/%d", current.Account.Login, installationID)
+		}
+	}
+	if current.SuspendedAt != nil {
+		return status, fail("installation_unavailable", "GitHub App installation is unavailable or suspended", nil)
 	}
 	if err = validateInstallation(current.installation); err != nil {
 		var state *Error
 		if errors.As(err, &state) && state.Reason == "installation_permissions_extra" {
-			settingsURL = ""
+			var permissionsURL string
+			status.PermissionsURL = &permissionsURL
 			var app struct {
 				ID    int64  `json:"id"`
 				Slug  string `json:"slug"`
@@ -198,15 +205,15 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 			} else if app.ID == appID && app.Slug == current.AppSlug && slugPattern.MatchString(app.Slug) && validOwner(app.Owner.Login) {
 				switch app.Owner.Type {
 				case "User":
-					settingsURL = "https://github.com/settings/apps/" + app.Slug + "/permissions"
+					permissionsURL = "https://github.com/settings/apps/" + app.Slug + "/permissions"
 				case "Organization":
-					settingsURL = "https://github.com/organizations/" + app.Owner.Login + "/settings/apps/" + app.Slug + "/permissions"
+					permissionsURL = "https://github.com/organizations/" + app.Owner.Login + "/settings/apps/" + app.Slug + "/permissions"
 				}
 			} else {
 				slog.WarnContext(ctx, "github_registration_link_unavailable", "reason", "app_identity_invalid")
 			}
 		}
-		return management.InstallationStatus{SettingsURL: settingsURL}, err
+		return status, err
 	}
 	var token struct {
 		Token string `json:"token"`
@@ -255,6 +262,5 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 	} else {
 		status.Account = licensing.InstalledAccount{ID: current.Account.ID, Login: current.Account.Login, Type: current.Account.Type}
 	}
-	status.SettingsURL = settingsURL
 	return status, nil
 }

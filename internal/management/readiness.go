@@ -32,8 +32,19 @@ type InstallationStatus struct {
 	Repositories []Repository
 	Total        int
 	SettingsURL  string
-	Incomplete   bool
-	Truncated    bool
+	// PermissionsURL is set when fixing App registration permissions is required.
+	// An empty value means the registration could not be verified.
+	PermissionsURL *string
+	Incomplete     bool
+	Truncated      bool
+}
+
+// RecoveryURL points to the GitHub settings needed to fix the current access issue.
+func (s InstallationStatus) RecoveryURL() string {
+	if s.PermissionsURL != nil {
+		return *s.PermissionsURL
+	}
+	return s.SettingsURL
 }
 
 func (h Handler) readiness(ctx context.Context, p *page) {
