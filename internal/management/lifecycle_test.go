@@ -3,6 +3,7 @@ package management
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -183,14 +184,18 @@ func TestOpenLifecycleKeepsSynchronousValidatedManualStart(t *testing.T) {
 
 type countedLifecycleRead struct {
 	lifecycleRead
-	t              *testing.T
-	reads, queries int
+	t                   *testing.T
+	reads, queries      int
+	readErr, pendingErr error
 }
 
 func (s *countedLifecycleRead) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
 	s.reads++
 	if d, ok := ctx.Deadline(); !ok || time.Until(d) > 2*time.Second {
 		s.t.Fatal("lifecycle read escaped display budget")
+	}
+	if s.readErr != nil {
+		return nil, s.readErr
 	}
 	return s.lifecycleRead.GetItem(ctx, in, opts...)
 }
@@ -199,16 +204,30 @@ func (s *countedLifecycleRead) Query(ctx context.Context, _ *dynamodb.QueryInput
 	if d, ok := ctx.Deadline(); !ok || time.Until(d) > 2*time.Second {
 		s.t.Fatal("lifecycle count escaped display budget")
 	}
-	return &dynamodb.QueryOutput{Count: 3}, nil
+	return &dynamodb.QueryOutput{Count: 3}, s.pendingErr
 }
 func TestWorkspaceUsesOneBoundedLifecycleSummary(t *testing.T) {
 	f, _, _, _, _, _ := liveStartFixture(t)
-	api := &countedLifecycleRead{t: t, lifecycleRead: lifecycleRead{state: lifecycle.State{AdmissionOpen: false, Binding: lifecycle.Binding{Version: "v1.0.0", Origin: "https://syntheticupdate.lambda-url.us-east-1.on.aws"}, Operation: &lifecycle.Operation{Phase: "running", Step: "backup"}}}}
+	api := &countedLifecycleRead{t: t}
 	f.h.Lifecycle = &lifecycle.AWS{Store: lifecycle.Store{API: api, Table: "fixture"}}
 	f.h.Licensing.Client = licensing.NewClient()
-	response := f.request("GET", "/api/workspace", nil, f.login(t))
-	var view workspaceView
-	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.Update == nil || view.Update.Phase != "backup" || view.Update.Pending != 3 || api.reads != 1 || api.queries != 1 {
-		t.Fatalf("summary not shared: reads=%d counts=%d response=%s", api.reads, api.queries, response.Body.String())
+	cookie := f.login(t)
+	read := func(version string, op *lifecycle.Operation, readErr, pendingErr error) lifecycle.Summary {
+		api.state = lifecycle.State{Binding: lifecycle.Binding{Version: version, Origin: "https://syntheticupdate.lambda-url.us-east-1.on.aws"}, Operation: op}
+		api.reads, api.queries, api.readErr, api.pendingErr = 0, 0, readErr, pendingErr
+		var view workspaceView
+		if res := f.request("GET", "/api/workspace", nil, cookie); res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &view) != nil || view.Update == nil {
+			t.Fatalf("workspace summary unavailable: %d %s", res.Code, res.Body.String())
+		}
+		return *view.Update
+	}
+	if u := read("v1.0.0", &lifecycle.Operation{Phase: "running", Step: "backup", Target: lifecycle.Candidate{Version: "v1.2.3"}}, nil, nil); u.Installed != "v1.0.0" || u.Available != "v1.2.3" || u.Phase != "backup" || u.Pending != 3 || u.Blocker != "" || api.reads != 1 || api.queries != 1 {
+		t.Fatalf("unexpected running summary: %+v (%d/%d)", u, api.reads, api.queries)
+	}
+	if u := read("v1.2.3", &lifecycle.Operation{Phase: "complete"}, nil, errors.New("count failed")); u.Installed != "v1.2.3" || u.Blocker == "" || api.reads != 1 || api.queries != 1 {
+		t.Fatalf("upgrade version lost on status error: %+v", u)
+	}
+	if u := read("", nil, lifecycle.ErrMissing, nil); u.Installed != "" || u.Blocker == "" || api.reads != 1 || api.queries != 0 {
+		t.Fatalf("missing state did not report unavailable version: %+v", u)
 	}
 }

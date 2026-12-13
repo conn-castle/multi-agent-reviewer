@@ -286,6 +286,22 @@ function Modal({
   );
 }
 
+function WorkspaceFooter() {
+  const { update } = useWorkspace();
+  return (
+    <footer className="workspace-footer">
+      <div>
+        <span>Multi-Agent Reviewer</span>
+        <div>Reviews run in your AWS account.</div>
+      </div>
+      <strong>
+        Installed version{" "}
+        <span>{update?.installed?.trim() || "unavailable"}</span>
+      </strong>
+    </footer>
+  );
+}
+
 function Shell({
   view,
   onNavigate,
@@ -439,10 +455,7 @@ function Shell({
         <main id="main" tabIndex={-1}>
           {children}
         </main>
-        <footer className="workspace-footer">
-          <span>Multi-Agent Reviewer</span>
-          <span>Reviews run in your AWS account.</span>
-        </footer>
+        <WorkspaceFooter />
       </div>
     </div>
   );
@@ -3468,6 +3481,7 @@ function SetupWalkthrough({
     return (
       <div className="walkthrough">
         <InstallationPage readiness={readiness} />
+        <WorkspaceFooter />
       </div>
     );
   return (
@@ -4189,10 +4203,7 @@ function SetupWalkthrough({
           </footer>
         </main>
       </div>
-      <footer className="wizard-footer">
-        <span>Multi-Agent Reviewer</span>
-        <span>Your code. Your infrastructure.</span>
-      </footer>
+      <WorkspaceFooter />
     </div>
   );
 }

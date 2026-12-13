@@ -2,6 +2,8 @@
   background: #f7f8f3;
 }
 .walkthrough {
+  --step-rail-width: 230px;
+  --wizard-gap: 38px;
   max-width: 1200px;
   margin: auto;
   padding: 0 38px;
@@ -43,8 +45,8 @@
 }
 .walkthrough .wizard-layout {
   display: grid;
-  grid-template-columns: 230px minmax(0, 1fr);
-  gap: 38px;
+  grid-template-columns: var(--step-rail-width) minmax(0, 1fr);
+  gap: var(--wizard-gap);
   align-items: start;
   padding-top: 10px;
 }
@@ -336,12 +338,11 @@
   opacity: 0.45;
   cursor: not-allowed;
 }
-.walkthrough .wizard-footer {
-  display: flex;
-  justify-content: space-between;
-  font-size: 14px;
-  color: #89917e;
-  padding: 25px 0 28px 268px;
+.walkthrough .workspace-footer {
+  padding: 25px 0 28px;
+}
+.walkthrough .wizard-layout + .workspace-footer {
+  padding-left: calc(var(--step-rail-width) + var(--wizard-gap));
 }
 .walkthrough .provider-list {
   margin-top: 25px;
@@ -639,20 +640,15 @@
 }
 @media (max-width: 960px) {
   .walkthrough {
+    --step-rail-width: 205px;
+    --wizard-gap: 22px;
     padding: 0 24px;
-  }
-  .walkthrough .wizard-layout {
-    grid-template-columns: 180px minmax(0, 1fr);
-    gap: 22px;
   }
   .walkthrough .panel-content {
     padding: 28px 24px;
   }
   .walkthrough .step-rail small {
     display: none;
-  }
-  .walkthrough .wizard-footer {
-    padding-left: 202px;
   }
   .walkthrough .wizard-panel h1 {
     font-size: 25px;
@@ -805,10 +801,14 @@
   .walkthrough .wizard-actions > div > span:not(.action-blocker) {
     display: none;
   }
-  .walkthrough .wizard-footer {
+  .walkthrough .workspace-footer {
     padding: 21px 0;
-    gap: 10px;
-    font-size: 14px;
+  }
+  .walkthrough .wizard-layout + .workspace-footer {
+    padding-left: 0;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
   }
   .walkthrough .provider-row {
     padding: 14px 12px;
@@ -980,10 +980,6 @@
   .walkthrough .wizard-header {
     gap: 15px;
   }
-  .walkthrough .wizard-layout {
-    grid-template-columns: 205px minmax(0, 1fr);
-    gap: 22px;
-  }
   .walkthrough .wizard-actions > div > span:not(.action-blocker) {
     display: none;
   }
@@ -1101,12 +1097,6 @@
   .walkthrough .wizard-actions .back {
     font-size: 16px;
     min-height: 44px;
-  }
-  .walkthrough .wizard-footer {
-    font-size: 14px;
-    flex-direction: column;
-    align-items: center;
-    gap: 7px;
   }
   .walkthrough .manage-repos {
     font-size: 14px;

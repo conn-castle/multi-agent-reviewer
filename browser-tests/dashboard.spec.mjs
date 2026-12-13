@@ -2833,6 +2833,67 @@ test("customer installation displays real API version metadata and one persisten
   await expect(update.getByRole("link")).toHaveCount(1);
 });
 
+test("installed version is legible, selectable, and consistent across views", async ({
+  page,
+}) => {
+  await open(page);
+  const base = await snapshot(page);
+  const footer = page.getByRole("contentinfo");
+  const version = footer.getByText(/^Installed version /);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(version).toHaveText("Installed version v1.0.0");
+    await expect(version).toHaveCSS("font-size", "14px");
+    await version.scrollIntoViewIfNeeded();
+    await expect(version).toBeInViewport({ ratio: 1 });
+    await version.getByText("v1.0.0", { exact: true }).dblclick();
+    expect(await page.evaluate(() => window.getSelection().toString())).toBe(
+      "v1.0.0",
+    );
+  }
+
+  const update = {
+    ...base.update,
+    installed: "v1.2.3",
+    available: "v1.3.0",
+    blocker: "Update status could not be read.",
+  };
+  let workspace = { ...base, update };
+  await page.route("**/api/workspace", (route) =>
+    route.fulfill({ json: workspace }),
+  );
+  await page.goto(origin + "/#installation");
+  await expect(version).toHaveText("Installed version v1.2.3");
+  await page.goto(origin + "/#setup/workspace");
+  await expect(page).toHaveTitle(/Set up your reviews/);
+  await expect(version).toHaveText("Installed version v1.2.3");
+  await expect(footer).toHaveCSS("align-items", "center");
+
+  workspace = {
+    ...base,
+    installed: false,
+    update: { ...update, installed: " " },
+  };
+  await page.goto(origin + "/#repositories");
+  await expect(version).toHaveText("Installed version unavailable");
+  await page.goto(origin + "/#setup/workspace");
+  const installation = page.locator(".installation-page");
+  await expect(installation).toBeVisible();
+  await expect(version).toHaveText("Installed version unavailable");
+  const product = footer.getByText("Multi-Agent Reviewer", { exact: true });
+  for (const width of [1280, 820, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const installationBox = await installation.boundingBox();
+    const productBox = await product.boundingBox();
+    expect(productBox.x).toBeCloseTo(installationBox.x);
+    expect((await footer.boundingBox()).width).toBeCloseTo(
+      installationBox.width,
+    );
+    await version.scrollIntoViewIfNeeded();
+    await expect(version).toBeInViewport({ ratio: 1 });
+  }
+});
+
 test("finding source counts use the singular for one source", async ({
   page,
 }) => {
