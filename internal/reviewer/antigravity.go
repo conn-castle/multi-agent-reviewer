@@ -44,6 +44,11 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 	if err != nil {
 		return err
 	}
+	// Remove retry home/auth directories after inv.finish checks their links.
+	defer func() {
+		_ = os.RemoveAll(filepath.Join(inv.Root, "home-retry"))
+		_ = os.RemoveAll(filepath.Join(inv.Root, "auth-retry"))
+	}()
 	capture := startEvidence(ctx, r.Evidence)
 	var overall ProcessResult
 	defer func() {
@@ -88,9 +93,46 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		Credential:        r.Credential,
 		DiagnosticSources: []DiagnosticSource{fixedDiagnostic(diagnosticPath)},
 		capture:           capture,
+		// A startup retry needs proof that no native process survived.
+		verifyWholeNativeLifetime: true,
 	}
 	first := r.runAntigravity(ctx, spec, 1, "", capture, &overall)
-	if first.err == nil || !first.resumable {
+	if first.err == nil {
+		return inv.finish(r.publishAntigravity(req, first))
+	}
+	if first.startupFailed {
+		// Confirm shared credentials remained intact after invocation 1 before
+		// starting another process.
+		if authErr := inv.checkAuth(); authErr != nil {
+			return CombineRunAuthCheck(first.err, authErr)
+		}
+		if err := waitAntigravityStartupRetry(ctx, req, first.err); err != nil {
+			return inv.finish(err)
+		}
+		retryRuntime, appData, err := projectAntigravityRetryHome(inv, r.Credential)
+		if err != nil {
+			return inv.finish(err)
+		}
+		if err := ctx.Err(); err != nil {
+			return inv.finish(classifyRunError(provider, antigravityStartupPhase, err))
+		}
+		if !hasStartupRetryDeadline(ctx) {
+			return inv.finish(markStartupDeadlineInsufficient(first.err))
+		}
+		inv.projectedRuntime = retryRuntime
+		diagnosticPath = filepath.Join(retryRuntime.Work, "native-debug-retry.log")
+		spec.Args = antigravityRetryArgs(ctx, args, diagnosticPath)
+		spec.ExtraEnv = antigravityRetryEnv(spec.ExtraEnv, retryRuntime.Home, appData)
+		spec.DiagnosticSources = []DiagnosticSource{fixedDiagnostic(diagnosticPath)}
+		second := r.runAntigravity(ctx, spec, 2, "", capture, &overall)
+		if second.startupFailed {
+			if err := verifyAntigravityStartupCheckout(ctx, req); err != nil {
+				return inv.finish(err)
+			}
+		}
+		return inv.finish(r.publishAntigravity(req, second))
+	}
+	if !first.resumable {
 		return inv.finish(r.publishAntigravity(req, first))
 	}
 	zero(first.body)
@@ -145,6 +187,9 @@ type antigravityRun struct {
 	// resumable reports a cleanly exited first invocation, before its context
 	// ended, whose identified conversation declared a stream interruption.
 	resumable bool
+	// startupFailed reports a cleanly terminated fresh invocation whose
+	// structured stdout proved no review work began.
+	startupFailed bool
 }
 
 func (r AntigravityReviewer) runAntigravity(ctx context.Context, spec ProcessSpec, number int, conversation string, capture *evidenceCapture, overall *ProcessResult) antigravityRun {
@@ -162,12 +207,20 @@ func (r AntigravityReviewer) runAntigravity(ctx context.Context, spec ProcessSpe
 	}
 	session, status, nativeError := antigravitySession(result.Stdout)
 	// A contradictory diagnostic is not evidence of a transient failure.
-	_, _, authFailure := classifyProcessFailure(Antigravity, ProcessResult{Stderr: result.Stderr})
+	_, _, recognizedFailure := classifyProcessFailure(Antigravity, ProcessResult{Stderr: result.Stderr})
 	diagnostic := strings.ToLower(string(result.Stderr))
-	terminalDiagnostic := authFailure || strings.Contains(diagnostic, "permission denied") ||
+	terminalDiagnostic := recognizedFailure || strings.Contains(diagnostic, "permission denied") ||
 		strings.Contains(diagnostic, "invalid model") || strings.Contains(diagnostic, "unknown model")
 	run := antigravityRun{session: session}
-	run.body, run.err = classifyAntigravityRun(ctx, result, runErr, number, conversation, session)
+	run.startupFailed = conversation == "" && !recognizedFailure && ctx.Err() == nil && antigravityCleanExit(result, runErr) && antigravityZeroWorkStartup(result.Stdout)
+	if run.startupFailed {
+		status = "ERROR"
+		failure := processResultError(Antigravity, antigravityStartupPhase, NativeFailed, antigravityStartupMessage, result).(*Error)
+		failure.Reason, failure.Invocation = "native_startup_failed", number
+		run.err = failure
+	} else {
+		run.body, run.err = classifyAntigravityRun(ctx, result, runErr, number, conversation, session)
+	}
 	recordAntigravityInvocation(capture, number, result, status, session, run.err)
 	result.zero()
 	run.resumable = number == 1 && runErr == nil && result.ExitCode == 0 && result.Signal == "" && ctx.Err() == nil &&
@@ -198,7 +251,7 @@ func classifyAntigravityRun(ctx context.Context, result ProcessResult, runErr er
 	if err == nil {
 		body, err = extractAntigravityResult(result.Stdout)
 	}
-	if err == nil && number == 2 && (session == "" || session != conversation) {
+	if err == nil && conversation != "" && (session == "" || session != conversation) {
 		err = classifiedReason(provider, "native_result", InvalidOutput, "continuation did not confirm the original conversation", "continuation_identity_mismatch")
 	}
 	if ctx.Err() != nil {
@@ -261,6 +314,162 @@ func antigravityContinuationArgs(ctx context.Context, original []string, diagnos
 }
 
 const antigravityStreamInterrupted = "The stream was interrupted. Please continue the task you were working on."
+
+const (
+	antigravityStartupPhase       = "startup"
+	antigravityStartupMessage     = "provider failed to start before any review work began"
+	antigravityStartupDeadlineMsg = antigravityStartupMessage + "; insufficient original deadline remained to retry"
+	antigravityStartupOutcomeText = "provider failed to start before this reviewer began work — rerunning is safe for this reviewer; an authorized user can start a fresh manual review in the MAR workspace, though a fresh review can repeat completed work and consume usage"
+)
+
+// antigravityStartupFailure matches only the two MAR-authored failure
+// summaries of a proven zero-work startup failure.
+var antigravityStartupFailure = regexp.MustCompile(`^antigravity startup: native_failed: (?:` +
+	antigravityStartupMessage + `|` + antigravityStartupDeadlineMsg + `)(?: \(exit code [1-9][0-9]*\))?$`)
+
+var antigravityJSONZero = regexp.MustCompile(`^0(?:\.0+)?(?:[eE][+-]?[0-9]+)?$`)
+
+// antigravityCleanExit accepts only a confirmed-terminated invocation whose
+// streams both reached EOF and that exited on its own, zero or nonzero.
+func antigravityCleanExit(result ProcessResult, runErr error) bool {
+	var failed *Error
+	exited := runErr == nil || errors.As(PrimaryFailure(runErr), &failed) && failed.Reason == "native_exit_nonzero"
+	return exited && result.terminationConfirmed && result.streamsComplete && result.Signal == "" && len(SecondaryFailures(runErr)) == 0
+}
+
+// antigravityZeroWorkStartup requires positive, complete structured proof from
+// Antigravity's stream-json stdout that no conversation, turn, duration or
+// token usage occurred: strictly one result event, no init or step_update
+// events, empty conversation_id and response, status ERROR, finished_reason
+// error, a declared non-empty error field that is not a recognized upstream
+// model API error or stream interruption, zero turns and duration, and all
+// required and present usage counters equal to 0.
+func antigravityZeroWorkStartup(stdout []byte) bool {
+	line := stdout
+	if trimmed, ok := bytes.CutSuffix(line, []byte("\r\n")); ok {
+		line = trimmed
+	} else {
+		line = bytes.TrimSuffix(line, []byte("\n"))
+	}
+	if len(line) == 0 || bytes.ContainsAny(line, "\r\n") {
+		return false
+	}
+	payload, _ := antigravityObject(line)
+	result, _ := antigravityObject(payload["result"])
+	usage, ok := antigravityObject(result["usage"])
+	if id := payload["conversation_id"]; !ok || id != nil && string(id) != `""` || string(payload["event"]) != `"result"` ||
+		payload["init"] != nil || payload["step_update"] != nil || payload["error"] != nil {
+		return false
+	}
+	var failure string
+	if raw := result["error"]; len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &failure) != nil || strings.TrimSpace(failure) == "" ||
+		failure == antigravityStreamInterrupted || antigravityAPIError.MatchString(failure) ||
+		string(result["conversation_id"]) != `""` || string(result["status"]) != `"ERROR"` ||
+		string(result["response"]) != `""` || string(result["finished_reason"]) != `"error"` {
+		return false
+	}
+	counters := []json.RawMessage{result["num_turns"], result["duration_seconds"], usage["input_tokens"],
+		usage["output_tokens"], usage["thinking_tokens"], usage["cache_read_tokens"], usage["total_tokens"]}
+	for _, raw := range usage {
+		counters = append(counters, raw)
+	}
+	for _, raw := range counters {
+		if !antigravityJSONZero.Match(raw) {
+			return false
+		}
+	}
+	return true
+}
+
+// waitAntigravityStartupRetry keeps waitAntigravityContinuation's reserve and
+// one-second wait. Without enough original deadline it returns the proven
+// startup failure, so the Check still says that rerunning is safe.
+func waitAntigravityStartupRetry(ctx context.Context, req ReviewRequest, failed error) error {
+	deadline, ok := ctx.Deadline()
+	waited := ok && time.Until(deadline) >= 4*time.Second
+	if waited {
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+	}
+	if err := verifyAntigravityStartupCheckout(ctx, req); err != nil {
+		return err
+	}
+	if waited && hasStartupRetryDeadline(ctx) {
+		return nil
+	}
+	return markStartupDeadlineInsufficient(failed)
+}
+
+func hasStartupRetryDeadline(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && time.Until(deadline) >= 3*time.Second
+}
+
+func markStartupDeadlineInsufficient(failed error) error {
+	var startup *Error
+	if errors.As(failed, &startup) {
+		startup.Message, startup.Reason = antigravityStartupDeadlineMsg, "startup_retry_deadline_insufficient"
+	}
+	return failed
+}
+
+func verifyAntigravityStartupCheckout(ctx context.Context, req ReviewRequest) error {
+	state := CheckoutIntegrity(ctx, req.CheckoutPath, req.HeadCommit)
+	if err := ctx.Err(); err != nil {
+		return classifyRunError(Antigravity, antigravityStartupPhase, err)
+	}
+	if state != "clean" {
+		return classifiedReason(Antigravity, antigravityStartupPhase, InvalidOutput, "startup failed; reviewed checkout changed", "startup_checkout_changed")
+	}
+	return nil
+}
+
+func projectAntigravityRetryHome(inv invocationRuntime, cred *syscall.Credential) (projectedRuntime, string, error) {
+	retry := inv.projectedRuntime
+	retry.Home, retry.Auth, retry.links = filepath.Join(inv.Root, "home-retry"), filepath.Join(inv.Root, "auth-retry"), nil
+	for _, dir := range []string{retry.Home, retry.Auth} {
+		if err := resetPrivateDir(dir, cred); err != nil {
+			return projectedRuntime{}, "", classified(Antigravity, "runtime", LaunchFailed, "private retry runtime directory could not be created")
+		}
+	}
+	var err error
+	retry.links, err = linkCredentials(Antigravity, inv.durable, retry.Auth, true, cred)
+	if err != nil {
+		return projectedRuntime{}, "", err
+	}
+	appData, err := projectAntigravityHome(retry, cred)
+	return retry, appData, err
+}
+
+func antigravityRetryArgs(ctx context.Context, original []string, diagnosticPath string) []string {
+	args := append([]string(nil), original...)
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--log-file":
+			args[i+1] = diagnosticPath
+		case "--print-timeout":
+			args[i+1] = formatPrintTimeout(printTimeoutFor(ctx))
+		}
+	}
+	return args
+}
+
+func antigravityRetryEnv(original []EnvAssignment, home, appData string) []EnvAssignment {
+	env := append([]EnvAssignment(nil), original...)
+	for i := range env {
+		switch env[i].Name {
+		case "HOME":
+			env[i].Value = home
+		case "JETSKI_APP_DATA_DIR":
+			env[i].Value = appData
+		}
+	}
+	return env
+}
 
 // antigravityAPIError matches the terminal result error the native CLI
 // declares for a failed model API request, for example

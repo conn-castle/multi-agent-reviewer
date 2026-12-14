@@ -168,7 +168,7 @@ func requireCurrentReview(review findings.Review, run prepare.Manifest, provider
 		if provider.Outcome == "success" && provider.NativeOutput != nil {
 			continue
 		}
-		if !strings.Contains(review.OverallMarkdown, availabilityLine(run, provider)) {
+		if !hasAvailabilityLine(review.OverallMarkdown, run, provider) {
 			return fail("verify", "consolidated output omits a verified unavailable reviewer")
 		}
 	}
@@ -176,9 +176,16 @@ func requireCurrentReview(review findings.Review, run prepare.Manifest, provider
 }
 
 // The diagnostic is optional presentation; the guidance sentence is the
-// verified availability statement.
-func availabilityLine(run prepare.Manifest, provider manifests.ProviderAttempt) string {
-	return providerSource(run, provider, nil).UnavailableSentence()
+// verified availability statement. During mixed-version rollouts where Review
+// and Publish are newer than Consolidate, accept the legacy OutcomeText
+// sentence alongside the current startup-specific sentence.
+func hasAvailabilityLine(overall string, run prepare.Manifest, provider manifests.ProviderAttempt) bool {
+	source := providerSource(run, provider, nil)
+	if strings.Contains(overall, source.UnavailableSentence()) {
+		return true
+	}
+	legacy := fmt.Sprintf("%s unavailable: %s.", source.DisplayName(), reviewer.OutcomeText(source.Classification))
+	return legacy != source.UnavailableSentence() && strings.Contains(overall, legacy)
 }
 
 // providerSource mirrors the consolidation stage's source: the model selection

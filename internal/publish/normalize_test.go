@@ -364,17 +364,26 @@ func TestPublishPublishesVerifiedZeroFindingNormalization(t *testing.T) {
 func TestPublishRequiresHostRenderedAvailabilityWithoutAppending(t *testing.T) {
 	line := "Antigravity · gemini unavailable (launch_failed)."
 	lead := "1 of 2 reviewers completed. 1 finding consolidated into 1 comment (0 inline, 1 general).\n\n" + line
+	const startupFailure = "antigravity startup: native_failed: provider failed to start before any review work began (exit code 1)"
+	startupSentence := "Antigravity · gemini unavailable: " + reviewer.ProviderOutcomeText(reviewer.Antigravity, string(reviewer.NativeFailed), startupFailure) + "."
 	for _, tc := range []struct {
-		name, overall string
-		ok            bool
+		name, overall, failure string
+		class                  reviewer.Classification
+		ok                     bool
 	}{
-
-		{"current present", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: could not start — ask the operator to inspect the worker setup."), true},
-		{"omitted", "1 of 2 reviewers completed. 1 finding consolidated into 1 comment (0 inline, 1 general).", false},
+		{"current present", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: could not start — ask the operator to inspect the worker setup."), "", reviewer.LaunchFailed, true},
+		{"proven startup failure present", strings.ReplaceAll(lead, line, startupSentence), startupFailure, reviewer.NativeFailed, true},
+		{"proven startup failure with legacy OutcomeText accepted for rollout", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: provider process failed — ask the operator to inspect its logs."), startupFailure, reviewer.NativeFailed, true},
+		{"proven startup failure with wrong classification sentence rejected", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: could not start — ask the operator to inspect the worker setup."), startupFailure, reviewer.NativeFailed, false},
+		{"generic native_failed with startup sentence rejected", strings.ReplaceAll(lead, line, startupSentence), "antigravity print: native_failed: native process exited nonzero (exit code 1)", reviewer.NativeFailed, false},
+		{"omitted", "1 of 2 reviewers completed. 1 finding consolidated into 1 comment (0 inline, 1 general).", "", reviewer.LaunchFailed, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)
-			fx.addFailedProvider(reviewer.Antigravity, "agyattempt000001", reviewer.LaunchFailed)
+			fx.addFailedProvider(reviewer.Antigravity, "agyattempt000001", tc.class)
+			if tc.failure != "" {
+				fx.failed[len(fx.failed)-1].Failure = tc.failure
+			}
 			canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":` + quote(tc.overall) + `,"event":"COMMENT","inline_comments":[{"body":"Inline finding.","path":"README","line":1,"side":"RIGHT"}]}`))
 			if err != nil {
 				t.Fatal(err)

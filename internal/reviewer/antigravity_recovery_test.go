@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -161,10 +163,15 @@ func recoveryStreamEvents(id, status, body, message string, events ...string) st
 
 type recoveryProcess struct {
 	stallTimeout                                                time.Duration
+	waitDelay                                                   time.Duration
 	initial, continuation, stderr, continuationStderr, exitCode string
+	retry, retryExitCode                                        string
+	refreshToken                                                string
 	hang                                                        string
 	readyFIFO                                                   string
 	failContinuationLaunch                                      bool
+	terminate                                                   func(int, *uint32) error
+	terminateContainer                                          func() error
 	specs                                                       []ProcessSpec
 	deadlines                                                   []time.Time
 	after                                                       func(int)
@@ -181,14 +188,18 @@ func (r *recoveryProcess) Run(ctx context.Context, spec ProcessSpec) (ProcessRes
 		return ProcessResult{}, classified("", "process", LaunchFailed, "native process could not start")
 	}
 	spec.ExtraEnv = append(append([]EnvAssignment(nil), spec.ExtraEnv...),
+		EnvAssignment{Name: "AGY_TEST_INVOCATION", Value: strconv.Itoa(len(r.specs))},
 		EnvAssignment{Name: "AGY_TEST_INITIAL", Value: r.initial},
 		EnvAssignment{Name: "AGY_TEST_CONTINUATION", Value: r.continuation},
 		EnvAssignment{Name: "AGY_TEST_STDERR", Value: r.stderr},
 		EnvAssignment{Name: "AGY_TEST_CONTINUATION_STDERR", Value: r.continuationStderr},
+		EnvAssignment{Name: "AGY_TEST_RETRY", Value: r.retry},
+		EnvAssignment{Name: "AGY_TEST_RETRY_EXIT", Value: r.retryExitCode},
+		EnvAssignment{Name: "AGY_TEST_REFRESH_TOKEN", Value: r.refreshToken},
 		EnvAssignment{Name: "AGY_TEST_HANG", Value: r.hang},
 		EnvAssignment{Name: "AGY_TEST_READY", Value: r.readyFIFO},
 		EnvAssignment{Name: "AGY_TEST_EXIT", Value: r.exitCode})
-	result, err := (NativeRunner{}).Run(ctx, spec)
+	result, err := (NativeRunner{terminate: r.terminate, terminateContainer: r.terminateContainer, waitDelay: r.waitDelay}).Run(ctx, spec)
 	if r.after != nil {
 		r.after(len(r.specs))
 	}
@@ -214,13 +225,27 @@ done
 signal_ready() {
   if [ -n "$AGY_TEST_READY" ]; then printf x > "$AGY_TEST_READY"; fi
 }
-if [ -z "$conversation" ]; then
+if [ -z "$conversation" ] && [ "${AGY_TEST_INVOCATION:-1}" = "1" ]; then
   printf 'original native diagnostic\n' > "$diagnostic"
   printf 'private same-session state\n' > "$HOME/session-proof"
+  if [ -n "$AGY_TEST_REFRESH_TOKEN" ]; then
+    printf '%s' "$AGY_TEST_REFRESH_TOKEN" > "$JETSKI_APP_DATA_DIR/antigravity-oauth-token"
+  fi
   printf '%s' "$AGY_TEST_INITIAL"
   printf '%s' "$AGY_TEST_STDERR" >&2
   if [ "$AGY_TEST_HANG" = initial ]; then signal_ready; sleep 20; fi
   if [ "$AGY_TEST_HANG" = spin ]; then while :; do :; done; fi
+  if [ "$AGY_TEST_HANG" = sigterm ]; then kill -TERM $$; fi
+  if [ "$AGY_TEST_HANG" = hold-stdout ]; then sleep 20 2>/dev/null & fi
+  if [ "$AGY_TEST_HANG" = hold-stderr ]; then sleep 20 >/dev/null & fi
+elif [ -z "$conversation" ]; then
+  test ! -e "$HOME/session-proof" || exit 21
+  if [ -n "$AGY_TEST_REFRESH_TOKEN" ]; then
+    test "$(cat "$JETSKI_APP_DATA_DIR/antigravity-oauth-token")" = "$AGY_TEST_REFRESH_TOKEN" || exit 22
+  fi
+  printf 'retry native diagnostic\n' > "$diagnostic"
+  printf '%s' "$AGY_TEST_RETRY"
+  exit "${AGY_TEST_RETRY_EXIT:-0}"
 else
   test -f "$HOME/session-proof" || exit 19
   printf 'continuation native diagnostic\n' > "$diagnostic"
@@ -682,5 +707,283 @@ func TestAntigravityNativeFailuresHaveStableReasons(t *testing.T) {
 				t.Fatalf("failure=%+v err=%v", failed, err)
 			}
 		})
+	}
+}
+
+const observedAntigravityStartupStream = `{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}` + "\n"
+
+func hostedStartupProcess(retry string) *recoveryProcess {
+	return &recoveryProcess{
+		initial:            observedAntigravityStartupStream,
+		exitCode:           "1",
+		retry:              retry,
+		terminateContainer: func() error { return nil },
+	}
+}
+
+func TestAntigravityStartupRetryRecoversCleanly(t *testing.T) {
+	const refreshed = `{"token":{"access_token":"refreshed-during-startup"}}`
+	process := hostedStartupProcess(recoveryStream(recoveryConversation, "SUCCESS", "Recovered after startup retry.\n", ""))
+	process.stderr = "server.go:762] failed to get model config: context canceled\ninvalid model selection\n"
+	process.refreshToken = refreshed
+	adapter, req, dir, ref := recoveryAdapter(t, process)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if err := adapter.Review(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(req.OutputPath)
+	if err != nil || string(body) != "Recovered after startup retry.\n" {
+		t.Fatalf("published=%q err=%v", body, err)
+	}
+	if len(process.specs) != 2 || !process.deadlines[0].Equal(deadline) || !process.deadlines[1].Equal(deadline) {
+		t.Fatalf("invocations/deadline changed: %d %v", len(process.specs), process.deadlines)
+	}
+	first, second := process.specs[0], process.specs[1]
+	for _, flag := range []string{"--print", "--model", "--effort", "--output-format"} {
+		if argValue(first.Args, flag) != argValue(second.Args, flag) {
+			t.Fatalf("startup retry changed %s", flag)
+		}
+	}
+	if argValue(second.Args, "--print") != reviewInstruction(req) || containsArg(second.Args, "--conversation") || !containsArg(second.Args, "--dangerously-skip-permissions") {
+		t.Fatalf("startup retry changed review command: %v", second.Args)
+	}
+	firstTimeout, _ := time.ParseDuration(argValue(first.Args, "--print-timeout"))
+	secondTimeout, _ := time.ParseDuration(argValue(second.Args, "--print-timeout"))
+	if secondTimeout >= firstTimeout || secondTimeout <= 0 {
+		t.Fatalf("startup retry reset timeout: %s -> %s", firstTimeout, secondTimeout)
+	}
+	if filepath.Join(first.DiagnosticSources[0].Root, first.DiagnosticSources[0].Path) == filepath.Join(second.DiagnosticSources[0].Root, second.DiagnosticSources[0].Path) {
+		t.Fatal("startup retry reused diagnostic log path")
+	}
+	index := readEvidenceIndex(t, dir)
+	if !ref.Complete || !index.Complete || index.Outcome != "success" || len(index.Invocations) != 2 {
+		t.Fatalf("startup retry evidence: ref=%+v index=%+v", ref, index)
+	}
+	if index.Invocations[0].Number != 1 || index.Invocations[0].ExitCode != 1 || index.Invocations[0].ConversationID != "" ||
+		index.Invocations[0].NativeStatus != "ERROR" || index.Invocations[0].Outcome != "native_failed" {
+		t.Fatalf("invocation 1 evidence: %+v", index.Invocations[0])
+	}
+	if index.Invocations[1].Number != 2 || index.Invocations[1].ExitCode != 0 || index.Invocations[1].ConversationID != recoveryConversation ||
+		index.Invocations[1].NativeStatus != "SUCCESS" || index.Invocations[1].Outcome != "success" {
+		t.Fatalf("invocation 2 evidence: %+v", index.Invocations[1])
+	}
+	runtimeRoot := filepath.Join(filepath.Dir(req.OutputPath), "runtime")
+	for _, name := range []string{"home-retry", "auth-retry"} {
+		if _, err := os.Lstat(filepath.Join(runtimeRoot, name)); !os.IsNotExist(err) {
+			t.Fatalf("retry directory %s was not cleaned up: %v", name, err)
+		}
+	}
+}
+
+func TestAntigravityZeroWorkStartupValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stream string
+		want   bool
+	}{
+		{"observed zero-work error", observedAntigravityStartupStream, true},
+		{"crlf zero-work error", strings.TrimSuffix(observedAntigravityStartupStream, "\n") + "\r\n", true},
+		{"decimal zero duration", strings.Replace(observedAntigravityStartupStream, `"duration_seconds":0`, `"duration_seconds":0.0`, 1), true},
+		{"empty stdout", "", false},
+		{"leading blank line", "\n" + observedAntigravityStartupStream, false},
+		{"trailing blank line", observedAntigravityStartupStream + "\n", false},
+		{"init before result", `{"event":"init","conversation_id":"` + recoveryConversation + `","init":{"model":"m"}}` + "\n" + observedAntigravityStartupStream, false},
+		{"extra trailing line", observedAntigravityStartupStream + "{}\n", false},
+		{"recognized upstream API error", strings.Replace(observedAntigravityStartupStream, `"invalid model selection"`, `"API error (attempt 1): RESOURCE_EXHAUSTED (code 429): rate limit"`, 1), false},
+		{"stream interruption on zero-work result", strings.Replace(observedAntigravityStartupStream, `"invalid model selection"`, `"`+antigravityStreamInterrupted+`"`, 1), false},
+		{"non-empty conversation_id", strings.Replace(observedAntigravityStartupStream, `"conversation_id":""`, `"conversation_id":"`+recoveryConversation+`"`, 1), false},
+		{"null conversation_id", strings.Replace(observedAntigravityStartupStream, `"conversation_id":""`, `"conversation_id":null`, 1), false},
+		{"status success", strings.Replace(observedAntigravityStartupStream, `"status":"ERROR"`, `"status":"SUCCESS"`, 1), false},
+		{"non-empty response", strings.Replace(observedAntigravityStartupStream, `"response":""`, `"response":"partial"`, 1), false},
+		{"empty error string", strings.Replace(observedAntigravityStartupStream, `"error":"invalid model selection"`, `"error":" "`, 1), false},
+		{"finished_reason interrupted", strings.Replace(observedAntigravityStartupStream, `"finished_reason":"error"`, `"finished_reason":"interrupted"`, 1), false},
+		{"nonzero turns", strings.Replace(observedAntigravityStartupStream, `"num_turns":0`, `"num_turns":1`, 1), false},
+		{"nonzero duration", strings.Replace(observedAntigravityStartupStream, `"duration_seconds":0`, `"duration_seconds":0.1`, 1), false},
+		{"nonzero input_tokens", strings.Replace(observedAntigravityStartupStream, `"input_tokens":0`, `"input_tokens":1`, 1), false},
+		{"unknown nonzero usage counter", strings.Replace(observedAntigravityStartupStream, `"total_tokens":0`, `"total_tokens":0,"cache_creation_tokens":1`, 1), false},
+		{"missing usage field", strings.Replace(observedAntigravityStartupStream, `,"total_tokens":0`, ``, 1), false},
+		{"missing num_turns", strings.Replace(observedAntigravityStartupStream, `"num_turns":0,`, ``, 1), false},
+		{"string zero", strings.Replace(observedAntigravityStartupStream, `"num_turns":0`, `"num_turns":"0"`, 1), false},
+		{"negative zero", strings.Replace(observedAntigravityStartupStream, `"duration_seconds":0`, `"duration_seconds":-0`, 1), false},
+		{"underflow scientific nonzero", strings.Replace(observedAntigravityStartupStream, `"duration_seconds":0`, `"duration_seconds":1e-400`, 1), false},
+		{"duplicate key", strings.Replace(observedAntigravityStartupStream, `"num_turns":0`, `"num_turns":1,"num_turns":0`, 1), false},
+		{"outer init key", strings.Replace(observedAntigravityStartupStream, `"event":"result"`, `"event":"result","init":{}`, 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := antigravityZeroWorkStartup([]byte(tc.stream)); got != tc.want {
+				t.Fatalf("antigravityZeroWorkStartup(%s)=%v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAntigravityStartupFailuresWithoutRecovery(t *testing.T) {
+	type configure func(t *testing.T, p *recoveryProcess, req ReviewRequest, cancel context.CancelFunc)
+	set := func(apply func(p *recoveryProcess)) configure {
+		return func(_ *testing.T, p *recoveryProcess, _ ReviewRequest, _ context.CancelFunc) { apply(p) }
+	}
+	mutateCheckoutAfter := func(invocation int) configure {
+		return func(t *testing.T, p *recoveryProcess, req ReviewRequest, _ context.CancelFunc) {
+			p.after = func(n int) {
+				if n == invocation {
+					if err := os.WriteFile(filepath.Join(req.CheckoutPath, "README"), []byte("mutated\n"), 0644); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		}
+	}
+	interrupted := recoveryStream(recoveryConversation, "ERROR", "Incomplete review.", antigravityStreamInterrupted)
+	for _, tc := range []struct {
+		name        string
+		configure   configure
+		timeout     time.Duration
+		wantCalls   int
+		wantClass   Classification
+		wantReason  string
+		wantStartup bool
+	}{
+		{name: "auth required on stderr", wantCalls: 1, wantClass: AuthenticationRequired, configure: set(func(p *recoveryProcess) {
+			p.stderr = "Authentication required. Please visit the URL to log in:\n"
+		})},
+		{name: "individual quota AGY_ERROR on stderr", wantCalls: 1, wantClass: UsageLimit, configure: set(func(p *recoveryProcess) {
+			p.stderr = antigravityQuotaDiagnostic("RESOURCE_EXHAUSTED", 429, "http", "Model request failed: Individual quota reached. Resets in 2h0m0s")
+			p.exitCode = "3"
+		})},
+		{name: "recognized upstream API error on zero-work result", wantCalls: 1, wantClass: NativeFailed, wantReason: "native_api_error", configure: set(func(p *recoveryProcess) {
+			p.initial = strings.Replace(observedAntigravityStartupStream, `"invalid model selection"`, `"API error (attempt 1): RESOURCE_EXHAUSTED (code 429): rate limit"`, 1)
+		})},
+		{name: "prior work started", wantCalls: 1, wantClass: NativeFailed, configure: set(func(p *recoveryProcess) {
+			p.initial = recoveryStream(recoveryConversation, "ERROR", "", "invalid model selection")
+		})},
+		{name: "unconfirmed process termination", wantCalls: 1, wantClass: NativeFailed, configure: set(func(p *recoveryProcess) {
+			p.terminate = func(int, *uint32) error { return errors.New("process group still alive") }
+		})},
+		{name: "unconfirmed hosted native-UID termination", wantCalls: 1, wantClass: NativeFailed, configure: set(func(p *recoveryProcess) {
+			p.terminateContainer = func() error { return errors.New("escaped native child still alive") }
+		})},
+		{name: "local process-group-only termination without container proof", wantCalls: 1, wantClass: NativeFailed,
+			configure: set(func(p *recoveryProcess) { p.terminateContainer = nil })},
+		{name: "exit 1 with descendant holding stdout past drain deadline", wantCalls: 1, wantClass: NativeFailed,
+			configure: set(func(p *recoveryProcess) { p.waitDelay, p.hang = 150*time.Millisecond, "hold-stdout" })},
+		{name: "exit 1 with descendant holding stderr past drain deadline", wantCalls: 1, wantClass: NativeFailed,
+			configure: set(func(p *recoveryProcess) { p.waitDelay, p.hang = 150*time.Millisecond, "hold-stderr" })},
+		{name: "signal termination", wantCalls: 1, wantClass: NativeFailed, configure: set(func(p *recoveryProcess) { p.hang = "sigterm" })},
+		{name: "cancelled during wait", wantCalls: 1, wantClass: Cancelled, configure: func(_ *testing.T, p *recoveryProcess, _ ReviewRequest, cancel context.CancelFunc) {
+			p.after = func(int) { time.AfterFunc(50*time.Millisecond, cancel) }
+		}},
+		{name: "checkout mutated after invocation 1", wantCalls: 1, wantClass: InvalidOutput, wantReason: "startup_checkout_changed", configure: mutateCheckoutAfter(1)},
+		{name: "shared credential removed after invocation 1", wantCalls: 1, wantClass: NativeFailed, configure: func(t *testing.T, p *recoveryProcess, req ReviewRequest, _ context.CancelFunc) {
+			p.after = func(int) {
+				if err := os.Remove(filepath.Join(filepath.Dir(req.OutputPath), "auth", antigravityOAuthTokenName)); err != nil {
+					t.Error(err)
+				}
+			}
+		}},
+		{name: "insufficient remaining deadline with clean checkout", timeout: 2 * time.Second, wantCalls: 1, wantClass: NativeFailed,
+			wantReason: "startup_retry_deadline_insufficient", wantStartup: true, configure: set(func(*recoveryProcess) {})},
+		{name: "deadline under four seconds skips wait and declines retry", timeout: 3500 * time.Millisecond, wantCalls: 1, wantClass: NativeFailed,
+			wantReason: "startup_retry_deadline_insufficient", wantStartup: true, configure: set(func(*recoveryProcess) {})},
+		{name: "retry also fails before work", wantCalls: 2, wantClass: NativeFailed, wantReason: "native_startup_failed", wantStartup: true,
+			configure: set(func(p *recoveryProcess) { p.retry, p.retryExitCode = observedAntigravityStartupStream, "1" })},
+		{name: "retry interrupted mid-stream does not chain continuation", wantCalls: 2, wantClass: NativeFailed, wantReason: "native_stream_interrupted",
+			configure: set(func(p *recoveryProcess) { p.retry = interrupted })},
+		{name: "retry mutates checkout", wantCalls: 2, wantClass: InvalidOutput, wantReason: "startup_checkout_changed", configure: func(t *testing.T, p *recoveryProcess, req ReviewRequest, cancel context.CancelFunc) {
+			p.retry, p.retryExitCode = observedAntigravityStartupStream, "1"
+			mutateCheckoutAfter(2)(t, p, req, cancel)
+		}},
+		{name: "zero-work continuation after prior work", wantCalls: 2, wantClass: NativeFailed,
+			configure: set(func(p *recoveryProcess) {
+				p.initial, p.exitCode, p.continuation = interrupted, "0", observedAntigravityStartupStream
+			})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			process := hostedStartupProcess(recoveryStream(recoveryConversation, "SUCCESS", "Should never run.\n", ""))
+			adapter, req, dir, _ := recoveryAdapter(t, process)
+			if tc.timeout == 0 {
+				tc.timeout = 15 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+			defer cancel()
+			tc.configure(t, process, req, cancel)
+			err := adapter.Review(ctx, req)
+			var failed *Error
+			if len(process.specs) != tc.wantCalls || Classify(err) != tc.wantClass || tc.wantReason != "" && (!errors.As(err, &failed) || failed.Reason != tc.wantReason) {
+				t.Fatalf("calls=%d class=%s err=%v", len(process.specs), Classify(err), err)
+			}
+			if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
+				t.Fatal("failed startup published output")
+			}
+			index := readEvidenceIndex(t, dir)
+			if len(index.Invocations) != tc.wantCalls || index.Complete != (process.waitDelay == 0) ||
+				process.waitDelay > 0 && index.Gap != "native output pipe did not drain before its wait deadline" {
+				t.Fatalf("evidence: %+v", index)
+			}
+			gotStartup := ProviderOutcomeText(Antigravity, string(Classify(err)), FailureSummary(err)) == antigravityStartupOutcomeText
+			if gotStartup != tc.wantStartup {
+				t.Fatalf("startup guidance=%v, want %v (summary=%q)", gotStartup, tc.wantStartup, FailureSummary(err))
+			}
+		})
+	}
+}
+
+func TestAntigravityStartupRetryRejectsDeletedNestedCredentialLink(t *testing.T) {
+	req, root := testRequest(t)
+	auth := filepath.Join(root, "auth")
+	nested := filepath.Join(auth, "antigravity-cli")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, antigravityOAuthTokenName), []byte(`{"token":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "agy-nested-delete")
+	script := "#!/bin/sh\nrm -rf \"$JETSKI_APP_DATA_DIR\"\nprintf '%s' \"$AGY_TEST_INITIAL\"\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	process := hostedStartupProcess(recoveryStream(recoveryConversation, "SUCCESS", "Should never run.\n", ""))
+	adapter := testAdapter(t, Antigravity, Config{
+		Binary: bin, AuthSource: auth, Runtime: filepath.Join(root, "runtime"), Runner: process,
+	})
+	err := adapter.Review(context.Background(), req)
+	if len(process.specs) != 1 {
+		t.Fatalf("calls=%d, want 1 (broken nested link must block retry): %v", len(process.specs), err)
+	}
+	if ProviderOutcomeText(Antigravity, string(Classify(err)), FailureSummary(err)) == antigravityStartupOutcomeText {
+		t.Fatalf("broken nested credential link rendered safe-rerun guidance: %q", FailureSummary(err))
+	}
+	if !strings.Contains(FailureSummary(err), "auth-source") {
+		t.Fatalf("missing auth-source failure after nested link removal: %q", FailureSummary(err))
+	}
+}
+
+func TestAntigravityStartupRetryRechecksDeadlineAfterCheckout(t *testing.T) {
+	req, root := testRequest(t)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shimDir := filepath.Join(root, "git-shim")
+	if err := os.Mkdir(shimDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Each git invocation takes ~100ms, so a 4.05s budget still has >3s right
+	// after the 1s wait but drops below 3s once CheckoutIntegrity finishes.
+	shim := fmt.Sprintf("#!/bin/sh\nsleep 0.1\nexec %q \"$@\"\n", realGit)
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	exit1 := 1
+	startupErr := &Error{Provider: Antigravity, Phase: antigravityStartupPhase, Classification: NativeFailed, Message: antigravityStartupMessage, Reason: "native_startup_failed", ExitCode: &exit1}
+	ctx, cancel := context.WithTimeout(context.Background(), 4050*time.Millisecond)
+	defer cancel()
+	err = waitAntigravityStartupRetry(ctx, req, startupErr)
+	var failed *Error
+	if !errors.As(err, &failed) || failed.Reason != "startup_retry_deadline_insufficient" {
+		t.Fatalf("err=%v, want startup_retry_deadline_insufficient", err)
 	}
 }

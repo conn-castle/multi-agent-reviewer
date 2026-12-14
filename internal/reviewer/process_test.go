@@ -204,3 +204,27 @@ func TestNativeRunnerTreatsWaitDelayAsSuccess(t *testing.T) {
 		t.Fatalf("stdout=%q", result.Stdout)
 	}
 }
+
+func TestCancelledManagedSessionDoesNotCallContainerTerminator(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	groupCalled, containerCalled := false, false
+	runner := NativeRunner{
+		terminate: func(pid int, uid *uint32) error {
+			groupCalled = true
+			return terminateNative(pid, uid)
+		},
+		terminateContainer: func() error {
+			containerCalled = true
+			return nil
+		},
+	}
+	result, err := runner.Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", "sleep 20"}, ManagedSession: true, verifyWholeNativeLifetime: true})
+	defer result.Zero()
+	if !errors.Is(err, context.DeadlineExceeded) || len(SecondaryFailures(err)) > 0 {
+		t.Fatalf("err=%v, want DeadlineExceeded", err)
+	}
+	if !groupCalled || containerCalled || result.terminationConfirmed {
+		t.Fatalf("group=%v container=%v confirmed=%v, want only its own process group terminated", groupCalled, containerCalled, result.terminationConfirmed)
+	}
+}

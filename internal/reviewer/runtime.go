@@ -13,10 +13,11 @@ import (
 var authFailureDiagnostic = regexp.MustCompile(`(?i)\b(?:authentication required|not logged in|not authenticated|not signed in|login required|sign in|sign-in|unauthenticated|please log in|please login|logged out)\b`)
 
 type projectedRuntime struct {
-	Root string
-	Home string
-	Auth string
-	Work string
+	Root  string
+	Home  string
+	Auth  string
+	Work  string
+	links []string
 }
 
 // InvocationRuntime creates a private native home linked to shared

@@ -69,14 +69,20 @@ func (inv invocationRuntime) checkAuth() error {
 	}
 	// Native writers update the shared store directly. Never copy an invocation's
 	// snapshot back: an unchanged invocation could undo another one's refresh.
-	for _, rel := range CredentialRelPaths(inv.provider) {
+	rels := inv.links
+	checkDurableDir := false
+	if rels == nil {
+		rels = CredentialRelPaths(inv.provider)
+		checkDurableDir = true
+	}
+	for _, rel := range rels {
 		if inv.provider == Grok {
 			continue
 		}
-		link := filepath.Join(inv.Auth, rel)
-		if strings.ContainsRune(rel, os.PathSeparator) && !isDir(filepath.Dir(link)) {
+		if checkDurableDir && strings.ContainsRune(rel, os.PathSeparator) && !isDir(filepath.Dir(filepath.Join(inv.durable, rel))) {
 			continue
 		}
+		link := filepath.Join(inv.Auth, rel)
 		target, err := os.Readlink(link)
 		if err != nil || target != filepath.Join(inv.durable, rel) {
 			return classified(inv.provider, "auth-source", LaunchFailed, "native credential writer replaced the shared credential link; authentication storage requires attention")
@@ -133,6 +139,10 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 			return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, "private runtime directory could not be created")
 		}
 	}
+	if provider == Antigravity {
+		_ = os.RemoveAll(filepath.Join(root, "home-retry"))
+		_ = os.RemoveAll(filepath.Join(root, "auth-retry"))
+	}
 	require := !login && !(provider == Claude && cfg.ClaudeOAuthToken != "")
 	if provider == Antigravity && !login {
 		if err := installAntigravitySecret(durable, cfg.Credential); err != nil {
@@ -142,24 +152,27 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	// Codex device login deletes auth.json before acquiring a new credential.
 	// Do not give any native login a shared link or an existing credential to
 	// revoke. Only successful login completion publishes its new credential.
+	var links []string
 	if !(provider == Claude && cfg.ClaudeOAuthToken != "") && !((provider == Codex || provider == Antigravity || provider == Muse || provider == Grok) && login) {
-		if err := linkCredentials(provider, durable, auth, require, cfg.Credential); err != nil {
+		links, err = linkCredentials(provider, durable, auth, require, cfg.Credential)
+		if err != nil {
 			return projectedRuntime{}, "", err
 		}
 	}
-	return projectedRuntime{Root: root, Home: home, Auth: auth, Work: work}, durable, nil
+	return projectedRuntime{Root: root, Home: home, Auth: auth, Work: work, links: links}, durable, nil
 }
 
 // linkCredentials keeps the native home private while authentication files are
 // shared. Directory mounts, rather than bind mounts of individual files, allow
 // providers with an explicit auth path to replace credentials atomically.
-func linkCredentials(provider, durable, auth string, require bool, cred *syscall.Credential) error {
+func linkCredentials(provider, durable, auth string, require bool, cred *syscall.Credential) ([]string, error) {
 	if require && !HasRequiredCredentials(provider, durable) {
-		return classified(provider, "auth-source", AuthenticationRequired, "subscription authentication is required")
+		return nil, classified(provider, "auth-source", AuthenticationRequired, "subscription authentication is required")
 	}
+	links := []string{}
 	for _, rel := range CredentialRelPaths(provider) {
 		if _, err := confinedCredentialPath(durable, rel); err != nil && !errors.Is(err, errCredentialMissing) {
-			return classified(provider, "auth-source", LaunchFailed, credentialMessage(err, "shared credentials could not be accessed"))
+			return nil, classified(provider, "auth-source", LaunchFailed, credentialMessage(err, "shared credentials could not be accessed"))
 		}
 		if provider == Grok {
 			continue
@@ -170,16 +183,17 @@ func linkCredentials(provider, durable, auth string, require bool, cred *syscall
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(auth, rel)), credentialDirMode); err != nil {
-			return classified(provider, "runtime", LaunchFailed, "private auth directory could not be created")
+			return nil, classified(provider, "runtime", LaunchFailed, "private auth directory could not be created")
 		}
 		if err := applyCredential(filepath.Dir(filepath.Join(auth, rel)), cred); err != nil {
-			return classified(provider, "runtime", LaunchFailed, "private auth directory could not be handed off")
+			return nil, classified(provider, "runtime", LaunchFailed, "private auth directory could not be handed off")
 		}
 		if err := os.Symlink(filepath.Join(durable, rel), filepath.Join(auth, rel)); err != nil {
-			return classified(provider, "runtime", LaunchFailed, "shared credential link could not be created")
+			return nil, classified(provider, "runtime", LaunchFailed, "shared credential link could not be created")
 		}
+		links = append(links, rel)
 	}
-	return nil
+	return links, nil
 }
 
 func resetPrivateDir(path string, cred *syscall.Credential) error {

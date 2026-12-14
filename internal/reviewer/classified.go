@@ -353,3 +353,14 @@ func OutcomeText(class string) string {
 		return "failed — ask the operator to inspect the execution logs"
 	}
 }
+
+// ProviderOutcomeText returns MAR's user-facing explanation for one reviewer
+// attempt. Only a trusted MAR-authored startup failure for a reviewer that
+// provably never began work receives the startup-specific explanation; every
+// other outcome uses OutcomeText unchanged.
+func ProviderOutcomeText(provider, class, failure string) string {
+	if provider == Antigravity && class == string(NativeFailed) && antigravityStartupFailure.MatchString(failure) {
+		return antigravityStartupOutcomeText
+	}
+	return OutcomeText(class)
+}

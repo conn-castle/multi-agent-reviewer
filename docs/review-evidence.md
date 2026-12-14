@@ -926,7 +926,8 @@ recorded as before. Native work that succeeds after the cutoff records its
 success. An adapter's own deadline checks see the native-work bound, so near the
 cutoff they can end work slightly before it with their own classification, such
 as Antigravity declining a continuation with
-`continuation_deadline_insufficient`. A native process's retained `started`
+`continuation_deadline_insufficient` or a startup retry with
+`startup_retry_deadline_insufficient`. A native process's retained `started`
 event records that bound as its deadline. Review records the reason
 `deadline_reserve` in `review_completion`; normalization and consolidation record only
 the phase, which nothing else produces, in `normalize_completion` and
@@ -1048,6 +1049,54 @@ Detected stalls never automatically continue. Only the narrowly recognized
 terminal interrupted-stream ERROR, with no native run error, can receive
 exact-session continuation; that remains the same review attempt. Inspect retained diagnostics before attributing the stall
 to MAR or repeatedly spending provider allowance.
+
+### Antigravity startup failure recovery
+
+The direct Antigravity reviewer (`agy --print --output-format stream-json`) may
+perform at most one fresh-start retry inside the same review attempt and
+original deadline when positive, complete structured evidence proves no review
+work began:
+
+- **Structured zero-work stdout:** strictly one valid JSON `result` line (no
+  `init`, `step_update`, or `error` events, no extra or blank lines, and no
+  duplicate keys) with explicit `conversation_id: ""`, `status: "ERROR"`,
+  `response: ""`, a non-empty `error` string that is not an already-recognized
+  upstream model API error or stream interruption, `finished_reason: "error"`,
+  `num_turns: 0`, `duration_seconds: 0`, and a `usage` object whose five token
+  counters (`input_tokens`, `output_tokens`, `thinking_tokens`,
+  `cache_read_tokens`, `total_tokens`) and any additional present counters are
+  all `0`.
+- **Clean terminated process and intact state:** confirmed Linux process-group
+  and whole native-UID container lifetime termination (so only hosted
+  `NativeUID` container runs with verified container-wide termination can
+  retry; local uncredentialed CLI invocations and non-Linux hosts never retry),
+  independent EOF confirmation on both stdout and stderr without
+  overflow or pipe-drain wait delay (including on nonzero exits), clean
+  non-signal exit without stall or secondary failure, active context, no
+  recognized authentication, usage-limit, or sandbox failure, intact shared
+  credential links, intact checkout (`clean`), and sufficient remaining original
+  deadline. Only fresh starts and fresh retries (`conversation == ""`) can
+  receive the attempt-level startup classification; a same-session continuation
+  after prior work never does.
+
+The retry waits one second, projects a fresh private home/app-data directory
+linked to the same shared credential store, writes its own diagnostic log
+(`native-debug-retry.log`), preserves both invocations in the evidence index,
+and is mutually exclusive with stream continuation (at most two native
+invocations total). This preserves MAR's recovery guarantees—no duplicate paid
+review, confirmed predecessor termination, intact checkout, and no fabricated
+result.
+
+When a proven zero-work startup failure cannot be recovered (the retry also
+fails before starting work, or insufficient original deadline remains while the
+checkout stays clean), MAR records `classification: native_failed` in the
+MAR-authored `startup` phase (`native_startup_failed` or
+`startup_retry_deadline_insufficient`) with no schema or `Resume review`
+eligibility change. Only that exact MAR-authored reviewer failure receives the
+Check and partial-review explanation stating that this reviewer never began work
+and that an authorized user can start a fresh manual review in the MAR workspace
+(which can repeat completed work and consume usage). Every other failure keeps
+its existing explanation.
 
 ## Recovery evidence
 

@@ -787,6 +787,76 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 	}
 }
 
+func TestAntigravityStartupFailureCheckGuidance(t *testing.T) {
+	const (
+		startupMessage  = "provider failed to start before any review work began"
+		startupGuidance = "provider failed to start before this reviewer began work — rerunning is safe for this reviewer; an authorized user can start a fresh manual review in the MAR workspace, though a fresh review can repeat completed work and consume usage"
+		nativeGuidance  = "provider process failed — ask the operator to inspect its logs"
+	)
+	exit1 := 1
+	failed := func(phase, message string) error {
+		return &reviewer.Error{Provider: reviewer.Antigravity, Phase: phase, Classification: reviewer.NativeFailed, Message: message, ExitCode: &exit1}
+	}
+	for _, tc := range []struct {
+		name   string
+		runErr error
+		want   string
+	}{
+		{"proven startup failure", failed("startup", startupMessage), startupGuidance},
+		{"proven startup failure with insufficient retry deadline", failed("startup", startupMessage+"; insufficient original deadline remained to retry"), startupGuidance},
+		{"native failure outside the startup phase", failed("print", "native process exited nonzero"), nativeGuidance},
+		{"unrecognized text in the startup phase", failed("startup", "invalid model selection"), nativeGuidance},
+		{"startup failure joined with an auth-source error", reviewer.CombineRunAuthCheck(failed("startup", startupMessage),
+			&reviewer.Error{Provider: reviewer.Antigravity, Phase: "auth-source", Classification: reviewer.LaunchFailed, Message: "shared subscription credentials are missing or empty"}), nativeGuidance},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.input.Providers[1].Provider = reviewer.Antigravity
+			raw, _ := json.Marshal(h.input)
+			h.execution.description.Input = aws.String(string(raw))
+			h.execution.description.Status = types.ExecutionStatusSucceeded
+			h.prepared()
+			run := h.preparedManifest().Manifest
+			run.SelectedReviewers = []string{h.input.Providers[0].Provider, reviewer.Antigravity}
+			h.putPrepare(run)
+			h.provider(0, "success")
+			h.normalization(0, nil)
+			h.provider(1, string(reviewer.Classify(tc.runErr)))
+			p := h.input.Providers[1]
+			path := manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+			m, err := h.reviewResult(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The harness seed is replaced by the stage's actual completion write.
+			delete(h.objects, path)
+			committed := stage.CommitProvider(context.Background(), stage.ProviderCommit{Store: h.store, Bucket: h.input.Bucket,
+				Manifest: m, Started: time.Now().Add(-time.Minute), RunErr: tc.runErr})
+			if !stage.ManifestCommitted(committed) {
+				t.Fatalf("completion not committed: %v", committed.Err)
+			}
+			h.objects[path] = h.store.objects["runs/"+runID+"/"+path]
+			result, err := manifests.DecodeReviewResult(h.objects[path])
+			if err != nil {
+				t.Fatal(err)
+			}
+			m = result.Manifest
+			h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return false, nil }
+			h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) { return false, nil }
+			check := h.report(t)
+			if check.Conclusion != "failure" || len(check.Actions) != 0 || !strings.Contains(check.Output.Summary, ":** "+tc.want+"\n") ||
+				!strings.Contains(check.Output.Summary, "Diagnostic: "+findings.LiteralMarkdown(m.Failure)) {
+				t.Fatalf("Check=%+v want guidance=%q", check, tc.want)
+			}
+		})
+	}
+	for _, other := range [][2]string{{reviewer.Antigravity, ""}, {reviewer.Codex, "codex startup: native_failed: " + startupMessage}, {reviewer.Codex, "antigravity startup: native_failed: " + startupMessage}} {
+		if got := reviewer.ProviderOutcomeText(other[0], string(reviewer.NativeFailed), other[1]); got != nativeGuidance {
+			t.Fatalf("%v inferred startup: %q", other, got)
+		}
+	}
+}
+
 type streamingEvidence struct {
 	*evidenceStore
 	body io.ReadCloser

@@ -780,7 +780,7 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 		if class == "invalid_manifest" && !returned {
 			s.lostEvidence(ctx, req.RunID, "review", provider.ReviewerKey(), class)
 		}
-		s.add(label, class)
+		s.addText(label, class, reviewer.ProviderOutcomeText(provider.Provider, class, detail))
 		if detail != "" {
 			fmt.Fprintf(s, "  Diagnostic: %s\n", findings.LiteralMarkdown(detail))
 		}

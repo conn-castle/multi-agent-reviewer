@@ -75,7 +75,7 @@ func (s ProviderSource) DisplayName() string {
 // UnavailableSentence shares the Check's action guidance for an unavailable
 // reviewer. It is the availability statement publication verifies.
 func (s ProviderSource) UnavailableSentence() string {
-	return fmt.Sprintf("%s unavailable: %s.", s.DisplayName(), reviewer.OutcomeText(s.Classification))
+	return fmt.Sprintf("%s unavailable: %s.", s.DisplayName(), reviewer.ProviderOutcomeText(s.Provider, s.Classification, s.Failure))
 }
 
 // UnavailableSummary adds a verified host diagnostic as literal text, never

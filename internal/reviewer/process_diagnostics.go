@@ -162,7 +162,7 @@ func (d *processDiagnostics) exit(ctx context.Context, result ProcessResult, sta
 	}
 	f := map[string]any{"exit_code": result.ExitCode, "signal": result.Signal, "stdout": d.stdout.snapshot(), "stderr": d.stderr.snapshot(), "wait_failed": waitErr != nil}
 	if waitErr != nil {
-		f["wait_error_type"], f["wait_errno"], f["pipe_wait_timeout"] = fmt.Sprintf("%T", waitErr), int(signalErrno(waitErr)), errors.Is(waitErr, exec.ErrWaitDelay)
+		f["wait_error_type"], f["wait_errno"], f["pipe_wait_timeout"] = fmt.Sprintf("%T", waitErr), int(signalErrno(waitErr)), result.waitDelay || errors.Is(waitErr, exec.ErrWaitDelay)
 	}
 	if ctx.Err() != nil {
 		f["cancellation"] = ctx.Err().Error()

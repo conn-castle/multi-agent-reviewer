@@ -58,6 +58,9 @@ type ProcessSpec struct {
 	codexSessions string
 	// Muse session logs include model usage omitted from headless stdout.
 	museSessions string
+	// verifyWholeNativeLifetime makes a non-managed invocation also prove
+	// container-wide NativeUID termination, which an in-process retry requires.
+	verifyWholeNativeLifetime bool
 }
 
 // EnvAssignment is an explicit child environment value. Values are never logged.
@@ -76,6 +79,12 @@ type ProcessResult struct {
 	Signal    string
 	Stdout    []byte
 	Stderr    []byte
+	// waitDelay reports an output pipe that did not drain in time.
+	// streamsComplete reports that both streams reached EOF within the parsing
+	// limit. terminationConfirmed reports whole-NativeUID termination proof.
+	waitDelay            bool
+	streamsComplete      bool
+	terminationConfirmed bool
 }
 
 func (r ProcessResult) zero() {
@@ -93,6 +102,9 @@ func (r ProcessResult) Zero() {
 // cancellation or deadline.
 type NativeRunner struct {
 	terminate func(int, *uint32) error
+	// Test seams for whole-NativeUID termination proof and the pipe drain bound.
+	terminateContainer func() error
+	waitDelay          time.Duration
 }
 
 var commonAllow = []string{
@@ -175,12 +187,12 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	cmd.Dir = spec.Dir
 	cmd.Env = env
 	cmd.Stdin = stdin
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	stdoutDst := io.Writer(stdout)
+	stderrDst := io.Writer(stderr)
 	if capture != nil {
 		capture.mu.Lock()
-		cmd.Stdout = io.MultiWriter(stdout, capture.stream("stdout"))
-		cmd.Stderr = io.MultiWriter(stderr, capture.stream("stderr"))
+		stdoutDst = io.MultiWriter(stdout, capture.stream("stdout"))
+		stderrDst = io.MultiWriter(stderr, capture.stream("stderr"))
 		invocation := capture.stream("invocation")
 		capture.mu.Unlock()
 		metadata, _ := json.Marshal(struct {
@@ -198,14 +210,33 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		cred := *spec.Credential
 		cmd.SysProcAttr.Credential = &cred
 	}
-	cmd.WaitDelay = waitHangDelay
-	diagnostics := newProcessDiagnostics(capture, cmd.Stdout, cmd.Stderr)
+	drainDelay := waitHangDelay
+	if n.waitDelay > 0 {
+		drainDelay = n.waitDelay
+	}
+	cmd.WaitDelay = drainDelay
+	diagnostics := newProcessDiagnostics(capture, stdoutDst, stderrDst)
 	if diagnostics == nil && spec.antigravityStallTimeout > 0 {
-		diagnostics = &processDiagnostics{stream: io.Discard, started: time.Now(), stdout: &observedOutput{writer: cmd.Stdout}, stderr: &observedOutput{writer: cmd.Stderr}}
+		diagnostics = &processDiagnostics{stream: io.Discard, started: time.Now(), stdout: &observedOutput{writer: stdoutDst}, stderr: &observedOutput{writer: stderrDst}}
 	}
 	if diagnostics != nil {
-		cmd.Stdout, cmd.Stderr = diagnostics.stdout, diagnostics.stderr
+		stdoutDst, stderrDst = diagnostics.stdout, diagnostics.stderr
 	}
+	// Own the output pipes so each stream's EOF is confirmed independently of
+	// cmd.Wait, which discards exec.ErrWaitDelay when the process exits nonzero.
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return ProcessResult{}, classified("", "process", LaunchFailed, "output pipe could not be opened")
+	}
+	defer stdoutR.Close()
+	defer stdoutW.Close()
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		return ProcessResult{}, classified("", "process", LaunchFailed, "output pipe could not be opened")
+	}
+	defer stderrR.Close()
+	defer stderrW.Close()
+	cmd.Stdout, cmd.Stderr = stdoutW, stderrW
 	var stopMu sync.Mutex
 	signalled := false
 	stop := func(pid int, sig syscall.Signal, reason string) error {
@@ -232,6 +263,11 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		diagnostics.event("launch_failed", map[string]any{"error_type": fmt.Sprintf("%T", err), "errno": int(signalErrno(err)), "cancelled": ctx.Err() != nil})
 		return ProcessResult{}, classified("", "process", LaunchFailed, "native process could not start")
 	}
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	stdoutDone, stderrDone := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := io.Copy(stdoutDst, stdoutR); stdoutDone <- err }()
+	go func() { _, err := io.Copy(stderrDst, stderrR); stderrDone <- err }()
 	deadline, hasDeadline := ctx.Deadline()
 	diagnostics.event("started", map[string]any{"pid": cmd.Process.Pid, "deadline": deadline, "has_deadline": hasDeadline})
 	stalled := false
@@ -260,12 +296,21 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		}
 	}()
 	waitErr := cmd.Wait()
-	if capture != nil && errors.Is(waitErr, exec.ErrWaitDelay) {
+	// Closing the read ends unblocks a copy held open by a surviving descendant.
+	drain := time.AfterFunc(drainDelay, func() { _ = stdoutR.Close(); _ = stderrR.Close() })
+	stdoutErr, stderrErr := <-stdoutDone, <-stderrDone
+	drain.Stop()
+	waitDelay := errors.Is(stdoutErr, os.ErrClosed) || errors.Is(stderrErr, os.ErrClosed) || errors.Is(waitErr, exec.ErrWaitDelay)
+	if waitErr == nil && waitDelay {
+		waitErr = exec.ErrWaitDelay
+	}
+	if capture != nil && waitDelay {
 		capture.mu.Lock()
 		capture.gap("native output pipe did not drain before its wait deadline")
 		capture.mu.Unlock()
 	}
 	var terminationErr error
+	terminationConfirmed := false
 	if !spec.ManagedSession || ctx.Err() != nil {
 		terminate := terminateNative
 		if n.terminate != nil {
@@ -273,6 +318,15 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		}
 		if err := terminate(cmd.Process.Pid, nil); err != nil {
 			terminationErr = classified("", "termination", NativeFailed, "native process group termination could not be verified")
+		} else if spec.verifyWholeNativeLifetime && !spec.ManagedSession {
+			// Whole-UID proof covers only a child launched as NativeUID in the
+			// hosted native container; a local run cannot prove that an escaped
+			// setsid child did not survive, so it is never confirmed.
+			verify := n.terminateContainer
+			if verify == nil && spec.Credential != nil && spec.Credential.Uid == NativeUID {
+				verify = VerifyContainerNativeTerminated
+			}
+			terminationConfirmed = verify != nil && verify() == nil
 		}
 	}
 	exitedAt := time.Now()
@@ -280,6 +334,8 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	finishDiagnostics = nil
 	finishFiles()
 	result := ProcessResult{Stdout: stdout.bytes(), Stderr: stderr.bytes(), StartedAt: startedAt, ExitedAt: exitedAt}
+	result.waitDelay, result.terminationConfirmed = waitDelay, terminationConfirmed
+	result.streamsComplete = stdoutErr == nil && stderrErr == nil && !waitDelay && !stdout.overflow && !stderr.overflow
 	if cmd.ProcessState != nil {
 		result.ExitCode, result.Signal = processOutcome(cmd.ProcessState)
 	}
