@@ -131,7 +131,7 @@ func requiredPermissions() string {
 
 func installationCheck(ctx context.Context, c Client, p Parameters, appID, installationID int64) (management.InstallationStatus, error) {
 	if appID <= 0 || installationID <= 0 {
-		return management.InstallationStatus{}, fail("setup_incomplete", "GitHub App setup is incomplete", nil)
+		return management.InstallationStatus{Disconnected: true}, fail("setup_incomplete", "GitHub App setup is incomplete", nil)
 	}
 	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(PrivateKeyParameter), WithDecryption: aws.Bool(true)})
 	if err != nil {
@@ -157,6 +157,7 @@ func installationCheck(ctx context.Context, c Client, p Parameters, appID, insta
 func (c Client) CheckInstallation(ctx context.Context, appID, installationID int64, key string) (management.InstallationStatus, error) {
 	var status management.InstallationStatus
 	if appID <= 0 || installationID <= 0 {
+		status.Disconnected = true
 		return status, fail("setup_incomplete", "GitHub App setup is incomplete", nil)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -173,10 +174,18 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 		SuspendedAt *string `json:"suspended_at"`
 	}
 	if err = a.request(ctx, "read_installation", "GET", fmt.Sprintf("/app/installations/%d", installationID), jwt, nil, &current, http.StatusOK); err != nil {
+		var state *Error
+		status.Disconnected = errors.As(err, &state) &&
+			(state.HTTPStatus == http.StatusUnauthorized || state.HTTPStatus == http.StatusNotFound)
 		return status, err
 	}
 	if current.ID != installationID || current.AppID != appID {
 		return status, fail("installation_unavailable", "GitHub returned a different App or installation than the one configured in MAR", nil)
+	}
+	if current.Account.ID <= 0 || !validOwner(current.Account.Login) || (current.Account.Type != "User" && current.Account.Type != "Organization") {
+		slog.WarnContext(ctx, "installation_account_metadata_unavailable", "reason", "invalid_account_metadata", "app_id", appID, "installation_id", installationID)
+	} else {
+		status.Account = licensing.InstalledAccount{ID: current.Account.ID, Login: current.Account.Login, Type: current.Account.Type}
 	}
 	// Keep the verified installation link even if repository access cannot be checked.
 	switch current.Account.Type {
@@ -255,12 +264,6 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 			status.Incomplete, status.Truncated = true, true
 			break
 		}
-	}
-	if current.Account.ID <= 0 || !validOwner(current.Account.Login) || (current.Account.Type != "User" && current.Account.Type != "Organization") {
-		// Display metadata must not undo verified repository access.
-		slog.WarnContext(ctx, "installation_account_metadata_unavailable", "reason", "invalid_account_metadata", "app_id", appID, "installation_id", installationID)
-	} else {
-		status.Account = licensing.InstalledAccount{ID: current.Account.ID, Login: current.Account.Login, Type: current.Account.Type}
 	}
 	return status, nil
 }

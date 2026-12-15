@@ -66,6 +66,7 @@ export type Workspace = {
   installed: boolean;
   installationMessage: string;
   ready: boolean;
+  githubReviewAccount: string;
   githubMessage: string;
   providerMessage: string;
   repositoriesError: boolean;
@@ -122,6 +123,7 @@ export type ReviewList = {
   nextCursor: string;
   message: string;
   activeIncomplete?: boolean;
+  githubReviewAccount?: string;
 };
 export type PullRequest = {
   number: number;
@@ -153,6 +155,7 @@ export class APIError extends Error {
     public status: number,
     public code: string,
     message: string,
+    public githubReviewAccount?: string,
   ) {
     super(message);
   }
@@ -198,6 +201,9 @@ export async function request<T>(
       response.status,
       data.error || "request_failed",
       data.message || `The request failed (${response.status}).`,
+      typeof data.githubReviewAccount === "string"
+        ? data.githubReviewAccount
+        : undefined,
     );
   return data as T;
 }

@@ -81,10 +81,11 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 			return
 		}
 	}
-	repos, ok := h.reviewRepositories(r, w)
+	installation, ok := h.reviewInstallation(r, w)
 	if !ok {
 		return
 	}
+	repos := installation.Repositories
 	name := r.PostForm.Get("repository")
 	index := slices.IndexFunc(repos, func(repo Repository) bool { return repo.Name == name })
 	if index < 0 {

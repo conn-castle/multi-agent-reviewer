@@ -243,7 +243,7 @@
 }
 .walkthrough .arrival-facts {
   display: grid;
-  grid-template-columns: 1.3fr 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 18px;
   padding: 22px 0;
   margin: 24px 0 0;
@@ -259,6 +259,7 @@
 .walkthrough .arrival-facts strong {
   font-size: 14px;
   font-weight: 550;
+  overflow-wrap: anywhere;
 }
 .walkthrough .arrival-status {
   margin-top: 6px;
@@ -755,13 +756,9 @@
     margin-bottom: 18px;
   }
   .walkthrough .arrival-facts {
-    grid-template-columns: 1.4fr 1fr;
     gap: 19px 12px;
     padding: 19px 0;
     margin-top: 23px;
-  }
-  .walkthrough .arrival-facts > div:last-child {
-    grid-column: 1/-1;
   }
   .walkthrough .arrival-status > div {
     align-items: flex-start;
@@ -1024,9 +1021,6 @@
   .walkthrough .provider-copy span,
   .walkthrough .repo-row span {
     font-size: 14px;
-  }
-  .walkthrough .arrival-facts {
-    grid-template-columns: 1.4fr 1fr;
   }
   .walkthrough .arrival-status p {
     line-height: 1.6;

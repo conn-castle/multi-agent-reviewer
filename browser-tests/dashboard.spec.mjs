@@ -92,6 +92,13 @@ async function snapshot(page) {
   });
 }
 
+async function setRepositoryAccess(mode) {
+  const response = await fetch(`${origin}/__fixture__/repositories/${mode}`, {
+    method: "POST",
+  });
+  expect(response.status).toBe(204);
+}
+
 test("sign-in ignores repeated submissions while showing GitHub progress", async ({
   page,
 }) => {
@@ -1258,13 +1265,81 @@ test("model refresh preserves reviewer drafts and supplies the refreshed choices
     .click();
 });
 
+test("the review account is visible on Reviews and alongside AWS installation details", async ({ page }) => {
+  const label = "GitHub account under review";
+  const longOrg = "@acme-international-engineering-platform";
+  const overview = page.locator(".installation-facts");
+  const account = overview.locator("div", { has: page.getByText(label, { exact: true }) });
+  try {
+    await open(page);
+    for (const [mode, value] of [
+      ["personal", "@acme"],
+      ["disconnected", "GitHub App disconnected"],
+      ["missing-link", "Unavailable"],
+      ["organization", longOrg],
+    ]) {
+      await setRepositoryAccess(mode);
+      for (const width of [1280, 320]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.goto(`${origin}/#reviews`);
+        if (width === 1280) await page.reload();
+        await expect(page.getByText(`${label} ${value}`, { exact: true })).toBeInViewport({ ratio: 1 });
+        await page.goto(`${origin}/#installation`);
+        await expect(overview.getByText(accountNumber)).toBeVisible();
+        await expect(overview.getByText("@owner", { exact: true })).toBeVisible();
+        await expect(account.locator("dd")).toHaveText(value);
+        await account.scrollIntoViewIfNeeded();
+        await expect(account).toBeInViewport({ ratio: 1 });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+      }
+    }
+    await page.goto(`${origin}/#setup/workspace`);
+    const facts = page.locator(".arrival-facts");
+    await expect(facts.getByText(accountNumber)).toBeVisible();
+    await expect(facts.getByText(label, { exact: true })).toBeVisible();
+    await expect(facts.getByText(longOrg, { exact: true })).toBeInViewport({ ratio: 1 });
+  } finally {
+    await setRepositoryAccess("personal");
+  }
+});
+
+test("Reviews updates the GitHub account after a failed access check and retry", async ({
+  page,
+}) => {
+  await page.clock.install();
+  try {
+    const initialHistory = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/workspace/reviews" &&
+        response.ok(),
+    );
+    await open(page);
+    await initialHistory;
+    const account = page.getByText(/^GitHub account under review /);
+    await expect(account).toHaveText("GitHub account under review @acme");
+
+    await setRepositoryAccess("disconnected");
+    await page.clock.runFor(15000);
+    await expect(account).toHaveText(
+      "GitHub account under review GitHub App disconnected",
+    );
+    await expect(
+      page.getByText("Review setup needs attention", { exact: true }),
+    ).toBeVisible();
+
+    await setRepositoryAccess("organization");
+    await page.getByRole("button", { name: "Retry loading reviews" }).click();
+    await expect(account).toHaveText(
+      "GitHub account under review @acme-international-engineering-platform",
+    );
+  } finally {
+    await setRepositoryAccess("personal");
+  }
+});
+
 test("repositories page links to GitHub access settings and recovers across refreshes", async ({
   page,
 }) => {
-  const setAccess = async (mode) => {
-    const res = await fetch(`${origin}/__fixture__/repositories/${mode}`, { method: "POST" });
-    expect(res.status).toBe(204);
-  };
   const orgURL = "https://github.com/organizations/acme/settings/installations/42";
   try {
     await open(page, "repositories");
@@ -1277,7 +1352,7 @@ test("repositories page links to GitHub access settings and recovers across refr
     await expect(page.getByText(/GitHub controls which repositories/)).toBeVisible();
     await expect(widget).toBeVisible();
 
-    await setAccess("organization");
+    await setRepositoryAccess("organization");
     await expect(refresh).toBeEnabled();
     const refreshRequests = [];
     const recordRefresh = (request) => {
@@ -1292,7 +1367,7 @@ test("repositories page links to GitHub access settings and recovers across refr
     page.off("request", recordRefresh);
     expect(refreshRequests).toEqual(["/api/workspace"]);
 
-    await setAccess("empty");
+    await setRepositoryAccess("empty");
     await page.setViewportSize({ width: 375, height: 700 });
     await refresh.click();
     await expect(page).toHaveURL(/#repositories$/);
@@ -1301,12 +1376,12 @@ test("repositories page links to GitHub access settings and recovers across refr
     await expect(action).toHaveAttribute("href", orgURL);
     await expect(action).toBeInViewport();
 
-    await setAccess("granted");
+    await setRepositoryAccess("granted");
     await page.reload();
     await expect(page.getByRole("button", { name: /acme\/gadget/ })).toBeVisible();
     await expect(empty).toHaveCount(0);
 
-    await setAccess("missing-link");
+    await setRepositoryAccess("missing-link");
     await refresh.click();
     await expect(page.getByRole("alert")).toContainText(
       /ask the GitHub organization or account owner/,
@@ -1314,7 +1389,7 @@ test("repositories page links to GitHub access settings and recovers across refr
     await expect(action).toHaveCount(0);
     await expect(widget).toBeVisible();
 
-    await setAccess("permissions");
+    await setRepositoryAccess("permissions");
     await refresh.click();
     await expect(page.getByRole("alert")).toContainText(
       /couldn’t load the repository list.*ask your AWS operator/,
@@ -1326,13 +1401,13 @@ test("repositories page links to GitHub access settings and recovers across refr
     );
     await expect(empty).toHaveCount(0);
 
-    await setAccess("unavailable");
+    await setRepositoryAccess("unavailable");
     await refresh.click();
     await expect(action).toHaveCount(0);
     await expect(page.getByRole("alert")).toHaveCount(1);
     await expect(page.getByRole("alert")).toContainText(/couldn’t load the repository list/);
 
-    await setAccess("permissions-unknown");
+    await setRepositoryAccess("permissions-unknown");
     await refresh.click();
     await expect(action).toHaveAttribute("href", orgURL);
     await expect(page.getByRole("link", { name: "Open GitHub App permissions" })).toHaveCount(0);
@@ -1340,7 +1415,7 @@ test("repositories page links to GitHub access settings and recovers across refr
     await expect(page.getByRole("heading", { name: "Confirm your repositories" })).toBeVisible();
     await expect(page.getByRole("link", { name: "Manage repository access in GitHub" })).toHaveCount(0);
   } finally {
-    await setAccess("personal");
+    await setRepositoryAccess("personal");
   }
 });
 
@@ -2094,8 +2169,12 @@ test("an empty review list says whether filters or the period hid reviews", asyn
 test("the authenticated basic management forms remain usable without JavaScript", async ({
   browser,
 }) => {
-  const context = await browser.newContext({ javaScriptEnabled: false });
+  const context = await browser.newContext({
+    javaScriptEnabled: false,
+    viewport: { width: 320, height: 900 },
+  });
   try {
+    await setRepositoryAccess("organization");
     const page = await context.newPage();
     await page.goto(origin + "/__fixture__/session");
     await expect(
@@ -2107,8 +2186,17 @@ test("the authenticated basic management forms remain usable without JavaScript"
     await expect(
       page.getByRole("button", { name: "Sign out", exact: true }),
     ).toBeEnabled();
+    const account = page.getByText(/^GitHub account under review /);
+    await expect(account).toHaveText(
+      "GitHub account under review @acme-international-engineering-platform",
+    );
+    await expect(account).toHaveCSS("overflow-wrap", "anywhere");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+      320,
+    );
   } finally {
     await context.close();
+    await setRepositoryAccess("personal");
   }
 });
 

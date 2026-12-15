@@ -548,7 +548,10 @@ function ReviewsPage({
         <div>
           <div className="heading-eyebrow">YOUR REVIEW WORKSPACE</div>
           <h1>Reviews</h1>
-          <p>Independent perspectives. One review in GitHub.</p>
+          <p className="review-account">
+            GitHub account under review{" "}
+            <strong>{workspace.githubReviewAccount}</strong>
+          </p>
         </div>
         <button className="button button-primary" onClick={onNew}>
           <Icon name="plus" />
@@ -1642,12 +1645,12 @@ function InstallationPage({
             <dd>{workspace.identity.Region || "Region unavailable"}</dd>
           </div>
           <div>
-            <dt>Administrator</dt>
-            <dd>@{workspace.owner.login}</dd>
+            <dt>GitHub account under review</dt>
+            <dd>{workspace.githubReviewAccount}</dd>
           </div>
           <div>
-            <dt>GitHub App</dt>
-            <dd>Connected GitHub App</dd>
+            <dt>Administrator</dt>
+            <dd>@{workspace.owner.login}</dd>
           </div>
           <div>
             <dt>MAR account</dt>
@@ -3595,6 +3598,10 @@ function SetupWalkthrough({
                     </strong>
                   </div>
                   <div>
+                    <span>GitHub account under review</span>
+                    <strong>{workspace.githubReviewAccount}</strong>
+                  </div>
+                  <div>
                     <span>Administrator</span>
                     <strong>
                       @
@@ -4276,7 +4283,10 @@ function App({ initial }: { initial: Workspace }) {
   useEffect(() => {
     reviewsRef.current = reviews;
   }, [reviews]);
-  const [historyError, setHistoryError] = useState("");
+  const [historyError, setHistoryError] = useState<{
+    message: string;
+    githubAccessFailed: boolean;
+  } | null>(null);
   const [historyMessage, setHistoryMessage] = useState("");
   const [activeIncomplete, setActiveIncomplete] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(true);
@@ -4432,7 +4442,7 @@ function App({ initial }: { initial: Workspace }) {
     if (!refresh) {
       historyTimedOut.current = false;
       setHistoryLoading(true);
-      setHistoryError("");
+      setHistoryError(null);
     }
     const noteResume = () => {
       const now = performance.now();
@@ -4450,7 +4460,7 @@ function App({ initial }: { initial: Workspace }) {
         noteResume();
         startupSince.current ??= performance.now();
         // Startup progress is the current state; an earlier error is stale.
-        setHistoryError("");
+        setHistoryError(null);
         setInfrastructureStarted(startupSince.current);
       }
     };
@@ -4476,6 +4486,14 @@ function App({ initial }: { initial: Workspace }) {
     };
     const failure = (error: unknown) =>
       message(isResuming(error) ? reviewHistoryTimeout() : error);
+    const updateReviewAccount = (githubReviewAccount?: string) => {
+      if (githubReviewAccount)
+        setSnapshot((current) =>
+          current.githubReviewAccount === githubReviewAccount
+            ? current
+            : { ...current, githubReviewAccount },
+        );
+    };
     // A background refresh makes one attempt; the next poll is its retry.
     const read = <T,>(path: string) =>
       refresh
@@ -4533,6 +4551,7 @@ function App({ initial }: { initial: Workspace }) {
       }
       if (controller.signal.aborted || requestID !== historyRequest.current)
         return;
+      updateReviewAccount(data.githubReviewAccount);
       setReviews((previous) => {
         const rows = cursor || (refresh && loadedMore) ? previous : [];
         return Array.from(
@@ -4556,7 +4575,7 @@ function App({ initial }: { initial: Workspace }) {
           ? previous || !!data.activeIncomplete
           : !!data.activeIncomplete,
       );
-      setHistoryError("");
+      setHistoryError(null);
       setHistoryMessage(notices.filter(Boolean).join(" "));
       if (!sawResume) {
         historyTimedOut.current = false;
@@ -4568,7 +4587,11 @@ function App({ initial }: { initial: Workspace }) {
       // A resume skips this refresh; rows from the last successful load stay.
       if (refresh && resumeInBackground(error)) return;
       if (error instanceof ReviewHistoryTimeout) historyTimedOut.current = true;
-      setHistoryError(failure(error));
+      const githubAccessFailed =
+        error instanceof APIError &&
+        error.code === "reviews_repository_check_failed";
+      if (githubAccessFailed) updateReviewAccount(error.githubReviewAccount);
+      setHistoryError({ message: failure(error), githubAccessFailed });
     } finally {
       signal?.removeEventListener("abort", cancel);
       if (requestID === historyRequest.current) {
@@ -4835,7 +4858,11 @@ function App({ initial }: { initial: Workspace }) {
                 )}
                 <ReviewsPage
                   reviews={reviews}
-                  readiness={readiness}
+                  readiness={
+                    historyError?.githubAccessFailed
+                      ? { ready: false, message: historyError.message }
+                      : readiness
+                  }
                   onOpen={setSelected}
                   onNew={() => setPicker(true)}
                   onInstallation={() => {
@@ -4869,7 +4896,7 @@ function App({ initial }: { initial: Workspace }) {
                 )}
                 {historyError && (
                   <div className="workspace-error" role="alert">
-                    {historyError}
+                    {historyError.message}
                     <button
                       className="button button-secondary"
                       onClick={() => void loadReviews()}

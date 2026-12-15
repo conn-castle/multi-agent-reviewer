@@ -187,22 +187,30 @@ type reviewCursor struct {
 	Scope  string    `json:"scope"`
 }
 
-func (h Handler) reviewRepositories(r *http.Request, w http.ResponseWriter) ([]Repository, bool) {
+func (h Handler) reviewInstallation(r *http.Request, w http.ResponseWriter) (InstallationStatus, bool) {
 	if h.Reviews == nil || h.Readiness == nil {
 		workspaceError(r, w, 503, "reviews_unconfigured", "Reviews are unavailable in this installation.")
-		return nil, false
+		return InstallationStatus{}, false
 	}
 	installation, err := h.Readiness(r.Context())
 	if err != nil {
 		operationFailed(r.Context(), 502, "reviews_repository_check_failed", err)
-		workspaceError(r, w, 502, "reviews_repository_check_failed", "GitHub repository access could not be verified. Retry shortly.")
-		return nil, false
+		workspaceJSON(r.Context(), w, 502, struct {
+			Error               string `json:"error"`
+			Message             string `json:"message"`
+			GitHubReviewAccount string `json:"githubReviewAccount"`
+		}{
+			"reviews_repository_check_failed",
+			"GitHub repository access could not be verified. Retry shortly.",
+			installation.reviewAccount(true),
+		})
+		return InstallationStatus{}, false
 	}
 	if installation.Incomplete {
 		workspaceError(r, w, 503, "reviews_repository_list_incomplete", "GitHub repository access is incomplete. Reload after GitHub access has been checked.")
-		return nil, false
+		return InstallationStatus{}, false
 	}
-	return installation.Repositories, true
+	return installation, true
 }
 
 func historySummary(rec postgres.Record) reviewSummary {
@@ -377,7 +385,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 		workspaceError(r, w, 405, "method_not_allowed", "Method not allowed.")
 		return
 	}
-	repos, ok := h.reviewRepositories(r, w)
+	installation, ok := h.reviewInstallation(r, w)
 	if !ok {
 		return
 	}
@@ -385,7 +393,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 	names := map[string]bool{}
 	query := r.URL.Query()
 	scope := query.Get("repo")
-	for _, repo := range repos {
+	for _, repo := range installation.Repositories {
 		if scope == "" || scope == "all" || scope == repo.Name {
 			ids = append(ids, repo.ID)
 			names[repo.Name] = true
@@ -566,11 +574,12 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 		nextCursor = base64.RawURLEncoding.EncodeToString(data)
 	}
 	workspaceJSON(r.Context(), w, 200, struct {
-		Reviews          []reviewSummary `json:"reviews"`
-		NextCursor       string          `json:"nextCursor"`
-		Message          string          `json:"message"`
-		ActiveIncomplete bool            `json:"activeIncomplete"`
-	}{rows, nextCursor, strings.Join(messages, " "), activeIncomplete})
+		Reviews             []reviewSummary `json:"reviews"`
+		NextCursor          string          `json:"nextCursor"`
+		Message             string          `json:"message"`
+		ActiveIncomplete    bool            `json:"activeIncomplete"`
+		GitHubReviewAccount string          `json:"githubReviewAccount"`
+	}{rows, nextCursor, strings.Join(messages, " "), activeIncomplete, installation.reviewAccount(false)})
 }
 
 // countFindings fills Findings for displayed completed rows from the same
@@ -681,12 +690,12 @@ func (h Handler) workspacePulls(w http.ResponseWriter, r *http.Request) {
 		workspaceError(r, w, 405, "method_not_allowed", "Method not allowed.")
 		return
 	}
-	repos, ok := h.reviewRepositories(r, w)
+	installation, ok := h.reviewInstallation(r, w)
 	if !ok {
 		return
 	}
 	name := r.URL.Query().Get("repository")
-	if !slices.ContainsFunc(repos, func(repo Repository) bool { return repo.Name == name }) {
+	if !slices.ContainsFunc(installation.Repositories, func(repo Repository) bool { return repo.Name == name }) {
 		workspaceError(r, w, 403, "repository_inaccessible", "Choose a connected repository.")
 		return
 	}
@@ -710,10 +719,11 @@ func (h Handler) workspaceReview(w http.ResponseWriter, r *http.Request) {
 		workspaceError(r, w, 405, "method_not_allowed", "Method not allowed.")
 		return
 	}
-	repos, ok := h.reviewRepositories(r, w)
+	installation, ok := h.reviewInstallation(r, w)
 	if !ok {
 		return
 	}
+	repos := installation.Repositories
 	id := strings.TrimPrefix(r.URL.Path, "/api/workspace/reviews/")
 	if !artifacts.ValidID(id) {
 		workspaceError(r, w, 404, "review_not_found", "Review not found.")

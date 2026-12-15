@@ -27,6 +27,7 @@
 <div class="actions">{{if not .Connection.Connected}}<a href="/connections/{{.Connection.Provider}}">Refresh status</a>{{end}}<a href="/">{{if .Connection.Connected}}Continue to workspace{{else}}Back to workspace{{end}}</a></div>{{if .Connection.Refresh}}<p class="muted">{{if .Connection.Response}}This page stays open while you enter the code.{{else}}Checking automatically every two seconds.{{end}} Closing this tab does not cancel sign-in.</p>{{end}}</section><p id="connection-network" role="status" class="muted"></p>
 <section class="card"><h2>Your credentials stay in your installation</h2><p>Sign in directly with {{.Connection.Name}}. Credentials are stored in private encrypted storage in your AWS account. A connection check does not start a review or verify remaining subscription usage.</p></section>
 {{else}}
+<p class="review-account">GitHub account under review <strong>{{.ReviewAccount}}</strong></p>
 <p class="management-intro">Your installation is running in AWS. {{if and .Ready .AccountLinked}}Your required provider sign-ins are saved. Open a pull request to run your first review.{{else}}Connect the review providers you need to start your first review. You can customize your agents later.{{end}}</p>
 <section class="workspace-next" aria-labelledby="workspace-next-title"><p class="eyebrow">Your next action</p><h2 id="workspace-next-title">{{.NextTitle}}</h2><p>{{.NextAction}}</p><a class="button" href="{{.NextURL}}">{{if eq .NextURL "#review-connections"}}Review required connections →{{else if eq .NextURL "/license"}}Open MAR account connection →{{else if eq .NextURL "/settings"}}Review agent settings →{{else if eq .NextURL "#first-review"}}Start your first review →{{else if eq .NextURL "#mar-account"}}Review MAR account connection →{{else}}Check repository access →{{end}}</a></section>
 {{if .HasConnections}}<section class="workspace-section" id="review-connections"><h2>{{if .Ready}}Review providers connected{{else}}Connect your review providers{{end}}</h2><p>Required providers come from your enabled reviewers and review-processing agents. You can change these choices in <a href="/settings">review settings</a>.</p>
@@ -455,6 +456,7 @@ button:disabled {
   cursor: not-allowed;
 }
 
+.review-account{overflow-wrap:anywhere;}
 .management-intro{color:var(--muted);margin-bottom:28px;max-width:760px;}
 .workspace-section{padding:28px 0;border-top:1px solid var(--line);}
 .workspace-section h2{font:400 28px/1.2 var(--serif);margin:0 0 14px;}

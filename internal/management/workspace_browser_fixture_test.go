@@ -16,6 +16,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -40,19 +41,20 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 	permissionsURL := "https://github.com/settings/apps/mar-test/permissions"
 	var unknownPermissionsURL string
 	repositoryAccess := map[string]InstallationStatus{
-		"personal":            {Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/42"},
-		"organization":        {Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, SettingsURL: orgSettings},
+		"personal":            {Account: licensing.InstalledAccount{ID: 42, Login: "acme", Type: "User"}, Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, SettingsURL: "https://github.com/settings/installations/42"},
+		"organization":        {Account: licensing.InstalledAccount{ID: 43, Login: "acme-international-engineering-platform", Type: "Organization"}, Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, SettingsURL: orgSettings},
 		"empty":               {SettingsURL: orgSettings},
 		"granted":             {Total: 1, Repositories: []Repository{{ID: 43, Name: "acme/gadget"}}, SettingsURL: orgSettings},
 		"missing-link":        {Total: 1, Repositories: []Repository{{ID: 42, Name: "acme/widget"}}},
 		"permissions":         {SettingsURL: orgSettings, PermissionsURL: &permissionsURL},
 		"permissions-unknown": {SettingsURL: orgSettings, PermissionsURL: &unknownPermissionsURL},
 		"unavailable":         {},
+		"disconnected":        {Disconnected: true},
 	}
 	access := "personal"
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
 		var err error
-		if access == "permissions" || access == "permissions-unknown" || access == "unavailable" {
+		if access == "permissions" || access == "permissions-unknown" || access == "unavailable" || access == "disconnected" {
 			err = errors.New("GitHub access failed")
 		}
 		return repositoryAccess[access], err

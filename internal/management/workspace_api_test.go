@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -70,6 +71,37 @@ func TestWorkspaceSnapshotRequiresCurrentAdministratorAndExcludesPrivateState(t 
 	f.config.Generation = secret()
 	if got := f.request("GET", "/api/workspace", nil, cookie); got.Code != 401 {
 		t.Fatalf("stale authorization remained valid: %d", got.Code)
+	}
+}
+
+func TestWorkspaceSnapshotShowsGitHubAccountUnderReview(t *testing.T) {
+	f, _, cookie, _ := workspaceFixture(t)
+	org := licensing.InstalledAccount{ID: 42, Login: "review-org", Type: "Organization"}
+	for _, tc := range []struct {
+		status InstallationStatus
+		err    error
+		want   string
+	}{
+		{InstallationStatus{Account: licensing.InstalledAccount{ID: 10, Login: "owner", Type: "User"}}, nil, "@owner"},
+		{InstallationStatus{Account: org}, nil, "@review-org"},
+		{InstallationStatus{Account: org}, errors.New("repository listing failed"), "@review-org · Needs attention"},
+		{InstallationStatus{Disconnected: true}, errors.New("installation not found"), "GitHub App disconnected"},
+		{InstallationStatus{}, nil, "Unavailable"},
+	} {
+		f.h.Readiness = func(context.Context) (InstallationStatus, error) { return tc.status, tc.err }
+		var body struct {
+			Account string `json:"githubReviewAccount"`
+			Owner   User   `json:"owner"`
+		}
+		if res := f.request("GET", "/api/workspace", nil, cookie); res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &body) != nil || body.Account != tc.want || body.Owner.Login != "owner" {
+			t.Fatalf("status=%+v err=%v: HTTP %d body=%+v, want %q", tc.status, tc.err, res.Code, body, tc.want)
+		}
+	}
+	f.h.Connections = &Connections{}
+	f.h.Readiness = nil
+	if res := f.request("GET", "/", nil, cookie); res.Code != 200 ||
+		!strings.Contains(res.Body.String(), `<p class="review-account">GitHub account under review <strong>Not checked</strong></p>`) {
+		t.Fatalf("fallback did not identify unchecked GitHub access: HTTP %d", res.Code)
 	}
 }
 

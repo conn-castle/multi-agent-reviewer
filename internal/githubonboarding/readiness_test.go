@@ -27,10 +27,11 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 	private := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 	const orgSettings = "https://github.com/organizations/acme/settings/installations/2"
 	for _, test := range []struct {
-		name, settingsURL                          string
-		suspended, badPermissions, empty, rejected bool
-		personal, missingLogin, invalidAccount     bool
-		paginated, listError, mismatchedApp        bool
+		name, settingsURL                      string
+		lookupStatus                           int
+		suspended, badPermissions, empty       bool
+		personal, missingLogin, invalidAccount bool
+		paginated, listError, mismatchedApp    bool
 	}{
 		{name: "organization", settingsURL: orgSettings},
 		{name: "personal", settingsURL: "https://github.com/settings/installations/2", personal: true},
@@ -39,7 +40,9 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 		{name: "suspended", settingsURL: orgSettings, suspended: true},
 		{name: "permissions", settingsURL: orgSettings, badPermissions: true},
 		{name: "no repositories", settingsURL: orgSettings, empty: true},
-		{name: "GitHub unavailable", rejected: true},
+		{name: "GitHub unavailable", lookupStatus: http.StatusServiceUnavailable},
+		{name: "app deleted", lookupStatus: http.StatusUnauthorized},
+		{name: "installation removed", lookupStatus: http.StatusNotFound},
 		{name: "list unavailable", settingsURL: orgSettings, listError: true},
 		{name: "wrong App", mismatchedApp: true},
 		{name: "second page repository", settingsURL: orgSettings, paginated: true},
@@ -51,8 +54,8 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 				accountType = "User"
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if test.rejected {
-					w.WriteHeader(503)
+				if test.lookupStatus != 0 {
+					w.WriteHeader(test.lookupStatus)
 					return
 				}
 				switch r.URL.Path {
@@ -127,7 +130,15 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 			if out.SettingsURL != test.settingsURL {
 				t.Fatalf("installation link: got %q, want %q", out.SettingsURL, test.settingsURL)
 			}
-			if test.suspended || test.badPermissions || test.rejected || test.mismatchedApp || test.listError {
+			wantAccount := out.Account.ID == 42 && out.Account.Login == "acme" && out.Account.Type == accountType
+			if test.lookupStatus != 0 || test.mismatchedApp || test.invalidAccount || test.missingLogin {
+				wantAccount = out.Account.ID == 0 && out.Account.Login == "" && out.Account.Type == ""
+			}
+			disconnected := test.lookupStatus == http.StatusUnauthorized || test.lookupStatus == http.StatusNotFound
+			if out.Disconnected != disconnected || !wantAccount {
+				t.Fatalf("unexpected installation account state: %+v", out)
+			}
+			if test.suspended || test.badPermissions || test.lookupStatus != 0 || test.mismatchedApp || test.listError {
 				if err == nil || minted != test.listError || len(out.Repositories) != 0 {
 					t.Fatalf("invalid installation state: %+v, minted=%v, err=%v", out, minted, err)
 				}
@@ -137,7 +148,7 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.invalidAccount || test.missingLogin {
-				if out.Account.ID != 0 || out.Total != 1 || len(out.Repositories) != 1 {
+				if out.Total != 1 || len(out.Repositories) != 1 {
 					t.Fatal("display metadata changed verified repository readiness", out)
 				}
 				return
@@ -154,7 +165,7 @@ func TestCurrentInstallationReadiness(t *testing.T) {
 				}
 				return
 			}
-			if out.Account.ID != 42 || out.Account.Login != "acme" || out.Account.Type != accountType || out.Total != 1 || len(out.Repositories) != 1 || out.Repositories[0].ID != 42 || out.Repositories[0].Name != "acme/widget" {
+			if out.Total != 1 || len(out.Repositories) != 1 || out.Repositories[0].ID != 42 || out.Repositories[0].Name != "acme/widget" {
 				t.Fatal("repository guidance incorrect")
 			}
 		})
@@ -228,7 +239,10 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			_, err := Client{}.InstallationCheck(test.params, test.appID, 2)(context.Background())
+			status, err := Client{}.InstallationCheck(test.params, test.appID, 2)(context.Background())
+			if status.Disconnected != (test.reason == "setup_incomplete") {
+				t.Fatalf("unexpected disconnection state: %+v", status)
+			}
 			if err == nil || !strings.Contains(err.Error(), test.message) || strings.Contains(err.Error(), "raw service text") {
 				t.Fatalf("readiness message: %v", err)
 			}

@@ -552,6 +552,12 @@ h1 {
   border-right-color: transparent;
   border-radius: 50%;
 }
+.review-account {
+  overflow-wrap: anywhere;
+}
+.review-account strong {
+  color: var(--ink);
+}
 .readiness-line {
   padding-bottom: 25px;
   margin-bottom: 23px;
@@ -3467,6 +3473,7 @@ main[tabindex]:focus-visible {
   margin: 0;
   color: var(--ink);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .installation-facts code {
   font-size: 12px;

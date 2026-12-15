@@ -139,6 +139,7 @@ type workspaceView struct {
 	AccountLinked       bool                       `json:"accountLinked"`
 	AccountMessage      string                     `json:"accountMessage"`
 	Ready               bool                       `json:"ready"`
+	GitHubReviewAccount string                     `json:"githubReviewAccount"`
 	GitHubMessage       string                     `json:"githubMessage"`
 	ProviderMessage     string                     `json:"providerMessage"`
 	RepositoriesError   bool                       `json:"repositoriesError"`
@@ -240,7 +241,7 @@ func (h Handler) workspaceState(ctx context.Context, c Config, session Record, p
 		users = append(users, grant.User)
 	}
 	update := p.Update
-	return &workspaceView{update, session.CSRF, doc.Revision, session.User, c.Owner, branding.InstallationFrom(ctx), workspaceDefaults(doc.Defaults), workspaceDefaults(reviewsettings.Defaults()), repositories, connections, models, catalog, users, p.AccountLinked, p.AccountConnection, p.Ready && p.AccountLinked && installed, p.GitHubMessage, p.ProviderMessage, p.GitHubFailed, p.Installation.Incomplete, p.Installation.SettingsURL, p.Installation.PermissionsURL, installed, installationMessage}, nil
+	return &workspaceView{update, session.CSRF, doc.Revision, session.User, c.Owner, branding.InstallationFrom(ctx), workspaceDefaults(doc.Defaults), workspaceDefaults(reviewsettings.Defaults()), repositories, connections, models, catalog, users, p.AccountLinked, p.AccountConnection, p.Ready && p.AccountLinked && installed, p.ReviewAccount(), p.GitHubMessage, p.ProviderMessage, p.GitHubFailed, p.Installation.Incomplete, p.Installation.SettingsURL, p.Installation.PermissionsURL, installed, installationMessage}, nil
 }
 
 func workspaceProvider(name string) string {

@@ -56,7 +56,7 @@ func (h Handler) dashboardNext(ctx context.Context, p *page) {
 // review admission. It never starts a review or changes account readiness.
 func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
 	p.Update = h.installationUpdateSummary(ctx, 2*time.Second)
-	if !p.AccountLinked || p.Installation.Account.ID <= 0 || h.Licensing == nil || h.Licensing.Client == nil {
+	if p.GitHubFailed || !p.AccountLinked || p.Installation.Account.ID <= 0 || h.Licensing == nil || h.Licensing.Client == nil {
 		return
 	}
 	if err := h.sendInstallationDetails(ctx, p.Installation.Account, p.Update); err != nil {

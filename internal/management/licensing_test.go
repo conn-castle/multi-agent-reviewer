@@ -771,6 +771,13 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 		return view
 	}
 	logs := captureLogs(t)
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+		return InstallationStatus{Account: account}, errors.New("repository listing failed")
+	}
+	if view := read(); !view.AccountLinked || view.GitHubReviewAccount != "@installed-org · Needs attention" || len(f.details) != 0 {
+		t.Fatalf("GitHub readiness failure changed the connection or reported the account: %q, reports=%d", view.GitHubReviewAccount, len(f.details))
+	}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{Account: account}, nil }
 	f.detailsFailure = true
 	if view := read(); !view.AccountLinked || !strings.Contains(view.AccountMessage, "could not be updated") {
 		t.Fatal("report failure was hidden or broke licensing", view.AccountMessage)

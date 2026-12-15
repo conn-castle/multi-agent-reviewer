@@ -28,7 +28,10 @@ const MaxListedRepositories = 1000
 // (reloading can finish it) or, when Truncated is also set, the installation
 // has more than MaxListedRepositories (reloading cannot).
 type InstallationStatus struct {
+	// Account is the verified target and can be set even if the readiness check
+	// returns an error. Callers that require usable access must check that error.
 	Account      licensing.InstalledAccount
+	Disconnected bool
 	Repositories []Repository
 	Total        int
 	SettingsURL  string
@@ -37,6 +40,27 @@ type InstallationStatus struct {
 	PermissionsURL *string
 	Incomplete     bool
 	Truncated      bool
+}
+
+func (s InstallationStatus) reviewAccount(checkFailed bool) string {
+	if s.Disconnected {
+		return "GitHub App disconnected"
+	}
+	if s.Account.Login == "" {
+		return "Unavailable"
+	}
+	if checkFailed {
+		return "@" + s.Account.Login + " · Needs attention"
+	}
+	return "@" + s.Account.Login
+}
+
+// ReviewAccount labels the GitHub App installation's target in the dashboard.
+func (p page) ReviewAccount() string {
+	if !p.GitHubChecked {
+		return "Not checked"
+	}
+	return p.Installation.reviewAccount(p.GitHubFailed)
 }
 
 // RecoveryURL points to the GitHub settings needed to fix the current access issue.
@@ -87,6 +111,7 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 	githubCtx, githubCancel := context.WithTimeout(ctx, 8*time.Second)
 	defer githubCancel()
 	var err error
+	p.GitHubChecked = true
 	p.Installation, err = h.Readiness(githubCtx)
 	if err != nil {
 		// The readiness check logs its own identities and cause; this record

@@ -129,6 +129,7 @@ type page struct {
 	BackURL              string
 	Providers            []connectionView
 	Installation         InstallationStatus
+	GitHubChecked        bool
 	GitHubMessage        string
 	ProviderMessage      string
 	// GitHubFailed marks a GitHub readiness failure, whose installation
