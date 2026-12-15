@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -79,33 +80,38 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 	dispatch := &dispatchConversation{spec: spec, sequence: sequence, agent: agent}
 	defer func() { returnedErr = reviewer.WithSecondary(returnedErr, dispatch.close(ctx)) }()
 	var turns []TurnRecord
-	var validationErr error
+	var validationErr, lastErr error
+	retryAttempt := 0
 	for attempt := 1; ; attempt++ {
 		if ctx.Err() != nil {
-			return reviewer.WithSecondary(ctx.Err(), validationErr)
+			return reviewer.WithSecondary(ctx.Err(), lastErr)
 		}
-		encoded, _ := json.Marshal(turns)
-		if len(encoded)+12*OutputLimitBytes+len(prompt)+8192 > CallLogLimitBytes {
+		if !fitsCallLogBudget(turns, prompt) {
 			return correctionExhausted(dispatch.handle, validationErr)
 		}
 		turn := TurnRecord{Number: attempt, Started: time.Now().UTC()}
-		if attempt > 1 {
-			prompt = correctionPrompt(req.Operation, validationErr)
+		if validationErr != nil {
 			turn.Feedback = string(prompt)
 		}
-		observation, runErr := dispatch.turn(ctx, req, prompt, attempt)
+		before := snapshotStateFile(statePath)
+		observation, runErr := dispatch.turn(ctx, req, prompt, attempt, attempt == retryAttempt)
 		if runErr != nil {
 			runErr = reviewer.WithSecondary(runErr, dispatch.close(ctx))
 			if dispatch.invocation != "" && !dispatch.stopped {
 				sequence.EvidenceGap("Agent Layer termination was unconfirmed when artifacts were captured")
 			}
 		}
-		evidenceErr := dispatch.retainArtifacts()
-		turn.SessionID, turn.InvocationID, turn.ProviderSessionID = dispatch.handle, dispatch.invocation, dispatch.turnProviderSession
+		record, stderr, evidenceErr := dispatch.retainArtifacts()
+		turn.SessionID, turn.InvocationID, turn.ProviderSessionID = dispatch.handle, dispatch.invocation, record.ProviderSessionID
 		runErr = reviewer.WithSecondary(runErr, evidenceErr)
+		retryable := false
 		if runErr == nil && observation.State != "completed" {
-			runErr = dispatchFailureForAgent(agent, observation)
+			runErr, retryable = classifyDispatchFailure(agent, observation, record, stderr)
+			// Check before forensic inspection can discard invalid tool state.
+			retryable = retryable && retryAttempt == 0 && before.valid &&
+				(validationErr != nil || !before.exists) && snapshotStateFile(statePath) == before
 		}
+		zero(stderr)
 		var raw InspectedRaw
 		var readErr error
 		if runErr == nil {
@@ -143,19 +149,14 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 			}
 		}
 		err = runErr
-		validationErr = nil
 		if err == nil {
 			err = readErr
 			if err == nil {
 				err = validate(raw.Body)
 			}
-			if reviewer.Classify(err) == reviewer.InvalidOutput {
-				validationErr = err
-			}
 		}
 		if ctx.Err() != nil {
 			err = reviewer.WithSecondary(ctx.Err(), err)
-			validationErr = nil
 		}
 		turn.Completed, turn.Classification, turn.Failure = time.Now().UTC(), string(reviewer.Classify(err)), reviewer.FailureMessage(err)
 		turns = append(turns, turn)
@@ -181,10 +182,89 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 			return saveRawOutput(req.OutputPath, raw.Body)
 		}
 		zero(raw.Body)
-		if validationErr == nil {
+		if runErr == nil && reviewer.Classify(err) == reviewer.InvalidOutput {
+			validationErr = err
+			lastErr = err
+			prompt = correctionPrompt(req.Operation, err)
+			continue
+		}
+		if !retryable || reviewer.Classify(readErr) == reviewer.CredentialDetected || !fitsCallLogBudget(turns, prompt) || checkAuth() != nil {
 			return err
 		}
+		if !waitStartupRetry(ctx) {
+			return reviewer.WithSecondary(ctx.Err(), err)
+		}
+		// Reuse this prompt, including any correction feedback, exactly once.
+		lastErr = err
+		retryAttempt = attempt + 1
 	}
+}
+
+func fitsCallLogBudget(turns []TurnRecord, prompt []byte) bool {
+	encoded, _ := json.Marshal(turns)
+	return len(encoded)+12*OutputLimitBytes+len(prompt)+8192 <= CallLogLimitBytes
+}
+
+func waitStartupRetry(ctx context.Context) bool {
+	const delay = time.Second
+	const minRemaining = dispatchLaunchTimeout + 3*time.Second
+	if ctx.Err() != nil {
+		return false
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline && time.Until(deadline) < delay+minRemaining {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		if ctx.Err() != nil {
+			return false
+		}
+		return !hasDeadline || time.Until(deadline) >= minRemaining
+	}
+}
+
+type stateFileSnapshot struct {
+	exists bool
+	sha256 string
+	valid  bool
+}
+
+func snapshotStateFile(path string) stateFileSnapshot {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return stateFileSnapshot{valid: true}
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return stateFileSnapshot{}
+	}
+	body, err := readBoundedFile(path, OutputLimitBytes, "stage state")
+	if err != nil {
+		return stateFileSnapshot{}
+	}
+	sum := sha256Hex(body)
+	zero(body)
+	return stateFileSnapshot{exists: true, sha256: sum, valid: true}
+}
+
+// classifyDispatchFailure reports whether the failure permits a startup retry.
+// Only trust stderr when non-delivery rules out model-generated prose.
+func classifyDispatchFailure(agent string, obs dispatchObservation, record dispatchRecord, stderr []byte) (error, bool) {
+	err := dispatchFailureForAgent(agent, obs)
+	if reviewer.Classify(err) != reviewer.NativeFailed || !record.preDelivery(agent, obs) || len(stderr) > preDeliveryStderrLimit {
+		return err, false
+	}
+	if len(stderr) > 0 {
+		if diagnostic := classifyDispatchDiagnostic(agent, stderr); diagnostic != nil {
+			return diagnostic, false
+		}
+	}
+	reason := dispatchTerminalReason(agent, obs.Error)
+	return err, record.TerminalExitCode == dispatchExitTargetFailure && !strings.HasPrefix(reason, agent+" ACP authenticate failed:")
 }
 
 // dispatchFailure classifies an invocation that ended without completing.
@@ -197,15 +277,53 @@ func dispatchFailure(observation dispatchObservation) error {
 func dispatchFailureForAgent(agent string, observation dispatchObservation) error {
 	if observation.State == "failed" {
 		reason := dispatchTerminalReason(agent, observation.Error)
-		if agent == reviewer.Codex {
-			if message, limited := reviewer.CodexUsageLimitMessage(reason); limited {
-				return classified(reviewer.UsageLimit, "dispatch", "Codex "+message)
+		acp, ok := strings.CutPrefix(reason, agent+" ACP ")
+		if prelaunchAuthFailure(agent, observation.Error) ||
+			(ok && (agent == reviewer.Antigravity || agent == reviewer.Grok) && acpSetupAuthRequired.MatchString(acp)) {
+			return classified(reviewer.AuthenticationRequired, "dispatch", "subscription authentication is required")
+		}
+		if reason != "" {
+			if err := classifyDispatchDiagnostic(agent, []byte(reason)); err != nil {
+				return err
 			}
-		} else if class, message, recognized := reviewer.ClassifyTerminalDiagnostic(agent, []byte(reason)); recognized {
-			return classified(class, "dispatch", message)
 		}
 	}
 	return classified(reviewer.NativeFailed, "dispatch", "Agent Layer invocation failed; see retained dispatch evidence")
+}
+
+// Match the setup method and JSON-RPC code, never a quoted error in the message.
+var acpSetupAuthRequired = regexp.MustCompile(`^(initialize|authenticate|session/new|session/resume|set (model|reasoning_effort) "[^"]*") failed: ACP error -32000:`)
+
+// Agent Layer's pre-launch sign-in checks have no provider error marker.
+func prelaunchAuthFailure(agent, text string) bool {
+	var prefix string
+	switch agent {
+	case reviewer.Claude:
+		prefix = "Claude reports no login."
+	case reviewer.Muse:
+		prefix = "Muse login file is missing."
+	case reviewer.Codex:
+		prefix = "Codex login status check failed."
+	default:
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(text), prefix) {
+		return true
+	}
+	return strings.HasPrefix(strings.TrimSpace(dispatchTerminalReason(agent, text)), prefix)
+}
+
+func classifyDispatchDiagnostic(agent string, text []byte) error {
+	if agent == reviewer.Codex {
+		if message, limited := reviewer.CodexUsageLimitMessage(string(text)); limited {
+			return classified(reviewer.UsageLimit, "dispatch", "Codex "+message)
+		}
+		return nil
+	}
+	if class, message, recognized := reviewer.ClassifyTerminalDiagnostic(agent, text); recognized {
+		return classified(class, "dispatch", message)
+	}
+	return nil
 }
 
 func dispatchTerminalReason(agent, text string) string {

@@ -1,6 +1,7 @@
 package findings
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,9 +22,14 @@ import (
 // agentLayerVersion is the only release the offline findings agent may run.
 // AL_NO_NETWORK makes any other pin exit before dispatch, so the image,
 // CI installer, and generated dispatch project must carry this same release.
-const agentLayerVersion = "1.9.3"
+const agentLayerVersion = "1.9.4"
 
-const dispatchRunsDir = ".agent-layer/state/runs"
+const (
+	dispatchRunsDir           = ".agent-layer/state/runs"
+	dispatchLaunchTimeout     = 30 * time.Second
+	dispatchExitTargetFailure = 70
+	preDeliveryStderrLimit    = 64 << 10
+)
 
 // dispatchConversation uses Agent Layer's released CLI protocol. Agent Layer,
 // not MAR, owns the vendor session identifier and continuation command.
@@ -37,32 +43,43 @@ type dispatchConversation struct {
 	cancelRequested bool
 	// previous is the prior turn's invocation; empty for the starting turn.
 	previous string
+	// A startup retry before the first delivery continues the handle in fresh mode.
+	retryFresh bool
 	// providerSession is the vendor session Agent Layer recorded for the
 	// conversation. Every completed continuation must resume exactly it.
 	providerSession string
-	// turnProviderSession is the vendor session this turn's record reports.
-	turnProviderSession string
 }
 
 // dispatchRecord is the subset of Agent Layer's durable invocation record
-// that proves which conversation and vendor session a turn used.
+// that proves conversation lineage and pre-delivery termination.
 type dispatchRecord struct {
-	ID                string `json:"id"`
-	Name              string `json:"name"`
-	Mode              string `json:"mode"`
-	State             string `json:"state"`
-	Launch            bool   `json:"provider_launch_intent"`
-	PreviousRunID     string `json:"previous_run_id"`
-	ProviderSessionID string `json:"provider_session_id"`
+	ID                   string     `json:"id"`
+	Name                 string     `json:"name"`
+	Mode                 string     `json:"mode"`
+	State                string     `json:"state"`
+	Launch               bool       `json:"provider_launch_intent"`
+	LaunchProtocol       string     `json:"launch_protocol"`
+	LaunchFenced         bool       `json:"launch_fenced"`
+	PreviousRunID        string     `json:"previous_run_id"`
+	ProviderSessionID    string     `json:"provider_session_id"`
+	PromptDelivery       string     `json:"prompt_delivery"`
+	TerminationConfirmed bool       `json:"termination_confirmed"`
+	PID                  int        `json:"pid"`
+	ProcessGroupID       int        `json:"process_group_id"`
+	ProcessStartIdentity string     `json:"process_start_identity"`
+	LastOutputAt         *time.Time `json:"last_output_at"`
+	TerminalExitCode     int        `json:"terminal_exit_code"`
 }
 
 type dispatchObservation struct {
-	Handle     string `json:"handle"`
-	Invocation string `json:"invocation_id"`
-	State      string `json:"state"`
-	ResultPath string `json:"result_path"`
-	Error      string `json:"error"`
-	Stopped    bool   `json:"termination_confirmed"`
+	Handle                    string `json:"handle"`
+	Invocation                string `json:"invocation_id"`
+	State                     string `json:"state"`
+	ResultPath                string `json:"result_path"`
+	Error                     string `json:"error"`
+	Stopped                   bool   `json:"termination_confirmed"`
+	PromptDelivery            string `json:"prompt_delivery"`
+	ResumableSessionConfirmed bool   `json:"resumable_session_confirmed"`
 }
 
 func (d *dispatchConversation) command(ctx context.Context, args ...string) (dispatchObservation, error) {
@@ -89,7 +106,7 @@ func (d *dispatchConversation) command(ctx context.Context, args ...string) (dis
 	return observation, err
 }
 
-func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []byte, number int) (dispatchObservation, error) {
+func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []byte, number int, startupRetry bool) (dispatchObservation, error) {
 	promptPath := filepath.Join(d.spec.Dir, fmt.Sprintf("prompt-%03d.txt", number))
 	if err := writeDispatchFile(promptPath, prompt, d.spec); err != nil {
 		return dispatchObservation{}, err
@@ -108,11 +125,14 @@ func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []b
 	}
 	oldHandle, oldInvocation := d.handle, d.invocation
 	// A new turn must never inherit the previous turn's stop proof/evidence.
-	d.invocation, d.stopped, d.previous, d.turnProviderSession = "", false, oldInvocation, ""
+	d.invocation, d.stopped, d.previous = "", false, oldInvocation
+	d.retryFresh = startupRetry && d.providerSession == ""
 	d.cancelRequested = false
-	// Start/continue publication must finish even when the caller cancels, so
-	// MAR receives the invocation capability needed to stop a detached worker.
-	launchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	// Let publication finish to obtain the detached worker's ID so close() can
+	// always stop it, matching CompletionReserve's 30-second launch bound.
+	// waitStartupRetry ensures a retry starts with enough stage deadline left
+	// for this bounded launch.
+	launchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dispatchLaunchTimeout)
 	observation, err := d.command(launchCtx, args...)
 	d.sequence.Snapshot("dispatch-prompt", prompt)
 	defer cancel()
@@ -143,6 +163,9 @@ func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []b
 			d.sequence.EvidenceGap("Agent Layer launch could not be identified and termination was unconfirmed")
 		}
 		return observation, err
+	}
+	if ctx.Err() != nil {
+		return observation, ctx.Err()
 	}
 	stopFollowing := d.sequence.FollowDispatchCaptures(d.spec.Dir, d.runRelative())
 	defer stopFollowing()
@@ -302,13 +325,13 @@ func (d *dispatchConversation) runRelative() string {
 
 // Read the pinned release's complete retained files, not the 64 KB display
 // excerpt returned by dispatch output. Root confinement prevents path escape.
-func (d *dispatchConversation) retainArtifacts() error {
+func (d *dispatchConversation) retainArtifacts() (verified dispatchRecord, stderr []byte, err error) {
 	if d.invocation == "" {
-		return nil
+		return dispatchRecord{}, nil, nil
 	}
 	root, err := os.OpenRoot(d.spec.Dir)
 	if err != nil {
-		return err
+		return dispatchRecord{}, nil, err
 	}
 	defer root.Close()
 	// These streams are created before provider launch intent is recorded.
@@ -325,6 +348,7 @@ func (d *dispatchConversation) retainArtifacts() error {
 		if readErr != nil || len(body) > 1<<20 || json.Unmarshal(body, &record) != nil || record.ID != d.invocation {
 			captureErr = d.evidenceGap("Agent Layer invocation record is invalid")
 		} else {
+			verified = record
 			lineageErr = d.bindSession(record)
 		}
 		zero(body)
@@ -351,30 +375,37 @@ func (d *dispatchConversation) retainArtifacts() error {
 			captureErr = d.evidenceGap("Agent Layer artifact could not be read safely")
 			continue
 		}
-		readErr := d.sequence.SnapshotReader("dispatch-"+name, file)
+		var reader io.Reader = file
+		if name == "provider.stderr" && verified.PromptDelivery == "not_delivered" {
+			// Read even without an evidence sink. Replay the prefix into the
+			// snapshot so the full stream still goes through redaction once.
+			stderr, err = io.ReadAll(io.LimitReader(file, preDeliveryStderrLimit+1))
+			reader = io.MultiReader(bytes.NewReader(stderr), file)
+		}
+		readErr := d.sequence.SnapshotReader("dispatch-"+name, reader)
 		_ = file.Close()
-		if readErr != nil {
+		if err != nil || readErr != nil {
 			captureErr = d.evidenceGap("Agent Layer artifact read failed")
 		}
 	}
-	return reviewer.WithSecondary(lineageErr, captureErr)
+	return verified, stderr, reviewer.WithSecondary(lineageErr, captureErr)
 }
 
 // bindSession checks Agent Layer's own record of this turn against the
-// conversation MAR started: same handle, a fresh start first, then resumes of
+// conversation MAR started: same handle, a fresh start first (or one explicit
+// fresh retry via continue after an undelivered first turn), then resumes of
 // the immediately preceding invocation in the same vendor session. A turn that
 // did not complete may not have reported its vendor session yet.
 func (d *dispatchConversation) bindSession(record dispatchRecord) error {
 	mismatch := func(message string) error {
 		return classified(reviewer.InvalidOutput, "dispatch-session", message)
 	}
-	d.turnProviderSession = record.ProviderSessionID
 	if d.handle != "" && record.Name != d.handle {
 		return mismatch("Agent Layer record names another conversation handle")
 	}
-	if d.previous == "" {
-		if record.Mode != "fresh" {
-			return mismatch("Agent Layer did not start a fresh conversation")
+	if d.previous == "" || d.retryFresh {
+		if record.Mode != "fresh" || record.PreviousRunID != d.previous {
+			return mismatch("Agent Layer did not start a fresh invocation with the expected predecessor")
 		}
 		d.providerSession = record.ProviderSessionID
 		return nil
@@ -389,6 +420,25 @@ func (d *dispatchConversation) bindSession(record dispatchRecord) error {
 		return mismatch("Agent Layer continuation did not resume the same provider session")
 	}
 	return nil
+}
+
+// turn and retainArtifacts already verified the wait identity, stop proof
+// and record lineage. Require both sources to rule out prompt delivery.
+func (r dispatchRecord) preDelivery(agent string, obs dispatchObservation) bool {
+	if obs.State != "failed" || obs.PromptDelivery != "not_delivered" ||
+		(r.State != "failed" && r.State != "interrupted") || r.PromptDelivery != "not_delivered" ||
+		!r.TerminationConfirmed || !r.LaunchFenced || r.LaunchProtocol != "intent-before-start" || r.LastOutputAt != nil {
+		return false
+	}
+	beforeLaunch := !r.Launch && r.PID == 0 && r.ProcessGroupID == 0 && r.ProcessStartIdentity == ""
+	acpSetup := r.Launch && (agent == reviewer.Antigravity || agent == reviewer.Grok)
+	if !beforeLaunch && !acpSetup {
+		return false
+	}
+	if r.Mode == "fresh" {
+		return r.ProviderSessionID == "" && !obs.ResumableSessionConfirmed
+	}
+	return r.Mode == "resume" && r.ProviderSessionID != "" && obs.ResumableSessionConfirmed
 }
 
 func openDispatchArtifact(root *os.Root, path string) (*os.File, error) {

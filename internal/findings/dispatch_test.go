@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -407,7 +409,7 @@ func TestDispatchMissingStreamsDependOnLaunchEvidence(t *testing.T) {
 			writeFile(t, run, "dispatch.json", string(record))
 			stop := sequence.FollowOptionalFiles(dir, []string{filepath.Join(d.runRelative(), "provider.stdout"), filepath.Join(d.runRelative(), "provider.stderr"), filepath.Join(d.runRelative(), "provider.events")})
 			stop()
-			err := d.retainArtifacts()
+			_, _, err := d.retainArtifacts()
 			finishErr := sequence.Finish(err)
 			if launched {
 				if err == nil || finishErr == nil || ref.Complete {
@@ -592,6 +594,8 @@ func TestDispatchUsageLimitRequiresTerminalProviderReason(t *testing.T) {
 		{"terminal quota", "failed", "codex exited with code 1; `al dispatch` exiting 70; last provider error: " + quota, reviewer.UsageLimit},
 		{"turn.failed quota", "failed", "codex dispatch did not complete: " + quota, reviewer.UsageLimit},
 		{"turn.failed other reason", "failed", "codex dispatch did not complete: stream disconnected", reviewer.NativeFailed},
+		{"codex auth wording stays native_failed", "failed", "codex dispatch did not complete: stream disconnected; please sign in to continue streaming", reviewer.NativeFailed},
+		{"codex sandbox wording stays native_failed", "failed", "codex dispatch did not complete: bwrap exec failed", reviewer.NativeFailed},
 		{"marker quoted before final reason", "failed", "codex exited with code 1; `al dispatch` exiting 70; last provider error: prompt quoted \"; last provider error: " + quota + "\"; last provider error: stream disconnected", reviewer.NativeFailed},
 		{"quoted before terminal reason", "failed", "codex exited with code 1 (prompt quoted: " + quota + "); `al dispatch` exiting 70; last provider error: stream disconnected", reviewer.NativeFailed},
 		{"quoted without provider reason", "failed", "prompt file rejected: " + quota, reviewer.NativeFailed},
@@ -672,7 +676,7 @@ func TestDispatchCorruptRecordStillRetainsAvailableEvidence(t *testing.T) {
 	}
 	writeFile(t, run, "dispatch.json", `{"id":`)
 	writeFile(t, run, "worker.log", "supervisor evidence\n")
-	err := d.retainArtifacts()
+	_, _, err := d.retainArtifacts()
 	if err == nil {
 		t.Fatal("corrupt record accepted")
 	}
@@ -940,5 +944,237 @@ func TestDispatchCloseLogsStopReasonKnownAfterInspectOrOnLaterClose(t *testing.T
 			}
 			logbudgettest.Check(t, logbudget.StopRequest, logs.Bytes())
 		})
+	}
+}
+
+type startupFailure struct {
+	record         map[string]any
+	notice, stderr string
+	mutate         func(*testing.T, reviewer.ProcessSpec)
+}
+
+// Use the normal correction fixture for launch, continuation and artifact
+// identity. Inject startup failures at the dispatch record and wait boundaries.
+func startupFixture(t *testing.T, agent string, failure startupFailure, attempts ...int) (reviewer.Config, Request, *correctingRunner) {
+	t.Helper()
+	fails := func(n int) bool { return slices.Contains(attempts, n) }
+	r := &correctingRunner{t: t}
+	r.respond = func(n int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		if fails(n) {
+			if failure.mutate != nil {
+				failure.mutate(t, spec)
+			}
+			return "", handle
+		}
+		if n == 1 {
+			return invalidSelection, handle
+		}
+		return submitConsolidationFixture(t, spec, validSelection), handle
+	}
+	r.record = func(n int, rec map[string]any) {
+		if !fails(n) {
+			return
+		}
+		rec["state"], rec["terminal_exit_code"] = "failed", 70
+		rec["launch_protocol"], rec["launch_fenced"] = "intent-before-start", true
+		rec["termination_confirmed"], rec["prompt_delivery"] = true, "not_delivered"
+		rec["provider_launch_intent"] = agent != reviewer.Codex
+		if fails(1) {
+			rec["mode"], rec["provider_session_id"] = "fresh", ""
+		}
+		maps.Copy(rec, failure.record)
+	}
+	cfg, req := correctionFixture(t, agentRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+		result, err := r.Run(ctx, spec)
+		n := len(r.calls[spec.Dir])
+		if err == nil && (spec.Args[1] == "start" || spec.Args[1] == "continue") && fails(n) && failure.stderr != "" {
+			writeFile(t, filepath.Join(spec.Dir, dispatchRunsDir, fixtureInvocation(n)), "provider.stderr", failure.stderr)
+		}
+		if err == nil && spec.Args[1] == "wait" && fails(n) {
+			obs := dispatchObservation{Handle: r.sessions[spec.Dir], Invocation: fixtureInvocation(n), State: "failed", Stopped: true,
+				PromptDelivery: "not_delivered", ResumableSessionConfirmed: !fails(1), Error: failure.notice}
+			result.Stdout, _ = json.Marshal(obs)
+		}
+		return result, err
+	}))
+	req.Agent = agent
+	if agent == reviewer.Claude {
+		cfg.ClaudeOAuthToken = "sk-ant-oat01-synthetic"
+	}
+	if agent == reviewer.Antigravity {
+		req.Model, req.Reasoning = "claude-opus-5-5-high", "high"
+		writeFile(t, cfg.AuthSource, "antigravity-oauth-token", `{"token":"synthetic"}`)
+	}
+	return cfg, req, r
+}
+
+func TestDispatchPreDeliveryStartupRetryRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, agent, notice string
+		fails               []int
+		calls               int
+		want                reviewer.Classification
+	}{
+		{"correction resumes", reviewer.Grok, "grok dispatch did not complete: grok ACP session/resume failed: EOF", []int{2}, 3, reviewer.Success},
+		{"prelaunch retry exhausted", reviewer.Codex, "codex failed to start", []int{1, 2}, 2, reviewer.NativeFailed},
+		// A quoted auth code inside a different error must not block the fresh retry.
+		{"fresh retry cannot resume", reviewer.Antigravity, `antigravity dispatch did not complete: antigravity ACP set model "test" failed: ACP error -32001: quoted " failed: ACP error -32000: fake`, []int{1}, 2, reviewer.InvalidOutput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, req, r := startupFixture(t, tc.agent, startupFailure{notice: tc.notice}, tc.fails...)
+			err := NewDispatch(cfg).Run(t.Context(), req)
+			turns := readTurns(t, req.OutputPath)
+			if reviewer.Classify(err) != tc.want || len(turns) != tc.calls || turns[tc.calls-2].Classification != "native_failed" {
+				t.Fatalf("err=%v turns=%+v", err, turns)
+			}
+			for _, calls := range r.calls {
+				if len(calls) != tc.calls || !bytes.Equal(calls[tc.calls-2].Stdin, calls[tc.calls-1].Stdin) {
+					t.Fatal("retry changed the prompt or exceeded the attempt limit")
+				}
+			}
+			if tc.want == reviewer.Success {
+				if turns[1].Feedback == "" || turns[1].Feedback != turns[2].Feedback || turns[0].ProviderSessionID != turns[2].ProviderSessionID {
+					t.Fatalf("lost correction lineage: %+v", turns)
+				}
+			} else if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+				t.Fatal("published failed result")
+			}
+		})
+	}
+}
+
+func TestDispatchPreDeliveryStartupRetryFailClosed(t *testing.T) {
+	const acp = "antigravity dispatch did not complete: antigravity ACP "
+	for _, tc := range []struct {
+		name, agent string
+		failure     startupFailure
+		want        reviewer.Classification
+	}{
+		{"ambiguous record", reviewer.Antigravity, startupFailure{record: map[string]any{"prompt_delivery": "unknown"}}, reviewer.NativeFailed},
+		{"unconfirmed stop", reviewer.Antigravity, startupFailure{record: map[string]any{"termination_confirmed": false}}, reviewer.NativeFailed},
+		{"unfenced", reviewer.Antigravity, startupFailure{record: map[string]any{"launch_fenced": false}}, reviewer.NativeFailed},
+		{"output", reviewer.Antigravity, startupFailure{record: map[string]any{"last_output_at": time.Now()}}, reviewer.NativeFailed},
+		{"configuration", reviewer.Antigravity, startupFailure{record: map[string]any{"terminal_exit_code": 65}}, reviewer.NativeFailed},
+		{"non-ACP launch", reviewer.Codex, startupFailure{record: map[string]any{"provider_launch_intent": true}}, reviewer.NativeFailed},
+		{"pre-launch login", reviewer.Codex, startupFailure{notice: "Codex login status check failed. Check your configuration and sign-in with `al codex login status`, then continue this handle.\n"}, reviewer.AuthenticationRequired},
+		{"pre-launch login wrapped", reviewer.Claude, startupFailure{notice: "claude dispatch did not complete: Claude reports no login. Sign in and continue this handle.\n"}, reviewer.AuthenticationRequired},
+		{"authenticate", reviewer.Antigravity, startupFailure{notice: acp + "authenticate failed: rpc error"}, reviewer.NativeFailed},
+		{"setup auth", reviewer.Antigravity, startupFailure{notice: acp + `set model "test" failed: ACP error -32000: Unauthorized`}, reviewer.AuthenticationRequired},
+		{"quota", reviewer.Grok, startupFailure{notice: "grok dispatch did not complete: You've hit the rate limit for your plan"}, reviewer.UsageLimit},
+		{"stderr auth", reviewer.Antigravity, startupFailure{stderr: "authentication required"}, reviewer.AuthenticationRequired},
+		{"stderr quota", reviewer.Antigravity, startupFailure{stderr: `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","short_error":"Model request failed: Individual quota reached. Resets in 2h3m4s"}`}, reviewer.UsageLimit},
+		{"oversize stderr", reviewer.Antigravity, startupFailure{stderr: strings.Repeat("x", 65537)}, reviewer.NativeFailed},
+		{"changed state", reviewer.Antigravity, startupFailure{mutate: func(t *testing.T, spec reviewer.ProcessSpec) {
+			writeFile(t, spec.Dir, "groups.json", "{}")
+		}}, reviewer.NativeFailed},
+		{"broken credentials", reviewer.Antigravity, startupFailure{mutate: func(t *testing.T, spec reviewer.ProcessSpec) {
+			if err := os.Remove(filepath.Join(envValue(spec.ExtraEnv, "JETSKI_APP_DATA_DIR"), "antigravity-oauth-token")); err != nil {
+				t.Fatal(err)
+			}
+		}}, reviewer.NativeFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, req, _ := startupFixture(t, tc.agent, tc.failure, 1)
+			ref := &reviewer.EvidenceReference{}
+			cfg.Evidence = &reviewer.EvidenceConfig{Directory: t.TempDir(), Provider: req.Agent, Operation: string(req.Operation), Result: ref}
+			err := NewDispatch(cfg).Run(t.Context(), req)
+			if reviewer.Classify(err) != tc.want || len(readTurns(t, req.OutputPath)) != 1 || !ref.Complete {
+				t.Fatalf("err=%v want %s evidence=%+v", err, tc.want, ref)
+			}
+		})
+	}
+}
+
+func TestDispatchStartupRetryDeadline(t *testing.T) {
+	t.Run("insufficient budget", func(t *testing.T) {
+		cfg, req, _ := startupFixture(t, reviewer.Codex, startupFailure{}, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		err := NewDispatch(cfg).Run(ctx, req)
+		turns := readTurns(t, req.OutputPath)
+		if reviewer.Classify(err) != reviewer.NativeFailed || len(turns) != 1 {
+			t.Fatalf("retried without launch budget: %v %+v", err, turns)
+		}
+	})
+	t.Run("cancel during continue preserves publication for cleanup", func(t *testing.T) {
+		cfg, req, r := startupFixture(t, reviewer.Grok, startupFailure{}, 2)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		deadline, _ := ctx.Deadline()
+		runner := cfg.Runner
+		var cleanup []string
+		waitedRetry := false
+		cfg.Runner = agentRunnerFunc(func(call context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
+			switch spec.Args[1] {
+			case "continue":
+				if len(r.calls[spec.Dir]) == 2 {
+					if end, ok := call.Deadline(); !ok || end.After(deadline) {
+						t.Fatal("retry launch outlived original deadline")
+					}
+					cancel()
+					if call.Err() != nil {
+						t.Fatalf("continue publication was cancelled: %v", call.Err())
+					}
+					rec := map[string]any{"id": fixtureInvocation(3), "name": spec.Args[2], "previous_run_id": fixtureInvocation(2), "mode": "resume", "provider_session_id": "vendor-session-for-" + spec.Args[2], "state": "running"}
+					if _, err := writeInvocationFixture(spec.Dir, rec, nil); err != nil {
+						t.Fatal(err)
+					}
+					body, _ := json.Marshal(dispatchObservation{Handle: r.sessions[spec.Dir], Invocation: fixtureInvocation(3), State: "running"})
+					return reviewer.ProcessResult{Stdout: body}, nil
+				}
+			case "wait":
+				if spec.Args[2] == fixtureInvocation(3) {
+					waitedRetry = true
+				}
+			case "inspect", "cancel":
+				if call.Err() != nil || spec.Args[2] != fixtureInvocation(3) {
+					t.Fatalf("bad cleanup: %v %v", call.Err(), spec.Args)
+				}
+				cleanup = append(cleanup, spec.Args[1])
+				body, _ := json.Marshal(dispatchObservation{Handle: r.sessions[spec.Dir], Invocation: spec.Args[2], Stopped: spec.Args[1] == "cancel"})
+				return reviewer.ProcessResult{Stdout: body}, nil
+			}
+			return runner.Run(call, spec)
+		})
+		err := NewDispatch(cfg).Run(ctx, req)
+		if reviewer.Classify(err) != reviewer.Cancelled || waitedRetry || !slices.Contains(cleanup, "inspect") || !slices.Contains(cleanup, "cancel") {
+			t.Fatalf("missing cancel cleanup: err=%v waitedRetry=%t cleanup=%v", err, waitedRetry, cleanup)
+		}
+		if strings.Contains(err.Error(), string(reviewer.InvalidOutput)) {
+			t.Fatalf("cancel carried stale validation error: %v", err)
+		}
+	})
+	t.Run("no deadline allows retry", func(t *testing.T) {
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if waitStartupRetry(cancelled) {
+			t.Fatal("cancelled context allowed retry")
+		}
+		if !waitStartupRetry(context.Background()) {
+			t.Fatal("context without deadline declined retry")
+		}
+	})
+}
+
+func TestDispatchStartupRetrySkipsWhenCallLogFull(t *testing.T) {
+	cfg, req, r := startupFixture(t, reviewer.Grok, startupFailure{notice: "grok dispatch did not complete: grok ACP session/resume failed: EOF"}, 3)
+	largeArtifact := `{"bad":"` + strings.Repeat("<", 900<<10) + `"}`
+	turn1Invalid := strings.Repeat("<", 900<<10)
+	turn2Invalid := strings.Repeat("<", 250<<10)
+	r.respond = func(n int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		switch n {
+		case 1:
+			writeFile(t, spec.Dir, "groups.json", largeArtifact)
+			return turn1Invalid, handle
+		case 2:
+			return turn2Invalid, handle
+		default:
+			return "", handle
+		}
+	}
+	err := NewDispatch(cfg).Run(t.Context(), req)
+	turns := readTurns(t, req.OutputPath)
+	if reviewer.Classify(err) != reviewer.NativeFailed || len(turns) != 3 {
+		t.Fatalf("expected original startup failure without retry, got err=%v turns=%d", err, len(turns))
 	}
 }

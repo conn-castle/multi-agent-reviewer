@@ -161,6 +161,13 @@ with open(token_path, "r", encoding="utf-8") as fh:
 if os.environ.get("AWS_ACCESS_KEY_ID"):
     sys.exit(56)
 
+fixture = os.path.dirname(__file__)
+with open(os.path.join(fixture, "mode")) as f:
+    mode = f.read()
+with open(os.path.join(fixture, "launches"), "a") as f:
+    f.write("x")
+    count = f.tell()
+
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -192,7 +199,10 @@ for raw in sys.stdin:
             },
         })
     elif method == "session/new":
-        session = "11111111-1111-4111-8111-111111111111"
+        if mode == "auth":
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "Unauthorized"}})
+            sys.exit(1)
+        session = f"11111111-1111-4111-8111-{count:012d}"
         resumed = False
         with open(marker_path, "w", encoding="utf-8") as fh:
             fh.write(session)
@@ -207,12 +217,17 @@ for raw in sys.stdin:
     elif method == "session/set_model":
         if not session or params.get("sessionId") != session or params.get("modelId") != "claude-opus-5-5-high":
             sys.exit(58)
+        if mode == "transient" and count == 1:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "model catalog unavailable"}})
+            sys.exit(1)
         model_set = True
         send({"jsonrpc": "2.0", "id": req_id, "result": {}})
     elif method == "session/prompt":
         if not initialized or not session or not model_set or params.get("sessionId") != session:
             sys.exit(59)
-        if resumed:
+        if mode == "post-prompt":
+            sys.exit(1)
+        if resumed or mode == "transient":
             if os.environ.get("MAR_FINDINGS_SOURCE"):
                 finding = '{"kind":"finding","start_index":0,"end_index":12,"body":"First issue.","comment":"### First issue\\n\\nFirst issue."}\n'
                 subprocess.run(["reviewer", "findings", "add"], input=finding, text=True, stdout=sys.stderr, check=True)
@@ -241,10 +256,46 @@ for raw in sys.stdin:
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("AWS_ACCESS_KEY_ID", "must-not-reach-provider")
-	for _, profile := range []string{"flat", "nested"} {
+	// Exercise both sides of session/prompt with the pinned Agent Layer CLI.
+	for _, tc := range []struct {
+		mode     string
+		want     reviewer.Classification
+		launches int
+	}{
+		{"flat", reviewer.Success, 2},
+		{"nested", reviewer.Success, 2},
+		{"transient", reviewer.Success, 2},
+		{"post-prompt", reviewer.NativeFailed, 1},
+		{"auth", reviewer.AuthenticationRequired, 1},
+	} {
 		for _, operation := range []Operation{OpNormalize, OpConsolidate} {
-			t.Run(profile+"/"+string(operation), func(t *testing.T) {
+			t.Run(tc.mode+"/"+string(operation), func(t *testing.T) {
+				writeFile(t, dir, "mode", tc.mode)
+				launches := writeFile(t, dir, "launches", "")
 				cfg, req := correctionFixture(t, nil)
+				// Registered after TempDir: join AL publishers before recursive deletion.
+				t.Cleanup(func() {
+					joinCtx, joinCancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer joinCancel()
+					records, err := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", dispatchRunsDir, "*", "dispatch.json"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, path := range records {
+						var rec struct {
+							SupervisorPID   int    `json:"supervisor_pid"`
+							SupervisorStart string `json:"supervisor_start_identity"`
+							LauncherPID     int    `json:"launcher_pid"`
+							LauncherStart   string `json:"launcher_start_identity"`
+						}
+						if err := json.Unmarshal([]byte(readRepoFile(t, path)), &rec); err != nil {
+							t.Fatalf("decode publisher identity: %v", err)
+						}
+						if err := waitDispatchPublishers(joinCtx, rec.SupervisorPID, rec.SupervisorStart, rec.LauncherPID, rec.LauncherStart); err != nil {
+							t.Fatalf("publisher cleanup: %v", err)
+						}
+					}
+				})
 				cfg.Binary = ""
 				cfg.Runner = fixtureNativeDispatchRunner{t}
 				req.Agent, req.Model, req.Reasoning, req.Operation = reviewer.Antigravity, "claude-opus-5-5-high", "high", operation
@@ -253,21 +304,34 @@ for raw in sys.stdin:
 					req.SchemaPath = writeFile(t, filepath.Dir(req.OutputPath), "extraction-schema.json", normalizationSchema)
 				}
 				auth := cfg.AuthSource
-				if profile == "nested" {
+				if tc.mode == "nested" {
 					auth = filepath.Join(auth, "antigravity-cli")
 					if err := os.Mkdir(auth, 0700); err != nil {
 						t.Fatal(err)
 					}
 				}
 				writeFile(t, auth, "antigravity-oauth-token", `{"token":"synthetic-native-token"}`)
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
-				if err := NewDispatch(cfg).Run(ctx, req); err != nil {
+				if err := NewDispatch(cfg).Run(ctx, req); reviewer.Classify(err) != tc.want {
 					logFixtureDispatchFailures(t, cfg.Runtime)
-					t.Fatal(err)
+					t.Fatalf("want %s, got %v", tc.want, err)
 				}
 				turns := readTurns(t, req.OutputPath)
-				if len(turns) != 2 || turns[0].Classification != "invalid_output" || turns[1].Classification != "success" || turns[0].SessionID != turns[1].SessionID || turns[0].ProviderSessionID != turns[1].ProviderSessionID || turns[0].InvocationID == turns[1].InvocationID {
+				if len(turns) != tc.launches || len(readRepoFile(t, launches)) != tc.launches {
+					t.Fatalf("expected %d launches and turns, got %+v", tc.launches, turns)
+				}
+				if tc.want != reviewer.Success {
+					return
+				}
+				if turns[0].SessionID != turns[1].SessionID || turns[0].InvocationID == turns[1].InvocationID || turns[1].Classification != "success" || turns[1].ProviderSessionID == "" {
+					t.Fatalf("invalid turn lineage: %+v", turns)
+				}
+				if tc.mode == "transient" {
+					if turns[0].Classification != "native_failed" || turns[0].ProviderSessionID != "" || turns[1].Feedback != "" {
+						t.Fatalf("invalid startup retry: %+v", turns)
+					}
+				} else if turns[0].Classification != "invalid_output" || turns[0].ProviderSessionID != turns[1].ProviderSessionID {
 					t.Fatalf("Antigravity tool continuation did not preserve lineage: %+v", turns)
 				}
 			})

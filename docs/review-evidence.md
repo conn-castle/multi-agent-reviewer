@@ -1108,6 +1108,33 @@ failed predecessor remains truthful. See the
 [hosted resume canary](review-qualification.md#hosted-resume-canary) for a repeatable
 qualification of that lifecycle and its synthetic-provider limitations.
 
+### Normalize and Consolidate startup failure recovery
+
+Normalize and Consolidate each allow one startup retry per stage. MAR waits
+one second, then continues the same Agent Layer 1.9.4 handle with the same
+prompt when enough stage deadline remains for the 30-second launch publication
+bound and at least three seconds of work, and when the retry fits in the call
+log budget. Launch publication keeps its existing uncancellable 30-second bound
+so MAR retains the detached worker's invocation ID and can stop it if the stage
+is cancelled while launch is in flight; invocation recovery and worker cleanup
+keep separate limits.
+
+Both `dispatch wait --condition termination_confirmed` and `dispatch.json` must
+identify the same failed invocation and confirm termination with
+`prompt_delivery: "not_delivered"`. The record may report `interrupted` and
+must show exit code 70, a fenced `intent-before-start` launch, and no output
+timestamp. Only a failure before launch with no process identity or an
+Antigravity or Grok ACP failure before `session/prompt` qualifies. A fresh
+attempt must have no provider session. A correction must resume the confirmed
+session from the preceding turn.
+
+MAR declines retries for incomplete evidence, truncated provider stderr,
+changed tool state, broken credential links, or authentication, quota or
+sandbox failures. This includes pre-launch login checks, ACP authentication
+failures and ACP setup error `-32000`. Both attempts remain in the call log
+and execution evidence. An exhausted transient failure stays `native_failed`
+and does not change eligibility for `Resume review`.
+
 ## Event-driven review recorder
 
 The recorder consumes raw ECS STOPPED and Step Functions terminal events from

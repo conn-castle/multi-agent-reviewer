@@ -484,13 +484,20 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 			var retained struct {
 				Launch            bool   `json:"provider_launch_intent"`
 				State             string `json:"state"`
+				PromptDelivery    string `json:"prompt_delivery"`
 				ProviderSessionID string `json:"provider_session_id,omitempty"`
 			}
 			if err != nil || json.Unmarshal(record, &retained) != nil || !retained.Launch || (retained.State != "failed" && retained.State != "cancelled") {
 				t.Fatalf("missing terminal native launch evidence: %s %v", record, err)
 			}
-			if agent == reviewer.Antigravity && retained.ProviderSessionID == "" {
-				t.Fatalf("missing Antigravity provider_session_id in terminal record: %s", record)
+			if agent == reviewer.Antigravity {
+				if retained.PromptDelivery == "not_delivered" {
+					if retained.ProviderSessionID != "" {
+						t.Fatalf("unexpected Antigravity provider_session_id before prompt delivery: %s", record)
+					}
+				} else if retained.ProviderSessionID == "" {
+					t.Fatalf("missing Antigravity provider_session_id in terminal record: %s", record)
+				}
 			}
 			for _, name := range []string{"provider.stdout", "provider.stderr", "provider.events"} {
 				body, err := os.ReadFile(filepath.Join(filepath.Dir(records[0]), name))
