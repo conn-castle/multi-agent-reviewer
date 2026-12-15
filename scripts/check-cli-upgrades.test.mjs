@@ -151,14 +151,20 @@ test('main logs stale results before honoring a human PR waiver', async () => {
 
 test('main fails a stale CLI without a waiver, and a tag waiver names its merged PR', async () => {
   const stale = name => name === 'grok' ? new Response('99.0.0\n') : undefined;
-  const unlabeled = await runMain({upstream: stale, pulls: labeled([])});
-  assert.equal(unlabeled.code,1);
-  assert.deepEqual(record(unlabeled.records,'cli_freshness_failed').stale,['grok']);
-  assert.equal(record(unlabeled.records,'cli_freshness_waived'),undefined);
-
   const tagEnv = {...actions,GITHUB_EVENT_NAME:'push',GITHUB_REF:'refs/tags/v1.0.0',GITHUB_EVENT_PATH:eventPath};
+  const release = {env:tagEnv, eventBody:{ref:tagEnv.GITHUB_REF}, upstream: stale};
+  for (const input of [
+    {env:prEnv, upstream: stale, pulls: labeled([])},
+    {...release, pulls: async () => new Response('[]')},
+  ]) {
+    const unlabeled = await runMain(input);
+    assert.equal(unlabeled.code,1);
+    assert.deepEqual(record(unlabeled.records,'cli_freshness_failed').stale,['grok']);
+    assert.equal(record(unlabeled.records,'cli_freshness_waived'),undefined);
+  }
+
   const merged = {number:7,merged_at:'2026-09-21',merge_commit_sha:'mergesha',base:{repo:{full_name:'owner/repo'}},labels:[{name:bypassLabel}]};
-  const tag = await runMain({env:tagEnv, eventBody:{ref:'refs/tags/v1.0.0'}, upstream: stale, pulls: async url => {
+  const tag = await runMain({...release, pulls: async url => {
     assert.equal(url,'https://api.github.com/repos/owner/repo/commits/mergesha/pulls?per_page=100&page=1');
     return new Response(JSON.stringify([merged]));
   }});

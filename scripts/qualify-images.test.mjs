@@ -726,16 +726,6 @@ test('hosted local-integration requires the plan and every planned qualification
   assert.deepEqual(workflow.on.push,{'branches-ignore':['main']},'branch pushes except main start Tests');
 });
 
-test('CLI freshness keeps the required PR context and runs on branch pushes except main',()=>{
-  const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
-  const workflow=yaml.load(readFileSync(join(root,'.github/workflows/cli-upgrades.yml'),'utf8'));
-  assert.deepEqual(workflow.on,{
-    pull_request:{types:['opened','synchronize','reopened','labeled','unlabeled']},
-    push:{'branches-ignore':['main']},
-  });
-  assert.equal(workflow.jobs['cli-upgrades'].name,"${{ github.event_name == 'pull_request' && 'CLI upgrades' || 'CLI upgrades (push)' }}");
-});
-
 // Runs the real gate step with the needs context GitHub would supply.
 test('local-integration passes only when the plan and exactly the planned jobs succeed and the rest were skipped',()=>{
   const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');

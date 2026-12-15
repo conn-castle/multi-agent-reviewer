@@ -20,6 +20,6 @@
 
 - [ ] No real secrets, credentials, or private AWS account/infra identifiers are included.
 - [ ] `NORTH_STAR.md` was not modified without explicit owner direction.
-- [ ] Bundled CLI pins pass `CLI upgrades` (`docs/cli-upgrades.md`); `bypass-cli-upgrade` is human-only and was not applied or simulated by an agent.
-- [ ] If any PR CI job was added or renamed, the `Require all PR CI` ruleset on `main` is updated to match.
+- [ ] No agent applied or simulated the human-only `bypass-cli-upgrade` release exception (`docs/cli-upgrades.md`).
+- [ ] If any PR CI job was added, removed, or renamed, the `Require all PR CI` ruleset on `main` is updated to match.
 - [ ] User-facing documentation is updated if behavior or operational steps changed.

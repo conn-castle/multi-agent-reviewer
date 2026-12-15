@@ -1,28 +1,34 @@
 # Bundled CLI upgrade gate
 
-Every PR, push to a branch other than `main`, and release checks the Dockerfile and `internal/install/native-tools.json` pins for Codex, Claude, Antigravity,
-Grok, Muse, Agent Layer and GitHub CLI against their official current release feeds.
-Already-current pins pass without an artificial bump. A failed lookup fails the
-gate, rather than treating an unknown version as current. Antigravity's build ID
-is included. This checks versions and artifact URL consistency; it does not
-replace checksum verification, native qualification, or integration tests.
+On every `v*` tag, `release.yml` runs `node scripts/check-cli-upgrades.mjs`
+before publication. It compares the pins in `docker/Dockerfile` and
+`internal/install/native-tools.json` for Codex, Claude, Antigravity, Grok, Muse,
+Agent Layer and GitHub CLI against their official current release feeds.
+Pull requests and branch pushes skip live freshness checks. Offline tests still
+validate pin and artifact URL consistency. A new upstream release after merge
+can block publication.
 
-A human may apply `bypass-cli-upgrade` to the PR to explicitly waive freshness.
-CI trusts label presence, not actor identity. Agents must not apply it. Adding or
-removing the label reruns the PR gate; other tests are never bypassed. The release
-gate accepts the label only from a merged PR whose merge commit is exactly the
-tagged commit. Branch pushes cannot use a waiver; direct tags without such a PR
-must pass freshness normally.
-Release checks query upstream again: a newer release after PR CI can block
-publication. A bypass waives only stale or unverified CLIs, including lookup
-failures. It never waives a malformed, duplicate or missing Dockerfile and `internal/install/native-tools.json` pin
-(`invalid_pin`) or a download URL that does not match its pinned version
-(`pin_mismatch`); those always fail.
+Current pins pass without a version bump. Lookup failures block publication
+unless waived. The gate checks Antigravity's build ID as part of its version.
+Checksum verification, native qualification and integration tests remain required.
+
+Only a human may apply `bypass-cli-upgrade` through the GitHub web interface.
+Agents must never apply, reapply or simulate the label. Adding or removing it
+triggers no PR check and gives no CI feedback on the PR. The label takes effect
+only when a `v*` release runs, and only if it is present on the PR in this
+repository whose merge commit exactly matches the tagged commit. A label on
+an earlier PR cannot waive freshness for a later merge.
+
+The exception covers only stale or unverified CLIs, including lookup failures.
+Missing, malformed or duplicate pins (`invalid_pin`) and download URLs that
+disagree with their pinned versions (`pin_mismatch`) always fail. All other
+release checks still apply.
 
 `scripts/check-cli-upgrades.mjs` writes one JSON line per result on stderr, with
 `level`, a stable `msg` and the correlation fields `run_id`, `run_attempt`,
-`event`, `ref`, `sha`, and for PRs `pr` and `head_sha`. Freshness always runs
-first and logs one `cli_freshness` record per CLI (`cli`, `pinned`, `latest`,
+`event`, `ref` and `sha`. The script still accepts PR and branch events for
+local testing. Only PR events add `pr` and `head_sha`. Freshness runs first
+and logs one `cli_freshness` record per CLI (`cli`, `pinned`, `latest`,
 `reason`, and `detail`, `http_status`, `host` or `code` for failures). The bypass
 label is looked up only when a CLI is not current. The run ends with one summary:
 `cli_freshness_passed`, `cli_freshness_waived` (with `waiver_pr`, `waiver_sha`
@@ -33,25 +39,10 @@ and the `stale` and `unverified` CLIs), `cli_freshness_failed`, or
 `not_current`, and `unexpected_error`. Each upstream request has a 30-second
 budget. Upstream response bodies and network error text are never logged.
 
-Repository policy requires the `Require all PR CI` ruleset on `main` to require
-all PR CI jobs, including `local-integration` and `CLI upgrades`, without weakening
-checks to merge failures. These names come from the workflows; verify the live
-ruleset when changing required jobs. New PR CI jobs must also be added to the required-check list;
-GitHub does not automatically require newly added jobs. The workflow itself does
-not change repository protection settings.
-
-Only `pull_request` runs earn the required `CLI upgrades` context. Pushes to
-branches other than `main` use `CLI upgrades (push)`, which is branch qualification, not a
-PR CI job. It is intentionally not required and must not be added to the ruleset:
-requiring it would nullify the human PR exception. It cannot satisfy the required
-PR context. Branch pushes still cannot use a waiver and fail for stale or
-unverified CLIs. Those failures remain visible even when the required PR checks pass.
-A PR's required `local-integration` context comes from the Tests run for the
-push of its head. Pushes to `main` trigger neither Tests nor CLI upgrades.
-A branch push alone cannot earn all required checks before a direct `main`
-update. PR freshness evaluates the merge ref; its success does not certify a
-different head tree. Direct updates must still satisfy the strict checks and
-fast-forward protection.
+The `Require all PR CI` ruleset on `main` must require `local-integration`
+from the Tests run for the push of the PR head. Keep the ruleset synchronized
+with PR CI jobs. GitHub does not automatically require new jobs. Release
+freshness is separate from PR CI.
 
 Checks run before publishing any release image. No installer or upstream
 executable runs during freshness checks. The release reuses a Tests push run only
