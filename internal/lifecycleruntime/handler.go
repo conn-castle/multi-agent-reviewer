@@ -47,6 +47,12 @@ func (s authStore) Create(ctx context.Context, pk, sk string, r management.Recor
 	}
 	return s.Private.Create(ctx, "lifecycle-auth:"+pk, sk, r)
 }
+func (s authStore) Replace(ctx context.Context, pk, sk string, before, after management.Record) error {
+	if strings.HasPrefix(pk, "grants:") {
+		return errors.New("lifecycle administrator grants are read-only")
+	}
+	return s.Private.Replace(ctx, "lifecycle-auth:"+pk, sk, before, after)
+}
 func (s authStore) Take(ctx context.Context, pk, sk string) (management.Record, error) {
 	if strings.HasPrefix(pk, "grants:") {
 		return management.Record{}, errors.New("lifecycle administrator grants are read-only")

@@ -182,9 +182,10 @@ func TestSecurityRejectionsAreLoggedWithoutSubmittedValues(t *testing.T) {
 	assertFields(t, r, correlated())
 	assertFields(t, r, map[string]any{"level": "INFO", "actor_id": 10, "response_status": 403})
 
-	cross := f.invoke(t, "POST", "/auth/login", nil)
-	if cross.StatusCode != 303 {
-		t.Fatalf("login status=%d", cross.StatusCode)
+	for range 5 {
+		if start := f.invoke(t, "POST", "/auth/login", nil); start.StatusCode != 303 {
+			t.Fatalf("login status=%d", start.StatusCode)
+		}
 	}
 	if limited := f.invoke(t, "POST", "/auth/login", nil); limited.StatusCode != 429 {
 		t.Fatalf("rate status=%d", limited.StatusCode)
@@ -571,6 +572,21 @@ type submitRaceStore struct{ *memoryStore }
 
 func (s submitRaceStore) Replace(context.Context, string, string, Record, Record) error {
 	return ErrExists
+}
+
+func TestLoginWriteContentionIsRateLimited(t *testing.T) {
+	logs := captureLogs(t)
+	f := newFixture(t)
+	f.h.Store = submitRaceStore{f.store}
+	if start := f.request("POST", "/auth/login", nil); start.Code != 303 {
+		t.Fatalf("login status=%d", start.Code)
+	}
+	limited := f.request("POST", "/auth/login", nil)
+	if limited.Code != 429 || limited.Header().Get("Retry-After") != "1" || !strings.Contains(limited.Body.String(), "Try again in 1 second") {
+		t.Fatalf("unexpected retry response: %d %v %s", limited.Code, limited.Header(), limited.Body.String())
+	}
+	logs.find("management_request_rejected", "login_rate_limited")
+	logs.none("management_operation_failed")
 }
 
 func TestSubmittedResponseRaceRetainsHandoffAndRedirect(t *testing.T) {

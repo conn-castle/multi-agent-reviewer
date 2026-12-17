@@ -39,8 +39,7 @@ type Record struct {
 }
 
 type Store interface {
-	Get(context.Context, string, string) (Record, error)
-	Create(context.Context, string, string, Record) error
+	ConnectionStore
 	Take(context.Context, string, string) (Record, error)
 	List(context.Context, string) ([]Record, error)
 }
@@ -57,8 +56,7 @@ type DynamoStore struct {
 	Table string
 }
 
-// Replace changes only the exact attempt observed by the caller. A stale form
-// or concurrent start must never overwrite a newer connection attempt.
+// Replace changes only the exact record observed by the caller.
 func (s DynamoStore) Replace(ctx context.Context, pk, sk string, before, after Record) error {
 	old, err := json.Marshal(before)
 	if err != nil {
@@ -87,7 +85,7 @@ func (s DynamoStore) Replace(ctx context.Context, pk, sk string, before, after R
 		return ErrExists
 	}
 	if err != nil {
-		return failure.Wrap("connection attempt update failed", err)
+		return failure.Wrap("auth record update failed", err)
 	}
 	return nil
 }

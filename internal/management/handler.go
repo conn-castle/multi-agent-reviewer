@@ -27,7 +27,7 @@ var pageTemplate = template.Must(template.New("management").Parse(pageHTML + set
 // Until AWS installation completes, sign-in and Finish setup continue the
 // installation wizard of the private setup pages, using their stylesheet.
 var bootstrapTemplate = template.Must(template.New("bootstrap").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Heading}} · MAR installation</title>{{template "brand-head"}}{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css"></head><body>{{template "journey-header"}}<main><section aria-labelledby="journey-title">{{template "journey-intro"}}{{template "journey-context" .Installation}}{{if and .User.ID (ne .User.ID .Owner.ID)}}<dl class="context" aria-label="Installation details"><div><dt>Signed in as</dt><dd>@{{.User.Login}}</dd></div><div><dt>GitHub administrator</dt><dd>@{{.Owner.Login}}</dd></div></dl>{{end}}<div class="panel">{{template "journey-steps" .Steps}}<section class="current" aria-labelledby="current-title"><p class="step-label">{{.StepLabel}}</p><h2 id="current-title">{{.Heading}}</h2><p class="description" role="status">{{.Description}}</p>{{template "journey-guidance" .}}` +
-	`{{if not .User.ID}}<form method="post" action="/auth/login"><div class="actions"><button type="submit">Sign in with GitHub</button><p>Only the approved GitHub administrator can sign in. There’s no separate password.</p></div></form>` +
+	`{{if not .User.ID}}{{template "sign-in-form" "Only the approved GitHub administrator can sign in. There’s no separate password."}}` +
 	`{{else if .Finish}}<form method="post" action="/setup/complete"><input type="hidden" name="csrf" value="{{.CSRF}}"><div class="actions"><button>Finish setup</button></div></form>{{end}}` +
 	`{{if .User.ID}}<div class="status-footer"><p class="muted"><a href="/setup">View installation progress</a></p><form method="post" action="/auth/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="text-button">Sign out</button></form></div>{{end}}</section></div></section></main>{{template "journey-footer"}}</body></html>` + branding.Templates + branding.Journey))
 
@@ -595,31 +595,45 @@ func (h Handler) admitLogin(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	key := "login-rate:" + digest(ip)
-	existing, err := h.Store.Get(ctx, key, "value")
-	switch {
-	case err == nil && existing.Expires > h.now().Unix():
-		reject(ctx, w, 429, "login_rate_limited", "Too many sign-in attempts. Retry shortly.")
-		return false
-	case err == nil:
-		if _, err = h.Store.Take(ctx, key, "value"); err != nil && !errors.Is(err, ErrMissing) {
-			unavailable(ctx, w, "login_rate_remove", err)
+	// Expires is when the bucket will be full again. Each new flow adds
+	// five seconds of debt, up to five starts. TTL cleanup is optional.
+	const burst, refillSeconds = 5, 5
+	for conflicts := 0; ; conflicts++ {
+		before, err := h.Store.Get(ctx, key, "value")
+		if err != nil && !errors.Is(err, ErrMissing) {
+			unavailable(ctx, w, "login_rate_read", err)
 			return false
 		}
-	case errors.Is(err, ErrMissing):
-	default:
-		unavailable(ctx, w, "login_rate_read", err)
-		return false
+		now := h.now().Unix()
+		after := Record{Expires: max(now, before.Expires) + refillSeconds}
+		wait := after.Expires - now - burst*refillSeconds
+		// After losing every write, use the latest balance for retry guidance.
+		// If a slot just refilled, back off one second to break contention.
+		if wait > 0 || conflicts > burst {
+			wait = max(1, wait)
+			delay := strconv.FormatInt(wait, 10)
+			unit := " seconds"
+			if wait == 1 {
+				unit = " second"
+			}
+			w.Header().Set("Retry-After", delay)
+			reject(ctx, w, 429, "login_rate_limited", "Too many sign-in attempts. Try again in "+delay+unit+".")
+			return false
+		}
+		if err == nil {
+			err = h.Store.Replace(ctx, key, "value", before, after)
+		} else {
+			err = h.Store.Create(ctx, key, "value", after)
+		}
+		if errors.Is(err, ErrExists) {
+			continue // Another request changed the balance. Read it again.
+		}
+		if err != nil {
+			unavailable(ctx, w, "login_rate_write", err)
+			return false
+		}
+		return true
 	}
-	err = h.Store.Create(ctx, key, "value", Record{Expires: h.now().Add(5 * time.Second).Unix()})
-	if errors.Is(err, ErrExists) {
-		reject(ctx, w, 429, "login_rate_limited", "Too many sign-in attempts. Retry shortly.")
-		return false
-	}
-	if err != nil {
-		unavailable(ctx, w, "login_rate_write", err)
-		return false
-	}
-	return true
 }
 
 func (h Handler) callback(w http.ResponseWriter, r *http.Request, c Config) {

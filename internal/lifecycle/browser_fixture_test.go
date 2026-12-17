@@ -111,6 +111,9 @@ func TestLifecycleBrowserServer(t *testing.T) {
 	// Production serves the journey assets and onboarding's shared stylesheet
 	// beside the update page (internal/lifecycleruntime). Without them the
 	// page is unstyled. Importing githubonboarding here would be a cycle.
+	mux.HandleFunc("/assets/sign-in.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "../management/assets/sign-in.js")
+	})
 	mux.HandleFunc("/github/setup.css", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "../githubonboarding/setup.css")
 	})

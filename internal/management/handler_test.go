@@ -160,7 +160,6 @@ func resultCookie(t *testing.T, w *httptest.ResponseRecorder, name string) *http
 }
 func (f *fixture) start(t *testing.T) (string, *http.Cookie) {
 	t.Helper()
-	f.now = f.now.Add(6 * time.Second) // past the unauthenticated login bound
 	w := f.request("POST", "/auth/login", nil)
 	if w.Code != 303 {
 		t.Fatalf("login: %d %s", w.Code, w.Body.String())
@@ -463,14 +462,41 @@ func TestFunctionURLAdapterPreservesCookiesAndRejectsBadBodies(t *testing.T) {
 	}
 }
 
+func TestConcurrentLoginStartsShareOneBurst(t *testing.T) {
+	f := newFixture(t)
+	results := make(chan int, 10)
+	for range cap(results) {
+		go func() { results <- f.request("POST", "/auth/login", nil).Code }()
+	}
+	counts := map[int]int{}
+	for range cap(results) {
+		counts[<-results]++
+	}
+	if counts[303] != 5 || counts[429] != 5 {
+		t.Fatalf("unexpected concurrent login statuses: %v", counts)
+	}
+}
+
 func TestLoginFlowCreationIsBoundedPerClient(t *testing.T) {
 	f := newFixture(t)
 	first := f.request("POST", "/auth/login", nil)
 	if first.Code != 303 {
 		t.Fatalf("login: %d %s", first.Code, first.Body.String())
 	}
-	if second := f.request("POST", "/auth/login", nil); second.Code != 429 {
-		t.Fatal("unbounded login flow creation")
+	for i := 2; i <= 5; i++ {
+		if start := f.request("POST", "/auth/login", nil); start.Code != 303 {
+			t.Fatalf("start %d: %d", i, start.Code)
+		}
+	}
+	for _, tc := range []struct {
+		elapsed        time.Duration
+		delay, message string
+	}{{0, "5", "5 seconds"}, {4 * time.Second, "1", "1 second"}} {
+		f.now = f.now.Add(tc.elapsed)
+		limited := f.request("POST", "/auth/login", nil)
+		if limited.Code != 429 || limited.Header().Get("Retry-After") != tc.delay || !strings.Contains(limited.Body.String(), "Try again in "+tc.message) {
+			t.Fatalf("unexpected retry guidance: %d %v %s", limited.Code, limited.Header(), limited.Body.String())
+		}
 	}
 	flow := resultCookie(t, first, flowCookie)
 	reuse := f.request("POST", "/auth/login", nil, flow)
@@ -495,9 +521,12 @@ func TestLoginFlowCreationIsBoundedPerClient(t *testing.T) {
 	if otherAllowed.Code != 303 {
 		t.Fatal("distinct client blocked")
 	}
-	f.now = f.now.Add(6 * time.Second)
+	f.now = f.now.Add(time.Second)
 	if retry := f.request("POST", "/auth/login", nil); retry.Code != 303 {
 		t.Fatal("elapsed login bound still blocking")
+	}
+	if extra := f.request("POST", "/auth/login", nil); extra.Code != 429 {
+		t.Fatal("more than one start restored after five seconds")
 	}
 }
 

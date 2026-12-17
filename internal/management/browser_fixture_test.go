@@ -206,10 +206,11 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	}
 	workspace.h.Readiness = settings.h.Readiness
 	write("workspace-sign-in", workspace.request("GET", "/", nil))
-	write("workspace", workspace.request("GET", "/", nil, workspace.login(t)))
+	session = workspace.login(t)
+	write("workspace", workspace.request("GET", "/", nil, session))
 	workspace.h.Licensing = &LicenseConnection{Store: workspace.store}
 	workspace.store.records["licensing/state"] = Record{License: &licenseState{Installation: "c39b4041-1eb8-4811-9654-23ebd3e24a43", AccountID: qaAccount, Connection: "connected", Use: "commercial", Status: "trial_not_started"}}
-	write("workspace-linked", workspace.request("GET", "/", nil, workspace.login(t)))
+	write("workspace-linked", workspace.request("GET", "/", nil, session))
 	required := page{User: workspace.user, Owner: workspace.config.Owner}
 	workspace.h.readiness(context.Background(), &required)
 	for _, entry := range required.Providers {
@@ -218,7 +219,6 @@ func TestWriteBrowserFixtures(t *testing.T) {
 		}
 		provider := entry.Provider
 		path := "/connections/" + provider
-		session := workspace.login(t)
 		initial := workspace.request("GET", path, nil, session)
 		started := workspace.request("POST", path, url.Values{"csrf": {csrf(t, initial)}}, session)
 		if started.Code != 303 {
@@ -232,7 +232,7 @@ func TestWriteBrowserFixtures(t *testing.T) {
 		publishConnectionResult(t, connection, *record.Connection)
 		workspaceCloud.states[record.Connection.arn()] = sfntypes.ExecutionStatusSucceeded
 	}
-	write("workspace-ready", workspace.request("GET", "/", nil, workspace.login(t)))
+	write("workspace-ready", workspace.request("GET", "/", nil, session))
 
 	if reviewIdentity.AdminID == 0 {
 		reviewIdentity.AdminID = 77

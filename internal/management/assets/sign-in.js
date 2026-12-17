@@ -16,7 +16,7 @@
     button.disabled = true;
     form.setAttribute("aria-busy", "true");
     label.textContent = "Connecting to GitHub…";
-    spinner.hidden = false;
+    if (spinner) spinner.hidden = false;
     status.textContent = "Connecting to GitHub…";
     // The sign-in request can take a while, so this page never re-enables it
     // on its own. If the handoff was stopped, the reload link starts over with
@@ -35,7 +35,7 @@
     button.disabled = false;
     form.removeAttribute("aria-busy");
     label.textContent = "Sign in with GitHub";
-    spinner.hidden = true;
+    if (spinner) spinner.hidden = true;
     status.textContent = "";
     recovery.hidden = true;
   });

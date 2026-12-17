@@ -141,7 +141,21 @@ func applyPathTransform(path string, data []byte) ([]byte, error) {
 // /github/setup.css for its styles.
 const AlertIcon = `<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 18H2ZM12 9v4"/><path d="M12 17h.01"/></svg>`
 
-const Journey = `{{define "journey-head"}}<link rel="stylesheet" href="/assets/journey.css"><link rel="stylesheet" href="/assets/notice.css">{{end}}{{define "journey-header"}}<header><span class="brand"><img src="/assets/logo.svg" alt="" width="58" height="58"><span class="wordmark"><span>multi-agent</span><span>reviewer</span></span></span><span class="site-context"><span class="site-label">Your AWS account</span><a href="` + licensing.Origin + `/account#installations" target="_blank" rel="noopener noreferrer">Your installations ↗</a></span></header>{{end}}` +
+const Journey = `{{define "sign-in-form"}}
+<script src="/assets/sign-in.js" defer></script>
+<form method="post" action="/auth/login" autocomplete="off" data-sign-in-form>
+  <div class="actions">
+    <button type="submit"><span data-sign-in-label>Sign in with GitHub</span></button>
+    {{if .}}<p>{{.}}</p>{{end}}
+  </div>
+</form>
+{{template "sign-in-feedback"}}
+{{end}}
+{{define "sign-in-feedback"}}
+<p class="sr-only" role="status" data-sign-in-status></p>
+<p class="sign-in-recovery" data-sign-in-recovery hidden>Still connecting? <a href="">Reload this page</a> to try again.</p>
+{{end}}` +
+	`{{define "journey-head"}}<link rel="stylesheet" href="/assets/journey.css"><link rel="stylesheet" href="/assets/notice.css">{{end}}{{define "journey-header"}}<header><span class="brand"><img src="/assets/logo.svg" alt="" width="58" height="58"><span class="wordmark"><span>multi-agent</span><span>reviewer</span></span></span><span class="site-context"><span class="site-label">Your AWS account</span><a href="` + licensing.Origin + `/account#installations" target="_blank" rel="noopener noreferrer">Your installations ↗</a></span></header>{{end}}` +
 	`{{define "journey-context"}}{{if .Account}}<dl class="context" aria-label="Installation details"><div><dt>AWS account</dt><dd>{{.Account}}</dd></div><div><dt>Region</dt><dd>{{.Region}}</dd></div><div><dt>GitHub administrator</dt><dd>@{{.Administrator}}</dd></div></dl>{{end}}{{end}}` +
 	`{{define "journey-footer"}}<footer><div><span>Multi-Agent Reviewer</span><span>Runs in your AWS account. Your credentials stay there.</span></div></footer>{{end}}` +
 	`{{define "journey-intro"}}<p class="overline">Your AWS installation</p><h1 id="journey-title">Let’s get MAR up and running.</h1><p class="intro">Follow your installation here. We’ll let you know when there’s something to do.</p>{{end}}` +

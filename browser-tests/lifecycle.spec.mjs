@@ -24,6 +24,23 @@ async function fixture(path){const r=await fetch(origin+'/__fixture__/'+path);ex
 const steps=['Prepare','Pause reviews','Back up','Update','Check','Resume'];
 async function current(page){return page.locator('[aria-current="step"]');}
 
+test('update sign-in accepts only one submission while connecting',async({page})=>{
+ await page.goto(origin+'/?visual=sign-in');
+ const form=page.locator('[data-sign-in-form]');
+ const submissions=await form.evaluate(form=>{
+  const accepted=[];
+  form.addEventListener('submit',event=>{
+   accepted.push(!event.defaultPrevented);
+   event.preventDefault();
+  });
+  form.requestSubmit();
+  form.requestSubmit();
+  return accepted;
+ });
+ expect(submissions).toEqual([true,false]);
+ await expect(form.getByRole('button',{name:'Connecting to GitHub…'})).toBeDisabled();
+});
+
 test('the owner starts an update and the page follows the six steps without reloading by hand',async({page})=>{
  test.setTimeout(90000);
  await fixture('reset');await page.goto(origin+'/');

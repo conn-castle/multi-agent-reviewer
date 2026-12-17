@@ -6,7 +6,7 @@
 {{define "management-body"}}{{template "journey-header"}}<main>{{template "journey-context" .InstallationContext}}
 <h1>{{.Title}}</h1>
 {{if .Message}}<section class="card"><p role="alert">{{.Message}}</p>{{with .Installation.RecoveryURL}}<p><a href="{{.}}" target="_blank" rel="noopener noreferrer">Open GitHub settings</a></p>{{end}}{{if .BackURL}}<a href="{{.BackURL}}">Return to connection status</a>{{else}}<a href="/">Return to workspace</a>{{end}}</section>
-{{else if not .User.ID}}<section class="card"><h2>Welcome back</h2><p>Sign in with your GitHub account. Only the installation owner and explicitly added administrators can access this workspace.</p><form method="post" action="/auth/login"><button type="submit">Sign in with GitHub</button></form><p class="muted">No separate password. Organization membership alone does not grant access.</p></section>
+{{else if not .User.ID}}<section class="card"><h2>Welcome back</h2><p>Sign in with your GitHub account. Only the installation owner and explicitly added administrators can access this workspace.</p>{{template "sign-in-form"}}<p class="muted">No separate password. Organization membership alone does not grant access.</p></section>
 {{else}}
 <div class="{{if .Settings}}settings-account{{else}}row{{end}}"><p>Signed in as <strong>@{{.User.Login}}</strong></p><form method="post" action="/auth/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="secondary">Sign out</button></form></div>
 {{if .Settings}}
