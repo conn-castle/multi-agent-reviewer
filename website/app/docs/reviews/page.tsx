@@ -62,18 +62,54 @@ export default function ReviewsGuide() {
 
       <h2 id="start-a-fresh-review">Start a fresh review of the current PR</h2>
       <p>
-        In your MAR dashboard, go to{" "}
-        <strong>Reviews → Review a pull request</strong>. Select the repository
-        and an open PR, then choose <strong>Start review</strong>. A MAR
-        administrator can use this to review the current head again, including
-        after the automatic follow-up limit was reached. Each fresh run uses the
-        repository’s saved settings and runs the selected reviewers again.
+        A MAR owner or management administrator can post{" "}
+        <code>/mar review</code> by itself in the <strong>Conversation</strong>{" "}
+        tab of an open PR. MAR ignores case and surrounding whitespace. Follow
+        the <strong>Multi-Agent Review</strong> check for progress and read the
+        findings in the GitHub review.
       </p>
       <p>
-        The dashboard is the entry point for a fresh manual review. GitHub’s
-        generic <strong>Re-run</strong> button, app mentions, and slash commands
-        do not start a fresh MAR review.
+        MAR ignores ordinary discussion, app mentions, edits, deletions, and
+        unauthorized users. Redelivering the same comment starts at most one
+        review. GitHub’s generic <strong>Re-run</strong> button on a normal
+        check does not start a fresh review.
       </p>
+      <p>
+        In your MAR dashboard, go to{" "}
+        <strong>Reviews → Review a pull request</strong>. Select the repository
+        and an open PR, then choose <strong>Start review</strong>. Both methods
+        review the current head with the repository’s saved settings, even if
+        that commit was already reviewed or the automatic follow-up limit was
+        reached.
+      </p>
+      <h3>Enable comments on an existing installation</h3>
+      <p>
+        New installations include this trigger. On older installations,
+        automatic reviews and dashboard starts keep working while you update the
+        App.
+      </p>
+      <ol>
+        <li>
+          In your personal or organization settings, open{" "}
+          <strong>Developer settings → GitHub Apps</strong>, select your MAR
+          App, and open <strong>Permissions &amp; events</strong>.
+        </li>
+        <li>
+          Under <strong>Repository permissions</strong>, set{" "}
+          <strong>Issues</strong> to <strong>Read-only</strong> so GitHub can
+          deliver PR comments. Leave other permissions unchanged.
+        </li>
+        <li>
+          Under <strong>Subscribe to events</strong>, check{" "}
+          <strong>Issue comment</strong> and choose{" "}
+          <strong>Save changes</strong>.
+        </li>
+        <li>
+          Approve the pending permission request for the installed App under{" "}
+          <strong>Settings → Applications → Installed GitHub Apps</strong> or{" "}
+          <strong>Organization settings → GitHub Apps</strong>.
+        </li>
+      </ol>
 
       <h2 id="licensing-and-trials">Commercial trials, seats, and pauses</h2>
       <p>

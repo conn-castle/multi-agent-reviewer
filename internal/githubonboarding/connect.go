@@ -818,7 +818,7 @@ func validateInstallation(i installation) error {
 	}
 	var extra []string
 	for k, v := range i.Permissions {
-		if k == "metadata" && v == "read" {
+		if allowedOptionalPermission(k, v) {
 			continue
 		}
 		if expected[k] != v {

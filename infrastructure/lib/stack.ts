@@ -208,6 +208,11 @@ export class ReviewerStack extends cdk.Stack {
       droppedCapabilities: DROPPED_CAPABILITIES,
       functionUrlConcurrencyCap,
     });
+    mgmt.authorizer.grantInvoke(workflow.webhook);
+    workflow.webhook.addEnvironment(
+      "MAR_REVIEW_AUTHORIZER",
+      mgmt.authorizer.functionArn,
+    );
 
     const { recorder, dlq: recorderDLQ } = createStopOnlyRulesAndRecorder(
       this,

@@ -181,8 +181,11 @@ and verification contracts and [schemas](../schemas/) for the record formats.
 ## Triggers, settings, and dashboard
 
 Signed GitHub App webhooks retain a durable intent for supported open-PR
-actions, including drafts. Lifecycle replay resolves the latest eligible
-request and current settings. The delivery receipt deduplicates redeliveries.
+actions, including drafts. For a standalone `/mar review` comment on an open
+PR, `ReviewAuthorizer` checks the sender before the webhook saves a manual
+intent. A permanent receipt keyed by comment prevents duplicate reviews on
+redelivery. Lifecycle replay resolves the latest eligible request, current
+authorization, and current settings.
 Workflow admission resolves the current head, and preparation validates and
 preserves the admitted commits. Automatic admission claims deduplicate heads.
 No-change updates start no

@@ -231,6 +231,34 @@ Normalize, Consolidate, or Publish fails. Failed or newly added reviewers do not
 catch-up coverage. Operator starts bypass automatic limits and deduplication and
 run the selected reviewers afresh; they are not Resume review.
 
+## Start a fresh review from a pull request comment
+
+A MAR owner or management administrator can post `/mar review` by itself in
+the **Conversation** tab of an open PR. MAR ignores case and surrounding
+whitespace. Each new command reviews the current head with the repository’s
+saved settings, even after a previous review of that commit or the automatic
+follow-up limit. Follow the **Multi-Agent Review** check for progress and
+read the findings in the GitHub review.
+
+MAR ignores ordinary discussion, edits, deletions, comments on issues or closed
+PRs, and unauthorized users. Redelivering a comment starts at most one review.
+
+### Enable PR comment triggers on existing installations
+
+New installations include this trigger. For an older installation, update the
+private GitHub App once. Automatic reviews, dashboard starts, and Check recovery
+continue to work without this change.
+
+1. In your personal or organization settings, open **Developer settings →
+   GitHub Apps**, select your MAR App, and open **Permissions & events**.
+2. Under **Repository permissions**, set **Issues** to **Read-only** so GitHub
+   can deliver PR conversation comments. Leave other permissions unchanged.
+3. Under **Subscribe to events**, check **Issue comment** and choose **Save changes**.
+4. Select the installed MAR App and approve the pending **Issues (Read-only)**
+   permission request. For a personal account, open **Settings → Applications →
+   Installed GitHub Apps**. For an organization, open **Organization settings →
+   GitHub Apps** or follow GitHub’s permission-review prompt.
+
 <a id="recover-an-eligible-usage-limit-failure"></a>
 
 ## Recover a paused or failed review

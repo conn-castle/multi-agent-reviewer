@@ -204,6 +204,10 @@ func TestInstallationValidationAllowsSelectedAndAllButNoPermissionDrift(t *testi
 		}
 	}
 	i := installation{ID: 2, RepositorySelection: "selected", Permissions: permissions()}
+	i.Permissions["issues"] = "read"
+	if err := validateInstallation(i); err != nil {
+		t.Fatalf("optional issues:read rejected: %v", err)
+	}
 	i.Permissions["issues"] = "write"
 	i.Permissions["statuses"] = "read"
 	if err := validateInstallation(i); err == nil || !strings.Contains(err.Error(), "issues, statuses") {

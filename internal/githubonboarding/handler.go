@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -628,11 +629,20 @@ func (r Request) action() string {
 	return "https://github.com/settings/apps/new" + state
 }
 
+var appEvents = []string{"pull_request", "check_run", "issue_comment"}
+
 func permissions() map[string]string {
 	return map[string]string{"contents": "read", "pull_requests": "write", "checks": "write"}
 }
 
+func allowedOptionalPermission(name, access string) bool {
+	return (name == "metadata" || name == "issues") && access == "read"
+}
+
 func (r Request) manifest() map[string]any {
+	// New Apps need Issues read for issue_comment. Older Apps can opt in later.
+	requested := permissions()
+	requested["issues"] = "read"
 	callbacks := []string{
 		strings.TrimRight(r.ManagementURL, "/") + "/auth/callback",
 		strings.TrimRight(r.LifecycleURL, "/") + "/auth/callback",
@@ -641,7 +651,7 @@ func (r Request) manifest() map[string]any {
 		"name": r.AppName, "url": r.ManagementURL, "hook_attributes": map[string]any{"url": r.WebhookURL, "active": true},
 		"redirect_url": strings.TrimRight(r.ManagementURL, "/") + "/github/manifest/callback", "callback_urls": callbacks,
 		"setup_url": strings.TrimRight(r.ManagementURL, "/") + "/github/install/callback?state=" + url.QueryEscape(r.State), "setup_on_update": false,
-		"request_oauth_on_install": false, "public": false, "default_permissions": permissions(), "default_events": []string{"pull_request", "check_run"},
+		"request_oauth_on_install": false, "public": false, "default_permissions": requested, "default_events": appEvents,
 	}
 }
 
@@ -649,19 +659,17 @@ func validateResult(req Request, result Result) error {
 	if validateConvertibleResult(result) != nil || result.Owner.Type != req.OwnerType || req.OwnerID <= 0 || req.AdminID <= 0 || result.Owner.ID != req.OwnerID {
 		return errors.New("invalid conversion response")
 	}
-	if !acceptedEvents(result.Events) || (len(result.Permissions) != len(permissions()) && len(result.Permissions) != len(permissions())+1) {
+	if !acceptedEvents(result.Events) {
 		return errors.New("unexpected App access")
 	}
-	for k, v := range permissions() {
+	required := permissions()
+	for k, v := range required {
 		if result.Permissions[k] != v {
 			return fmt.Errorf("unexpected permission %s", k)
 		}
 	}
 	for k, v := range result.Permissions {
-		if k == "metadata" && v == "read" {
-			continue
-		}
-		if permissions()[k] != v {
+		if !allowedOptionalPermission(k, v) && required[k] != v {
 			return fmt.Errorf("unexpected permission %s", k)
 		}
 	}
@@ -669,19 +677,17 @@ func validateResult(req Request, result Result) error {
 }
 
 // Pull-request-only remains valid: GitHub subscribes Apps with Checks write
-// permission to Check run events whether or not the event list names them.
+// permission to Check run events whether or not the event list names them, and
+// in-flight onboarding attempts from older manifests may omit issue_comment.
 func acceptedEvents(events []string) bool {
 	seen := map[string]bool{}
 	for _, event := range events {
-		if seen[event] {
+		if seen[event] || !slices.Contains(appEvents, event) {
 			return false
 		}
 		seen[event] = true
 	}
-	if !seen["pull_request"] || len(seen) > 2 {
-		return false
-	}
-	return len(seen) == 1 || seen["check_run"]
+	return seen["pull_request"]
 }
 
 func validateConvertibleResult(result Result) error {

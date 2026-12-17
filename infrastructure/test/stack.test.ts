@@ -5908,6 +5908,12 @@ test("paid resume authorization has no public URL and keeps OAuth out of webhook
       statementsForRole(template, fn.Properties.Role["Fn::GetAtt"][0]),
     );
     expect(access).not.toContain("management/oauth");
+    expect(access).toContain(authorizerID);
+    if (prefix === "Webhook") {
+      expect(fn.Properties.Environment.Variables.MAR_REVIEW_AUTHORIZER).toEqual(
+        { "Fn::GetAtt": [authorizerID, "Arn"] },
+      );
+    }
     if (prefix === "ReviewStatus")
       expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
   }

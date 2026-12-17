@@ -207,3 +207,48 @@ func TestSetupIncompleteDecisionHasTheSharedShape(t *testing.T) {
 		t.Fatalf("decision shape differs from other webhook decisions: %v", record)
 	}
 }
+
+func TestCommentAuthorizer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SenderID int64 `json:"sender_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		switch req.SenderID {
+		case 77:
+			io.WriteString(w, `{"allowed":true}`)
+		case 99:
+			io.WriteString(w, `{"allowed":false}`)
+		case 101:
+			w.Header().Set("X-Amz-Function-Error", "Unhandled")
+			io.WriteString(w, `{"errorMessage":"PRIVATE_ERROR_TEXT"}`)
+		case 102:
+			io.WriteString(w, `{`)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"message":"PRIVATE_IAM_TEXT"}`)
+		}
+	}))
+	defer server.Close()
+	values := validEnvironment()
+	values["MAR_REVIEW_AUTHORIZER"] = "arn:aws:lambda:us-east-1:123456789012:function:ReviewAuthorizer"
+	cfg := aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL)}
+	handler, err := configure(t.Context(), environment(values), func(context.Context) (aws.Config, error) { return cfg, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allowed, err := handler.Authorize(t.Context(), 77); err != nil || !allowed {
+		t.Fatalf("allow: allowed=%t err=%v", allowed, err)
+	}
+	if allowed, err := handler.Authorize(t.Context(), 99); err != nil || allowed {
+		t.Fatalf("deny: allowed=%t err=%v", allowed, err)
+	}
+	for _, id := range []int64{101, 102, 103} {
+		allowed, err := handler.Authorize(t.Context(), id)
+		if err == nil || allowed || strings.Contains(err.Error(), "PRIVATE_") {
+			t.Fatalf("sender %d: allowed=%t err=%v", id, allowed, err)
+		}
+	}
+}

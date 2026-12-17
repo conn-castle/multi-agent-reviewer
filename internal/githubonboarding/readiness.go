@@ -98,9 +98,9 @@ func (e *Error) ReadinessAction() string {
 	case "installation_scope_invalid":
 		return "In the App's GitHub installation settings, choose All repositories or Only select repositories, then reload this page."
 	case "installation_permissions":
-		return "In the App's GitHub installation settings, approve any pending permission request; the App must have exactly " + requiredPermissions() + " (plus metadata:read). Then reload this page."
+		return "In the App's GitHub installation settings, approve any pending permission request; the App requires " + requiredPermissions() + " (plus metadata:read, and optional issues:read for PR comment triggers). Then reload this page."
 	case "installation_permissions_extra":
-		return "In the GitHub App registration's Permissions & events, set the unexpected permissions to No access and save changes; the App must have exactly " + requiredPermissions() + " (plus metadata:read). Then reload this page."
+		return "In the GitHub App registration's Permissions & events, set the unexpected permissions to No access and save changes; the App may have only " + requiredPermissions() + " (plus metadata:read, and optional issues:read for PR comment triggers). Then reload this page."
 	case "repository_list_changed":
 		return "Reload this page."
 	case "github_rejected":

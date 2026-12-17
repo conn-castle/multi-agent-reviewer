@@ -286,7 +286,7 @@ func TestEveryReadinessStateHasItsLevelAndAction(t *testing.T) {
 		{&Error{Reason: "setup_incomplete"}, slog.LevelDebug, "browser installation page"},
 		{&Error{Reason: "installation_unavailable"}, slog.LevelError, "Unsuspend or reinstall"},
 		{&Error{Reason: "installation_scope_invalid"}, slog.LevelInfo, "Only select repositories"},
-		{&Error{Reason: "installation_permissions"}, slog.LevelError, "approve any pending permission request; the App must have exactly checks:write, contents:read, pull_requests:write (plus metadata:read)"},
+		{&Error{Reason: "installation_permissions"}, slog.LevelError, "approve any pending permission request; the App requires checks:write, contents:read, pull_requests:write (plus metadata:read, and optional issues:read for PR comment triggers)"},
 		{&Error{Reason: "installation_permissions_extra"}, slog.LevelError, "Permissions & events, set the unexpected permissions to No access"},
 		{&Error{Reason: "repository_list_changed"}, slog.LevelWarn, "Reload this page"},
 		{&Error{Reason: "credentials_missing"}, slog.LevelError, "GitHub connection diagnostics"},

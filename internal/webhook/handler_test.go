@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -59,6 +60,7 @@ func (f *fakeLifecycle) TransactWriteItems(_ context.Context, in *dynamodb.Trans
 func testHandler(db *fakeLifecycle) Handler {
 	return Handler{
 		Lifecycle:      lifecycle.Store{API: db, Table: "lifecycle"},
+		Authorize:      func(_ context.Context, id int64) (bool, error) { return id == 77, nil },
 		Secret:         func(context.Context) ([]byte, error) { return []byte("synthetic-secret"), nil },
 		InstallationID: 123, Bucket: "mar-dev-bucket",
 	}
@@ -162,4 +164,89 @@ func TestEachEligibleActionSavesOneIntent(t *testing.T) {
 			}
 		})
 	}
+}
+
+const commentPayload = `{
+	"action":"created", "installation":{"id":123}, "repository":{"id":42,"full_name":"acme/widget"},
+	"issue":{"number":79,"state":"open","pull_request":{}},
+	"comment":{"id":9001,"body":"/mar review","user":{"id":77,"type":"User"}},
+	"sender":{"id":77,"type":"User"}
+}`
+
+func commentRequest(body string) events.LambdaFunctionURLRequest {
+	req := signedBody(body, signature(body))
+	req.Headers["x-github-event"] = "issue_comment"
+	return req
+}
+
+func TestIssueCommentFiltering(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		status   int
+	}{
+		{"/mar review", `\r\n /MAR\t Review \n`, 202},
+		{"/mar review", "Please run /mar review", 200},
+		{"/mar review", "/mar review please", 200},
+		{"/mar review", `/mar\nreview`, 200},
+		{"created", "edited", 200},
+		{`"pull_request":{}`, `"pull_request":null`, 200},
+		{"open", "closed", 200},
+		{"123", "321", 403},
+		{"9001", "0", 400},
+		{`"user":{"id":77`, `"user":{"id":88`, 400},
+		{"User", "Bot", 200},
+	} {
+		t.Run(tc.from+" to "+tc.to, func(t *testing.T) {
+			db := &fakeLifecycle{}
+			h := testHandler(db)
+			h.Authorize = func(context.Context, int64) (bool, error) {
+				if tc.status != 202 {
+					t.Error("unexpected authorization lookup")
+				}
+				return true, nil
+			}
+			body := strings.ReplaceAll(commentPayload, tc.from, tc.to)
+			out, err := h.Handle(t.Context(), commentRequest(body))
+			if err != nil || out.StatusCode != tc.status || db.writes != 0 && tc.status != 202 {
+				t.Fatalf("status=%d writes=%d err=%v", out.StatusCode, db.writes, err)
+			}
+		})
+	}
+}
+
+func TestIssueCommentSavesOneManualReviewPerComment(t *testing.T) {
+	db := &fakeLifecycle{}
+	h := testHandler(db)
+	wakes := 0
+	h.KickReplay = func(context.Context) error { wakes++; return nil }
+	deliver := func(body, delivery string, status, writes int) {
+		t.Helper()
+		req := commentRequest(body)
+		req.Headers["x-github-delivery"] = delivery
+		out, err := h.Handle(t.Context(), req)
+		if err != nil || out.StatusCode != status || db.writes != writes {
+			t.Fatalf("%s: status=%d writes=%d err=%v", delivery, out.StatusCode, db.writes, err)
+		}
+	}
+	deliver(commentPayload, "first", 202, 1)
+	var saved lifecycle.Intent
+	row, ok := db.items["intent/42/79"]["data"].(*types.AttributeValueMemberS)
+	if !ok || json.Unmarshal([]byte(row.Value), &saved) != nil || wakes != 1 ||
+		saved.Kind != "manual" || saved.SenderID != 77 || saved.InstallationID != 123 || saved.Repository != "acme/widget" {
+		t.Fatalf("saved intent=%+v wakes=%d", saved, wakes)
+	}
+	for key, item := range db.items {
+		if strings.HasPrefix(key, "delivery/") && item["expires"] != nil {
+			t.Fatal("comment receipt must not expire")
+		}
+	}
+
+	// An unauthorized command cannot replace pending work.
+	other := strings.ReplaceAll(commentPayload, "9001", "9002")
+	deliver(strings.ReplaceAll(other, "77", "99"), "unauthorized", 200, 1)
+
+	// After replay removes the intent, only a new comment can start another review.
+	delete(db.items, "intent/42/79")
+	deliver(commentPayload, "redelivery", 202, 1)
+	deliver(other, "second", 202, 2)
 }

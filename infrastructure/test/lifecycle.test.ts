@@ -1563,6 +1563,12 @@ test("both application replay callers authorize the synthesized Replay active al
       );
     if (v["Fn::Join"])
       return v["Fn::Join"][1].map(resolveArn).join(v["Fn::Join"][0]);
+    if (
+      Array.isArray(v["Fn::GetAtt"]) &&
+      v["Fn::GetAtt"][1] === "Arn" &&
+      ar[v["Fn::GetAtt"][0]]?.Type === "AWS::Lambda::Function"
+    )
+      return `arn:aws:lambda:${region}:${account}:function:${v["Fn::GetAtt"][0]}`;
     throw Error(`Unsupported ARN expression: ${JSON.stringify(v)}`);
   };
   const arn = `arn:aws:lambda:${region}:${account}:function:${functionName}`;

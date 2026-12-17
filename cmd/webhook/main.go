@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
@@ -87,10 +88,11 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 	cfg = maintenance.Configure(cfg, table)
 	parameters := ssm.NewFromConfig(cfg)
 	queue := sqs.NewFromConfig(cfg)
+	rawLambda := awslambda.NewFromConfig(rawCfg)
 	secretParameter := getenv("MAR_WEBHOOK_SECRET_PARAMETER")
 	life := lifecycle.Store{API: dynamodb.NewFromConfig(rawCfg), Table: table}
-	return webhook.Handler{Lifecycle: life, KickReplay: func(ctx context.Context) error {
-		_, e := awslambda.NewFromConfig(rawCfg).Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_LIFECYCLE_REPLAY")), InvocationType: "Event", Payload: []byte(`{}`)})
+	handler := webhook.Handler{Lifecycle: life, KickReplay: func(ctx context.Context) error {
+		_, e := rawLambda.Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_LIFECYCLE_REPLAY")), InvocationType: "Event", Payload: []byte(`{}`)})
 		return e
 	}, Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
 		Resume: func(ctx context.Context, a reviewstatus.CheckActionRequest) error {
@@ -112,5 +114,9 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 			}
 			return []byte(*out.Parameter.Value), nil
 		},
-	}, nil
+	}
+	if authorizer := getenv("MAR_REVIEW_AUTHORIZER"); authorizer != "" {
+		handler.Authorize = management.PaidAuthorizer(rawLambda, authorizer, "comment")
+	}
+	return handler, nil
 }

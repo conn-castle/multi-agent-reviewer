@@ -93,7 +93,7 @@ func TestSetupRendersExactNoScriptManifest(t *testing.T) {
 		t.Fatalf("unexpected setup: %d %s", w.Code, body)
 	}
 	for _, want := range []string{"github/manifest/callback", "github/install/callback",
-		"https://management.example/auth/callback", "https://lifecycle.example/auth/callback", "pull_request", "check_run", "checks", "webhook.example"} {
+		"https://management.example/auth/callback", "https://lifecycle.example/auth/callback", "pull_request", "check_run", "issue_comment", "checks", "issues", "webhook.example"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("manifest missing %q", want)
 		}
@@ -107,7 +107,7 @@ func TestSetupRendersExactNoScriptManifest(t *testing.T) {
 func TestManifestRequestsOnlyCurrentProductPermissions(t *testing.T) {
 	_, _, _, _, req := fixture(t)
 	p := req.manifest()["default_permissions"].(map[string]string)
-	if len(p) != 3 || p["contents"] != "read" || p["pull_requests"] != "write" || p["checks"] != "write" {
+	if len(p) != 4 || p["contents"] != "read" || p["pull_requests"] != "write" || p["checks"] != "write" || p["issues"] != "read" {
 		t.Fatalf("unexpected App permission request: %v", p)
 	}
 }
@@ -363,9 +363,10 @@ func TestCallbackRejectsMismatchedOrOversizedResult(t *testing.T) {
 	}
 }
 
-func TestValidateResultAcceptsCheckRunSubscription(t *testing.T) {
+func TestValidateResultSubscriptions(t *testing.T) {
 	_, _, g, _, req := fixture(t)
-	for _, events := range [][]string{{"pull_request"}, {"pull_request", "check_run"}, {"check_run", "pull_request"}} {
+	for _, events := range [][]string{{"pull_request"}, {"pull_request", "check_run"}, {"check_run", "pull_request"},
+		{"pull_request", "issue_comment"}, {"pull_request", "check_run", "issue_comment"}} {
 		g.result.Events = events
 		if err := validateResult(req, g.result); err != nil {
 			t.Fatalf("events %v: %v", events, err)
@@ -379,11 +380,19 @@ func TestValidateResultAcceptsCheckRunSubscription(t *testing.T) {
 	}
 }
 
-func TestExactResultAllowsOnlyImplicitMetadata(t *testing.T) {
+func TestExactResultAllowsMetadataAndReadOnlyIssues(t *testing.T) {
 	_, _, g, _, req := fixture(t)
 	g.result.Permissions["metadata"] = "read"
 	if err := validateResult(req, g.result); err != nil {
 		t.Fatalf("implicit metadata rejected: %v", err)
+	}
+	g.result.Permissions["issues"] = "write"
+	if validateResult(req, g.result) == nil {
+		t.Fatal("issues:write accepted")
+	}
+	g.result.Permissions["issues"] = "read"
+	if err := validateResult(req, g.result); err != nil {
+		t.Fatalf("optional issues:read rejected: %v", err)
 	}
 	g.result.Owner.Login = "renamed-owner"
 	if err := validateResult(req, g.result); err != nil {

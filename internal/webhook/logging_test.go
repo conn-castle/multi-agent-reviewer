@@ -60,6 +60,16 @@ func TestEveryWebhookExitRecordsOneCorrelatedDecision(t *testing.T) {
 		{"durable acceptance", "failed", func(_ *Handler, _ *events.LambdaFunctionURLRequest, s *fakeLifecycle) {
 			s.err = errors.New("secret-error-content")
 		}},
+		{"comment accepted", "accepted", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
+			*r = commentRequest(commentPayload)
+		}},
+		{"comment ignored", "ignored", func(_ *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
+			*r = commentRequest(strings.ReplaceAll(commentPayload, "/mar review", "private discussion text"))
+		}},
+		{"comment authorizer failed", "failed", func(h *Handler, r *events.LambdaFunctionURLRequest, _ *fakeLifecycle) {
+			*r = commentRequest(commentPayload)
+			h.Authorize = func(context.Context, int64) (bool, error) { return false, errors.New("secret-error-content") }
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -98,7 +108,7 @@ func TestEveryWebhookExitRecordsOneCorrelatedDecision(t *testing.T) {
 				decision["http_request_id"] != "http-request" || decision["event"] != r.Headers["x-github-event"] {
 				t.Fatalf("decision=%v response=%+v", decision, out)
 			}
-			for _, secret := range []string{"synthetic-secret", "secret-signature", "secret-error-content", "PRIVATE delivery identity", r.Body} {
+			for _, secret := range []string{"synthetic-secret", "secret-signature", "secret-error-content", "PRIVATE delivery identity", "private discussion text", r.Body} {
 				if secret != "" && strings.Contains(logs.String(), secret) {
 					t.Fatal("log leaked request or secret")
 				}

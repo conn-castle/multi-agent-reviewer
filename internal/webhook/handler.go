@@ -32,6 +32,7 @@ type Handler struct {
 	Lifecycle      lifecycle.Store
 	KickReplay     func(context.Context) error
 	Resume         func(context.Context, reviewstatus.CheckActionRequest) error
+	Authorize      func(context.Context, int64) (bool, error)
 	Logger         *slog.Logger
 	Store          artifacts.Store
 	Secret         func(context.Context) ([]byte, error)
@@ -55,6 +56,8 @@ func (h Handler) Handle(ctx context.Context, req events.LambdaFunctionURLRequest
 		return h.resumeCheckRun(d, body, headers["x-github-delivery"]), nil
 	case "pull_request":
 		return h.reviewPullRequest(d, body, headers["x-github-delivery"]), nil
+	case "issue_comment":
+		return h.reviewIssueComment(d, body, headers["x-github-delivery"]), nil
 	}
 	return d.reply(200, "event ignored"), nil
 }
@@ -315,9 +318,8 @@ func (h Handler) savePausedCheck(d *delivery, action reviewstatus.CheckActionReq
 	return d.reply(202, "latest eligible PR revision durably saved for automatic processing after the update")
 }
 
-type pullRequestEvent struct {
+type reviewEvent struct {
 	Action       string `json:"action"`
-	Number       int    `json:"number"`
 	Installation struct {
 		ID int64 `json:"id"`
 	} `json:"installation"`
@@ -325,6 +327,11 @@ type pullRequestEvent struct {
 		ID       int64  `json:"id"`
 		FullName string `json:"full_name"`
 	} `json:"repository"`
+}
+
+type pullRequestEvent struct {
+	reviewEvent
+	Number      int `json:"number"`
 	PullRequest struct {
 		State string `json:"state"`
 		Head  struct {
@@ -336,10 +343,10 @@ type pullRequestEvent struct {
 	} `json:"pull_request"`
 }
 
-func (h Handler) admitPullRequest(d *delivery, body []byte, deliveryID string) (pullRequestEvent, events.LambdaFunctionURLResponse, bool) {
+func (h Handler) reviewPullRequest(d *delivery, body []byte, deliveryID string) events.LambdaFunctionURLResponse {
 	var event pullRequestEvent
 	if err := json.Unmarshal(body, &event); err != nil {
-		return event, d.reply(400, "invalid delivery"), false
+		return d.reply(400, "invalid delivery")
 	}
 	d.fields = append(d.fields, "repository_id", event.Repository.ID, "pull_number", event.Number, "installation_id", event.Installation.ID)
 	for label, value := range map[string]string{"event_head": event.PullRequest.Head.SHA, "event_base": event.PullRequest.Base.SHA} {
@@ -349,55 +356,77 @@ func (h Handler) admitPullRequest(d *delivery, body []byte, deliveryID string) (
 			}
 		}
 	}
+	if resp, ok := h.checkInstallation(d, event.reviewEvent); !ok {
+		return resp
+	}
+	switch event.Action {
+	case "opened", "reopened", "synchronize", "ready_for_review":
+	default:
+		return d.reply(200, "action ignored")
+	}
+	if resp, ok := event.validatePull(d, event.PullRequest.State, event.Number, deliveryID); !ok {
+		return resp
+	}
+	intent := lifecycle.Intent{RepositoryID: event.Repository.ID, Repository: event.Repository.FullName, Pull: event.Number, InstallationID: event.Installation.ID, Delivery: deliveryID, Kind: "automatic"}
+	return h.saveReview(d, intent)
+}
+
+func (h Handler) checkInstallation(d *delivery, event reviewEvent) (events.LambdaFunctionURLResponse, bool) {
 	if safeLogIdentity(event.Action) {
 		d.fields = append(d.fields, "action", event.Action)
 	}
 	if event.Installation.ID != h.InstallationID || h.InstallationID <= 0 {
 		d.fields = append(d.fields, "code", "installation_not_configured")
 		d.warnRejection = true
-		return event, d.reply(403, "installation not configured"), false
+		return d.reply(403, "installation not configured"), false
 	}
-	switch event.Action {
-	case "opened", "reopened", "synchronize", "ready_for_review":
-	default:
-		return event, d.reply(200, "action ignored"), false
+	return events.LambdaFunctionURLResponse{}, true
+}
+
+func (event reviewEvent) validatePull(d *delivery, state string, number int, deliveryID string) (events.LambdaFunctionURLResponse, bool) {
+	if state == "closed" {
+		return d.reply(200, "closed pull request ignored"), false
 	}
-	if event.PullRequest.State == "closed" {
-		return event, d.reply(200, "closed pull request ignored"), false
-	}
-	if event.PullRequest.State != "open" {
+	if state != "open" {
 		d.fields = append(d.fields, "code", "pull_request_not_open")
-		if safeLogIdentity(event.PullRequest.State) {
-			d.fields = append(d.fields, "pull_request_state", event.PullRequest.State)
+		if safeLogIdentity(state) {
+			d.fields = append(d.fields, "pull_request_state", state)
 		}
-		return event, d.reply(400, "invalid pull request"), false
+		return d.reply(400, "invalid pull request"), false
 	}
-	if event.Number <= 0 {
+	if number <= 0 {
 		d.fields = append(d.fields, "code", "pull_number_invalid")
-		return event, d.reply(400, "invalid pull request"), false
+		return d.reply(400, "invalid pull request"), false
 	}
 	if event.Repository.ID <= 0 {
 		d.fields = append(d.fields, "code", "repository_id_invalid")
-		return event, d.reply(400, "invalid pull request"), false
+		return d.reply(400, "invalid pull request"), false
 	}
 	if _, _, err := prepare.ParseRepository(event.Repository.FullName); err != nil {
-		return event, d.reply(400, "invalid repository"), false
+		return d.reply(400, "invalid repository"), false
 	}
 	if deliveryID == "" || len(deliveryID) > 128 {
 		d.fields = append(d.fields, "code", "delivery_identity_invalid")
-		return event, d.reply(400, "delivery identity required"), false
+		return d.reply(400, "delivery identity required"), false
 	}
-	return event, events.LambdaFunctionURLResponse{}, true
+	return events.LambdaFunctionURLResponse{}, true
 }
 
-func (h Handler) reviewPullRequest(d *delivery, body []byte, deliveryID string) events.LambdaFunctionURLResponse {
-	event, resp, ok := h.admitPullRequest(d, body, deliveryID)
-	if !ok {
-		return resp
-	}
-	intent := lifecycle.Intent{RepositoryID: event.Repository.ID, Repository: event.Repository.FullName, Pull: event.Number, InstallationID: event.Installation.ID, Delivery: deliveryID, Kind: "automatic"}
+func (h Handler) saveReview(d *delivery, intent lifecycle.Intent) events.LambdaFunctionURLResponse {
 	logctx.Phase(d.ctx, "accept_waiting_review")
-	if err := h.Lifecycle.Accept(d.ctx, intent); err != nil {
+	message := "review request durably saved; latest eligible revision will be processed automatically"
+	var err error
+	if intent.Kind == "manual" {
+		message = "manual " + message
+		err = h.Lifecycle.AcceptOnce(d.ctx, intent)
+		if errors.Is(err, lifecycle.ErrDeliveryConflict) {
+			d.fields = append(d.fields, "code", "comment_already_used")
+			return d.reply(200, "comment command already processed")
+		}
+	} else {
+		err = h.Lifecycle.Accept(d.ctx, intent)
+	}
+	if err != nil {
 		return d.fail("save_waiting_request", err, 503, "review request was not confirmed saved; retry the same delivery")
 	}
 	if h.KickReplay != nil {
@@ -406,7 +435,7 @@ func (h Handler) reviewPullRequest(d *delivery, body []byte, deliveryID string) 
 			d.logger.WarnContext(d.ctx, "waiting_request_kick_failed", logctx.CauseOf(err).Attr())
 		}
 	}
-	return d.reply(202, "review request durably saved; latest eligible revision will be processed automatically")
+	return d.reply(202, message)
 }
 
 // failureDetail is the MAR-authored message naming the specific check or step

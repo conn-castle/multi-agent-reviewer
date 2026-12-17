@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 type lifecycleRead struct {
@@ -229,5 +230,47 @@ func TestWorkspaceUsesOneBoundedLifecycleSummary(t *testing.T) {
 	}
 	if u := read("", nil, lifecycle.ErrMissing, nil); u.Installed != "" || u.Blocker == "" || api.reads != 1 || api.queries != 0 {
 		t.Fatalf("missing state did not report unavailable version: %+v", u)
+	}
+}
+
+func TestManualIntentReplaysSavedRepoSettingsOnlyForAuthorizedSender(t *testing.T) {
+	f, cloud, _, store, _, _ := liveStartFixture(t)
+	ctx := t.Context()
+	state := lifecycle.State{AdmissionOpen: true, AdmissionEpoch: 7, Binding: lifecycle.Binding{InstallationID: 3, AppTable: "application"}}
+	f.h.Lifecycle = &lifecycle.AWS{Store: lifecycle.Store{API: lifecycleRead{state: state}, Table: "lifecycle"}}
+
+	intent := lifecycle.Intent{RepositoryID: 42, Repository: "acme/widget", Pull: 7, SenderID: 88, InstallationID: 3, Delivery: "comment", Kind: "manual"}
+	if res, err := f.h.ReplayIntent(ctx, intent, state.AdmissionEpoch); err != nil || !res.Skipped || len(cloud.starts) != 0 {
+		t.Fatalf("ungranted sender: %+v, err=%v starts=%d", res, err, len(cloud.starts))
+	}
+	admin := User{ID: intent.SenderID, Login: "admin"}
+	if err := f.store.Create(ctx, grantsKey(f.config), userKey(admin.ID), Record{User: admin, Grant: strings.Repeat("a", 43)}); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := f.h.Settings.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalize := doc.Defaults.NormalizeSelection()
+	normalize.Model = "repo-saved-normalize-model"
+	doc.Repositories = map[string]reviewsettings.Override{
+		"42": {Name: "acme/widget", NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: &normalize.Agent, Model: &normalize.Model, Reasoning: &normalize.Reasoning}},
+	}
+	if err := f.h.Settings.Save(ctx, doc, doc.Revision); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.h.ReplayIntent(ctx, intent, state.AdmissionEpoch)
+	if err != nil || res.Skipped || res.RunID == "" || len(cloud.starts) != 1 {
+		t.Fatalf("granted administrator: %+v, err=%v starts=%d", res, err, len(cloud.starts))
+	}
+	input, err := cloudstage.DecodeExecutionInput([]byte(aws.ToString(cloud.starts[0].Input)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cloudstage.HydrateExecution(ctx, store, &input); err != nil {
+		t.Fatal(err)
+	}
+	if input.Automatic || input.Settings == nil || input.Settings.Settings.NormalizeSelection() != normalize {
+		t.Fatalf("expected manual review with saved repository settings: automatic=%t settings=%+v", input.Automatic, input.Settings)
 	}
 }
