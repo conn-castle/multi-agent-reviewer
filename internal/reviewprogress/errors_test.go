@@ -23,6 +23,7 @@ import (
 // fakeAPI serves items by sort key and fails the configured operations.
 type fakeAPI struct {
 	items               map[string]string
+	raw                 map[string]map[string]types.AttributeValue
 	getErr, writeErr    error
 	gets, transactCalls int
 }
@@ -38,6 +39,9 @@ func (f *fakeAPI) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...fun
 			"admission_open":  &types.AttributeValueMemberBOOL{Value: true},
 			"admission_epoch": maintenance.N(0),
 		}}, nil
+	}
+	if item, ok := f.raw[sk]; ok {
+		return &dynamodb.GetItemOutput{Item: item}, nil
 	}
 	data, ok := f.items[sk]
 	if !ok {
@@ -185,6 +189,113 @@ func TestAdmitRejectsInvalidStoredProgress(t *testing.T) {
 			_, err := DynamoStore{API: api, Table: "mar-progress", LifecycleTable: "mar-lifecycle"}.Admit(context.Background(), admissionRequest())
 			if err == nil || err.Error() != tc.message || errors.Is(err, ErrDuplicate) || errors.Is(err, ErrLimit) {
 				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+}
+
+func TestAllowanceUpdateErrors(t *testing.T) {
+	const run = "abcdefghijklmnop"
+	runData := `{"run_id":"abcdefghijklmnop","ordinal":1,"automatic":true}`
+	secret := &smithy.GenericAPIError{Code: "InternalServerError", Message: "PRIVATE_SDK_TEXT"}
+	conflictErr := &types.TransactionConflictException{}
+	runItem := func(marker types.AttributeValue) map[string]types.AttributeValue {
+		item := map[string]types.AttributeValue{"data": &types.AttributeValueMemberS{Value: runData}}
+		if marker != nil {
+			item["allowance_released"] = marker
+		}
+		return item
+	}
+
+	for _, tc := range []struct {
+		name      string
+		call      func(DynamoStore) error
+		api       *fakeAPI
+		wantErr   error
+		wantMsg   string
+		wantCalls int
+	}{
+		{
+			name:    "missing admission",
+			call:    func(s DynamoStore) error { return s.ReleaseAllowance(context.Background(), 1, 2, run) },
+			api:     &fakeAPI{items: map[string]string{"1/2/state": `{"revision":1,"ordinal":1,"initial":true}`}},
+			wantErr: ErrNoMatchingAdmission,
+			wantMsg: "review allowance update has no matching admission",
+		},
+		{
+			name:      "release storage failure",
+			call:      func(s DynamoStore) error { return s.ReleaseAllowance(context.Background(), 1, 2, run) },
+			api:       &fakeAPI{items: map[string]string{"1/2/run/" + run: runData, "1/2/state": `{"revision":1,"ordinal":1,"initial":true}`}, writeErr: secret},
+			wantErr:   ErrStorage,
+			wantMsg:   "review allowance could not be released",
+			wantCalls: 1,
+		},
+		{
+			name:      "lock storage failure",
+			call:      func(s DynamoStore) error { return s.LockAllowance(context.Background(), 1, 2, run) },
+			api:       &fakeAPI{items: map[string]string{"1/2/run/" + run: runData}, writeErr: secret},
+			wantErr:   ErrStorage,
+			wantMsg:   "review allowance could not be locked",
+			wantCalls: 1,
+		},
+		{
+			name: "reclaim storage failure",
+			call: func(s DynamoStore) error { return s.ReclaimAllowance(context.Background(), 1, 2, run) },
+			api: &fakeAPI{
+				items:    map[string]string{"1/2/state": `{"revision":2,"ordinal":1}`},
+				raw:      map[string]map[string]types.AttributeValue{"1/2/run/" + run: runItem(&types.AttributeValueMemberBOOL{Value: true})},
+				writeErr: secret,
+			},
+			wantErr:   ErrStorage,
+			wantMsg:   "review allowance could not be reclaimed",
+			wantCalls: 1,
+		},
+		{
+			name:      "busy after 32 conflicts",
+			call:      func(s DynamoStore) error { return s.ReleaseAllowance(context.Background(), 1, 2, run) },
+			api:       &fakeAPI{items: map[string]string{"1/2/run/" + run: runData, "1/2/state": `{"revision":1,"ordinal":1,"initial":true}`}, writeErr: conflictErr},
+			wantErr:   ErrBusy,
+			wantMsg:   "review allowance remained busy; retry pre-agent licensing",
+			wantCalls: 32,
+		},
+		{
+			name:    "invalid non-bool allowance_released",
+			call:    func(s DynamoStore) error { return s.ReleaseAllowance(context.Background(), 1, 2, run) },
+			api:     &fakeAPI{raw: map[string]map[string]types.AttributeValue{"1/2/run/" + run: runItem(&types.AttributeValueMemberS{Value: "yes"})}},
+			wantMsg: "review progress allowance state is invalid",
+		},
+		{
+			name:    "release refuses empty slot state",
+			call:    func(s DynamoStore) error { return s.ReleaseAllowance(context.Background(), 1, 2, run) },
+			api:     &fakeAPI{items: map[string]string{"1/2/run/" + run: runData, "1/2/state": `{"revision":2,"ordinal":1}`}},
+			wantMsg: "review progress state has no automatic allowance to release",
+		},
+		{
+			name:    "release refused after lock",
+			call:    func(s DynamoStore) error { return s.ReleaseAllowance(context.Background(), 1, 2, run) },
+			api:     &fakeAPI{raw: map[string]map[string]types.AttributeValue{"1/2/run/" + run: runItem(&types.AttributeValueMemberBOOL{Value: false})}},
+			wantErr: ErrAllowanceLocked,
+			wantMsg: ErrAllowanceLocked.Error(),
+		},
+		{
+			name:    "lock refused after release",
+			call:    func(s DynamoStore) error { return s.LockAllowance(context.Background(), 1, 2, run) },
+			api:     &fakeAPI{raw: map[string]map[string]types.AttributeValue{"1/2/run/" + run: runItem(&types.AttributeValueMemberBOOL{Value: true})}},
+			wantErr: ErrAllowanceReleased,
+			wantMsg: ErrAllowanceReleased.Error(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captureLogs(t)
+			err := tc.call(DynamoStore{API: tc.api, Table: "mar-progress"})
+			if err == nil || failure.Message(err) != tc.wantMsg || strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") {
+				t.Fatalf("err=%v, want %q", err, tc.wantMsg)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err=%v does not match %v", err, tc.wantErr)
+			}
+			if tc.api.transactCalls != tc.wantCalls {
+				t.Fatalf("transactCalls=%d, want %d", tc.api.transactCalls, tc.wantCalls)
 			}
 		})
 	}

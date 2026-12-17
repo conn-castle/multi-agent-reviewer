@@ -218,6 +218,40 @@ func TestDynamoAdmissionAndCoverage(t *testing.T) {
 	if _, err := s.Admit(ctx, manualEmpty); err != nil {
 		t.Fatal(err)
 	}
+
+	// Releasing a paused follow-up preserves the initial review, and locking a
+	// started run prevents a late competing release. Replaying each transition
+	// leaves the allowance unchanged.
+	for range 2 {
+		if err := s.ReleaseAllowance(ctx, 1, 6, accepted.RunID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.LockAllowance(ctx, 1, 6, accepted.RunID); !errors.Is(err, ErrAllowanceReleased) {
+		t.Fatalf("lock after release=%v, want ErrAllowanceReleased", err)
+	}
+	replacement := request(6, 84, true)
+	replacement.Limit = 1
+	nextReview, err := s.Admit(ctx, replacement)
+	if err != nil || nextReview.Followups != 1 {
+		t.Fatalf("replacement follow-up=%+v err=%v", nextReview, err)
+	}
+	for range 2 {
+		if err := s.LockAllowance(ctx, 1, 6, nextReview.RunID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.ReleaseAllowance(ctx, 1, 6, nextReview.RunID); !errors.Is(err, ErrAllowanceLocked) {
+		t.Fatalf("late release after lock=%v, want ErrAllowanceLocked", err)
+	}
+	for range 2 {
+		if err := s.ReclaimAllowance(ctx, 1, 6, accepted.RunID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if check, err := s.Admit(ctx, request(6, 85, false)); err != nil || check.Followups != 2 {
+		t.Fatalf("after resume=%+v err=%v", check, err)
+	}
 }
 
 func TestDynamoAdmissionRequiresLifecycleTable(t *testing.T) {

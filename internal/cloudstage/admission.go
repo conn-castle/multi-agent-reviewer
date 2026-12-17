@@ -463,12 +463,58 @@ func AdmitPreAgent(ctx context.Context, raw []byte, host Host) (result Admission
 	if err != nil {
 		return result, err
 	}
-	if run.Manifest.PullRequest != req.PullNumber || !strings.EqualFold(run.Manifest.Repository.Owner+"/"+run.Manifest.Repository.Name, req.Repository) {
+	repo := run.Manifest.Repository
+	if run.Manifest.PullRequest != req.PullNumber || !strings.EqualFold(repo.Owner+"/"+repo.Name, req.Repository) ||
+		(req.Settings != nil && req.Settings.RepositoryID != 0 && req.Settings.RepositoryID != repo.ID) {
 		return result, failure.New("prepared run does not match pre-agent request")
 	}
+
+	updateAllowance := func(release bool) error {
+		// Legacy recovery snapshots predating admission never consumed an
+		// automatic slot. Only generation 0 can release a slot; recoveries
+		// (gen > 0) are only eligible after a succeeded gen-0 execution that
+		// either already released before blocking or ran reviewers.
+		if !req.Automatic || run.Manifest.Admission == nil || (release && gen != 0) {
+			return nil
+		}
+		operation = "load_progress"
+		progress, err := host.loadProgress(ctx)
+		if err != nil {
+			return err
+		}
+		var update func(context.Context, int64, int, string) error
+		switch {
+		case release:
+			operation = "release_allowance"
+			update = progress.ReleaseAllowance
+		case gen == 0:
+			operation = "lock_allowance"
+			update = progress.LockAllowance
+		default:
+			operation = "reclaim_allowance"
+			update = progress.ReclaimAllowance
+		}
+		logctx.Phase(ctx, operation)
+		return update(ctx, repo.ID, req.PullNumber, req.RunID)
+	}
+
 	// Empty-diff guard: never activate a trial or block on licensing when there are no diff changes.
 	if !run.HasChanges() {
+		if err := updateAllowance(true); err != nil {
+			return result, err
+		}
 		return AdmissionResult{Decision: "no_changes"}, nil
+	}
+
+	block := func(eval LicenseCheckResult, author *prepare.PullAuthor) (AdmissionResult, error) {
+		if err := updateAllowance(true); err != nil {
+			return result, err
+		}
+		operation = "write_license_block"
+		if err := writeLicenseBlock(ctx, store, host.Now(), req.Bucket, req.RunID, gen, eval, author); err != nil {
+			return result, err
+		}
+		return AdmissionResult{Decision: "license_blocked"}, nil
 	}
 
 	operation = "resolve_author"
@@ -477,10 +523,7 @@ func AdmitPreAgent(ctx context.Context, raw []byte, host Host) (result Admission
 		return result, err
 	}
 	if author == nil || !author.Valid() {
-		if err := writeLicenseBlock(ctx, store, host.Now(), req.Bucket, req.RunID, gen, LicenseCheckResult{Reason: "author_unavailable"}, nil); err != nil {
-			return result, err
-		}
-		return AdmissionResult{Decision: "license_blocked"}, nil
+		return block(LicenseCheckResult{Reason: "author_unavailable"}, nil)
 	}
 
 	if host.EvaluateLicense == nil {
@@ -498,11 +541,10 @@ func AdmitPreAgent(ctx context.Context, raw []byte, host Host) (result Admission
 		return result, err
 	}
 	if !eval.Allowed {
-		operation = "write_license_block"
-		if err := writeLicenseBlock(ctx, store, host.Now(), req.Bucket, req.RunID, gen, eval, author); err != nil {
-			return result, err
-		}
-		return AdmissionResult{Decision: "license_blocked"}, nil
+		return block(eval, author)
+	}
+	if err := updateAllowance(false); err != nil {
+		return result, err
 	}
 	operation = "sync_license_status"
 	if err := syncLicenseStatus(ctx, store, host.Now(), req.Bucket, req.RunID, gen, eval); err != nil {

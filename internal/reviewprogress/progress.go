@@ -4,7 +4,7 @@
 // the Lambda error message and the Step Functions failure cause. DynamoDB
 // failures keep their allowlisted service metadata (artifacts.ServiceDetails)
 // and match ErrStorage; exhausted write conflicts match ErrBusy; a
-// completion without its admission matches ErrNoMatchingAdmission.
+// completion or allowance update without its admission matches ErrNoMatchingAdmission.
 package reviewprogress
 
 import (
@@ -37,9 +37,14 @@ var (
 	ErrStorage = failure.New("review progress storage request failed")
 	// ErrBusy is a write that kept conflicting with concurrent updates.
 	ErrBusy = failure.New("review progress remained busy")
-	// ErrNoMatchingAdmission is a completion whose run has no accepted
-	// admission with the same ordinal and commits.
+	// ErrNoMatchingAdmission indicates a missing or mismatched run admission.
 	ErrNoMatchingAdmission = failure.New("review completion has no matching admission")
+	// ErrAllowanceLocked is returned when releasing a run whose pre-agent gate
+	// has already locked its slot for execution.
+	ErrAllowanceLocked = failure.New("review allowance is already locked for execution")
+	// ErrAllowanceReleased is returned when locking a generation-0 run whose
+	// slot was already released by a competing decision.
+	ErrAllowanceReleased = failure.New("review allowance was already released")
 )
 
 // classFailure authors message while errors.Is matches class and cause.
@@ -79,6 +84,9 @@ type Request struct {
 type Store interface {
 	Admit(context.Context, Request) (Admission, error)
 	Complete(context.Context, int64, int, Admission) error
+	ReleaseAllowance(context.Context, int64, int, string) error
+	LockAllowance(context.Context, int64, int, string) error
+	ReclaimAllowance(context.Context, int64, int, string) error
 }
 type API interface {
 	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
@@ -97,32 +105,43 @@ type state struct {
 	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
 }
 
+func (st *state) claimAllowance() {
+	if st.Initial {
+		st.Followups++
+	}
+	st.Initial = true
+}
+
 func prefix(repo int64, pr int) string { return fmt.Sprintf("%d/%d/", repo, pr) }
 func key(sk string) map[string]types.AttributeValue {
 	return map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: Key}, "sk": &types.AttributeValueMemberS{Value: sk}}
 }
 func (s DynamoStore) get(ctx context.Context, sk string, dest any) (bool, error) {
+	item, err := s.getItem(ctx, sk, dest)
+	return item != nil, err
+}
+func (s DynamoStore) getItem(ctx context.Context, sk string, dest any) (map[string]types.AttributeValue, error) {
 	if s.API == nil || s.Table == "" {
-		return false, failure.New("review progress storage is not configured")
+		return nil, failure.New("review progress storage is not configured")
 	}
 	out, err := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: key(sk), ConsistentRead: aws.Bool(true)})
 	if err != nil {
-		return false, classFailure("review progress could not be read", ErrStorage, artifacts.ServiceFailure(ctx, "DynamoDB", "GetItem", s.Table, err))
+		return nil, classFailure("review progress could not be read", ErrStorage, artifacts.ServiceFailure(ctx, "DynamoDB", "GetItem", s.Table, err))
 	}
 	if out == nil {
-		return false, failure.New("review progress storage response is invalid")
+		return nil, failure.New("review progress storage response is invalid")
 	}
 	if len(out.Item) == 0 {
-		return false, nil
+		return nil, nil
 	}
 	data, ok := out.Item["data"].(*types.AttributeValueMemberS)
 	if !ok {
-		return false, failure.New("review progress data is invalid")
+		return nil, failure.New("review progress data is invalid")
 	}
 	if err := json.Unmarshal([]byte(data.Value), dest); err != nil {
-		return false, failure.Wrap("review progress data is invalid", err)
+		return nil, failure.Wrap("review progress data is invalid", err)
 	}
-	return true, nil
+	return out.Item, nil
 }
 func (s DynamoStore) put(sk string, value any, revision int64) (types.TransactWriteItem, error) {
 	raw, err := json.Marshal(value)
@@ -233,10 +252,7 @@ func (s DynamoStore) Admit(ctx context.Context, r Request) (Admission, error) {
 			st.Ordinal++
 		}
 		if r.Automatic && rejection == "" {
-			if st.Initial {
-				st.Followups++
-			}
-			st.Initial = true
+			st.claimAllowance()
 		}
 		a = Admission{RunID: r.RunID, Ordinal: st.Ordinal, Automatic: r.Automatic, Followups: st.Followups, Head: r.Head, Base: r.Base, Checkpoint: st.Checkpoint}
 		a.Rejection = rejection
@@ -319,4 +335,165 @@ func (s DynamoStore) Complete(ctx context.Context, repo int64, pr int, a Admissi
 		}
 	}
 	return classFailure("review checkpoint remained busy; retry Publish", ErrBusy, nil)
+}
+
+type allowanceAction uint8
+
+const (
+	allowanceRelease allowanceAction = iota
+	allowanceLock
+	allowanceReclaim
+)
+
+// ReleaseAllowance returns an unused slot without changing the admission or head
+// claim. Once a run's slot is locked for execution, it returns ErrAllowanceLocked.
+func (s DynamoStore) ReleaseAllowance(ctx context.Context, repo int64, pr int, runID string) error {
+	return s.updateAllowance(ctx, repo, pr, runID, allowanceRelease)
+}
+
+// LockAllowance pins an admitted automatic run's held slot once generation-0
+// pre-agent licensing allows execution, preventing a late competing denial from
+// releasing it. If a competing decision already released the slot, it returns
+// ErrAllowanceReleased.
+func (s DynamoStore) LockAllowance(ctx context.Context, repo int64, pr int, runID string) error {
+	return s.updateAllowance(ctx, repo, pr, runID, allowanceLock)
+}
+
+// ReclaimAllowance counts a resumed review once (or locks an unmarked legacy
+// slot), even if newer runs filled the limit.
+func (s DynamoStore) ReclaimAllowance(ctx context.Context, repo int64, pr int, runID string) error {
+	return s.updateAllowance(ctx, repo, pr, runID, allowanceReclaim)
+}
+
+func (s DynamoStore) updateAllowance(ctx context.Context, repo int64, pr int, runID string, action allowanceAction) error {
+	if repo < 1 || pr < 1 || runID == "" {
+		return failure.New("review allowance update request is invalid")
+	}
+	pre := prefix(repo, pr)
+	runSK := pre + "run/" + runID
+	for i := 0; i < 32; i++ {
+		var admitted Admission
+		run, err := s.getItem(ctx, runSK, &admitted)
+		if err != nil {
+			return err
+		}
+		if run == nil || admitted.RunID != runID || (admitted.Rejection == "" && admitted.Ordinal < 1) {
+			return classFailure("review allowance update has no matching admission", ErrNoMatchingAdmission, nil)
+		}
+		if !admitted.Automatic || admitted.Rejection != "" {
+			return nil
+		}
+		// Older and newly admitted runs have no marker until pre-agent decides:
+		// absent = reserved, true = released, false = locked for execution.
+		marker, marked := run["allowance_released"]
+		var released bool
+		if marked {
+			b, ok := marker.(*types.AttributeValueMemberBOOL)
+			if !ok {
+				return failure.New("review progress allowance state is invalid")
+			}
+			released = b.Value
+		}
+
+		var targetReleased bool
+		var delta int
+		switch action {
+		case allowanceRelease:
+			if marked {
+				if released {
+					return nil
+				}
+				return ErrAllowanceLocked
+			}
+			targetReleased = true
+			delta = -1
+		case allowanceLock:
+			if marked {
+				if !released {
+					return nil
+				}
+				return ErrAllowanceReleased
+			}
+		case allowanceReclaim:
+			if marked && !released {
+				return nil
+			}
+			if marked && released {
+				delta = 1
+			}
+		}
+
+		var items []types.TransactWriteItem
+		if delta != 0 {
+			var st state
+			found, err := s.get(ctx, pre+"state", &st)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return failure.New("review progress state is missing")
+			}
+			if st.Revision < 1 {
+				return failure.New("review progress state revision is invalid")
+			}
+			old := st.Revision
+			st.Revision++
+			if delta > 0 {
+				st.claimAllowance()
+			} else {
+				if !st.Initial || st.Followups < 0 {
+					return failure.New("review progress state has no automatic allowance to release")
+				}
+				if st.Followups > 0 {
+					st.Followups--
+				} else {
+					st.Initial = false
+				}
+			}
+			statePut, err := s.put(pre+"state", st, old)
+			if err != nil {
+				return err
+			}
+			items = append(items, statePut)
+		}
+
+		// Compare both the run marker and (when changing counts) PR revision in
+		// the same transaction so concurrent retries cannot double-count or flip
+		// a committed decision. Like Complete, allowance transitions omit
+		// maintenance.CheckEpoch because in-flight admitted runs drain during
+		// maintenance pauses and recoveries span epochs; maintenance.Configure
+		// still enforces owner write authorization on the DynamoDB client.
+		item := key(runSK)
+		item["data"] = run["data"]
+		item["allowance_released"] = &types.AttributeValueMemberBOOL{Value: targetReleased}
+		condition := "#data = :data AND attribute_not_exists(#rel)"
+		values := map[string]types.AttributeValue{":data": run["data"]}
+		if marked {
+			condition = "#data = :data AND #rel = :prev"
+			values[":prev"] = marker
+		}
+		runPut := types.TransactWriteItem{Put: &types.Put{
+			TableName:                 aws.String(s.Table),
+			Item:                      item,
+			ConditionExpression:       aws.String(condition),
+			ExpressionAttributeNames:  map[string]string{"#data": "data", "#rel": "allowance_released"},
+			ExpressionAttributeValues: values,
+		}}
+		items = append(items, runPut)
+		_, err = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
+		if err == nil {
+			return nil
+		}
+		if !conflict(err) {
+			verb := "reclaimed"
+			switch action {
+			case allowanceRelease:
+				verb = "released"
+			case allowanceLock:
+				verb = "locked"
+			}
+			return classFailure("review allowance could not be "+verb, ErrStorage, artifacts.ServiceFailure(ctx, "DynamoDB", "TransactWriteItems", s.Table, err))
+		}
+	}
+	return classFailure("review allowance remained busy; retry pre-agent licensing", ErrBusy, nil)
 }
