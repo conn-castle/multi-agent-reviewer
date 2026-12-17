@@ -443,6 +443,8 @@ for (const direct of [false, true]) {
       await expect(page.getByRole("heading", { name: "Installed workspace" })).toBeVisible();
     } else {
       await expect(page.getByRole("link", { name: "Open dashboard link in AWS Outputs ↗" })).toHaveAttribute("href", "https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/outputs?stackId=MultiAgentReviewer");
+      await expect(page.getByText(/Homepage URL/)).toBeVisible();
+      await expect(page.getByText(/Open update/)).toHaveCount(0);
       await expect(page.getByText(/has not reported its dashboard address yet/)).toBeVisible();
     }
   });
@@ -479,6 +481,7 @@ for (const status of ["connected", "disconnected"]) {
               details: {
                 github_account: { id: 42, login: "installed-org", type: "Organization" },
                 dashboard_url: dashboard,
+                lifecycle_url: "https://update123.lambda-url.us-east-1.on.aws/",
               },
             },
           ],
@@ -487,7 +490,17 @@ for (const status of ["connected", "disconnected"]) {
     );
     await page.goto(origin + `/install?installation=${id}`);
     await expect(page).toHaveURL(origin + `/install?installation=${id}`);
-    await expect(page.getByRole("link", { name: "Open AWS dashboard →", exact: true })).toHaveAttribute("href", dashboard);
+    for (const [name, href] of [
+      ["Open AWS dashboard ↗", dashboard],
+      ["Open update ↗", "https://update123.lambda-url.us-east-1.on.aws/"],
+    ]) {
+      const link = page.getByRole("link", { name, exact: true });
+      await expect(link).toHaveAttribute("href", href);
+      await expect(link).toHaveAttribute("target", "_blank");
+      await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    }
+    await expect(page.getByText(/Homepage URL/)).toBeVisible();
+    await expect(page.getByText(/More options → Open review dashboard/)).toBeVisible();
     await expect(page.getByRole("heading", { name: "Uninstalled MAR from AWS?", exact: true })).toBeVisible();
     await expect(page.getByRole("link", { name: "Manage in Installations", exact: true })).toHaveAttribute("href", "/account#installations");
   });
@@ -522,7 +535,7 @@ test("continue link for disconnected installation does not auto-redirect to dele
   await page.goto(origin + `/install?installation=${id}&step=continue`);
   await expect(page).toHaveURL(origin + `/install?installation=${id}&step=continue`);
   await expect(page.getByRole("heading", { name: "Manage or remove this installation.", exact: true })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Open AWS dashboard →", exact: true })).toHaveAttribute("href", dashboard);
+  await expect(page.getByRole("link", { name: "Open AWS dashboard ↗", exact: true })).toHaveAttribute("href", dashboard);
   await expect(page.getByRole("link", { name: "Manage in Installations", exact: true })).toHaveAttribute("href", "/account#installations");
 });
 
@@ -556,7 +569,7 @@ test("continue link for connection_incomplete installation with dashboard_url sh
   await expect(page.getByRole("heading", { name: "Repair or remove this installation.", exact: true })).toBeVisible();
   await expect(page.getByText(/Open the existing AWS dashboard if MAR is still deployed, or disconnect and remove this saved entry/)).toBeVisible();
   await expect(page.getByText(/Recover your dashboard link\.|has not reported its dashboard address yet/)).toHaveCount(0);
-  await expect(page.getByRole("link", { name: "Open AWS dashboard →", exact: true })).toHaveAttribute("href", dashboard);
+  await expect(page.getByRole("link", { name: "Open AWS dashboard ↗", exact: true })).toHaveAttribute("href", dashboard);
   await expect(page.getByText(/open Installations, choose Disconnect, and then choose Remove/)).toBeVisible();
 });
 

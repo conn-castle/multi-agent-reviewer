@@ -27,10 +27,21 @@ export default function ManageGuide() {
         Sign in to the{" "}
         <a href="/account#installations">MAR account’s Installations page</a>.
         Find the intended GitHub account, AWS account ID, and Region, then
-        choose <strong>Manage</strong>. If a completed installation is missing
-        its dashboard address, open CloudFormation in the original AWS account
-        and Region. Select <code>MultiAgentReviewer</code> and follow{" "}
-        <strong>Outputs → ManagementUrl</strong>.
+        choose <strong>Manage</strong>. If the address is missing or the
+        dashboard won’t open, choose <strong>Can’t open dashboard?</strong>
+      </p>
+      <p>
+        In GitHub Settings, follow the <strong>Homepage URL</strong> of your
+        private MAR GitHub App, or use a saved bookmark. If your installation
+        shows <strong>Open update</strong>, you can also use it to sign in with
+        GitHub and choose <strong>More options → Open review dashboard</strong>.
+        In the dashboard, sign in with GitHub, reconnect your MAR account if
+        prompted, then reload MAR.
+      </p>
+      <p>
+        As a last resort, open CloudFormation in the original AWS account and
+        Region and follow{" "}
+        <strong>MultiAgentReviewer → Outputs → ManagementUrl</strong>.
       </p>
       <p>
         For an unfinished installation, continue setup from the saved entry or

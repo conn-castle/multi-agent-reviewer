@@ -1134,6 +1134,10 @@ test("a disconnected installation shows its current connection, not its earlier 
   const now = new Date().toISOString();
   await page.route("**/api/account/installations/*/progress", r => r.fulfill({ json: { progress: { stage: "aws_complete", completed_steps: 3, sequence: 9, observed_at: now, received_at: now }, server_time: now } }));
   await page.goto(origin + "/account#installations");
+  const manage = page.getByRole("link", { name: "Manage →", exact: true });
+  await expect(page.getByRole("link", { name: "Can’t open dashboard?" })).toHaveCount(0);
+  await expect(manage).toHaveAttribute("href", "/install?installation=" + saved.id + "&step=continue");
+  await expect(manage).not.toHaveAttribute("target");
   await page.getByRole("button", { name: /^Disconnected\. View details/ }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.locator(".installation-progress-steps .complete")).toHaveCount(3);
@@ -1163,22 +1167,36 @@ test("installation list distinguishes installed accounts from the shared install
     await expect(row.getByText("Setup admin: @setup-admin", { exact: true })).toBeVisible();
     const manage = row.getByRole("link", { name: "Manage ↗", exact: true });
     await expect(manage).toHaveAttribute("href", item.details.dashboard_url);
+    await expect(manage).toHaveAttribute("target", "_blank");
+    await expect(manage).toHaveAttribute("rel", "noopener noreferrer");
+    await expect(row.getByRole("link", { name: "Can’t open dashboard?" })).toHaveAttribute("href", "/install?installation=" + item.id);
   }
-  await page.route(organization.details.dashboard_url, route => route.fulfill({ contentType: "text/html", body: "<h1>Organization workspace</h1>" }));
+  await page.context().route(organization.details.dashboard_url, route => route.fulfill({ contentType: "text/html", body: "<h1>Organization workspace</h1>" }));
+  const popup = page.waitForEvent("popup");
   await table.getByRole("row").filter({ hasText: "012345678902" }).getByRole("link", { name: "Manage ↗", exact: true }).click();
-  await expect(page).toHaveURL(organization.details.dashboard_url);
-  await expect(page.getByRole("heading", { name: "Organization workspace" })).toBeVisible();
+  const dashboard = await popup;
+  await expect(dashboard).toHaveURL(organization.details.dashboard_url);
+  await expect(dashboard.getByRole("heading", { name: "Organization workspace" })).toBeVisible();
 });
 
 for (const status of ["pending", "disconnected", "connection_incomplete"]) {
   test(`preserved dashboard details open the deployed workspace while ${status}`, async ({ page }) => {
     const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
     await savedInstallations(page, [{ ...installation, status, cleanup_available: false, details: { github_account: { id: 101, login: "installed-org", type: "Organization" }, dashboard_url: dashboard } }]);
+    async function expectDashboardLinks(container, name) {
+      const action = container.getByRole("link", { name, exact: true });
+      await expect(action).toHaveAttribute("href", dashboard);
+      await expect(action).toHaveAttribute("target", "_blank");
+      await expect(action).toHaveAttribute("rel", "noopener noreferrer");
+      await expect(container.getByRole("link", { name: "Can’t open dashboard?" })).toHaveAttribute("href", "/install?installation=" + installation.id);
+    }
+    await page.goto(origin + "/account");
+    await expectDashboardLinks(page, "Continue in AWS");
     await page.goto(origin + "/account#installations");
     const row = page.getByRole("table", { name: "AWS installations" }).getByRole("row").filter({ hasText: "@installed-org" });
-    await expect(row.locator(".installation-continue")).toHaveAttribute("href", dashboard);
+    await expectDashboardLinks(row, status === "disconnected" ? "Manage ↗" : "Continue setup ↗");
     await row.getByRole("button", { name: /View details/ }).click();
-    await expect(page.getByRole("dialog").getByRole("link", { name: /installation|setup/ })).toHaveAttribute("href", dashboard);
+    await expectDashboardLinks(page.getByRole("dialog"), status === "disconnected" ? "Manage installation ↗" : "Continue setup ↗");
   });
 }
 
@@ -1186,6 +1204,8 @@ test("central installation displays last-reported versions and exactly one neutr
  await savedInstallations(page,[{...installation,status:"connected",details:{github_account:{id:123,login:"setup-admin",type:"User"},dashboard_url:"https://workspace123.lambda-url.us-east-1.on.aws/",lifecycle_url:"https://syntheticupdate.lambda-url.us-east-1.on.aws/",installed_version:"v1.0.0",available_version:"v1.2.3",version_checked:"2026-10-28T12:00:00Z"}}]);
  await page.goto(origin+"/account#installations");
  const entry=page.getByRole("link",{name:"Open update",exact:true});await expect(entry).toHaveCount(1);await expect(entry).toHaveAttribute("href","https://syntheticupdate.lambda-url.us-east-1.on.aws/");
+ await expect(entry).toHaveAttribute("target", "_blank");
+ await expect(entry).toHaveAttribute("rel", "noopener noreferrer");
  await expect(page.getByText(/Installed v1.0.0/)).toBeVisible();await expect(page.getByText(/Last reported 2026-10-28/)).toBeVisible();
 });
 

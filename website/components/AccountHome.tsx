@@ -3,7 +3,7 @@
 import { useState } from "react";
 import {
   installationIdentity,
-  installationURL,
+  InstallationLinks,
   type Installation,
 } from "./Installations";
 
@@ -18,6 +18,7 @@ export default function AccountHome({
   const connected = installation?.status === "connected";
   const unlinked = installation?.status === "unlinked";
   const needsAWS = !!installation && !unlinked;
+  const action = needsAWS ? "Continue in AWS" : "Continue installation";
   const connectionStatus = !installation
     ? "Not started"
     : connected
@@ -154,17 +155,18 @@ export default function AccountHome({
                       : "Open this installation’s AWS dashboard and choose Connect or Reconnect to link this MAR account."}
             </p>
           </div>
-          {needsAWS ? (
-            <a className="primary" href={installationURL(installation)}>
-              Continue in AWS <span aria-hidden="true">↗</span>
-            </a>
+          {installation ? (
+            <div className="installation-actions">
+              <InstallationLinks
+                item={installation}
+                className={needsAWS ? "primary" : "button primary"}
+                label={action}
+                aria-label={action}
+              />
+            </div>
           ) : (
-            <a
-              className="button primary"
-              href={installation ? installationURL(installation) : "/install"}
-            >
-              {installation ? "Continue installation" : "Install in AWS"}
-              <span aria-hidden="true"> →</span>
+            <a className="button primary" href="/install">
+              Install in AWS<span aria-hidden="true"> →</span>
             </a>
           )}
         </div>

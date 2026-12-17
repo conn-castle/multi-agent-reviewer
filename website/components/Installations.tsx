@@ -98,11 +98,47 @@ export function installationIdentity(item: Installation) {
   return item.details ? `@${item.details.github_account.login} · ${aws}` : aws;
 }
 
-export function installationURL(item: Installation) {
+function installationURL(item: Installation) {
   return item.status !== "unlinked" &&
     isDashboardURL(item.details?.dashboard_url)
     ? item.details!.dashboard_url
     : `/install?installation=${encodeURIComponent(item.id)}&step=continue`;
+}
+
+export function InstallationLinks({
+  item,
+  className,
+  label,
+  "aria-label": ariaLabel,
+}: {
+  item: Installation;
+  className: string;
+  label: string;
+  "aria-label"?: string;
+}) {
+  const href = installationURL(item);
+  const external = href.startsWith("https://");
+  return (
+    <>
+      <a
+        className={className}
+        aria-label={ariaLabel}
+        href={href}
+        target={external ? "_blank" : undefined}
+        rel={external ? "noopener noreferrer" : undefined}
+      >
+        {label} {external ? "↗" : "→"}
+      </a>
+      {external && (
+        <a
+          className="installation-secondary-action"
+          href={`/install?installation=${encodeURIComponent(item.id)}`}
+        >
+          Can’t open dashboard?
+        </a>
+      )}
+    </>
+  );
 }
 
 function StatusIcon({ status }: { status: string }) {
@@ -575,22 +611,17 @@ export default function Installations({
                         </div>
                       )}
                       <div className="installation-actions">
-                        <a
+                        <InstallationLinks
+                          item={item}
                           className="installation-continue"
-                          href={installationURL(item)}
-                        >
-                          {[
-                            "unlinked",
-                            "pending",
-                            "connection_incomplete",
-                          ].includes(item.status)
-                            ? installationAction(item) + " →"
-                            : "Manage ↗"}
-                        </a>
+                          label={installationAction(item, "Manage")}
+                        />
                         {isDashboardURL(item.details?.lifecycle_url) && (
                           <a
                             className="installation-secondary-action"
                             href={item.details!.lifecycle_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
                           >
                             Open update <span aria-hidden="true">↗</span>
                           </a>
@@ -759,9 +790,11 @@ export default function Installations({
             </div>
             <div className="dialog-actions">
               <button onClick={() => setViewing(null)}>Close</button>
-              <a className="button primary" href={installationURL(viewing)}>
-                {installationAction(viewing)} →
-              </a>
+              <InstallationLinks
+                item={viewing}
+                className="button primary"
+                label={installationAction(viewing)}
+              />
             </div>
           </>
         )}

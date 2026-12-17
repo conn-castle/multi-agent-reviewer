@@ -113,8 +113,16 @@ The installation list identifies the installed GitHub personal account or
 organization separately from the setup administrator. After AWS reports its
 [display details](licensing-api.md#installation-display-metadata), **Manage** opens
 the dashboard directly. Older installations need the updated AWS application
-and a MAR account reconnection to report these details. Until then, the recovery
-link opens the application stack's Outputs tab to locate `ManagementUrl`.
+and a MAR account reconnection to report these details.
+
+If the dashboard address is missing or no longer works, choose **Can’t open
+dashboard?** in Installations. Follow the **Homepage URL** of your private MAR
+GitHub App in GitHub Settings or use a saved bookmark. If **Open update** is
+available, you can also choose it, sign in with GitHub, and select **More
+options → Open review dashboard**. In the dashboard, sign in with GitHub,
+reconnect your MAR account if prompted, then reload MAR. As a last resort,
+open CloudFormation in the original AWS account and Region and follow
+`MultiAgentReviewer` → **Outputs** → `ManagementUrl`.
 
 The MAR account’s installation list shows **Continue setup** for a saved
 installation, opening a reloadable guidance page with its selected accounts,

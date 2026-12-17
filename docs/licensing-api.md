@@ -102,9 +102,16 @@ preserve the compatibility patch in any rollback candidate.
 
 The account list shows the last reported installed account separately from the
 setup admin. Completed installations with a reported address open the dashboard
-directly, including through old installation-continuation URLs. Installations
-without details retain a recovery page whose AWS link selects the
-`MultiAgentReviewer` stack's Outputs tab to locate `ManagementUrl`.
+directly, including through old installation-continuation URLs.
+
+If the dashboard address is missing or no longer works, choose **Can’t open
+dashboard?** in Installations. Follow the **Homepage URL** of your private MAR
+GitHub App in GitHub Settings or use a saved bookmark. If **Open update** is
+available, you can also choose it, sign in with GitHub, and select **More
+options → Open review dashboard**. In the dashboard, sign in with GitHub,
+reconnect your MAR account if prompted, then reload MAR. As a last resort,
+open CloudFormation in the original AWS account and Region and follow
+`MultiAgentReviewer` → **Outputs** → `ManagementUrl`.
 
 Network infrastructure necessarily observes request IP addresses and timing.
 Admission and Resume cause license requests, so their timing can reveal when an

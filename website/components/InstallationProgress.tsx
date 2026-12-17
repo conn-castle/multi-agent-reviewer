@@ -79,12 +79,15 @@ const unfinished = ["unlinked", "pending", "connection_incomplete"];
 // The account page's primary action. A linked installation's current status
 // wins; an unfinished setup's recovery and completion open MAR's installation
 // guide. Reported dashboard links are handled by installationURL.
-export const installationAction = (item: {
-  status: string;
-  aws_stage: InstallationStage | null;
-}) =>
+export const installationAction = (
+  item: {
+    status: string;
+    aws_stage: InstallationStage | null;
+  },
+  manageLabel = "Manage installation",
+) =>
   !unfinished.includes(item.status)
-    ? "Manage installation"
+    ? manageLabel
     : item.aws_stage === "needs_attention"
       ? "View recovery steps"
       : item.aws_stage === "aws_complete"
