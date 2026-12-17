@@ -167,6 +167,22 @@ test("fresh walkthrough saves a single-provider setup, survives reload, and requ
   const attempt = (await workspace(page)).connections.find(
     (c) => c.provider === "Muse",
   ).attempt;
+  await page.mouse.click(5, 5);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  for (let i = 0; i < 2; i++) {
+    await page.waitForResponse("**/api/workspace/connections/muse", {
+      timeout: 4000,
+    });
+  }
+  await page
+    .getByRole("button", { name: "View connection", exact: true })
+    .click();
+  const progress = page.getByRole("progressbar", {
+    name: "Agent sign-in progress",
+  });
+  expect(
+    Number(await progress.getAttribute("aria-valuenow")),
+  ).toBeGreaterThanOrEqual(2);
   await page.getByRole("button", { name: "Close dialog", exact: true }).click();
   await page.reload();
   await page
@@ -557,12 +573,14 @@ test("Normalize and Consolidate values stay fully readable on narrow screens", a
     .filter({ has: page.getByText("Antigravity", { exact: true }) })
     .getByRole("button", { name: "Connect", exact: true })
     .click();
+  await page.getByRole("button", { name: "Close dialog", exact: true }).click();
   expect(
     (await page.request.get(origin + "/__fixture__/complete/antigravity")).ok(),
   ).toBe(true);
-  await page
-    .getByRole("button", { name: "Done", exact: true })
-    .click({ timeout: 10000 });
+  await expect(
+    page.locator(".provider-row").filter({ hasText: "Antigravity" }),
+  ).toContainText("Account connected");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await page
     .getByRole("button", { name: "Configure reviewers", exact: true })
     .click();

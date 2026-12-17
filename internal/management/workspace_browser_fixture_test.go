@@ -81,6 +81,8 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 	}
 	f.h.Reviews = &ReviewService{History: &historyFixture{}, Executions: &reviewCloud{}, Pulls: &pullsFixture{}, Machine: "arn:aws:states:us-east-1:" + accountNumber + ":stateMachine:Reviews", Bucket: "mar-artifacts"}
 	session := f.login(t)
+	started := time.Now()
+	f.h.Now = func() time.Time { return f.now.Add(time.Since(started)) }
 	stop := make(chan struct{})
 	var once sync.Once
 	var requests sync.Mutex

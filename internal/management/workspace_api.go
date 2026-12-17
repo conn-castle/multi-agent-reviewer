@@ -50,6 +50,7 @@ type workspaceRepository struct {
 }
 
 type workspaceConnection struct {
+	Refresh    bool   `json:"refresh"`
 	Disconnect bool   `json:"disconnect"`
 	Provider   string `json:"provider"`
 	Connected  bool   `json:"connected"`
@@ -221,7 +222,7 @@ func (h Handler) workspaceState(ctx context.Context, c Config, session Record, p
 	}
 	connections := make([]workspaceConnection, 0, len(p.Providers))
 	for _, provider := range p.Providers {
-		connections = append(connections, workspaceConnection{provider.Disconnect, provider.Name, provider.Connected, provider.State, provider.Message, provider.Attempt, provider.Start, h.now().UTC().Format(time.RFC3339)})
+		connections = append(connections, workspaceConnection{provider.Refresh && !provider.Response, provider.Disconnect, provider.Name, provider.Connected, provider.State, provider.Message, provider.Attempt, provider.Start, h.now().UTC().Format(time.RFC3339)})
 	}
 	models := map[string]reviewerChoices{}
 	for provider, choices := range reviewerOptionCatalog {

@@ -45,8 +45,8 @@ type connectionCloud struct {
 	writes, deletes                    int
 	// startExists answers StartExecution as if an earlier submit had
 	// already started the execution.
-	startExists bool
-	stoppedAt   *time.Time
+	startExists          bool
+	startedAt, stoppedAt *time.Time
 }
 
 func (c *connectionCloud) StartExecution(_ context.Context, in *sfn.StartExecutionInput, _ ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
@@ -75,7 +75,7 @@ func (c *connectionCloud) DescribeExecution(_ context.Context, in *sfn.DescribeE
 	if !ok {
 		return nil, &sfntypes.ExecutionDoesNotExist{}
 	}
-	return &sfn.DescribeExecutionOutput{Status: status, StopDate: c.stoppedAt}, nil
+	return &sfn.DescribeExecutionOutput{Status: status, StartDate: c.startedAt, StopDate: c.stoppedAt}, nil
 }
 func (c *connectionCloud) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	c.mu.Lock()
@@ -242,6 +242,11 @@ func TestConnectionUncertainStartResumesSameInput(t *testing.T) {
 	}
 	if *c.starts[0].Name != *c.starts[1].Name || *c.starts[0].Input != *c.starts[1].Input {
 		t.Fatal("retry changed execution identity/input")
+	}
+	c.startedAt = aws.Time(f.now.Add(time.Minute))
+	v, err = f.h.Connections.status(ctx, r, f.now.Add(65*time.Second))
+	if err != nil || v.ElapsedSeconds != 5 {
+		t.Fatalf("resumed start elapsed = %ds, want 5s: %v", v.ElapsedSeconds, err)
 	}
 	c.failStatus = true
 	if err := f.h.Connections.Start(ctx, a.ID, f.now); err == nil {

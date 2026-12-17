@@ -211,10 +211,10 @@ export const awsCases = [
       await capture('default', heading(page, title));
     })),
   ...[
-    ['starting', 'Starting Codex', { Refresh: true }],
+    ['starting', 'Starting Codex', { Refresh: true, ElapsedSeconds: 20 }],
     ['device-code', 'Approve in your browser', { Refresh: true, Code: 'TEST-CODE', URL: 'https://example.invalid/approve' }],
     ['response-code', 'Authorization code needed', { Response: true }],
-    ['completing', 'Completing sign-in', { Refresh: true }],
+    ['completing', 'Completing sign-in', { Refresh: true, ElapsedSeconds: 10 }],
     ['complete', 'Connected', { Connected: true }],
   ].map(([state, title, fields]) =>
     workspace('connection-' + state, 'connections', async ({ page, mock, visit, capture }) => {

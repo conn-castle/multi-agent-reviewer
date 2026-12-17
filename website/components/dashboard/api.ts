@@ -18,6 +18,7 @@ export type ReviewConfig = {
 export type ConfigOverrides = Partial<ReviewConfig>;
 export type User = { id: number; login: string; type: string };
 export type Connection = {
+  refresh: boolean;
   provider: string;
   connected: boolean;
   state: string;
@@ -133,6 +134,7 @@ export type PullRequest = {
   head: string;
 };
 export type ConnectionFlow = {
+  ElapsedSeconds: number;
   Provider: string;
   Name: string;
   Attempt: string;

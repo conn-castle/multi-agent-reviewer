@@ -1478,6 +1478,7 @@ test("agent sign-in shows staged progress and copies approval details without re
     Provider: "codex",
     Name: "Codex",
     Attempt: "synthetic-sign-in",
+    ElapsedSeconds: 58,
     State: "Starting Codex",
     Message: "Starting a private login task.",
     Refresh: true,
@@ -1502,11 +1503,13 @@ test("agent sign-in shows staged progress and copies approval details without re
       "Estimated wait: about a minute. This updates automatically.",
     ),
   ).toBeVisible();
-  await expect
-    .poll(async () => Number(await progress.getAttribute("aria-valuenow")))
-    .toBeGreaterThan(0);
+  await expect(progress).toHaveAttribute(
+    "aria-valuetext",
+    /Taking a little longer/,
+  );
   flow = {
     ...flow,
+    ElapsedSeconds: 0,
     State: "Approve in your browser",
     Code: "TEST-CODE",
     URL: "https://example.com/approve?code=TEST-CODE",
@@ -1541,10 +1544,64 @@ test("agent sign-in shows staged progress and copies approval details without re
   expect(Number(await progress.getAttribute("aria-valuenow"))).toBeLessThan(
     100,
   );
+  await page.route("**/api/workspace", (route) =>
+    route.fulfill({ status: 503, json: { message: "Workspace unavailable" } }),
+  );
   flow = { ...flow, State: "Connected", Refresh: false, Connected: true };
+  await expect(page.getByText("Workspace unavailable")).toBeVisible();
   await expect(progress).toHaveAttribute("aria-valuenow", "100");
   expect(starts).toBe(1);
 });
+
+for (const status of [401, 503]) {
+  test(`authorization input pauses polling and a ${status} stops it after submission`, async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await open(page, "connections");
+    let polls = 0;
+    await page.route("**/api/workspace/connections/claude", (route) => {
+      if (route.request().method() === "GET") {
+        polls++;
+        return route.fulfill({
+          status,
+          json: { message: "Status check failed" },
+        });
+      }
+      const submitted =
+        new URLSearchParams(route.request().postData()).get("action") ===
+        "respond";
+      return route.fulfill({
+        json: {
+          Provider: "claude",
+          Name: "Claude",
+          Attempt: "test-approval",
+          Refresh: true,
+          Response: !submitted,
+          ElapsedSeconds: 0,
+          State: submitted ? "Completing sign-in" : "Approve in your browser",
+        },
+      });
+    });
+    await page
+      .getByRole("button", { name: "Reconnect Claude", exact: true })
+      .click();
+    await page
+      .getByLabel("Authorization code from Claude")
+      .fill("synthetic-code");
+    const submit = page.getByRole("button", { name: "Complete connection" });
+    await expect(submit).toBeEnabled();
+    await page.clock.runFor(5000);
+    expect(polls).toBe(0);
+    await submit.click();
+    await expect(
+      page.getByRole("heading", { name: "Completing sign-in" }),
+    ).toBeVisible();
+    await expect(page.getByText("Status check failed")).toBeVisible();
+    await page.clock.runFor(5000);
+    expect(polls).toBe(1);
+  });
+}
 
 test("connection actions stay inside the table at tablet width after a failed sign-in", async ({
   page,
@@ -1578,6 +1635,8 @@ test("connection actions stay inside the table at tablet width after a failed si
   await expect(
     page.getByRole("heading", { name: "Starting Codex", exact: true }),
   ).toBeVisible();
+  await page.reload(); // The Connections table must keep polling without an open panel.
+  await expect(codex).toContainText("Starting Codex");
   expect(
     (await fetch(origin + "/__fixture__/fail/codex", { method: "POST" }))
       .status,

@@ -35,6 +35,7 @@ type ConnectionAttempt struct {
 	// removed before the removal task starts, including on a retried start.
 	Retired         *ConnectionAttempt `json:"retired,omitempty"`
 	Submitted       bool               `json:"submitted,omitempty"`
+	SubmittedAt     int64              `json:"submitted_at,omitempty"`
 	Provider        string             `json:"provider"`
 	Input           string             `json:"input"`
 	ID              string             `json:"id"`
@@ -65,6 +66,7 @@ type Connections struct {
 }
 
 type connectionView struct {
+	ElapsedSeconds                                   int64
 	Disconnect                                       bool
 	Attempt, State, Message, Code, URL               string
 	Refresh, Start, Resume                           bool
@@ -277,12 +279,20 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (conn
 	}
 	switch out.Status {
 	case sfntypes.ExecutionStatusRunning:
-		v.State, v.Message, v.Start, v.Refresh = "Starting "+name, "Starting a private login task. The approval link will appear here automatically. This usually takes less than a minute.", false, true
+		v.Start, v.Refresh = false, true
 		checkpoint, found, err := handoff.PeekCheckpoint(ctx)
 		if err != nil {
 			return v, failAttempt("connection_checkpoint_read_failed", name+" approval instruction could not be read", a.ID, err)
 		}
-		if found {
+		if !found {
+			// A resumed start can launch well after the attempt was created.
+			started := a.Created
+			if out.StartDate != nil {
+				started = out.StartDate.Unix()
+			}
+			v.ElapsedSeconds = max(0, now.Unix()-started)
+			v.State, v.Message = "Starting "+name, "Starting a private login task. The approval link will appear here automatically. This usually takes less than a minute."
+		} else {
 			if !cloudstage.ValidApprovalCheckpoint(c.provider(), checkpoint) {
 				return v, failAttempt("connection_checkpoint_invalid", name+" returned an invalid approval instruction", a.ID, nil)
 			}
@@ -293,6 +303,9 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (conn
 				v.Message = "Open the approval page, sign in, and paste the authorization code here. Your provider credentials are stored automatically."
 			}
 			if a.Submitted {
+				if a.SubmittedAt > 0 {
+					v.ElapsedSeconds = max(0, now.Unix()-a.SubmittedAt)
+				}
 				v.Response = false
 				v.Code, v.URL = "", ""
 				v.State = "Completing sign-in"
@@ -507,6 +520,7 @@ func (c *Connections) respond(ctx context.Context, expected, response string, no
 	next := r
 	a := *r.Connection
 	a.Submitted = true
+	a.SubmittedAt = now.Unix()
 	next.Connection = &a
 	err = c.Store.Replace(ctx, c.key(), "current", r, next)
 	if errors.Is(err, ErrExists) {

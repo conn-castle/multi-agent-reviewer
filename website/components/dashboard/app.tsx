@@ -3,6 +3,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useEffectEvent,
   useId,
   useRef,
   useState,
@@ -1267,13 +1268,56 @@ function CopyApproval({ value, label }: { value: string; label: string }) {
   );
 }
 
+function shouldPollConnection(flow: ConnectionFlow) {
+  return flow.Refresh && !flow.Response;
+}
+
+function ConnectionPoll({
+  provider,
+  onStatus,
+  onError,
+}: {
+  provider: string;
+  onStatus: (value: ConnectionFlow) => void;
+  onError: (error: string) => void;
+}) {
+  const report = useEffectEvent(onStatus);
+  const fail = useEffectEvent(onError);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const poll = async () => {
+      try {
+        const value = await request<ConnectionFlow>(
+          "/api/workspace/connections/" + provider,
+          undefined,
+          signal,
+        );
+        if (signal.aborted) return;
+        report(value);
+        if (shouldPollConnection(value)) timer = setTimeout(poll, 1500);
+      } catch (error) {
+        if (!signal.aborted) fail(message(error));
+      }
+    };
+    let timer = setTimeout(poll, 1500);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [provider]);
+  return null;
+}
+
 function ConnectionProgress({
   phase,
+  initialElapsed,
 }: {
+  initialElapsed: number;
   phase: "starting" | "approval" | "complete" | "connected";
 }) {
-  const [started] = useState(() => performance.now());
-  const [now, setNow] = useState(started);
+  const [started] = useState(() => performance.now() - initialElapsed * 1000);
+  const [now, setNow] = useState(() => performance.now());
   useEffect(() => {
     if (phase === "approval" || phase === "connected") return;
     const timer = setInterval(() => setNow(performance.now()), 1000);
@@ -1316,13 +1360,14 @@ function ConnectionProgress({
 
 function ConnectionPanel({
   flow,
+  busy,
   onRespond,
 }: {
   flow: ConnectionFlow;
+  busy: boolean;
   onRespond: (response: string) => Promise<void>;
 }) {
   const [response, setResponse] = useState("");
-  const [submitting, setSubmitting] = useState(false);
   const phase = flow.Connected
     ? "connected"
     : flow.URL || flow.Code || flow.Response
@@ -1337,7 +1382,11 @@ function ConnectionPanel({
       <h2>{flow.State}</h2>
       <p>{flow.Message}</p>
       {phase && (
-        <ConnectionProgress key={`${flow.Attempt}/${phase}`} phase={phase} />
+        <ConnectionProgress
+          key={phase}
+          phase={phase}
+          initialElapsed={flow.ElapsedSeconds}
+        />
       )}
       {flow.Code && (
         <div className="approval-row">
@@ -1366,14 +1415,12 @@ function ConnectionPanel({
         <form
           onSubmit={async (event) => {
             event.preventDefault();
-            setSubmitting(true);
+            if (busy) return;
             try {
               await onRespond(response);
               setResponse("");
             } catch {
               /* The parent retains the actionable error and current response. */
-            } finally {
-              setSubmitting(false);
             }
           }}
         >
@@ -1390,7 +1437,7 @@ function ConnectionPanel({
           </label>
           <button
             type="submit"
-            disabled={submitting}
+            disabled={busy}
             className="button button-primary"
           >
             Complete connection
@@ -2973,7 +3020,14 @@ function SecondaryPage({
               {Object.values(connections).filter(Boolean).length} connected
             </span>
           </div>
-          {flow && <ConnectionPanel flow={flow} onRespond={onRespond} />}
+          {flow && (
+            <ConnectionPanel
+              key={`${flow.Provider}/${flow.Attempt}`}
+              busy={busy !== null}
+              flow={flow}
+              onRespond={onRespond}
+            />
+          )}
           <div className="connection-table-wrap">
             <table className="connection-table">
               <thead>
@@ -4675,28 +4729,43 @@ function App({ initial }: { initial: Workspace }) {
     const timer = setTimeout(() => setToast(""), 7000);
     return () => clearTimeout(timer);
   }, [toast]);
-  useEffect(() => {
-    if (!flow?.Refresh || flow.Response) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      request<ConnectionFlow>(
-        "/api/workspace/connections/" + flow.Provider,
-        undefined,
-        controller.signal,
-      )
-        .then(async (value) => {
-          setFlow(value);
-          if (!value.Refresh) await refresh();
-        })
-        .catch((error) => {
-          if (!controller.signal.aborted) setActionError(message(error));
-        });
-    }, 2000);
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [flow]);
+  const updateConnection = (value: ConnectionFlow) => {
+    // Keep the confirmed status even if refreshing workspace readiness fails.
+    const checkedAt = new Date().toISOString();
+    setSnapshot((current) => ({
+      ...current,
+      connections: current.connections.map((c) =>
+        c.provider === value.Name
+          ? {
+              provider: value.Name,
+              attempt: value.Attempt,
+              connected: value.Connected,
+              state: value.State,
+              message: value.Message,
+              start: value.Start,
+              disconnect: value.Disconnect,
+              refresh: shouldPollConnection(value),
+              checkedAt,
+            }
+          : c,
+      ),
+    }));
+  };
+  const onConnectionStatus = (value: ConnectionFlow) => {
+    setFlow((current) =>
+      current?.Provider === value.Provider ? value : current,
+    );
+    const row = snapshot.connections.find((c) => c.provider === value.Name);
+    if (
+      row?.attempt !== value.Attempt ||
+      row?.state !== value.State ||
+      !shouldPollConnection(value)
+    ) {
+      updateConnection(value);
+    }
+    if (!value.Refresh)
+      void refresh().catch((error) => setActionError(message(error)));
+  };
   const connectionAction = async (
     name: string,
     action: "connect" | "reconnect" | "disconnect" | "check" | "status",
@@ -4727,6 +4796,7 @@ function App({ initial }: { initial: Workspace }) {
             },
       );
       setFlow(result);
+      updateConnection(result);
       await refresh();
     } catch (error) {
       setActionError(message(error));
@@ -4735,7 +4805,8 @@ function App({ initial }: { initial: Workspace }) {
     }
   };
   const respondToConnection = async (response: string) => {
-    if (!flow) return;
+    if (!flow || busy) return;
+    setBusy(flow.Name);
     try {
       const result = await request<ConnectionFlow>(
         "/api/workspace/connections/" + flow.Provider,
@@ -4746,17 +4817,40 @@ function App({ initial }: { initial: Workspace }) {
           response,
         },
       );
-      setFlow(result);
+      setFlow((current) =>
+        current?.Provider === flow.Provider && current.Attempt === flow.Attempt
+          ? result
+          : current,
+      );
+      updateConnection(result);
       await refresh();
     } catch (error) {
       setActionError(message(error));
       throw error;
+    } finally {
+      setBusy(null);
     }
   };
   const readiness = workspaceReadiness(snapshot);
   return (
     <WorkspaceContext.Provider value={snapshot}>
       <WorkspaceActionsContext.Provider value={{ refreshModels, checkModels }}>
+        {(view === "setup" || view === "connections") &&
+          snapshot.connections.map((connection) => {
+            if (busy === connection.provider) return null;
+            const provider = providerKey(connection.provider);
+            const panel = flow?.Provider === provider ? flow : null;
+            if (panel ? !shouldPollConnection(panel) : !connection.refresh)
+              return null;
+            return (
+              <ConnectionPoll
+                key={`${provider}/${panel?.Attempt ?? connection.attempt}`}
+                provider={provider}
+                onStatus={onConnectionStatus}
+                onError={setActionError}
+              />
+            );
+          })}
         {view === "setup" ? (
           <>
             {actionError && (
@@ -4783,6 +4877,8 @@ function App({ initial }: { initial: Workspace }) {
               >
                 <div className="standard-modal-content">
                   <ConnectionPanel
+                    key={`${flow.Provider}/${flow.Attempt}`}
+                    busy={busy !== null}
                     flow={flow}
                     onRespond={respondToConnection}
                   />

@@ -106,6 +106,21 @@ func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 		if w.Code != 200 || !strings.Contains(w.Body.String(), "Open "+providerNames[p]+" approval page") {
 			t.Fatal("missing approval")
 		}
+		var snapshot workspaceView
+		workspace := f.request("GET", "/api/workspace", nil, cookie)
+		if workspace.Code != 200 || json.Unmarshal(workspace.Body.Bytes(), &snapshot) != nil {
+			t.Fatalf("workspace during %s approval: HTTP %d", p, workspace.Code)
+		}
+		var row workspaceConnection
+		for _, connection := range snapshot.Connections {
+			if connection.Provider == providerNames[p] {
+				row = connection
+				break
+			}
+		}
+		if row.Attempt != req.AttemptID || row.Refresh != (req.ResponseParameter == "") {
+			t.Fatalf("unexpected %s approval polling state: %+v", p, row)
+		}
 		if req.ResponseParameter != "" {
 			if w.Header().Get("Refresh") != "" {
 				t.Fatal("refresh destroys typed authorization code")
@@ -114,6 +129,7 @@ func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 			if w = f.request("POST", path, form, cookie); w.Code != 409 {
 				t.Fatalf("stale response: %d, want 409", w.Code)
 			}
+			f.now = f.now.Add(90 * time.Second) // Time spent approving in the browser.
 			form.Set("attempt", req.AttemptID)
 			if w = f.request("POST", path, form, cookie); w.Code != 303 {
 				t.Fatal("response rejected")
@@ -125,6 +141,12 @@ func TestAllProviderHTTPFlowsAndReadiness(t *testing.T) {
 			w = f.request("GET", path, nil, cookie)
 			if !strings.Contains(w.Body.String(), `data-poll="true"`) || !strings.Contains(w.Body.String(), "Completing sign-in") || strings.Contains(w.Body.String(), "name=\"response\"") {
 				t.Fatal("submitted form did not resume progress checks")
+			}
+			f.now = f.now.Add(7 * time.Second)
+			w = f.request("GET", "/api/workspace"+path, nil, cookie)
+			var flow connectionView
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &flow) != nil || flow.ElapsedSeconds != 7 {
+				t.Fatalf("%s completion after 90s approval: HTTP %d, elapsed %ds, want 7s", p, w.Code, flow.ElapsedSeconds)
 			}
 		} else {
 			before := len(cloud.values)
