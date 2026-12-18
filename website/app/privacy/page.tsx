@@ -48,7 +48,9 @@ export default function Privacy() {
             <a href="#privacy-collected">Information we collect and store</a>
           </li>
           <li>
-            <a href="#privacy-cookies">Cookies and essential storage</a>
+            <a href="#privacy-cookies">
+              Cookies, storage, and similar technologies
+            </a>
           </li>
           <li>
             <a href="#privacy-sharing">Service providers and data sharing</a>
@@ -201,22 +203,27 @@ export default function Privacy() {
       </section>
 
       <section aria-labelledby="privacy-cookies">
-        <h2 id="privacy-cookies">4. Cookies and essential storage</h2>
+        <h2 id="privacy-cookies">
+          4. Cookies, storage, and similar technologies
+        </h2>
         <p>
-          MAR uses strictly necessary cookies required to keep you signed in
-          (Clerk session cookies) and, when preview gating is enabled, a
-          preview-access cookie. Your browser may also store temporary setup
-          handoff keys locally during AWS installation. MAR does not use
-          third-party advertising cookies or cross-site ad trackers.
+          MAR and its service providers may use cookies, pixels, local storage,
+          and similar technologies for site functionality, authentication,
+          analytics, session diagnostics, surveys, attribution, marketing, and
+          advertising measurement. These technologies may collect information
+          such as page views, interactions, referrers, campaign parameters and
+          ad click identifiers, device or browser data, approximate location,
+          and IP addresses. MAR does not respond to browser Do Not Track
+          signals.
         </p>
       </section>
 
       <section aria-labelledby="privacy-sharing">
         <h2 id="privacy-sharing">5. Service providers and data sharing</h2>
         <p>
-          We do not sell your personal information. We share only the data
-          necessary to operate MAR with these infrastructure and service
-          providers:
+          We do not sell your personal information. We may share information
+          with infrastructure, analytics, marketing, and other service providers
+          that support our website and services, including:
         </p>
         <ul>
           <li>
@@ -235,6 +242,11 @@ export default function Privacy() {
             <strong>GitHub</strong> — public profile lookups for GitHub
             usernames you explicitly enter.
           </li>
+          <li>
+            <strong>Analytics, marketing, and advertising providers</strong> —
+            website analytics, diagnostics, surveys, attribution, and
+            advertising or marketing measurement.
+          </li>
         </ul>
       </section>
 
@@ -245,7 +257,8 @@ export default function Privacy() {
           your MAR account is active and as needed for security, abuse
           prevention, tax, and accounting obligations. Temporary setup progress,
           download grants, encrypted pairing payloads, and rate-limit counters
-          expire automatically.
+          expire automatically. Analytics, attribution, and marketing data is
+          retained as needed for business, product, and measurement purposes.
         </p>
         <p>
           You can remove selected licensed GitHub accounts, disconnect

@@ -3,7 +3,10 @@ import { authenticationUiReady } from "../../../lib/request-authentication";
 import AuthUnavailable from "../../../components/AuthUnavailable";
 import AuthLayout from "../../../components/AuthLayout";
 
-export const metadata: Metadata = { title: "Sign in" };
+export const metadata: Metadata = {
+  title: "Sign in",
+  referrer: "strict-origin",
+};
 export const dynamic = "force-dynamic";
 export default async function SignInPage() {
   // Import Clerk only once its secret is loaded; see components/ClerkShell.tsx.

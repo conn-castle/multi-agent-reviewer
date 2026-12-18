@@ -1,3 +1,5 @@
+import "next/dist/server/node-environment-baseline.js";
+import { unstable_doesMiddlewareMatch as matches } from "next/experimental/testing/server.js";
 import { SSMClient } from "@aws-sdk/client-ssm";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -10,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { renderToStaticMarkup } from "react-dom/server";
+import * as analytics from "../lib/marketing-analytics.ts";
 import { NextRequest } from "next/server.js";
 
 const require = createRequire(import.meta.url);
@@ -832,6 +835,17 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
   const nextConfigModule = await import("../next.config.ts");
   const nextConfig = nextConfigModule.default;
   assert.equal(nextConfig.agentRules, false);
+  assert.equal(nextConfig.skipTrailingSlashRedirect, true);
+  const rewrites = await nextConfig.rewrites?.();
+  assert.ok(Array.isArray(rewrites));
+  assert.deepEqual(
+    rewrites.map((r) => `${r.source} => ${r.destination}`),
+    [
+      "/lantern/static/:path* => https://us-assets.i.posthog.com/static/:path*",
+      "/lantern/array/:path* => https://us-assets.i.posthog.com/array/:path*",
+      "/lantern/:path* => https://us.i.posthog.com/:path*",
+    ],
+  );
   assert.ok(nextConfig.serverExternalPackages?.includes("@aws-sdk/client-s3"));
   assert.ok(
     nextConfig.serverExternalPackages?.includes(
@@ -974,4 +988,69 @@ test("POST /api/account/delete wires Clerk user deletion with 404 idempotency", 
       if (!(key in original)) delete process.env[key];
     Object.assign(process.env, original);
   }
+});
+
+test("lantern gates events, enforces referrer policy, and allows only marketing paths", async (t) => {
+  const original = process.env;
+  process.env = { ...original, MAR_WEBSITE_COMING_SOON: "true" };
+  t.after(() => (process.env = original));
+  const { default: proxy, config } = await boundary("proxy.ts");
+  const base = "https://multiagentreviewer.com";
+  const call = (path: string, headers?: HeadersInit) =>
+    proxy(new NextRequest(base + path, { headers }), {});
+  const flag = "NEXT_PUBLIC_MAR_ANALYTICS_ENABLED";
+  const off =
+    "/lantern /lantern/e/ /lantern/static/array.js /Lantern/static/array.js";
+  delete process.env[flag];
+  for (const enabled of [undefined, "false"]) {
+    if (enabled) process.env[flag] = enabled;
+    for (const p of off.split(" ")) {
+      assert.ok(matches({ config, url: p }), p);
+      const r = await call(p);
+      assert.equal(r.status, 404);
+      assert.equal(r.headers.get("cache-control"), "no-store");
+    }
+  }
+  process.env[flag] = "true";
+  assert.equal((await call("/lantern/e/")).status, 503);
+  process.env.MAR_WEBSITE_COMING_SOON = "false";
+  const bad =
+    "/lantern /lantern/ /Lantern/static/array.js /lantern/api/projects/@current/";
+  for (const p of bad.split(" ")) assert.equal((await call(p)).status, 404);
+  const ip = "203.0.113.42";
+  const strip =
+    "cookie authorization proxy-authorization referer x-mar-authentication";
+  const { headers } = await call("/lantern/e/", {
+    ...Object.fromEntries(strip.split(" ").map((k) => [k, "x"])),
+    "x-forwarded-for": ip,
+  });
+  assert.equal(headers.get("x-middleware-next"), "1");
+  assert.equal(headers.get("x-middleware-override-headers"), "x-forwarded-for");
+  assert.equal(headers.get("x-middleware-request-x-forwarded-for"), ip);
+
+  for (const p of ["/install", "/connect", "/account"]) {
+    const r = await call(p + "/?a=1", { host: "evil.com" });
+    assert.equal(r.status, 308);
+    assert.equal(r.headers.get("location"), p + "?a=1");
+  }
+  const rp = async (p: string) =>
+    (await call(p)).headers.get("referrer-policy");
+  assert.equal(await rp("/sign-in"), "strict-origin");
+  assert.equal(await rp("/connect"), "no-referrer");
+
+  const { isAllowlistedMarketingPath: allow } = analytics;
+  const ok = "/ /lp /lp/x /docs /docs/install /contact /privacy /terms";
+  const no =
+    "/sign-in /sign-up /install /connect /account /account/download-renewal /get-started /api/releases /lantern/e/ /unknown";
+  for (const p of ok.split(" ")) assert.ok(allow(p), p);
+  for (const p of no.split(" ")) assert.ok(!allow(p), p);
+  const ref = {
+    $referrer: `${base}/sign-in?redirect_url=%2Fconnect%3Fcode%3Ds`,
+    $referring_domain: "multiagentreviewer.com",
+    $initial_referrer: "https://x.com/post",
+  };
+  analytics.sanitizeReferrerProperties(ref, base);
+  assert.equal(ref.$referrer, "$direct");
+  assert.equal(ref.$referring_domain, "$direct");
+  assert.equal(ref.$initial_referrer, "https://x.com/post");
 });

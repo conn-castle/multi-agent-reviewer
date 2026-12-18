@@ -10,7 +10,10 @@ import { licensing } from "../../lib/licensing-aws";
 import { licenseFailureDetails } from "../../lib/license-errors";
 import "./account.css";
 
-export const metadata: Metadata = { title: "Your account" };
+export const metadata: Metadata = {
+  title: "Your account",
+  referrer: "strict-origin",
+};
 export const dynamic = "force-dynamic";
 export default async function AccountPage() {
   if (!(await requestAuthenticationReady()))

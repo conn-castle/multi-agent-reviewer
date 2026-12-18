@@ -74,6 +74,7 @@ test("privacy page renders full customer-AWS boundary and vendor data disclosure
   assert.match(html, /<h1>Privacy Policy<\/h1>/);
   assert.match(html, /class="back" href="\/"/);
   assert.doesNotMatch(html, forbiddenPersonalOrPlaceholderPattern);
+  assert.doesNotMatch(html, /posthog/i);
 
   for (const required of [
     /Conn Castle Studios/,
@@ -88,6 +89,10 @@ test("privacy page renders full customer-AWS boundary and vendor data disclosure
     /SHA-256/,
     /request IP/i,
     /Amazon SES/,
+    /cookies, pixels, local storage/i,
+    /Do Not Track/i,
+    /Analytics, marketing, and advertising providers/,
+    /We do not sell your personal information\./,
     /href="\/contact"/,
     /href="\/terms"/,
   ]) {

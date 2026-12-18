@@ -13,6 +13,15 @@ const previewHeaders = {
   "Cache-Control": "private, no-store",
   "X-Robots-Tag": "noindex, nofollow",
 };
+const lanternStrippedHeaders = [
+  "cookie",
+  "authorization",
+  "proxy-authorization",
+  "referer",
+  authenticationDecisionHeader,
+];
+const lanternAllowedPath =
+  /^\/lantern\/(?:(?:e|s|batch|capture|decide|flags)(?:\/|$)|i\/|static\/|array\/)/;
 
 const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const canonicalHosts = new Set([
@@ -44,7 +53,7 @@ function isTrustedPreviewHost(parsed: URL, request: NextRequest): boolean {
   return false;
 }
 
-function safePreviewRedirectURL(request: NextRequest): URL {
+function safeRedirectURL(request: NextRequest): URL {
   const fallbackOrigin = request.nextUrl.origin;
   const protocol = request.nextUrl.protocol === "https:" ? "https:" : "http:";
   const rawHost = request.headers.get("host");
@@ -74,7 +83,6 @@ function safePreviewRedirectURL(request: NextRequest): URL {
   const url = new URL(baseOrigin);
   url.pathname = safePath;
   url.search = request.nextUrl.search;
-  url.searchParams.delete("preview");
   if (url.origin !== baseOrigin) return new URL("/", baseOrigin);
   return url;
 }
@@ -83,9 +91,21 @@ export default async function proxy(
   request: NextRequest,
   event: NextFetchEvent,
 ) {
-  const comingSoon = process.env.MAR_WEBSITE_COMING_SOON !== "false";
   const pathname = request.nextUrl.pathname;
-  const apiRequest = pathname.startsWith("/api/");
+  // Next's external rewrites match case-insensitively.
+  const lanternRequest = /^\/lantern(?:\/|$)/i.test(pathname);
+  if (
+    lanternRequest &&
+    process.env.NEXT_PUBLIC_MAR_ANALYTICS_ENABLED !== "true"
+  ) {
+    return new NextResponse(null, {
+      status: 404,
+      headers: { "Cache-Control": "no-store" },
+    });
+  }
+
+  const comingSoon = process.env.MAR_WEBSITE_COMING_SOON !== "false";
+  const apiRequest = lanternRequest || pathname.startsWith("/api/");
   const machineRequest =
     pathname === "/api/releases" ||
     pathname === "/api/releases/latest" ||
@@ -104,7 +124,8 @@ export default async function proxy(
       !apiRequest &&
       (flag === "1" || flag === "0")
     ) {
-      const url = safePreviewRedirectURL(request);
+      const url = safeRedirectURL(request);
+      url.searchParams.delete("preview");
       const response = NextResponse.redirect(url, {
         status: 303,
         headers: previewHeaders,
@@ -132,6 +153,32 @@ export default async function proxy(
             },
           });
     }
+  }
+
+  if (lanternRequest) {
+    if (!lanternAllowedPath.test(pathname)) {
+      return new NextResponse(null, {
+        status: 404,
+        headers: comingSoon ? previewHeaders : { "Cache-Control": "no-store" },
+      });
+    }
+    const headers = new Headers(request.headers);
+    for (const name of lanternStrippedHeaders) headers.delete(name);
+    return NextResponse.next({ request: { headers } });
+  }
+
+  if (pathname.length > 1 && pathname.endsWith("/")) {
+    const location =
+      "/" +
+      pathname
+        .replace(/^[/\\]+/, "")
+        .replaceAll("\\", "/")
+        .replace(/\/+$/, "") +
+      request.nextUrl.search;
+    return new NextResponse(null, {
+      status: 308,
+      headers: { ...(comingSoon ? previewHeaders : {}), Location: location },
+    });
   }
 
   const authRoute =
@@ -167,6 +214,14 @@ export default async function proxy(
       (await clerkMiddleware(() => forward("ready"))(request, event)) ??
       response;
   }
+  if (authRoute) {
+    response.headers.set(
+      "Referrer-Policy",
+      pathname === "/connect" || pathname === "/account/download-renewal"
+        ? "no-referrer"
+        : "strict-origin",
+    );
+  }
   if (comingSoon) {
     for (const [name, value] of Object.entries(previewHeaders))
       response.headers.set(name, value);
@@ -181,5 +236,7 @@ export const config = {
     "/sign-in/:path*",
     "/sign-up/:path*",
     "/api/:path*",
+    "/:lantern([lL][aA][nN][tT][eE][rR][nN])",
+    "/:lantern([lL][aA][nN][tT][eE][rR][nN])/:path*",
   ],
 };

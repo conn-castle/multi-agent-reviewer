@@ -76,6 +76,7 @@ function load(directory: string) {
 test("Amplify's runtime config contains only approved non-secret values", () => {
   const { directory, result } = run({
     MAR_WEBSITE_COMING_SOON: "true",
+    NEXT_PUBLIC_MAR_ANALYTICS_ENABLED: "true",
     MAR_GITHUB_OAUTH_CLIENT_ID: "Ov23li0TX4SVLsZcnvo7",
     MAR_GITHUB_OAUTH_SECRET_PARAMETER: "/test/server-profile-secret",
     MAR_STRIPE_PORTAL_CONFIGURATION_ID: "bpc_test123",
@@ -92,6 +93,7 @@ test("Amplify's runtime config contains only approved non-secret values", () => 
   assert.deepEqual(load(directory).config, {
     ...config,
     MAR_WEBSITE_COMING_SOON: "true",
+    NEXT_PUBLIC_MAR_ANALYTICS_ENABLED: "true",
     MAR_GITHUB_OAUTH_CLIENT_ID: "Ov23li0TX4SVLsZcnvo7",
     MAR_GITHUB_OAUTH_SECRET_PARAMETER: "/test/server-profile-secret",
     MAR_STRIPE_PORTAL_CONFIGURATION_ID: "bpc_test123",
@@ -104,9 +106,15 @@ test("Amplify's runtime config contains only approved non-secret values", () => 
 });
 
 test("coming-soon configuration accepts explicit launch and rejects invalid flags", () => {
-  const launch = run({ MAR_WEBSITE_COMING_SOON: "false" });
+  const flag = "NEXT_PUBLIC_MAR_ANALYTICS_ENABLED";
+  const launch = run({ MAR_WEBSITE_COMING_SOON: "false", [flag]: "false" });
   assert.equal(launch.result.status, 0, launch.result.stderr);
-  assert.equal(load(launch.directory).config.MAR_WEBSITE_COMING_SOON, "false");
+  const { config } = load(launch.directory);
+  assert.equal(config.MAR_WEBSITE_COMING_SOON, "false");
+  assert.equal(config[flag], "false");
+  const bad = run({ [flag]: "off" });
+  assert.notEqual(bad.result.status, 0);
+  assert.match(bad.result.stderr, /Invalid.*NEXT_PUBLIC_MAR_ANALYTICS_ENABLED/);
   const invalid = run({ MAR_WEBSITE_COMING_SOON: "off" });
   assert.notEqual(invalid.result.status, 0);
   assert.match(

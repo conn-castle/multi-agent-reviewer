@@ -11,7 +11,10 @@ import "./install.css";
 import InstallationCleanup from "../../components/InstallationCleanup";
 import InstallationIntro from "../../components/InstallationIntro";
 
-export const metadata: Metadata = { title: "Install in AWS" };
+export const metadata: Metadata = {
+  title: "Install in AWS",
+  referrer: "strict-origin",
+};
 export const dynamic = "force-dynamic";
 export default async function Install({
   searchParams,

@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
+import MarketingAnalytics from "../components/MarketingAnalytics";
 import SiteFrame from "../components/SiteFrame";
 import "./globals.css";
 
@@ -48,6 +49,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     <html lang="en">
       <body>
         <SiteFrame>{children}</SiteFrame>
+        <MarketingAnalytics />
       </body>
     </html>
   );

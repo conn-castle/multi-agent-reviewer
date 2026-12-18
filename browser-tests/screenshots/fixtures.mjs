@@ -157,7 +157,7 @@ export function processes(directory) {
   };
 }
 
-export async function websiteFixture(directory, start) {
+export async function websiteFixture(directory, start, env = {}) {
   const project = join(directory, 'site');
   await mkdir(project);
   // Copy only the code and assets, so local dotenv files can never be loaded.
@@ -199,7 +199,7 @@ export default config;
     'node_modules/next/dist/bin/next', 'dev', '--webpack', '--hostname', '127.0.0.1', '--port', '0',
   ], {
     cwd: project,
-    env: { PATH: process.env.PATH, NEXT_TELEMETRY_DISABLED: '1', MAR_WEBSITE_COMING_SOON: 'true' },
+    env: { PATH: process.env.PATH, NEXT_TELEMETRY_DISABLED: '1', MAR_WEBSITE_COMING_SOON: 'true', ...env },
   }, /Local:\s+(http:\/\/127\.0\.0\.1:\d+)/);
 }
 

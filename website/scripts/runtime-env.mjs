@@ -15,6 +15,7 @@ const required = [
   "MAR_STRIPE_SECRET_PARAMETER",
   "MAR_STRIPE_WEBHOOK_SECRET_PARAMETER",
 ];
+const flags = ["MAR_WEBSITE_COMING_SOON", "NEXT_PUBLIC_MAR_ANALYTICS_ENABLED"];
 const optional = [
   "MAR_UPGRADE_CATALOG",
   "MAR_GITHUB_OAUTH_CLIENT_ID",
@@ -22,17 +23,17 @@ const optional = [
   "MAR_INSTALLATION_BUCKET",
   "MAR_INSTALLATION_RELEASE_PARAMETER",
   "MAR_STRIPE_PORTAL_CONFIGURATION_ID",
-  "MAR_WEBSITE_COMING_SOON",
+  ...flags,
   "NEXT_PUBLIC_CLERK_SIGN_IN_URL",
   "NEXT_PUBLIC_CLERK_SIGN_UP_URL",
   "NEXT_PUBLIC_CLERK_SIGN_IN_FALLBACK_REDIRECT_URL",
   "NEXT_PUBLIC_CLERK_SIGN_UP_FALLBACK_REDIRECT_URL",
 ];
-if (
-  process.env.MAR_WEBSITE_COMING_SOON !== undefined &&
-  !["true", "false"].includes(process.env.MAR_WEBSITE_COMING_SOON)
-)
-  throw new Error("Invalid Amplify configuration: MAR_WEBSITE_COMING_SOON");
+for (const name of flags) {
+  const value = process.env[name];
+  if (value !== undefined && !["true", "false"].includes(value))
+    throw new Error(`Invalid Amplify configuration: ${name}`);
+}
 if (
   process.env.MAR_STRIPE_PRICE_ID !== undefined &&
   process.env.MAR_STRIPE_PRICE_ID !== "" &&

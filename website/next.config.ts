@@ -19,6 +19,7 @@ const contentSecurityPolicy = [
 const config: NextConfig = {
   agentRules: false,
   poweredByHeader: false,
+  skipTrailingSlashRedirect: true,
   allowedDevOrigins: process.env.MAR_WEBSITE_DEV_HOST
     ? [process.env.MAR_WEBSITE_DEV_HOST]
     : [],
@@ -31,6 +32,22 @@ const config: NextConfig = {
     "@aws-sdk/client-ssm",
     "@aws-sdk/s3-request-presigner",
   ],
+  async rewrites() {
+    return [
+      {
+        source: "/lantern/static/:path*",
+        destination: "https://us-assets.i.posthog.com/static/:path*",
+      },
+      {
+        source: "/lantern/array/:path*",
+        destination: "https://us-assets.i.posthog.com/array/:path*",
+      },
+      {
+        source: "/lantern/:path*",
+        destination: "https://us.i.posthog.com/:path*",
+      },
+    ];
+  },
   async headers() {
     return [
       {
