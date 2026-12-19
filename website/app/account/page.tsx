@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { requestAuthenticationReady } from "../../lib/request-authentication";
 import AuthUnavailable from "../../components/AuthUnavailable";
@@ -8,6 +9,7 @@ import AccountWorkspace, {
 import { accountStore } from "../../lib/account-store";
 import { licensing } from "../../lib/licensing-aws";
 import { licenseFailureDetails } from "../../lib/license-errors";
+import { recordAccountAcquisition } from "../../lib/server-analytics";
 import "./account.css";
 
 export const metadata: Metadata = {
@@ -28,8 +30,16 @@ export default async function AccountPage() {
   if (!owner) redirect("/sign-in");
   async function load(owner: string): Promise<InitialAccountState> {
     try {
-      const workspace = await accountStore().workspace(owner);
-      const service = await licensing();
+      const store = accountStore();
+      const workspace = await store.workspace(owner);
+      const [service] = await Promise.all([
+        licensing(),
+        recordAccountAcquisition(
+          store,
+          workspace.account.id,
+          (await headers()).get("cookie"),
+        ),
+      ]);
       const [trial, installations] = await Promise.all([
         service.accountTrial(workspace.account.id),
         service.installations(workspace.account),

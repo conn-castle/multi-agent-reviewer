@@ -1,4 +1,5 @@
 import { requestOrigin } from "./request-origin.ts";
+import { recordAccountAcquisition } from "./server-analytics.ts";
 import {
   AccountError,
   accountConflict,
@@ -184,8 +185,15 @@ export async function handleAccount(
     }
     operation = "storage";
     const store = deps.store();
-    if (action === "workspace")
-      return reply(200, publicWorkspace(await store.workspace(owner)));
+    if (action === "workspace") {
+      const workspace = await store.workspace(owner);
+      await recordAccountAcquisition(
+        store,
+        workspace.account.id,
+        request.headers.get("cookie"),
+      );
+      return reply(200, publicWorkspace(workspace));
+    }
     operation = "validate";
     const value = await body(request);
     if (action === "github/lookup") {

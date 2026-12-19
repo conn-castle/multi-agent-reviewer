@@ -4,9 +4,15 @@ import {
   AccountError,
   accountConflict,
   type AccountRecord,
+  type AccountStore,
   type GitHubAccount,
 } from "./account.ts";
 import type { AccountTrial, BillingLicense } from "./licensing.ts";
+import {
+  logAnalyticsError,
+  readAcquisition,
+  type FirstPaymentProperties,
+} from "./server-analytics.ts";
 import {
   effectiveSummaryStatus,
   projectBillingLicense,
@@ -40,6 +46,11 @@ export type StripeBillingDependencies = {
   portalConfigurationId?: string;
   lookupGitHub: (login: string) => Promise<GitHubAccount>;
   limitLookup?: (owner: string) => Promise<void>;
+  getAcquisition?: AccountStore["getAcquisition"];
+  onFirstPayment?(
+    accountId: string,
+    properties: FirstPaymentProperties,
+  ): Promise<void>;
   now?: () => number;
 };
 
@@ -245,6 +256,8 @@ export class StripeBillingService {
   private portalConfigurationId?: string;
   readonly lookupGitHub: (login: string) => Promise<GitHubAccount>;
   readonly limitLookup?: (owner: string) => Promise<void>;
+  readonly getAcquisition?: StripeBillingDependencies["getAcquisition"];
+  readonly onFirstPayment?: StripeBillingDependencies["onFirstPayment"];
   readonly now: () => number;
 
   constructor(deps: StripeBillingDependencies) {
@@ -254,6 +267,8 @@ export class StripeBillingService {
     this.portalConfigurationId = deps.portalConfigurationId;
     this.lookupGitHub = deps.lookupGitHub;
     this.limitLookup = deps.limitLookup;
+    this.getAcquisition = deps.getAcquisition;
+    this.onFirstPayment = deps.onFirstPayment;
     this.now = deps.now ?? Date.now;
   }
 
@@ -337,6 +352,7 @@ export class StripeBillingService {
     account: AccountRecord,
     origin: string,
     expectedRevision: number,
+    onInitialCheckout?: () => Promise<void>,
   ): Promise<{ url: string; session_id: string; operation_id: string }> {
     return this.store.withBillingLock(account.id, async (lease) => {
       const nowMs = this.now();
@@ -384,12 +400,25 @@ export class StripeBillingService {
       let billingRecord =
         storedBilling?.data ?? defaultBillingRecord(account.id, nowMs);
       if (!billingRecord.stripeCustomerId) {
+        await onInitialCheckout?.();
         const customer = await this.stripe.customers.create(
-          {
-            metadata: { mar_account_id: account.id },
-          },
+          { metadata: { mar_account_id: account.id } },
           { idempotencyKey: `mar_cust_${account.id}` },
         );
+        // Attribution can arrive between retries of the same customer creation.
+        const attribution = await readAcquisition(
+          account.id,
+          this.getAcquisition,
+        );
+        if (attribution) {
+          try {
+            await this.stripe.customers.update(customer.id, {
+              metadata: attribution,
+            });
+          } catch (error) {
+            logAnalyticsError("stripe_acquisition_update_failed", error);
+          }
+        }
         billingRecord = {
           ...billingRecord,
           stripeCustomerId: customer.id,
@@ -2031,7 +2060,7 @@ export class StripeBillingService {
       updatedAt: nowMs,
     };
 
-    return this.store.reconcileBillingTx({
+    const saved = await this.store.reconcileBillingTx({
       lease: params.lease,
       billing: nextRecord,
       beforeBilling: params.beforeBilling,
@@ -2041,6 +2070,27 @@ export class StripeBillingService {
       voidPendingSeats,
       updatePendingSeats,
     });
+
+    const { onFirstPayment } = this;
+    if (
+      onFirstPayment &&
+      !prev.hasEverPaid &&
+      hasEverPaid &&
+      latestInvoice?.status === "paid" &&
+      latestInvoice.amount_paid > 0 &&
+      typeof latestInvoice.currency === "string" &&
+      latestInvoice.currency.length > 0
+    ) {
+      const properties = {
+        amount_minor: latestInvoice.amount_paid,
+        currency: latestInvoice.currency,
+        seat_count: itemQty,
+      };
+      params.lease.afterUnlock.push(() =>
+        onFirstPayment(params.accountId, properties),
+      );
+    }
+    return saved;
   }
 
   async reconcileBillingAccounts(options?: {

@@ -77,6 +77,7 @@ test("Amplify's runtime config contains only approved non-secret values", () => 
   const { directory, result } = run({
     MAR_WEBSITE_COMING_SOON: "true",
     NEXT_PUBLIC_MAR_ANALYTICS_ENABLED: "true",
+    MAR_ANALYTICS_ENABLED: "false",
     MAR_GITHUB_OAUTH_CLIENT_ID: "Ov23li0TX4SVLsZcnvo7",
     MAR_GITHUB_OAUTH_SECRET_PARAMETER: "/test/server-profile-secret",
     MAR_STRIPE_PORTAL_CONFIGURATION_ID: "bpc_test123",
@@ -94,6 +95,7 @@ test("Amplify's runtime config contains only approved non-secret values", () => 
     ...config,
     MAR_WEBSITE_COMING_SOON: "true",
     NEXT_PUBLIC_MAR_ANALYTICS_ENABLED: "true",
+    MAR_ANALYTICS_ENABLED: "false",
     MAR_GITHUB_OAUTH_CLIENT_ID: "Ov23li0TX4SVLsZcnvo7",
     MAR_GITHUB_OAUTH_SECRET_PARAMETER: "/test/server-profile-secret",
     MAR_STRIPE_PORTAL_CONFIGURATION_ID: "bpc_test123",
@@ -107,14 +109,22 @@ test("Amplify's runtime config contains only approved non-secret values", () => 
 
 test("coming-soon configuration accepts explicit launch and rejects invalid flags", () => {
   const flag = "NEXT_PUBLIC_MAR_ANALYTICS_ENABLED";
-  const launch = run({ MAR_WEBSITE_COMING_SOON: "false", [flag]: "false" });
+  const launch = run({
+    MAR_WEBSITE_COMING_SOON: "false",
+    [flag]: "false",
+    MAR_ANALYTICS_ENABLED: "true",
+  });
   assert.equal(launch.result.status, 0, launch.result.stderr);
   const { config } = load(launch.directory);
   assert.equal(config.MAR_WEBSITE_COMING_SOON, "false");
   assert.equal(config[flag], "false");
-  const bad = run({ [flag]: "off" });
-  assert.notEqual(bad.result.status, 0);
-  assert.match(bad.result.stderr, /Invalid.*NEXT_PUBLIC_MAR_ANALYTICS_ENABLED/);
+  assert.equal(config.MAR_ANALYTICS_ENABLED, "true");
+  for (const name of [flag, "MAR_ANALYTICS_ENABLED"]) {
+    const bad = run({ [name]: "off" });
+    assert.notEqual(bad.result.status, 0);
+    assert.match(bad.result.stderr, new RegExp(`Invalid.*${name}`));
+    assert.equal(existsSync(bad.directory + "/.env.production"), false);
+  }
   const invalid = run({ MAR_WEBSITE_COMING_SOON: "off" });
   assert.notEqual(invalid.result.status, 0);
   assert.match(

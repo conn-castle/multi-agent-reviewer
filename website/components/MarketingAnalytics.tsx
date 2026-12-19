@@ -3,12 +3,12 @@
 import { usePathname } from "next/navigation";
 import { useEffect } from "react";
 import {
+  captureFirstTouchCookie,
   isAllowlistedMarketingPath,
   isSensitiveSameOriginUrl,
+  posthogToken,
   sanitizeReferrerProperties,
 } from "../lib/marketing-analytics";
-
-const posthogToken = "phc_BHtwwAqkFjpvoWoJ2KwLTeRK9W9k5SWLw8ENhUZW2web";
 
 let initialized = false;
 
@@ -24,13 +24,21 @@ export default function MarketingAnalytics() {
 
   useEffect(() => {
     if (
-      initialized ||
       process.env.NEXT_PUBLIC_MAR_ANALYTICS_ENABLED !== "true" ||
       !isAllowlistedMarketingPath(pathname) ||
       !isMarketingDocument()
     ) {
       return;
     }
+
+    const cookie = captureFirstTouchCookie(
+      window.location.href,
+      document.referrer,
+      document.cookie,
+    );
+    if (cookie) document.cookie = cookie;
+
+    if (initialized) return;
 
     import("posthog-js")
       .then(({ default: posthog }) => {

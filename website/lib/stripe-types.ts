@@ -192,6 +192,10 @@ export type StripeGateway = {
       params: Stripe.CustomerCreateParams,
       options?: Stripe.RequestOptions,
     ): Promise<Stripe.Customer>;
+    update(
+      id: string,
+      params: Stripe.CustomerUpdateParams,
+    ): Promise<Stripe.Customer>;
   };
   checkout: {
     sessions: {

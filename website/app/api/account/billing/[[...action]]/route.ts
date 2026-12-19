@@ -2,6 +2,7 @@ import { AccountError } from "../../../../../lib/account";
 import { accountStore } from "../../../../../lib/account-store";
 import { safely } from "../../../../../lib/license-http";
 import { requestAuthenticationReady } from "../../../../../lib/request-authentication";
+import { recordAccountAcquisition } from "../../../../../lib/server-analytics";
 import { stripeBillingService } from "../../../../../lib/stripe-aws";
 import {
   handleAccountBilling,
@@ -26,11 +27,18 @@ async function handle(request: Request) {
         "Sign in to manage billing.",
       );
     }
+    const store = accountStore();
     const [service, account] = await Promise.all([
       stripeBillingService(),
-      accountStore().ownerAccount(owner),
+      store.ownerAccount(owner),
     ]);
-    return handleAccountBilling(request, service, account);
+    return handleAccountBilling(request, service, account, () =>
+      recordAccountAcquisition(
+        store,
+        account.id,
+        request.headers.get("cookie"),
+      ),
+    );
   });
 }
 

@@ -1054,3 +1054,61 @@ test("lantern gates events, enforces referrer policy, and allows only marketing 
   assert.equal(ref.$referring_domain, "$direct");
   assert.equal(ref.$initial_referrer, "https://x.com/post");
 });
+
+test("first touch preserves only public campaign and referrer fields", () => {
+  const base = "https://multiagentreviewer.com";
+  const { captureFirstTouchCookie: cap, parseAcquisitionCookie: parse } =
+    analytics;
+  const first = cap(
+    `${base}/docs/install?utm_source=%20hn%20&utm_campaign=${"c".repeat(250)}&gclid=g1&ignored=x`,
+    "https://news.ycombinator.com/item?id=123#top",
+  );
+  assert.ok(first?.endsWith("; Path=/; SameSite=Lax; Max-Age=2592000; Secure"));
+  assert.deepEqual(parse(first, base), {
+    utm_source: "hn",
+    utm_campaign: "c".repeat(200),
+    gclid: "g1",
+    landing_path: "/docs/install",
+    initial_referrer: "https://news.ycombinator.com",
+  });
+  assert.equal(cap(`${base}/?utm_source=g`, null, first), null);
+  const lp = cap("http://localhost:3000/lp/demo", null, "mar_acq=%x");
+  assert.ok(lp && !lp.includes("; Secure"));
+  assert.deepEqual(parse(lp), { landing_path: "/lp/demo" });
+  const direct = cap(`${base}/`, `${base}/connect?code=s`);
+  assert.deepEqual(parse(direct), { landing_path: "/" });
+  assert.equal(cap(`${base}/docs?utm_source=g`, null, direct), null);
+  assert.equal(cap(`${base}/sign-in?utm_source=x`), null);
+  const cookie = (fields: object) =>
+    `mar_acq=${encodeURIComponent(JSON.stringify(fields))}`;
+  assert.equal(parse("mar_acq=bad"), null);
+  assert.equal(parse(cookie({ gclid: "a".repeat(3073) })), null);
+  const invalid = {
+    landing_path: "/account",
+    initial_referrer: `${base}/connect`,
+  };
+  assert.equal(parse(cookie(invalid), base), null);
+
+  const repo = "https://github.com/acme/secret-repo/pull/42";
+  const query = {
+    utm_medium: "alice@example.com",
+    utm_content: "/connect?code=secret",
+    gclid: "%2Fconnect%3Fcode%3Dsecret",
+    utm_campaign: "redirect_url=%2Fconnect%3Fcode%3Dsecret",
+    utm_source: `${base}/account?private=1`,
+    utm_term: "ghp_syntheticToken12345",
+  };
+  const captured = cap(`${base}/?${new URLSearchParams(query)}`, repo);
+  assert.ok(captured);
+  const raw = decodeURIComponent(
+    captured.split(";")[0].slice("mar_acq=".length),
+  );
+  assert.deepEqual(JSON.parse(raw), {
+    landing_path: "/",
+    initial_referrer: "https://github.com",
+  });
+  const supplied = cookie({ ...query, initial_referrer: repo });
+  assert.deepEqual(parse(supplied, base), {
+    initial_referrer: "https://github.com",
+  });
+});

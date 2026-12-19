@@ -3,6 +3,7 @@ import { KMSClient, EncryptCommand, DecryptCommand } from "@aws-sdk/client-kms";
 import { authenticationConfigured } from "./auth.ts";
 import { accountStore } from "./account-store.ts";
 import { LicenseStore } from "./license-store.ts";
+import { captureServerConversion } from "./server-analytics.ts";
 import { billingLicenseForAccount } from "./stripe-aws.ts";
 import {
   Licensing,
@@ -266,6 +267,10 @@ export async function licensing() {
       },
       account: (id) => accountStore().account(id),
       billing: billingLicenseForAccount,
+      onTrialStarted: (accountId) =>
+        captureServerConversion("commercial_trial_started", accountId, (id) =>
+          accountStore().getAcquisition(id),
+        ),
       now: Date.now,
       origin: "https://multiagentreviewer.com",
     }),

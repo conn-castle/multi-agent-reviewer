@@ -18,6 +18,10 @@ import {
   type AccountWorkspace,
   type GitHubAccount,
 } from "./account.ts";
+import {
+  sanitizeAcquisition,
+  type AcquisitionAttribution,
+} from "./marketing-analytics.ts";
 
 type Item = Record<string, AttributeValue>;
 const key = (pk: string, sk: string) => ({ pk: { S: pk }, sk: { S: sk } });
@@ -257,6 +261,55 @@ export class DynamoAccountStore implements AccountStore {
     if (!item) throw new Error("The registered licensing account is missing.");
     return accountFrom(item);
   }
+  async saveAcquisition(
+    accountId: string,
+    attribution: AcquisitionAttribution,
+  ) {
+    const clean = sanitizeAcquisition(attribution);
+    if (!clean) return;
+    const pk = `account/${accountId}`;
+    if (await this.get(pk, "acquisition")) return;
+    const billing = await this.get(pk, "billing");
+    if (
+      billing?.data?.S &&
+      (JSON.parse(billing.data.S) as SeatGatingBillingRecord).hasEverPaid
+    )
+      return;
+    try {
+      await this.mutate([
+        {
+          ConditionCheck: {
+            TableName: this.table,
+            Key: key(pk, "account"),
+            ConditionExpression: "attribute_exists(pk)",
+          },
+        },
+        this.billingVersionCheck(accountId, billing),
+        {
+          Put: {
+            TableName: this.table,
+            ConditionExpression: "attribute_not_exists(pk)",
+            Item: {
+              ...key(pk, "acquisition"),
+              ...Object.fromEntries(
+                Object.entries(clean).map(([k, v]) => [k, { S: v }]),
+              ),
+            },
+          },
+        },
+      ]);
+    } catch (error) {
+      if (!(error instanceof AccountError && error.code === "account_changed"))
+        throw error;
+    }
+  }
+  async getAcquisition(accountId: string) {
+    const item = await this.get(`account/${accountId}`, "acquisition");
+    if (!item) return null;
+    return sanitizeAcquisition(
+      Object.fromEntries(Object.entries(item).map(([k, v]) => [k, v.S])),
+    );
+  }
   private revisionUpdate(account: AccountRecord): TransactWriteItem {
     return {
       Update: {
@@ -303,6 +356,12 @@ export class DynamoAccountStore implements AccountStore {
         );
       }
     }
+    return this.billingVersionCheck(accountId, billingItem);
+  }
+  private billingVersionCheck(
+    accountId: string,
+    billingItem?: Item,
+  ): TransactWriteItem {
     if (!billingItem) {
       return {
         ConditionCheck: {

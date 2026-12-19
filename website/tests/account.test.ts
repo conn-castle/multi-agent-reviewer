@@ -486,3 +486,26 @@ test("POST /api/account/github/{add,remove} rejects with 409 subscription_active
   assert.equal(lookupOk.status, 200);
   assert.equal(f.lookups(), 2);
 });
+
+test("GET /api/account copies valid mar_acq cookie best-effort only when MAR_ANALYTICS_ENABLED=true", async (t) => {
+  const original = process.env;
+  t.after(() => (process.env = original));
+  process.env = { ...original };
+  delete process.env.MAR_ANALYTICS_ENABLED;
+  t.mock.method(console, "error", () => {});
+  const f = fixture();
+  const saved: unknown[] = [];
+  f.deps.store().saveAcquisition = async (id, attribution) => {
+    if (saved.length) throw new Error("ddb");
+    saved.push({ id, attribution });
+  };
+  const attribution = { utm_source: "hn", landing_path: "/lp/a" };
+  const cookie = `mar_acq=${encodeURIComponent(JSON.stringify({ ...attribution, extra: "x" }))}`;
+  const visit = () => f.call("", undefined, { cookie });
+  const { account } = await (await visit()).json();
+  assert.equal(saved.length, 0);
+  process.env.MAR_ANALYTICS_ENABLED = "true";
+  assert.equal((await visit()).status, 200);
+  assert.deepEqual(saved, [{ id: account.id, attribution }]);
+  assert.equal((await visit()).status, 200);
+});

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { requestAuthenticationReady } from "../../lib/request-authentication";
 import ClerkShell from "../../components/ClerkShell";
@@ -6,6 +7,7 @@ import { PublicFrame } from "../../components/SiteFrame";
 import InstallationWorkspace from "../../components/InstallationWorkspace";
 import { accountStore } from "../../lib/account-store";
 import { licensing } from "../../lib/licensing-aws";
+import { recordAccountAcquisition } from "../../lib/server-analytics";
 import "../account/account.css";
 import "./install.css";
 import InstallationCleanup from "../../components/InstallationCleanup";
@@ -54,8 +56,16 @@ export default async function Install({
     // summary is unavailable. A licensing read does not block a new setup.
     let commercialRelevant = true;
     try {
-      const workspace = await accountStore().workspace(user.id);
-      const service = await licensing();
+      const store = accountStore();
+      const workspace = await store.workspace(user.id);
+      const [service] = await Promise.all([
+        licensing(),
+        recordAccountAcquisition(
+          store,
+          workspace.account.id,
+          (await headers()).get("cookie"),
+        ),
+      ]);
       const [trial, installations] = await Promise.all([
         service.accountTrial(workspace.account.id),
         service.installations(workspace.account),

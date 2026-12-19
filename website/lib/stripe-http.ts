@@ -130,6 +130,7 @@ export async function handleAccountBilling(
   request: Request,
   service: StripeBillingService,
   account: AccountRecord,
+  onInitialCheckout?: () => Promise<void>,
 ): Promise<Response> {
   const { pathname, method } = validateBillingRouteBoundary(request);
   if (method === "GET") {
@@ -145,7 +146,12 @@ export async function handleAccountBilling(
       const revision = assertRevision(body.revision);
       return json(
         200,
-        await service.createCheckoutSession(account, origin, revision),
+        await service.createCheckoutSession(
+          account,
+          origin,
+          revision,
+          onInitialCheckout,
+        ),
       );
     }
 

@@ -33,7 +33,9 @@ export type Stored<T> = {
   data: T;
 };
 
-export type BillingLease = Stored<{ token: string; until: number }>;
+export type BillingLease = Stored<{ token: string; until: number }> & {
+  afterUnlock: Array<() => Promise<void>>;
+};
 
 const key = (pk: string, sk: string) => ({ pk: { S: pk }, sk: { S: sk } });
 
@@ -265,6 +267,7 @@ export class StripeBillingStore {
       sk: "value",
       version: (previous?.version ?? -1) + 1,
       data: leaseData,
+      afterUnlock: [],
     };
 
     try {
@@ -299,6 +302,19 @@ export class StripeBillingStore {
               level: "error",
               event: "billing_lock_release_failed",
               lease_expires_at: new Date(lease.data.until).toISOString(),
+              ...licenseFailureDetails(error),
+            }),
+          );
+        }
+      }
+      for (const callback of lease.afterUnlock) {
+        try {
+          await callback();
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              event: "billing_after_unlock_failed",
               ...licenseFailureDetails(error),
             }),
           );

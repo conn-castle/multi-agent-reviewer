@@ -346,6 +346,8 @@ test(
 
       // Successful delete cleans all owned items and preserves license-key + revoke job.
       await store.deleteAccount(latest, markClerkDeleted, now);
+      await store.saveAcquisition(account.id, { utm_source: "late" });
+      assert.equal(await store.getAcquisition(account.id), null);
       assert.equal(clerkDeleted, true);
       assert.equal(await get(`owner/${account.owner}`, "account"), undefined);
       assert.equal(await get(`account/${account.id}`, "account"), undefined);

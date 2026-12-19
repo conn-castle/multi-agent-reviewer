@@ -139,6 +139,7 @@ export type LicensingDependencies = {
   delivery: Delivery;
   account(id: string): Promise<AccountRecord>;
   billing?(accountId: string): Promise<BillingLicense | null>;
+  onTrialStarted?(accountId: string): Promise<void>;
   now(): number;
   origin: string;
 };
@@ -1003,11 +1004,18 @@ export class Licensing {
             ? [change(`trial/${account}`, { started: effectiveStart }, before)]
             : []),
         ]);
-        return this.license(registration);
       } catch (failure) {
-        if (!(failure instanceof AccountError && failure.status === 409))
-          throw failure;
+        if (failure instanceof AccountError && failure.status === 409) continue;
+        throw failure;
       }
+      const result = await this.license(registration);
+      if (
+        !before &&
+        (result.status === "trial_active" || result.status === "trial_expired")
+      ) {
+        await this.deps.onTrialStarted?.(account);
+      }
+      return result;
     }
     conflict();
   }

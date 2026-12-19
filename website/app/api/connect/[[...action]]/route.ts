@@ -1,3 +1,4 @@
+import { recordAccountAcquisition } from "../../../../lib/server-analytics";
 import { accountStore } from "../../../../lib/account-store";
 import { requestAuthenticationReady } from "../../../../lib/request-authentication";
 import { licensing } from "../../../../lib/licensing-aws";
@@ -15,11 +16,21 @@ function handle(request: Request) {
         error: "sign_in_required",
         message: "Sign in to your MAR account to approve this connection.",
       });
-    return handleConnect(
-      request,
-      await licensing(),
-      (await accountStore().workspace(owner)).account,
-    );
+    const service = await licensing();
+    const store = accountStore();
+    const { account } = await store.workspace(owner);
+    const response = await handleConnect(request, service, account);
+    if (
+      response.ok &&
+      request.method === "POST" &&
+      new URL(request.url).pathname === "/api/connect"
+    )
+      await recordAccountAcquisition(
+        store,
+        account.id,
+        request.headers.get("cookie"),
+      );
+    return response;
   });
 }
 export {

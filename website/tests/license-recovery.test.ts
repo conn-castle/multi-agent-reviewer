@@ -18,6 +18,7 @@ import {
   type Delivery,
 } from "../lib/licensing.ts";
 import { handleLicense } from "../lib/license-http.ts";
+import { captureServerConversion } from "../lib/server-analytics.ts";
 import { AccountError } from "../lib/account.ts";
 
 // SDK boundary fixture: persistent items and optimistic conditions, with an
@@ -174,8 +175,10 @@ test("trial HTTP boundary accepts bounded skew without extending first or existi
   let now = Date.parse("2026-10-11T04:00:00Z");
   const store = new LicenseStore(db.client, "fixture", () => now);
   let use: "commercial" | "noncommercial" = "commercial";
+  const onTrialStarted = t.mock.fn(async () => {});
   const service = new Licensing({
     store,
+    onTrialStarted,
     keys: {} as Keys,
     delivery: {} as Delivery,
     now: () => now,
@@ -256,6 +259,7 @@ test("trial HTTP boundary accepts bounded skew without extending first or existi
     operation = crypto.randomUUID();
   const started = await call(fast, operation);
   assert.equal(started.status, 200);
+  assert.equal(onTrialStarted.mock.callCount(), 1);
   const first = await started.json();
   assert.equal(first.trial_started_at, original);
   assert.equal(Date.parse(first.trial_ends_at), now + 14 * 24 * 60 * 60 * 1000);
@@ -288,6 +292,7 @@ test("trial HTTP boundary accepts bounded skew without extending first or existi
     Date.parse(corrected.trial_ends_at),
     Date.parse(earlier) + 14 * 24 * 60 * 60 * 1000,
   );
+  assert.equal(onTrialStarted.mock.callCount(), 1);
 });
 
 test("a stale lease release cannot clear a newer owner or mask the original outcome", async (t) => {
@@ -930,6 +935,13 @@ test("GET /api/license and POST /api/license/trial-start cover all 8 license sta
   let billingImpl: (id: string) => Promise<BillingLicense | null> = async () =>
     null;
 
+  const original = process.env;
+  t.after(() => (process.env = original));
+  process.env = { ...original, MAR_ANALYTICS_ENABLED: "true" };
+  const post = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("posthog down");
+  });
+
   const service = new Licensing({
     store,
     now: () => now,
@@ -945,6 +957,11 @@ test("GET /api/license and POST /api/license/trial-start cover all 8 license sta
       billingCalls++;
       return billingImpl(id);
     },
+    onTrialStarted: (id) =>
+      captureServerConversion("commercial_trial_started", id, async () => ({
+        utm_source: "hn",
+        landing_path: "/lp/launch",
+      })),
     delivery: {} as Delivery,
     keys: {
       verify: async (token: string) => {
@@ -1029,6 +1046,12 @@ test("GET /api/license and POST /api/license/trial-start cover all 8 license sta
     trial_started_at: "2026-10-11T04:00:00.000Z",
     trial_ends_at: "2026-10-25T04:00:00.000Z",
   });
+  const event = JSON.parse(String(post.mock.calls[0].arguments[1]?.body));
+  assert.equal(event.event, "commercial_trial_started");
+  assert.equal(event.distinct_id, accountId);
+  assert.equal(event.properties.$process_person_profile, false);
+  assert.equal(event.properties.product, "mar");
+  assert.equal(event.properties.utm_source, "hn");
 
   now = Date.parse("2026-10-25T04:00:01Z");
   res = await callLicense();
@@ -1128,6 +1151,10 @@ test("GET /api/license and POST /api/license/trial-start cover all 8 license sta
   }
 
   // 4. POST /api/license/trial-start succeeds when billing returns paid
+  // A delayed first trial request after payment must not emit a conversion.
+  await store.save([
+    change(`trial/${accountId}`, null, await store.get(`trial/${accountId}`)),
+  ]);
   billingImpl = async () => ({
     status: "paid",
     paid_through: "2026-11-09T12:00:00Z",
@@ -1140,6 +1167,7 @@ test("GET /api/license and POST /api/license/trial-start cover all 8 license sta
   assert.equal(res.status, 200);
   body = await res.json();
   assert.equal(body.status, "paid");
+  assert.equal(post.mock.callCount(), 1);
 
   // 5. billing throwing -> 503 licensing_unavailable
   billingImpl = async () => {

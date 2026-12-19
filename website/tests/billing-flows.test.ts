@@ -8,6 +8,7 @@ import type {
 import Stripe from "stripe";
 import { AccountError, type GitHubAccount } from "../lib/account.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
+import { captureServerConversion } from "../lib/server-analytics.ts";
 import { StripeBillingService } from "../lib/stripe-billing.ts";
 import { StripeBillingStore } from "../lib/stripe-store.ts";
 import { STRIPE_API_VERSION, type StripeGateway } from "../lib/stripe-types.ts";
@@ -340,9 +341,12 @@ class FakeStripeState {
         async create(params, options) {
           const idem = options?.idempotencyKey;
           if (idem && self.idempotencyResponses.has(`cust:${idem}`)) {
-            return self.idempotencyResponses.get(
-              `cust:${idem}`,
-            ) as Stripe.Customer;
+            const prior = self.idempotencyResponses.get(`cust:${idem}`) as {
+              params: Stripe.CustomerCreateParams;
+              customer: Stripe.Customer;
+            };
+            assert.deepEqual(params, prior.params);
+            return prior.customer;
           }
           const customer = {
             id: `cus_test_${self.nextId++}`,
@@ -350,8 +354,18 @@ class FakeStripeState {
             metadata: params.metadata ?? {},
           } as unknown as Stripe.Customer;
           self.customers.set(customer.id, customer);
-          if (idem) self.idempotencyResponses.set(`cust:${idem}`, customer);
+          if (idem)
+            self.idempotencyResponses.set(`cust:${idem}`, { params, customer });
           return customer;
+        },
+        async update(id, params) {
+          const customer = self.customers.get(id)!;
+          const updated = {
+            ...customer,
+            metadata: { ...customer.metadata, ...params.metadata },
+          } as Stripe.Customer;
+          self.customers.set(id, updated);
+          return updated;
         },
       },
       checkout: {
@@ -652,7 +666,7 @@ class FakeStripeState {
   }
 }
 
-function setupHarness() {
+function setupHarness(onFirstPayment?: StripeBillingService["onFirstPayment"]) {
   const dynamo = createInMemoryDynamoClient();
   const table = "mar-billing-unit";
   const accountStore = new DynamoAccountStore(dynamo, table);
@@ -683,21 +697,44 @@ function setupHarness() {
       return found;
     },
     now: () => stripeState.nowSec * 1000,
+    getAcquisition: (id) => accountStore.getAcquisition(id),
+    onFirstPayment,
   });
   return { accountStore, billingStore, stripeState, service, profiles };
 }
 
-test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants paid, completed webhook activates paid, Portal disables quantity edits, duplicate active blocked", async () => {
-  const { accountStore, service, stripeState, profiles } = setupHarness();
+test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants paid, completed webhook activates paid, Portal disables quantity edits, duplicate active blocked", async (t) => {
+  const original = process.env;
+  t.after(() => (process.env = original));
+  process.env = { ...original, MAR_ANALYTICS_ENABLED: "true" };
+  const post = t.mock.method(
+    globalThis,
+    "fetch",
+    async () => new Response(null, { status: 500 }),
+  );
+  t.mock.method(console, "error", () => {});
+  const { accountStore, billingStore, service, stripeState, profiles } =
+    setupHarness(async (id, properties) => {
+      // A concurrent billing request must be able to acquire the lock during delivery.
+      await billingStore.withBillingLock(id, async () => {});
+      await captureServerConversion(
+        "first_payment_received",
+        id,
+        (key) => accountStore.getAcquisition(key),
+        properties,
+      );
+    });
   let account = await accountStore.ownerAccount("owner_checkout");
-
-  // 0 selected accounts cannot start Checkout
-  await assert.rejects(
+  const start = (handoff?: () => Promise<void>) =>
     service.createCheckoutSession(
       account,
       "https://multiagentreviewer.com",
       account.revision,
-    ),
+      handoff,
+    );
+  // 0 selected accounts cannot start Checkout
+  await assert.rejects(
+    start(),
     (err: unknown) =>
       err instanceof AccountError && err.code === "no_accounts_selected",
   );
@@ -708,15 +745,39 @@ test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants p
   await accountStore.add(account, profiles.bob);
   account = await accountStore.ownerAccount("owner_checkout");
 
-  const checkout = await service.createCheckoutSession(
-    account,
-    "https://multiagentreviewer.com",
+  // Customer created, but its ID wasn't saved. Attribution arrives before retry.
+  t.mock.method(
+    billingStore,
+    "saveBilling",
+    async () => {
+      throw new Error("ddb");
+    },
+    { times: 1 },
+  );
+  await assert.rejects(start(), /ddb/);
+  const acquisition = { utm_source: "google", gclid: "g_1" };
+  const checkout = await start(() =>
+    accountStore.saveAcquisition(account.id, acquisition),
+  );
+  await accountStore.saveAcquisition(account.id, { utm_source: "overwrite" });
+  assert.deepEqual(await accountStore.getAcquisition(account.id), acquisition);
+  assert.equal(
+    (await accountStore.account(account.id)).revision,
     account.revision,
   );
+
+  assert.equal(stripeState.customers.size, 1);
   assert.match(checkout.url, /^https:\/\/checkout\.stripe\.test\//);
 
   // Incomplete checkout session -> subscription incomplete -> billingLicenseForAccount stays null (no premature grant!)
   const session = stripeState.sessions.get(checkout.session_id)!;
+  assert.deepEqual(
+    stripeState.customers.get(session.customer as string)?.metadata,
+    {
+      mar_account_id: account.id,
+      ...acquisition,
+    },
+  );
   const sub = stripeState.makeSub({
     customer: session.customer as string,
     quantity: 2,
@@ -741,6 +802,11 @@ test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants p
   });
   assert.equal(await service.billingLicenseForAccount(account.id), null);
 
+  assert.equal(post.mock.callCount(), 0);
+  const invoice = sub.latest_invoice as Stripe.Invoice;
+  invoice.status = "paid";
+  invoice.amount_paid = 1000;
+
   // Now payment succeeds and checkout completes
   sub.status = "active";
   session.payment_status = "paid";
@@ -758,6 +824,32 @@ test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants p
     webhookSecret: stripeState.webhookSecret,
     service,
   });
+
+  const [url, init] = post.mock.calls[0].arguments;
+  assert.equal(url, "https://us.i.posthog.com/i/v0/e/");
+  assert.deepEqual(JSON.parse(String(init?.body)), {
+    api_key: "phc_BHtwwAqkFjpvoWoJ2KwLTeRK9W9k5SWLw8ENhUZW2web",
+    event: "first_payment_received",
+    distinct_id: account.id,
+    properties: {
+      ...acquisition,
+      amount_minor: 1000,
+      currency: "usd",
+      seat_count: 2,
+      product: "mar",
+      $process_person_profile: false,
+    },
+  });
+  const paid = stripeState.signEvent("invoice.paid", { ...invoice });
+  await processStripeWebhook({
+    rawBody: paid.payload,
+    signature: paid.signature,
+    webhookSecret: stripeState.webhookSecret,
+    service,
+  });
+  delete process.env.MAR_ANALYTICS_ENABLED;
+  await captureServerConversion("first_payment_received", account.id);
+  assert.equal(post.mock.callCount(), 1);
 
   const license = await service.billingLicenseForAccount(account.id);
   assert.deepEqual(license, {
@@ -790,6 +882,39 @@ test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants p
     stripeState.portalConfigs[0].features.subscription_update.enabled,
     false,
   );
+});
+
+test("scheduled reconciliation only converts a paid, positive invoice with currency", async (t) => {
+  for (const [status, amount_paid, currency, count] of [
+    ["open", 500, "usd", 0],
+    ["paid", 0, "usd", 0],
+    ["paid", 500, "", 0],
+    ["paid", 500, "eur", 1],
+  ] as const) {
+    const send = t.mock.fn(async () => {});
+    const { service, accountStore, profiles, stripeState } = setupHarness(send);
+    await accountStore.add(
+      await accountStore.ownerAccount("sync"),
+      profiles.alice,
+    );
+    const account = await accountStore.ownerAccount("sync");
+    const checkout = await service.createCheckoutSession(
+      account,
+      "https://multiagentreviewer.com",
+      account.revision,
+    );
+    const customer = stripeState.sessions.get(checkout.session_id)!
+      .customer as string;
+    const sub = stripeState.makeSub({
+      customer,
+      quantity: 1,
+      status: "active",
+    });
+    Object.assign(sub.latest_invoice!, { status, amount_paid, currency });
+    const summary = await service.reconcileBillingAccounts({ maxAgeMs: 0 });
+    assert.equal(summary.updated, 1);
+    assert.equal(send.mock.callCount(), count);
+  }
 });
 
 test("Proration quote == charge, double-click & tamper & expiry & period-rollover guards, 3DS pending_if_incomplete promotion, and schedule+pending phase void", async () => {
@@ -1403,19 +1528,25 @@ test("Crash-after-payment recovery promotes pending seat on sync, and schedule+p
   assert.deepEqual(synced.selectedAccounts.map((g) => g.id).sort(), [101, 202]);
 });
 
-test("Late incomplete_expired & canceled resubscription incomplete webhooks do not brick active or expired licensing", async () => {
+test("Late incomplete_expired & canceled resubscription incomplete webhooks do not brick active or expired licensing", async (t) => {
   const { accountStore, billingStore, service, stripeState, profiles } =
     setupHarness();
   let account = await accountStore.ownerAccount("owner_late_sub");
   await accountStore.add(account, profiles.alice);
   account = await accountStore.ownerAccount("owner_late_sub");
 
+  t.mock.method(console, "error", () => {});
+  const read = t.mock.method(accountStore, "getAcquisition", async () => {
+    throw new Error("ddb");
+  });
   // 1. First checkout creates sub_1 (incomplete)
   const cs1 = await service.createCheckoutSession(
     account,
     "https://multiagentreviewer.com",
     account.revision,
   );
+  assert.equal(read.mock.callCount(), 1);
+  read.mock.restore();
   const sess1 = stripeState.sessions.get(cs1.session_id)!;
   const sub1 = stripeState.makeSub({
     id: "sub_abandoned_1",
@@ -1513,6 +1644,9 @@ test("Late incomplete_expired & canceled resubscription incomplete webhooks do n
     sub2.id,
   );
 
+  await accountStore.saveAcquisition(account.id, { utm_source: "late" });
+  assert.equal(await accountStore.getAcquisition(account.id), null);
+
   // 4. sub_2 cancels at period end -> subscription_expired (hasEverPaid: true)
   stripeState.nowSec += 31 * 86_400;
   sub2.status = "canceled";
@@ -1535,6 +1669,9 @@ test("Late incomplete_expired & canceled resubscription incomplete webhooks do n
     (await service.billingLicenseForAccount(account.id))?.status,
     "subscription_expired",
   );
+
+  await accountStore.saveAcquisition(account.id, { utm_source: "late" });
+  assert.equal(await accountStore.getAcquisition(account.id), null);
 
   // 5. Resubscription checkout creates sub_3 in "incomplete" -> must preserve subscription_expired (no 503!)
   const cs3 = await service.createCheckoutSession(

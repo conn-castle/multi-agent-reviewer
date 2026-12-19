@@ -2,6 +2,10 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { publicGitHubAccount } from "./account-http.ts";
 import { accountStore } from "./account-store.ts";
 import type { BillingLicense } from "./licensing.ts";
+import {
+  captureServerConversion,
+  serverAnalyticsEnabled,
+} from "./server-analytics.ts";
 import { StripeBillingService } from "./stripe-billing.ts";
 import {
   loadStripeWebhookSecret,
@@ -47,7 +51,8 @@ export function stripeBillingStore(): StripeBillingStore {
 }
 
 export async function stripeBillingService(): Promise<StripeBillingService> {
-  const [stripe] = await Promise.all([stripeGatewayFromEnv()]);
+  const stripe = await stripeGatewayFromEnv();
+  const getAcquisition = (id: string) => accountStore().getAcquisition(id);
   return new StripeBillingService({
     store: stripeBillingStore(),
     stripe,
@@ -55,6 +60,14 @@ export async function stripeBillingService(): Promise<StripeBillingService> {
     portalConfigurationId: stripePortalConfigurationId(),
     lookupGitHub: (login) => publicGitHubAccount(login, false),
     limitLookup: (owner) => accountStore().limitLookup(owner),
+    getAcquisition: serverAnalyticsEnabled() ? getAcquisition : undefined,
+    onFirstPayment: (id, properties) =>
+      captureServerConversion(
+        "first_payment_received",
+        id,
+        getAcquisition,
+        properties,
+      ),
   });
 }
 

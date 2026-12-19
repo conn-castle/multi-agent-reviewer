@@ -43,6 +43,8 @@ test('captures marketing pageviews, excludes sensitive routes and 404s, and keep
     await expect.poll(() => captured.some(e => e.event === '$pageview')).toBe(true);
     expect(captured.find(e => e.event === '$pageview').properties).toMatchObject({ is_owner: true, utm_source: 'test' });
     await expect(page).toHaveURL(origin + '/?utm_source=test#pricing');
+    const firstTouch = (await context.cookies(origin)).find(cookie => cookie.name === 'mar_acq');
+    expect(JSON.parse(decodeURIComponent(firstTouch.value))).toEqual({ landing_path: '/docs' });
     requests.length = 0;
     await page.locator('nav a[href="/sign-in"]').click();
     await page.waitForURL(origin + '/sign-in', { waitUntil: 'networkidle' });

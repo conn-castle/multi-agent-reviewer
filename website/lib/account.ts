@@ -1,3 +1,5 @@
+import type { AcquisitionAttribution } from "./marketing-analytics.ts";
+
 export type AccountUse = "commercial" | "noncommercial";
 export type GitHubAccount = {
   id: number;
@@ -49,4 +51,9 @@ export type AccountStore = {
     beforeDelete?: () => Promise<void>,
     now?: number,
   ): Promise<void>;
+  saveAcquisition?(
+    accountId: string,
+    attribution: AcquisitionAttribution,
+  ): Promise<void>;
+  getAcquisition?(accountId: string): Promise<AcquisitionAttribution | null>;
 };
