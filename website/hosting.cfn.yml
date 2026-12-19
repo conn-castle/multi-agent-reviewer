@@ -47,6 +47,11 @@ Parameters:
     Default: "true"
     AllowedValues: ["true", "false"]
     Description: Show coming soon unless a visitor opens the URL with preview=1
+  AnalyticsEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable public-marketing PostHog analytics and pre-customer server conversion events
   ConnectDomain:
     Type: String
     Default: "false"
@@ -205,6 +210,7 @@ Resources:
             - !Sub "https://${SourceBranch}.${WebsiteApp.DefaultDomain}"
           MAR_SYNTHETIC_LICENSE_KEY_PARAMETER: !Ref SyntheticLicenseKeyParameter
           MAR_SYNTHETIC_LICENSE_ACCOUNT_ID: !Ref SyntheticLicenseAccountId
+          MAR_ANALYTICS_ENABLED: !Ref AnalyticsEnabled
   LicenseWorkerInvokeConfig:
     Type: AWS::Lambda::EventInvokeConfig
     Properties:
@@ -498,6 +504,10 @@ Resources:
           Value: !Ref ContactTo
         - Name: MAR_WEBSITE_COMING_SOON
           Value: !Ref ComingSoon
+        - Name: NEXT_PUBLIC_MAR_ANALYTICS_ENABLED
+          Value: !Ref AnalyticsEnabled
+        - Name: MAR_ANALYTICS_ENABLED
+          Value: !Ref AnalyticsEnabled
         - Name: MAR_INSTALLATION_BUCKET
           Value: !Ref InstallationBucket
         - Name: MAR_INSTALLATION_RELEASE_PARAMETER

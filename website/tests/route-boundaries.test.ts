@@ -883,6 +883,8 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
     "MAR_LICENSE_MONITOR_URL",
     "MAR_SYNTHETIC_LICENSE_KEY_PARAMETER",
     "MAR_SYNTHETIC_LICENSE_ACCOUNT_ID",
+    "NEXT_PUBLIC_MAR_ANALYTICS_ENABLED",
+    "MAR_ANALYTICS_ENABLED",
   ]) {
     assert.match(cfn, new RegExp(`Name:\\s*${name}|${name}:`));
   }
