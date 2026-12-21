@@ -3349,6 +3349,8 @@ main[tabindex]:focus-visible {
 /* Selected stage agents, models and reasoning wrap instead of truncating, so
    long model names, custom IDs and fixed reasoning stay readable in the
    narrow stage columns. */
+.walkthrough .reviewer-fields .choice-trigger > span,
+.walkthrough .stage-agent-fields .choice-trigger > span,
 .stage-table .choice-trigger > span {
   white-space: normal;
   overflow-wrap: anywhere;

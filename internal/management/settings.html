@@ -119,7 +119,7 @@
             </select>
             <label for="{{.ID}}_model_custom" class="custom-choice">Custom model ID (when Custom selected)</label>
             <input id="{{.ID}}_model_custom" name="{{.ID}}_model_custom" class="custom-choice" value="{{.Model}}" data-default="{{.DefaultModel}}" maxlength="140" spellcheck="false" autocomplete="off" {{if eq .ModelChoice "__custom__"}}required{{end}}>
-            {{if eq .Provider "antigravity"}}<small class="input-help">{{if .StageAgent}}Choose a model variant ending in -low, -medium, or -high; its tier determines reasoning effort.{{else}}Gemini model variants determine reasoning effort automatically.{{end}}</small>{{end}}</fieldset>
+            {{if eq .Provider "antigravity"}}<small class="input-help">{{if .StageAgent}}Choose a model variant ending in -low, -medium, -high, or -xhigh; its tier determines reasoning effort.{{else}}Gemini model variants determine reasoning effort automatically.{{end}}</small>{{end}}</fieldset>
           </div>
           <div id="{{.ID}}_effort_field"{{if .EffortFixed}} hidden{{end}}>
             <fieldset id="{{.ID}}_reasoning_fields"><label for="{{.ID}}_reasoning">Reasoning effort</label>

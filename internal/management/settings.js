@@ -55,7 +55,7 @@ const syncAntigravityVariant = () => {
   for (const row of form.querySelectorAll('[data-provider]')) {
     const id = row.dataset.reviewerId || row.dataset.stageId;
     const model = selectedValue(id, "model");
-    const match = model.match(/^Gemini .+ \((Low|Medium|High)\)$/) || model.match(row.dataset.stageId ? /-(low|medium|high)$/ : /^gemini-.+-(low|medium|high)$/);
+    const match = model.match(/^Gemini .+ \((Low|Medium|High)\)$/) || model.match(row.dataset.stageId ? /-(low|medium|high|xhigh)$/ : /^gemini-.+-(low|medium|high|xhigh)$/);
     const effort = document.getElementById(`${id}_reasoning`);
     const field = document.getElementById(`${id}_effort_field`);
     const fixed = row.dataset.provider === "antigravity" && match ? match[1].toLowerCase() : "";

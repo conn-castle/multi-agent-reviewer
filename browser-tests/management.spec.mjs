@@ -187,7 +187,9 @@ test('installation settings edit reviewer order and derive Antigravity effort', 
   await antigravity.getByLabel('Model variant').selectOption('__custom__');
   await antigravity.getByLabel('Custom model ID').fill('gemini-custom');
   await expect(antigravity.getByLabel('Reasoning effort')).toBeVisible();
-  await antigravity.getByLabel('Model variant').selectOption('gemini-3.8-flash-high');
+  await antigravity.getByLabel('Model variant').selectOption('gemini-4-hydrogen-xhigh');
+  await expect(antigravity.getByLabel('Reasoning effort')).toBeDisabled();
+  await antigravity.getByLabel('Model variant').selectOption('gemini-4-hydrogen-high');
   await expect(antigravity.getByLabel('Reasoning effort')).toHaveValue('high');
   await expect(antigravity.getByLabel('Reasoning effort')).toBeHidden();
   await expect(antigravity.getByLabel('Reasoning effort')).toBeDisabled();
@@ -216,7 +218,7 @@ test('custom model and effort remain editable without JavaScript', async ({ brow
     const antigravity = page.locator('[data-provider="antigravity"]').first();
     await expect(antigravity.getByLabel('Reasoning effort', { exact: true })).toBeHidden();
     await expect(antigravity.locator('#antigravity_reasoning')).toBeDisabled();
-    await expect(antigravity.locator('#antigravity_model_custom')).toHaveValue('gemini-3.8-flash-low');
+    await expect(antigravity.locator('#antigravity_model_custom')).toHaveValue('gemini-4-hydrogen-low');
   } finally {
     await context.close();
   }
@@ -573,7 +575,7 @@ test('customized settings and failed saves retain complete block provenance and 
 test('repository reviewer block enables Claude controls and derives Antigravity effort together', async ({ page }) => {
   await page.goto(`${baseURL}/settings?repository=42`);
   await page.locator('#reviewers_inherit').uncheck();
-  await page.locator('#antigravity_model').selectOption('gemini-3.8-flash-high');
+  await page.locator('#antigravity_model').selectOption('gemini-4-hydrogen-high');
   await expect(page.locator('#antigravity_reasoning')).toHaveValue('high');
   await expect(page.locator('#antigravity_effort_field')).toBeHidden();
   await page.locator('#claude_review_intensity').selectOption('low');

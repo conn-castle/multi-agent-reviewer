@@ -2123,7 +2123,7 @@ function effortLabel(value: string) {
 }
 function fixedEffort(provider: string, model: string, stage = false) {
   return provider === "Antigravity" && (stage || model.startsWith("gemini-"))
-    ? model.match(/-(low|medium|high)$/)?.[1]
+    ? model.match(/-(low|medium|high|xhigh)$/)?.[1]
     : undefined;
 }
 function selectModel(
@@ -2163,7 +2163,7 @@ function ModelChoice({
     value: model,
     label: model,
   }));
-  if (!models.includes(selection.model))
+  if (selection.model && !models.includes(selection.model))
     options.unshift({
       value: selection.model,
       label: selection.model,
@@ -2202,6 +2202,7 @@ function ModelChoice({
     <ChoiceMenu
       label={label}
       values={[selection.model]}
+      triggerLabel={selection.model ? undefined : "Choose a model"}
       options={options}
       disabled={disabled}
       onChange={([model]) =>
@@ -2233,7 +2234,13 @@ function ReasoningChoice({
       values={[fixed || selection.reasoning]}
       options={efforts.map((value) => ({ value, label: effortLabel(value) }))}
       disabled={disabled || !!fixed}
-      triggerLabel={fixed ? `${effortLabel(fixed)} · fixed` : undefined}
+      triggerLabel={
+        fixed
+          ? `${effortLabel(fixed)} · fixed`
+          : !selection.reasoning
+            ? "Choose reasoning"
+            : undefined
+      }
       onChange={([reasoning]) => onChange({ ...selection, reasoning })}
     />
   );
@@ -3296,25 +3303,55 @@ const setupSteps = [
   ["repositories", "Repositories", "Confirm repository access"],
   ["ready", "Ready for reviews", "Start your first review"],
 ];
-function stageForProvider(provider: string, workspace: Workspace): StageConfig {
-  const selection = workspace.providerDefaults.reviewers.find(
-    (r) => r.provider === provider,
-  )!;
-  return selectModel(
-    { provider, model: selection.model, reasoning: selection.reasoning },
-    selection.model,
-    true,
-  );
+const approvedModels: Record<string, RegExp> = {
+  Codex: /^gpt-\d+(?:\.\d+)*-sol$/,
+  Claude: /^claude-opus-\d+(?:-\d+)*$/,
+  Antigravity: /^gemini-\d+(?:\.\d+)*-hydrogen-high$/,
+  Grok: /^grok-\d+(?:\.\d+)*$/,
+  Muse: /^muse-wonder-\d+(?:\.\d+)*$/,
+};
+const versionOrder = new Intl.Collator("en", { numeric: true });
+
+function recommendation(
+  provider: string,
+  workspace: Workspace,
+  normalize = false,
+): StageConfig {
+  const { models, efforts } = workspace.models[provider];
+  const haiku = normalize && provider === "Claude";
+  const alias = haiku ? "haiku" : "opus";
+  const family = haiku
+    ? /^claude-haiku-\d+(?:-\d+)*$/
+    : approvedModels[provider];
+  const model =
+    provider === "Claude" && models.includes(alias)
+      ? alias
+      : models
+          .filter((id) => family.test(id))
+          .sort(versionOrder.compare)
+          .at(-1);
+  const preferred = provider === "Codex" ? "medium" : "high";
+  const reasoning =
+    (model && fixedEffort(provider, model)) ||
+    (efforts.includes(preferred) ? preferred : "");
+  return { provider, model: (reasoning && model) || "", reasoning };
 }
+
+const preferredStage = { normalize: "Claude", combine: "Codex" };
+
 function recommendedStage(
   key: "normalize" | "combine",
   workspace: Workspace,
   connected: string[],
 ) {
-  if (workspace.revision > 0) return workspace.defaults[key];
-  const canonical = workspace.providerDefaults[key];
-  if (connected.includes(canonical.provider)) return canonical;
-  return connected.length ? stageForProvider(connected[0], workspace) : null;
+  const preferred = preferredStage[key];
+  const providers = connected.includes(preferred)
+    ? [preferred, ...connected.filter((provider) => provider !== preferred)]
+    : connected;
+  const choices = providers.map((provider) =>
+    recommendation(provider, workspace, key === "normalize"),
+  );
+  return choices.find((choice) => choice.model) ?? choices[0] ?? null;
 }
 function workspaceReadiness(workspace: Workspace) {
   return {
@@ -3327,20 +3364,15 @@ function workspaceReadiness(workspace: Workspace) {
           : workspace.githubMessage),
   };
 }
-function setupDraft(
-  workspace: Workspace,
-  enteringSettings: boolean,
-): ReviewConfig {
-  const config = structuredClone(workspace.defaults);
-  if (!enteringSettings || workspace.revision > 0) return config;
-  const connected = workspace.connections
-    .filter((c) => c.connected)
-    .map((c) => c.provider);
-  if (!connected.length) return config;
+function setupDraft(workspace: Workspace, connected: string[]): ReviewConfig {
+  const config = workspace.defaults;
+  if (workspace.revision > 0 || !connected.length) return config;
   return {
     ...config,
     reviewers: config.reviewers.map((r) => ({
       ...r,
+      ...(connected.includes(r.provider) &&
+        recommendation(r.provider, workspace)),
       enabled: connected.includes(r.provider),
     })),
     normalize: recommendedStage("normalize", workspace, connected)!,
@@ -3382,27 +3414,31 @@ function SetupWalkthrough({
       steps.findIndex(([key]) => key === location.hash.split("/")[1]),
     ),
   );
-  const [config, setConfig] = useState(() => setupDraft(workspace, step === 2));
-  const [baseline, setBaseline] = useState(() =>
-    structuredClone(workspace.defaults),
-  );
-  const baseRevision = useRef(workspace.revision);
+  // Follow refreshed catalogs until the first edit, then keep the draft
+  // and its source revision together until the save succeeds.
+  const [edited, setEdited] = useState<{
+    config: ReviewConfig;
+    revision: number;
+  } | null>(null);
+  const config =
+    edited?.config ??
+    (step === 2 ? setupDraft(workspace, connected) : workspace.defaults);
+  const setConfig = (change: (draft: ReviewConfig) => ReviewConfig) =>
+    setEdited((previous) => ({
+      config: change(previous?.config ?? config),
+      revision: previous?.revision ?? workspace.revision,
+    }));
   const [pending, setPending] = useState(false),
     [error, setError] = useState("");
   const saving = useRef(false);
-  useEffect(() => {
-    if (JSON.stringify(config) === JSON.stringify(baseline)) {
-      // Derive unsaved first-launch recommendations on every entry, including
-      // direct URLs and reloads. Edited drafts and saved settings stay intact.
-      setConfig(setupDraft(workspace, step === 2));
-      setBaseline(structuredClone(workspace.defaults));
-      baseRevision.current = workspace.revision;
-    }
-  }, [workspace.defaults, workspace.revision, workspace.connections, step]);
   const connection = (name: string) =>
     workspace.connections.find((c) => c.provider === name);
   const selected = config.reviewers.filter((r) => r.enabled);
+  const incomplete = [...selected, config.normalize, config.combine].some(
+    (r) => !r.model || !r.reasoning,
+  );
   const settingsReady =
+    !incomplete &&
     selected.length > 0 &&
     selected.length <= 10 &&
     requiredConnections(config).every((p) => connected.includes(p));
@@ -3447,6 +3483,7 @@ function SetupWalkthrough({
           ...workspace.providerDefaults.reviewers.find(
             (r) => r.provider === provider,
           )!,
+          ...recommendation(provider, workspace),
           id: "reviewer_" + crypto.randomUUID().replaceAll("-", ""),
           label: uniqueLabel(
             provider,
@@ -3465,10 +3502,25 @@ function SetupWalkthrough({
       })),
     }));
   const persist = async () => {
-    if (JSON.stringify(config) !== JSON.stringify(baseline)) {
-      baseRevision.current = await onSave(config, baseRevision.current);
-      setBaseline(structuredClone(config));
+    if (JSON.stringify(config) !== JSON.stringify(workspace.defaults)) {
+      if (incomplete)
+        throw new Error(
+          "Choose a model and reasoning for each enabled reviewer and stage.",
+        );
+      // Keep disabled roster entries even if no recommendation was available.
+      const reviewers = config.reviewers.flatMap((r) => {
+        if (r.enabled || (r.model && r.reasoning)) return [r];
+        const original = workspace.defaults.reviewers.find(
+          (saved) => saved.id === r.id,
+        );
+        return original ? [{ ...original, enabled: false }] : [];
+      });
+      await onSave(
+        { ...config, reviewers },
+        edited?.revision ?? workspace.revision,
+      );
     } else await onRefresh();
+    setEdited(null);
   };
   const act = async (action: () => Promise<void>) => {
     if (saving.current) return;
@@ -3490,7 +3542,15 @@ function SetupWalkthrough({
     });
   const finishLater = () =>
     act(async () => {
-      await persist();
+      if (incomplete) {
+        if (
+          edited &&
+          !window.confirm(
+            "Discard your unsaved setup changes and finish later?",
+          )
+        )
+          return;
+      } else await persist();
       onFinish();
     });
   const continueSetup = () =>
@@ -3528,9 +3588,11 @@ function SetupWalkthrough({
             ? "Enable at least one connected reviewer to continue."
             : selected.length > 10
               ? "Enable at most 10 reviewers to continue."
-              : "Connect " +
-                disconnected.join(", ") +
-                " or choose connected agents to continue."
+              : incomplete
+                ? "Choose a model and reasoning for each enabled reviewer and stage."
+                : "Connect " +
+                  disconnected.join(", ") +
+                  " or choose connected agents to continue."
           : step === 4 && !ready
             ? "Finish the setup above to choose a pull request."
             : "";
@@ -3852,6 +3914,15 @@ function SetupWalkthrough({
                               />
                             </label>
                           </div>
+                          {connected.includes(name) &&
+                            r.enabled &&
+                            (!r.model || !r.reasoning) &&
+                            !recommendation(name, workspace).model && (
+                              <p className="field-note">
+                                Recommendation unavailable for {name}. Refresh
+                                models or choose a model and reasoning manually.
+                              </p>
+                            )}
                           {!connected.includes(name) && (
                             <p className="field-note">
                               Connect {name} to use this reviewer, or disable
@@ -3976,9 +4047,10 @@ function SetupWalkthrough({
                                 onChange={([provider]) =>
                                   setConfig((c) => ({
                                     ...c,
-                                    [key]: stageForProvider(
+                                    [key]: recommendation(
                                       provider,
                                       workspace,
+                                      key === "normalize",
                                     ),
                                   }))
                                 }
@@ -4009,7 +4081,7 @@ function SetupWalkthrough({
                               />
                             </label>
                           </div>
-                          {suggestion && (
+                          {suggestion?.model ? (
                             <div className="stage-recommendation">
                               <div>
                                 <strong>Recommended starting point</strong>
@@ -4018,13 +4090,11 @@ function SetupWalkthrough({
                                   {effortLabel(suggestion.reasoning)} reasoning
                                 </p>
                                 <span>
-                                  {workspace.revision > 0
-                                    ? "Your saved installation setting."
-                                    : suggestion.provider ===
-                                        workspace.providerDefaults[key].provider
-                                      ? "MAR's default for this stage."
-                                      : "Uses an account you have already connected."}{" "}
-                                  You can choose a different agent above.
+                                  {suggestion.provider !==
+                                    preferredStage[key] &&
+                                  connected.includes(preferredStage[key])
+                                    ? `${preferredStage[key]} recommendation unavailable. Showing another connected agent.`
+                                    : "You can choose a different agent above."}
                                 </span>
                               </div>
                               <button
@@ -4050,6 +4120,12 @@ function SetupWalkthrough({
                                 )}
                               </button>
                             </div>
+                          ) : (
+                            <p className="field-note">
+                              {suggestion
+                                ? "Recommendation unavailable. Refresh models or choose a model and reasoning manually."
+                                : "Connect an agent to get a recommendation."}
+                            </p>
                           )}
                         </section>
                       );

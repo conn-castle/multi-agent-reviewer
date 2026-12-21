@@ -624,7 +624,7 @@ test("Normalize and Consolidate values stay fully readable on narrow screens", a
   }
 });
 
-test("saved Normalize and Consolidate choices replace packaged recommendations", async ({
+test("saved stage choices stay separate from connected recommendations", async ({
   page,
 }) => {
   await page.goto(origin + "/__fixture__/session");
@@ -655,18 +655,16 @@ test("saved Normalize and Consolidate choices replace packaged recommendations",
   await page.goto(origin + "/#setup/settings");
   await page.reload();
   for (const [title, selection] of [
-    ["Normalize the findings", "Claude · haiku · High reasoning"],
-    ["Consolidate the findings", "Codex · gpt-6.1-sol · Low reasoning"],
+    ["Normalize the findings", configured.normalize],
+    ["Consolidate the findings", configured.combine],
   ]) {
     const card = page.getByRole("region", { name: title, exact: true });
-    await expect(card.locator(".stage-recommendation p")).toHaveText(selection);
-    await expect(card.locator(".stage-recommendation")).toContainText(
-      "Your saved installation setting.",
-    );
+    const model = card.getByRole("combobox", { name: title + " model" });
+    await expect(model).toHaveText(selection.model);
+    await card.getByRole("button", { name: "Use recommended" }).click();
+    await expect(model).not.toHaveText(selection.model);
   }
-  expect((await workspace(page)).defaults.normalize).toEqual(
-    configured.normalize,
-  );
+  expect((await workspace(page)).defaults).toEqual(configured);
 });
 
 test("model status uses the same popup in walkthrough and repository settings without shifting content", async ({

@@ -114,8 +114,12 @@ func TestWriteBrowserFixtures(t *testing.T) {
 	partial.Repositories["42"] = reviewsettings.Override{Name: "acme/widget", Instances: rows, NormalizeFields: &reviewsettings.AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, ConsolidateFields: &reviewsettings.AgentSelectionOverride{Agent: &stage.Agent, Model: &stage.Model, Reasoning: &stage.Reasoning}, AutomaticFollowups: &followups}
 
 	savedStore := &settingsMemory{doc: partial}
-	settings.h.Settings = savedStore
-	write("settings-customized", settings.request("GET", "/settings?repository=42", nil, session))
+	// Exercise shared IDs independently of overlap in the packaged catalogs.
+	catalogFixture.h.Settings = savedStore
+	for _, provider := range []string{"claude", "antigravity"} {
+		catalogStore.rows[provider] = modelcatalog.Catalog{Updated: catalogFixture.now.Unix(), Choices: modelcatalog.Choices{Models: []string{"claude-sonnet-4-6", "sonnet"}, Efforts: []string{"low", "medium", "high"}}}
+	}
+	write("settings-customized", catalogFixture.request("GET", "/settings?repository=42", nil, catalogSession))
 	resetDoc := reviewsettings.Empty()
 	label := "Stored Codex label"
 	enabled := false

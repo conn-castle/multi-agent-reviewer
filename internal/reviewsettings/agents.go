@@ -1,10 +1,6 @@
 package reviewsettings
 
-import (
-	"strings"
-
-	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-)
+import "github.com/conn-castle/multi-agent-reviewer/internal/failure"
 
 // AgentSelection configures a MAR-controlled stage, independently of reviewers.
 // Native /review intensity does not apply to either Normalize or Consolidate.
@@ -32,7 +28,7 @@ func (s AgentSelection) Validate() error {
 	if s.Agent == "antigravity" {
 		fixed := s.FixedEffort()
 		if fixed == "" {
-			return &SelectionError{Field: "model", Message: "Antigravity Normalize and Consolidate require a model variant ending in -low, -medium, or -high"}
+			return &SelectionError{Field: "model", Message: "Antigravity Normalize and Consolidate require a model variant ending in -low, -medium, -high, or -xhigh"}
 		}
 		if s.Reasoning != fixed {
 			return &SelectionError{Field: "reasoning", Message: "Antigravity stage reasoning must match the tier in its model variant"}
@@ -46,11 +42,7 @@ func (s AgentSelection) Validate() error {
 // Raw reviewer settings retain their independent native --effort support.
 func (s AgentSelection) FixedEffort() string {
 	if s.Agent == "antigravity" {
-		for _, level := range []string{"low", "medium", "high"} {
-			if strings.HasSuffix(s.Model, "-"+level) {
-				return level
-			}
-		}
+		return antigravityTier(s.Model)
 	}
 	return ""
 }

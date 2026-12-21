@@ -66,7 +66,7 @@ func Defaults() Settings {
 	defaults := map[string]Reviewer{
 		"codex":       {true, Selection{Model: "gpt-5.6-luna", Reasoning: "low"}},
 		"claude":      {true, Selection{Model: "sonnet", Reasoning: "high", ReviewIntensity: "medium"}},
-		"antigravity": {true, Selection{Model: "gemini-3.8-flash-low", Reasoning: "low"}},
+		"antigravity": {true, Selection{Model: "gemini-4-hydrogen-low", Reasoning: "low"}},
 		"grok":        {true, Selection{Model: "grok-4.6", Reasoning: "low"}},
 		"muse":        {false, Selection{Model: "muse-spark-1.3", Reasoning: "high"}},
 	}
@@ -145,10 +145,15 @@ func (s Selection) ValidateForProvider(provider string) error {
 // Other native models retain their independently configured effort.
 func AntigravityModelEffort(model string) string {
 	if strings.HasPrefix(model, "gemini-") {
-		for _, level := range []string{"low", "medium", "high"} {
-			if strings.HasSuffix(model, "-"+level) {
-				return level
-			}
+		return antigravityTier(model)
+	}
+	return ""
+}
+
+func antigravityTier(model string) string {
+	for _, level := range []string{"low", "medium", "high", "xhigh"} {
+		if strings.HasSuffix(model, "-"+level) {
+			return level
 		}
 	}
 	return ""

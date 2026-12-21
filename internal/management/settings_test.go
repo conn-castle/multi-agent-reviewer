@@ -99,11 +99,11 @@ func TestAntigravityFixedEffortRejectsConflictsAndHidesTheControl(t *testing.T) 
 				cookie := f.login(t)
 				page := f.request("GET", "/settings?repository="+repo, nil, cookie)
 				body := page.Body.String()
-				if !hasSelectedOption(body, "antigravity_model", "gemini-3.8-flash-low") {
+				if !hasSelectedOption(body, "antigravity_model", "gemini-4-hydrogen-low") {
 					t.Fatal("fixed variant was not selected")
 				}
 				custom := openTag(body, "antigravity_model_custom")
-				if !strings.Contains(custom, `value="gemini-3.8-flash-low"`) || strings.Contains(custom, "Gemini ") {
+				if !strings.Contains(custom, `value="gemini-4-hydrogen-low"`) || strings.Contains(custom, "Gemini ") {
 					t.Fatalf("custom model input is not the stored native ID: %s", custom)
 				}
 				if !strings.Contains(openTag(body, "antigravity_effort_field"), "hidden") || !strings.Contains(openTag(body, "antigravity_reasoning"), "disabled") {
@@ -138,7 +138,7 @@ func TestAntigravityFixedEffortRejectsConflictsAndHidesTheControl(t *testing.T) 
 				if got.Model != tc.wantModel || got.Reasoning != tc.wantEffort {
 					t.Fatalf("stored %+v", got)
 				}
-				if repo != "" && store.doc.Defaults.Instances[2].Reviewer.Model != "gemini-3.8-flash-low" {
+				if repo != "" && store.doc.Defaults.Instances[2].Reviewer.Model != "gemini-4-hydrogen-low" {
 					t.Fatal("override changed defaults")
 				}
 				if codex, _ := snapshot.Settings.FindInstance("codex"); codex.Reviewer != reviewsettings.DefaultReviewer("codex") {
@@ -163,7 +163,7 @@ func TestAntigravityFixedEffortRejectsConflictsAndHidesTheControl(t *testing.T) 
 func TestAntigravityConflictingEffortIsRejected(t *testing.T) {
 	for _, tc := range []struct{ model, effort, message string }{
 		{"Gemini 3.8 Flash (High)", "low", "fixes reasoning to high"},
-		{"gemini-3.8-flash-low", "forged", "fixes reasoning to low"},
+		{"gemini-4-hydrogen-low", "forged", "fixes reasoning to low"},
 		{"Gemini 3.1 Pro (High)", "low", "fixes reasoning to high"},
 		{"gemini-3.8-flash-high", "", "reasoning must be a provider effort value"},
 	} {
@@ -190,7 +190,7 @@ func TestAntigravityConflictingEffortIsRejected(t *testing.T) {
 			if response.Code != 400 || store.saves != 0 || !strings.Contains(body, tc.message) {
 				t.Fatalf("conflict was not rejected: %d saves=%d %s", response.Code, store.saves, body)
 			}
-			if got := store.doc.Defaults.Instances[2].Reviewer; got.Model != "gemini-3.8-flash-low" || got.Reasoning != "low" {
+			if got := store.doc.Defaults.Instances[2].Reviewer; got.Model != "gemini-4-hydrogen-low" || got.Reasoning != "low" {
 				t.Fatalf("rejected save changed stored settings: %+v", got)
 			}
 			if strings.Contains(openTag(body, "antigravity_effort_field"), "hidden") || strings.Contains(openTag(body, "antigravity_reasoning"), "disabled") {

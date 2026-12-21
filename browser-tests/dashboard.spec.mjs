@@ -981,6 +981,72 @@ for (const width of [1280, 390])
     expect(errors).toEqual([]);
   });
 
+test("fresh setup follows approved families across catalog refreshes", async ({
+  page,
+}) => {
+  await open(page, "setup/settings");
+  const cases = [
+    ["Codex", "gpt-6.10-sol", "Medium", "gpt-6.9-sol", "gpt-7-astra"],
+    ["Claude", "opus", "High", "haiku", "opus[1m]", "claude-opus-5", "claude-haiku-5"],
+    [
+      "Antigravity",
+      "gemini-5-hydrogen-high",
+      "High · fixed",
+      "gemini-6-hydrogen-xhigh",
+      "gemini-7-neon-high",
+    ],
+    ["Grok", "grok-5.0", "High", "grok-6.0-build-fast"],
+    ["Muse", "muse-wonder-2.0", "High", "muse-wonder-full-3.0"],
+  ];
+  const refresh = page.getByRole("button", { name: "Refresh models" });
+  const field = (name) => page.getByRole("combobox", { name, exact: true });
+  const providers = cases.map(([name, model, , ...others]) => ({
+    provider: name.toLowerCase(),
+    updated: 1,
+    models: [model, ...others],
+    efforts: ["medium", "high"],
+  }));
+  await page.route("**/settings/models/refresh", (route) =>
+    route.fulfill({ json: { providers } }),
+  );
+  await refresh.click();
+  for (const [name, model, effort] of cases) {
+    await expect(field(name + " model")).toHaveText(model);
+    await expect(field(name + " reasoning")).toHaveText(effort);
+  }
+  await expect(field("Claude review intensity")).toHaveText("Medium");
+  await expect(field("Normalize the findings model")).toHaveText("haiku");
+  await expect(field("Consolidate the findings model")).toHaveText(
+    "gpt-6.10-sol",
+  );
+  providers[1].models = ["claude-opus-4-10", "claude-opus-4-9", "claude-haiku-4-5-20251001"];
+  providers[0].efforts = ["low"];
+  await refresh.click();
+  await expect(field("Codex model")).toHaveText("Choose a model");
+  await expect(
+    page.getByText(/Recommendation unavailable for Codex/),
+  ).toBeVisible();
+  await expect(field("Claude model")).toHaveText("claude-opus-4-10");
+  await expect(field("Normalize the findings model")).toHaveText("claude-haiku-4-5-20251001");
+  await expect(field("Consolidate the findings model")).toHaveText("claude-opus-4-10");
+  const later = page.getByRole("button", {name: "Finish later"});
+  await later.click();
+  await expect(page).toHaveURL(/#reviews$/);
+  expect((await snapshot(page)).revision).toBe(0);
+  await page.goto(origin + "/#setup/settings");
+  await refresh.click();
+  await expect(field("Codex reasoning")).toHaveText("Choose reasoning");
+  await field("Codex model").click();
+  await page.getByRole("option", {name:"gpt-6.10-sol"}).click();
+  await expect(page.getByRole("button",{name:"Confirm repositories"})).toBeDisabled();
+  page.once("dialog", dialog => dialog.dismiss());
+  await later.click();
+  await field("Codex reasoning").click();
+  await page.getByRole("option",{name:"Low",exact:true}).click();
+  await expect(page.getByText(/Recommendation unavailable for Codex/)).toHaveCount(0);
+  await expect(page.getByRole("button",{name:"Confirm repositories"})).toBeEnabled();
+});
+
 test("review settings save through the authenticated handler and retain custom models", async ({
   page,
 }) => {
@@ -1038,7 +1104,7 @@ test("review settings stage controls stay whole and readable near the card break
       .getByRole("combobox", { name: title + " model", exact: true })
       .click();
     await page
-      .getByRole("option", { name: "gemini-3.8-flash-medium", exact: true })
+      .getByRole("option", { name: "gemini-4-hydrogen-medium", exact: true })
       .click();
   }
   // 574px sits just above the stage card breakpoint; 420px is a phone width
@@ -1052,7 +1118,7 @@ test("review settings stage controls stay whole and readable near the card break
     for (const title of stages)
       for (const [part, value] of [
         ["agent", "Antigravity"],
-        ["model", "gemini-3.8-flash-medium"],
+        ["model", "gemini-4-hydrogen-medium"],
         ["reasoning", "Medium · fixed"],
       ]) {
         const control = page.getByRole("combobox", {
@@ -1227,9 +1293,10 @@ test("model refresh preserves reviewer drafts and supplies the refreshed choices
   page,
 }) => {
   await open(page, "review-settings");
-  const label = (await snapshot(page)).defaults.reviewers[0].label;
+  const { defaults, repositories } = await snapshot(page);
   await page
-    .getByRole("textbox", { name: `${label} reviewer name`, exact: true })
+    .getByRole("textbox", { name: / reviewer name$/ })
+    .first()
     .fill("Unsaved security draft");
   await page
     .getByRole("button", { name: "Refresh models", exact: true })
@@ -1250,6 +1317,7 @@ test("model refresh preserves reviewer drafts and supplies the refreshed choices
       exact: true,
     }),
   ).toHaveValue("Unsaved security draft");
+  expect(await snapshot(page)).toMatchObject({ defaults, repositories });
   await page
     .getByRole("combobox", {
       name: "Unsaved security draft model",

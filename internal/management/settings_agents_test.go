@@ -158,13 +158,14 @@ func TestOverrideRemovalWithIndependentStageSettings(t *testing.T) {
 
 func TestAntigravityStageHTTPRejectsIgnoredEffortAndDerivesVariantTier(t *testing.T) {
 	for _, tc := range []struct {
-		model, reasoning string
-		want             int
+		model, reasoning, wantEffort string
+		want                         int
 	}{
-		{"claude-opus-5-5", "high", 400},
-		{"claude-opus-5-5-high", "low", 400},
-		{"claude-opus-5-5-high", "high", 303},
-		{"claude-opus-5-5-high", "", 303},
+		{"claude-opus-5-5", "high", "", 400},
+		{"claude-opus-5-5-high", "low", "", 400},
+		{"claude-opus-5-5-high", "high", "high", 303},
+		{"claude-opus-5-5-high", "", "high", 303},
+		{"gemini-4-hydrogen-xhigh", "", "xhigh", 303},
 	} {
 		t.Run(tc.model+"/"+tc.reasoning, func(t *testing.T) {
 			f := newFixture(t)
@@ -200,7 +201,7 @@ func TestAntigravityStageHTTPRejectsIgnoredEffortAndDerivesVariantTier(t *testin
 				t.Fatal(err)
 			}
 			selected := resolved.Settings.NormalizeSelection()
-			if selected.Agent != "antigravity" || selected.Model != tc.model || selected.Reasoning != "high" || resolved.Settings.ConsolidateSelection().Agent != "codex" {
+			if selected.Agent != "antigravity" || selected.Model != tc.model || selected.Reasoning != tc.wantEffort || resolved.Settings.ConsolidateSelection().Agent != "codex" {
 				t.Fatalf("saved variant changed or affected Consolidate: %+v", resolved.Settings)
 			}
 		})

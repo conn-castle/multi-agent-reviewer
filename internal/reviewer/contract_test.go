@@ -454,10 +454,10 @@ func TestGrokPrivateGitConfigIgnoresAmbientConfiguration(t *testing.T) {
 }
 
 func TestAntigravityModelEncodesEffortWithoutDuplicateFlag(t *testing.T) {
-	for _, effort := range []string{"low", "medium", "high"} {
+	for _, effort := range []string{"low", "medium", "high", "xhigh"} {
 		t.Run(effort, func(t *testing.T) {
 			req, root := testRequest(t)
-			req.Model, req.Reasoning = "gemini-3.8-flash-"+effort, effort
+			req.Model, req.Reasoning = "gemini-4-hydrogen-"+effort, effort
 			auth := filepath.Join(root, "auth")
 			if err := os.Mkdir(auth, 0o700); err != nil {
 				t.Fatal(err)
