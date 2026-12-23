@@ -74,7 +74,8 @@ type Config struct {
 	InstallationID int64
 }
 
-// Client has one bounded HTTP dependency. Only reporting token mints retry.
+// Client has one bounded HTTP dependency. All token mints retry transient
+// failures; repeating one can leave an unused token, which expires within an hour.
 type Client struct {
 	Config Config
 	HTTP   *http.Client
@@ -90,24 +91,39 @@ func mintFailure(class error) error {
 
 // Mint returns a selected-repository read-only installation token.
 func (c Client) Mint(ctx context.Context, repository, privateKey string) (string, error) {
-	return c.mint(ctx, repository, privateKey, map[string]string{"contents": "read", "pull_requests": "read"})
+	return c.mintWithRetry(ctx, "github_preparation_token", repository, privateKey, map[string]string{"contents": "read", "pull_requests": "read"})
 }
 
 // MintPublication returns a selected-repository token with pull-request write.
 func (c Client) MintPublication(ctx context.Context, repository, privateKey string) (string, error) {
-	return c.mint(ctx, repository, privateKey, map[string]string{"contents": "read", "pull_requests": "write"})
+	return c.mintWithRetry(ctx, "github_publication_token", repository, privateKey, map[string]string{"contents": "read", "pull_requests": "write"})
 }
 
 // MintReporting scopes the reporting token to one repository. GitHub applies
 // pull-request write permission to reactions on a PR, even though its reaction
 // endpoint and accepted-permissions header call the resource an issue.
 func (c Client) MintReporting(ctx context.Context, repository, privateKey string) (string, error) {
+	return c.mintWithRetry(ctx, "github_reporting_token", repository, privateKey, map[string]string{"checks": "write", "pull_requests": "write"})
+}
+
+func (c Client) mintWithRetry(ctx context.Context, operation, repository, privateKey string, permissions map[string]string) (string, error) {
 	var token string
-	err := retry.Do(ctx, "github_reporting_token", func() error {
-		var err error
-		token, err = c.mint(ctx, repository, privateKey, map[string]string{"checks": "write", "pull_requests": "write"})
-		return err
+	var last error
+	err := retry.Do(ctx, operation, func() error {
+		token, last = c.mint(ctx, repository, privateKey, permissions)
+		return last
 	}, githubcli.TransientHTTPFailure)
+	if err != nil && err == ctx.Err() {
+		// Cancellation before the first attempt or during backoff.
+		if last == nil {
+			last = mintFailure(ErrMintTransport)
+		}
+		err = errors.Join(last, err)
+	}
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		// Stages attribute their deadlines by the context's cause.
+		err = errors.Join(err, context.Cause(ctx))
+	}
 	return token, err
 }
 
@@ -162,11 +178,14 @@ func (c Client) mint(ctx context.Context, repository, privateKey string, permiss
 	defer response.Body.Close()
 	limited := io.LimitReader(response.Body, maxResponseBytes+1)
 	data, err := io.ReadAll(limited)
-	if err != nil || len(data) > maxResponseBytes {
-		return "", mintFailure(ErrMintTransport)
+	if err != nil {
+		return "", errors.Join(mintFailure(ErrMintTransport), githubcli.HTTPFailure("POST", req.URL.Path, response.StatusCode, response.Header, nil, err))
 	}
 	if response.StatusCode != http.StatusCreated {
 		return "", errors.Join(mintFailure(ErrMintStatus), githubcli.HTTPFailure("POST", req.URL.Path, response.StatusCode, response.Header, data, nil))
+	}
+	if len(data) > maxResponseBytes {
+		return "", mintFailure(ErrMintTransport)
 	}
 	var tokenResponse installationTokenResponse
 	if json.Unmarshal(data, &tokenResponse) != nil || !validResponse(tokenResponse, c.Config.Owner, repository, now, permissions) {

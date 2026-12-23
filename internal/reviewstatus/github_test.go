@@ -254,6 +254,10 @@ func TestCheckUpsertRetriesOnlySafeOperations(t *testing.T) {
 		{"GET", 403, 1, 1, false}, {"PATCH", 403, 1, 1, false},
 		{"GET", 429, 1, 1, false}, {"PATCH", 422, 1, 1, false},
 		{"POST", 503, 1, 1, false},
+		// A success status whose body is cut short.
+		{"GET", 200, 1, 2, true}, {"PATCH", 200, 1, 2, true}, {"POST", 200, 1, 1, false},
+		// The Check arrives whole, then the connection fails.
+		{"POST", 201, 1, 1, true},
 	} {
 		t.Run(fmt.Sprintf("%s-%d-%d", tc.method, tc.status, tc.failures), func(t *testing.T) {
 			calls := 0
@@ -262,8 +266,13 @@ func TestCheckUpsertRetriesOnlySafeOperations(t *testing.T) {
 				if r.Method == tc.method {
 					calls++
 					if calls <= tc.failures {
+						if tc.status < 300 {
+							w.Header().Set("Content-Length", "1000")
+						}
 						w.WriteHeader(tc.status)
-						return
+						if tc.status != 201 {
+							return
+						}
 					}
 				}
 				identity := map[string]any{"id": 42, "external_id": runID, "head_sha": check.Head, "app": map[string]int{"id": 17}}
@@ -286,7 +295,7 @@ func TestCheckUpsertRetriesOnlySafeOperations(t *testing.T) {
 	}
 }
 
-func TestCheckReadTimeoutIsNotRetried(t *testing.T) {
+func TestCheckReadStopsAtTheCallersDeadline(t *testing.T) {
 	var calls atomic.Int32
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); <-release }))

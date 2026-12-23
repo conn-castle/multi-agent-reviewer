@@ -97,7 +97,12 @@ func (g GitHub) requestOnce(ctx context.Context, method, path string, body, resu
 		return githubcli.HTTPFailure(method, req.URL.Path, resp.StatusCode, resp.Header, body, nil)
 	}
 	if result != nil {
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(result); err != nil {
+		// A complete answer stands even if the connection fails after it.
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		if err := json.Unmarshal(body, result); err != nil {
+			if readErr != nil {
+				return githubcli.HTTPFailure(method, req.URL.Path, resp.StatusCode, resp.Header, nil, readErr)
+			}
 			return failure.New("GitHub reporting response is invalid")
 		}
 	}

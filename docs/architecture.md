@@ -279,7 +279,9 @@ reporting claim. No default function has a positive concurrency reservation
 (unless deployed with opt-in `-c functionUrlConcurrencyCap=<N>`). See
 [review evidence](review-evidence.md) for private reporting evidence and failure
 correlation. Reporting
-retries safe GET/PATCH operations and token minting, while Check/reaction POSTs
+retries safe GET/PATCH operations after timeouts, connection failures and server
+errors, as does all GitHub App token minting (a repeated mint can leave an unused
+token, which expires within an hour), while Check/reaction POSTs
 remain single attempts with existing external-ID reconciliation on later reports. Native
 process groups receive termination and then hard kill if needed; Normalize and Consolidate
 cancels dispatch and requires durable termination proof. An uncatchable kill can leave incomplete evidence; missing completion evidence

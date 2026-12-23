@@ -51,8 +51,8 @@ type PullIdentity struct {
 // repeating the read adds no time to admission.
 const identityReadLimit = 10 * time.Second
 
-// ResolveIdentity reads the pull request, repeating the read when GitHub
-// returns a transient server error.
+// ResolveIdentity reads the pull request, repeating the read after a
+// transient server error, timeout or connection failure.
 func ResolveIdentity(ctx context.Context, client *http.Client, apiURL, token, repository string, number int) (PullIdentity, error) {
 	ctx, cancel := context.WithTimeout(ctx, identityReadLimit)
 	defer cancel()

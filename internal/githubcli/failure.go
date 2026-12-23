@@ -7,13 +7,17 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
 	"net/http"
 	"net/textproto"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -77,14 +81,34 @@ func invalidResponse(ctx context.Context, operation, path string, resp response,
 }
 func (e *RequestError) Unwrap() error { return e.Cause }
 
+// http2ConnectionClosed matches the HTTP/2 connection errors that net/http does
+// not export. Other codes, such as ENHANCE_YOUR_CALM, reject the request.
+var http2ConnectionClosed = regexp.MustCompile(`^(http2: client connection lost$|http2: server sent GOAWAY and closed the connection; LastStreamID=\d+, ErrCode=(NO_ERROR|INTERNAL_ERROR),|stream error: stream ID \d+; (REFUSED_STREAM|INTERNAL_ERROR)(;|$))`)
+
 // HTTPFailure shares the same safe diagnostics with the trusted direct HTTP
 // clients (App token minting and Check reporting). No response headers outside
 // this allowlist or token-bearing body fields survive.
 func HTTPFailure(operation, path string, status int, headers http.Header, body []byte, cause error) error {
 	e := requestFailure(operation, path, cause, response{})
 	e.Diagnostic = ParseDiagnostic(status, body)
-	if status > 0 {
+	// An error status takes precedence over a failure reading its body.
+	switch {
+	case status >= 300 || status > 0 && cause == nil:
 		e.Transport = "http"
+	case errors.Is(cause, syscall.ECONNRESET):
+		e.Transport = "connection_reset"
+	case errors.Is(cause, syscall.ECONNREFUSED):
+		e.Transport = "connection_refused"
+	case errors.Is(cause, io.EOF), errors.Is(cause, io.ErrUnexpectedEOF), errors.Is(cause, syscall.EPIPE):
+		e.Transport = "connection_closed"
+	case cause != nil && e.Transport == "unavailable":
+		var u *url.Error
+		if errors.As(cause, &u) {
+			cause = u.Err
+		}
+		if cause != nil && http2ConnectionClosed.MatchString(cause.Error()) {
+			e.Transport = "connection_closed"
+		}
 	}
 	e.RequestID = clipToken(headers.Get("X-Github-Request-Id"), 128)
 	e.RetryAfter = retryAfterHeader(headers.Get("Retry-After"))
@@ -279,23 +303,10 @@ func requestFailure(operation, path string, err error, resp response) *RequestEr
 	return e
 }
 
-// TransientHTTPFailure admits bounded reporting-helper retries for transport
-// failures and server errors. Timeouts, permission and deterministic failures
-// are terminal; a caller must separately establish operation replay safety.
+// TransientHTTPFailure allows safe requests to retry after a client timeout,
+// connection failure or transient HTTP status. retry.Do enforces the caller's deadline.
 func TransientHTTPFailure(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return false
-	}
 	var request *RequestError
-	if !errors.As(err, &request) {
-		return false
-	}
-	switch request.Transport {
-	case "dns", "connection_reset", "connection_refused":
-		return true
-	case "http":
-		return request.Diagnostic.Status == 500 || request.Diagnostic.Status == 502 || request.Diagnostic.Status == 503 || request.Diagnostic.Status == 504
-	default:
-		return false
-	}
+	return !errors.Is(err, context.Canceled) && errors.As(err, &request) &&
+		(request.Transport == "connection_closed" || transientReadFailure(request))
 }

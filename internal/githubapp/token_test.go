@@ -15,8 +15,10 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
-	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -54,32 +56,34 @@ func TestReportingTokenHasOnlyReportingPermissions(t *testing.T) {
 type mintTransportFixture struct {
 	calls    int
 	failures int
+	status   int
+	cause    error
 }
 
-func (f *mintTransportFixture) RoundTrip(*http.Request) (*http.Response, error) {
+func (f *mintTransportFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 	f.calls++
 	if f.calls <= f.failures {
-		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "synthetic DNS failure", Name: "fixture.invalid"}}
+		if f.status != 0 {
+			body := iotest.ErrReader(f.cause)
+			if f.cause == nil {
+				body = strings.NewReader(strings.Repeat("x", maxResponseBytes+1))
+			}
+			return &http.Response{StatusCode: f.status, Body: io.NopCloser(body)}, nil
+		}
+		if f.cause != nil {
+			return nil, f.cause
+		}
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	var request struct{ Permissions map[string]string }
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		return nil, err
 	}
 	body, _ := json.Marshal(map[string]any{"token": "test", "expires_at": time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339),
 		"repository_selection": "selected", "repositories": []map[string]string{{"full_name": "acme/repo"}},
-		"permissions": map[string]string{"checks": "write", "pull_requests": "write"}})
+		"permissions": request.Permissions})
 	return &http.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(string(body))), Header: make(http.Header)}, nil
-}
-
-func TestReportingMintTransportRetriesRecoverAndExhaust(t *testing.T) {
-	key := testKey(t, false)
-	for _, failures := range []int{2, 3} {
-		fixture := &mintTransportFixture{failures: failures}
-		client := Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, HTTP: &http.Client{Transport: fixture}}
-		token, err := client.MintReporting(context.Background(), "repo", key)
-		if fixture.calls != 3 || (err == nil) != (failures == 2) {
-			t.Fatalf("failures=%d calls=%d token=%q error=%v", failures, fixture.calls, token, err)
-		}
-		if failures == 3 && !errors.Is(err, ErrMintTransport) {
-			t.Fatalf("missing mint transport classification: %v", err)
-		}
-	}
 }
 
 func fmtBool(value bool) string {
@@ -360,54 +364,83 @@ func TestAppJWTFailuresAreAuthoredClassSentences(t *testing.T) {
 	}
 }
 
-func TestReportingMintRetriesAreBoundedAndScoped(t *testing.T) {
+func TestMintRetriesOnlyTransientFailures(t *testing.T) {
 	key := testKey(t, false)
 	for _, tc := range []struct {
-		name                        string
 		status, failures, wantCalls int
-		reporting, success          bool
+		cause, class                error
+		limit                       time.Duration
 	}{
-		{"reporting recovers", 503, 2, 3, true, true},
-		{"reporting exhausted", 502, 3, 3, true, false},
-		{"reporting permission", 403, 1, 1, true, false},
-		{"publication unchanged", 503, 1, 1, false, false},
+		{0, 1, 2, nil, nil, 0}, // wait for the HTTP client's timeout
+		{0, 3, 3, nil, ErrMintTransport, 0},
+		{0, 2, 3, &net.DNSError{}, nil, 0},
+		{0, 1, 2, syscall.ECONNRESET, nil, 0},
+		{0, 1, 2, io.EOF, nil, 0},
+		{0, 1, 2, errors.New("http2: client connection lost"), nil, 0},
+		{0, 1, 2, errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""`), nil, 0},
+		{0, 1, 1, errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), ErrMintTransport, 0},
+		{0, 1, 1, errors.New("stream error: stream ID 1; PROTOCOL_ERROR; received from peer"), ErrMintTransport, 0},
+		{0, 1, 1, errors.New("x509: certificate signed by unknown authority"), ErrMintTransport, 0},
+		{0, 1, 1, errors.New("unsupported protocol scheme"), ErrMintTransport, 0},
+		{0, 1, 1, context.Canceled, ErrMintTransport, 0},
+		{503, 2, 3, io.EOF, nil, 0},
+		{502, 3, 3, io.EOF, ErrMintStatus, 0},
+		{401, 1, 1, io.EOF, ErrMintStatus, 0},
+		{403, 1, 1, io.EOF, ErrMintStatus, 0},
+		{404, 1, 1, io.EOF, ErrMintStatus, 0},
+		{201, 1, 2, io.ErrUnexpectedEOF, nil, 0},
+		{201, 1, 2, context.DeadlineExceeded, nil, 0},
+		{502, 1, 2, io.ErrUnexpectedEOF, nil, 0},
+		{403, 1, 1, io.ErrUnexpectedEOF, ErrMintTransport, 0},
+		{403, 1, 1, context.DeadlineExceeded, ErrMintTransport, 0},
+		{503, 1, 2, nil, nil, 0}, // no cause: an oversized body
+		{403, 1, 1, nil, ErrMintStatus, 0},
+		{201, 1, 1, nil, ErrMintTransport, 0},
+		{0, 1, 0, nil, ErrMintTransport, -1},                // context ended before the first attempt
+		{0, 1, 1, nil, ErrMintTransport, time.Second},       // caller deadline during the request
+		{503, 1, 1, io.EOF, ErrMintStatus, time.Second / 2}, // during backoff
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls++
-				if calls <= tc.failures {
-					w.WriteHeader(tc.status)
-					return
+		fixture := &mintTransportFixture{status: tc.status, failures: tc.failures, cause: tc.cause}
+		client := Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, HTTP: &http.Client{Transport: fixture}}
+		client.APIURL = "https://timeout.invalid" // the URL must not classify a failure
+		for name, mint := range map[string]func(context.Context, string, string) (string, error){
+			"preparation": client.Mint, "publication": client.MintPublication, "reporting": client.MintReporting,
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				fixture.calls = 0
+				ctx := t.Context()
+				stage := errors.New("stage deadline")
+				if tc.limit != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeoutCause(ctx, tc.limit, stage)
+					defer cancel()
 				}
-				w.WriteHeader(201)
-				json.NewEncoder(w).Encode(map[string]any{"token": "test", "expires_at": time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339), "repository_selection": "selected", "repositories": []map[string]string{{"full_name": "acme/repo"}}, "permissions": map[string]string{"checks": "write", "pull_requests": "write"}})
-			}))
-			defer server.Close()
-			client := Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, APIURL: server.URL}
-			var err error
-			if tc.reporting {
-				_, err = client.MintReporting(context.Background(), "repo", key)
-			} else {
-				_, err = client.MintPublication(context.Background(), "repo", key)
-			}
-			if (err == nil) != tc.success || calls != tc.wantCalls {
-				t.Fatalf("calls=%d error=%v", calls, err)
-			}
-		})
+				token, err := mint(ctx, "repo", key)
+				if fixture.calls != tc.wantCalls || !errors.Is(err, tc.class) || (err != nil && !errors.Is(err, ErrMintFailed)) ||
+					(tc.limit != 0 && (!errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, stage))) {
+					t.Fatalf("%s %+v: calls=%d token=%q error=%v", name, tc, fixture.calls, token, err)
+				}
+			})
+		}
 	}
 }
 
-func TestReportingMintTimeoutIsNotRetried(t *testing.T) {
-	key := testKey(t, false)
-	var calls atomic.Int32
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); <-release }))
+// The retry rule matches net/http's unexported HTTP/2 error by its text, so
+// a real reset stream must keep matching.
+func TestMintRetriesResetHTTP2Stream(t *testing.T) {
+	calls := 0
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls++; calls == 1 {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
 	defer server.Close()
-	_, err := (Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, APIURL: server.URL, HTTP: &http.Client{Timeout: 20 * time.Millisecond}}).MintReporting(context.Background(), "repo", key)
-	close(release)
-	if err == nil || calls.Load() != 1 {
-		t.Fatalf("calls=%d error=%v", calls.Load(), err)
+	_, err := (Client{Config: Config{Owner: "acme", AppID: 1, InstallationID: 2}, HTTP: server.Client(), APIURL: server.URL}).Mint(t.Context(), "repo", testKey(t, false))
+	if calls != 2 || !errors.Is(err, ErrMintStatus) {
+		t.Fatalf("calls=%d error=%v", calls, err)
 	}
 }
 
