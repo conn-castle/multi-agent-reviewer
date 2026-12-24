@@ -759,6 +759,15 @@ func TestHandleRawLogsEverySuccessfulOutcome(t *testing.T) {
 			t.Fatalf("recorded outcome is not explained: %v", record)
 		}
 	})
+	t.Run("initialization failure retries unless the image is absent", func(t *testing.T) {
+		for notFound, want := range map[bool][2]string{false: {"retry", "initialization_failure_retryable"}, true: {"recorded", "not_retryable"}} {
+			store, event := fixture(t)
+			event.Cause = mutateCause(t, event.Cause, func(cause map[string]any) {
+				cause["StoppedReason"] = "ResourceInitializationError: unable to pull secrets or registry auth: request send failed"
+			})
+			assertFields(t, invoke(t, Reconciler{Store: store, ECR: fakeECR{notFound: notFound}}, event), map[string]any{"status": want[0], "reason": want[1]})
+		}
+	})
 	t.Run("placement failure retries", func(t *testing.T) {
 		store, event := fixture(t)
 		event.Error, event.Cause = "AmazonECS.Unknown", `{"Failures":[{"reason":"RESOURCE:MEMORY","detail":"no capacity"}]}`
@@ -1192,16 +1201,39 @@ func TestRetryableNormalizationPullFromLiveECSCause(t *testing.T) {
 		"normalization_attempt_id": expected.ConsolidationAttemptID, "fixture": false,
 	})
 	live["Overrides"].(map[string]any)["ContainerOverrides"].([]any)[0].(map[string]any)["Environment"].([]any)[0].(map[string]any)["Value"] = string(request)
-	encode := func(task map[string]any) string {
-		b, e := json.Marshal(task)
-		if e != nil {
-			t.Fatal(e)
-		}
-		return string(b)
-	}
-	cause := encode(live)
+	encoded, _ := json.Marshal(live)
+	cause := string(encoded)
 	if !RetryableNormalizationPull("States.TaskFailed", cause, expected) {
 		t.Fatal("live pre-start image-pull cause was not retryable")
+	}
+
+	const prefix = "ResourceInitializationError: unable to pull secrets or registry auth: execution resource retrieval failed: "
+	const ssmTLS = prefix + `unable to retrieve secrets from ssm: service call has been retried 2 time(s): operation error SSM: GetParameters, exceeded maximum number of attempts, 3, https response error StatusCode: 0, RequestID: , request send failed, Post "https://ssm.us-east-1.amazonaws.com/": tls: failed to verify certificate: x509: certificate is valid for ssm-fips.us-east-1.amazonaws.com, ssm-fips.us-east-1.api.aws, not ssm.us-east-1.amazonaws.com`
+	for _, tc := range []struct{ reason, status string }{
+		{ssmTLS, "retry"},
+		{prefix + "unable to retrieve ecr registry auth: RequestError: send request failed: i/o timeout", "retry"},
+		{prefix + "StatusCode: 503", "retry"},
+		{prefix + "StatusCode: 400, ThrottlingException: Rate exceeded", "retry"},
+		{prefix + "AccessDeniedException: request send failed", "recorded"},
+		{prefix + "ParameterNotFound: missing secret", "recorded"},
+		{prefix + "StatusCode: 400, ValidationException: context deadline exceeded", "recorded"},
+		{"ResourceInitializationError: failed to initialize logging driver: i/o timeout", "recorded"},
+	} {
+		store, event := fixture(t)
+		fail := func(task map[string]any) {
+			task["StoppedReason"] = tc.reason
+			delete(task, "PullStartedAt")
+			delete(task, "PullStoppedAt")
+		}
+		event.Cause = mutateCause(t, string(raw), fail)
+		if RetryableNormalizationPull("States.TaskFailed", mutateCause(t, cause, fail), expected) != (tc.status == "retry") {
+			t.Errorf("wrong normalization retry verdict for %s", tc.reason)
+		}
+		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(t.Context(), event)
+		if err != nil || got.Status != tc.status {
+			t.Fatalf("%s: got %+v %v, want %s", tc.reason, got, err, tc.status)
+		}
+		assertEvidenceSchema(t, "provider-launch-evidence.v1", store.objects["runs/"+event.RunID+"/"+got.EvidencePath])
 	}
 	for _, tc := range []struct {
 		name   string
@@ -1220,14 +1252,15 @@ func TestRetryableNormalizationPullFromLiveECSCause(t *testing.T) {
 		{"not a pull failure", func(task map[string]any, _ *NormalizationPullFailure) { task["StoppedReason"] = "OutOfMemoryError" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var task map[string]any
-			if err := json.Unmarshal([]byte(cause), &task); err != nil {
-				t.Fatal(err)
-			}
-			want := expected
-			tc.change(task, &want)
-			if RetryableNormalizationPull("States.TaskFailed", encode(task), want) {
-				t.Fatal("unproven pre-start image pull was retried")
+			for _, reason := range []string{live["StoppedReason"].(string), ssmTLS} {
+				want := expected
+				task := mutateCause(t, cause, func(task map[string]any) {
+					task["StoppedReason"] = reason
+					tc.change(task, &want)
+				})
+				if RetryableNormalizationPull("States.TaskFailed", task, want) {
+					t.Fatalf("unproven pre-start launch failure was retried: %s", reason)
+				}
 			}
 		})
 	}

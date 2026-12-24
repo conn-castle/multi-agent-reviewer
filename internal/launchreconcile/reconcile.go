@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -129,9 +130,7 @@ type causeRequest struct {
 	Fixture           bool   `json:"fixture,omitempty"`
 }
 
-// NormalizationPullFailure proves that a normalization task failed while pulling
-// its pinned image, before its container or model process could start. The
-// workflow may retry only this case; other task failures remain terminal.
+// NormalizationPullFailure binds a pre-start launch failure to a normalization attempt.
 type NormalizationPullFailure struct {
 	RunID                  string
 	Bucket                 string
@@ -152,14 +151,18 @@ type PullTaskIdentity struct {
 }
 
 // PrestartPullRequest returns the sole host request only when ECS proves that
-// this exact task failed to pull its image before any container could start.
+// this task failed before startup while pulling its image or, for transient
+// errors only, fetching secrets or registry auth.
 // Callers must additionally bind the request to their trusted execution input.
 func PrestartPullRequest(errorName, rawCause string, expected PullTaskIdentity) (json.RawMessage, bool) {
 	if errorName != "States.TaskFailed" || len(rawCause) == 0 || len(rawCause) > maxCauseBytes || expected.ClusterARN == "" || expected.TaskDefinitionARN == "" || expected.Image == "" {
 		return nil, false
 	}
 	var task taskCause
-	if json.Unmarshal([]byte(artifacts.ScreenTaskCause(rawCause)), &task) != nil || task.StopCode != "TaskFailedToStart" || !task.StartedAt.IsZero() || task.TaskARN == "" || task.CreatedAt.IsZero() || task.StoppedAt.IsZero() || task.ClusterARN != expected.ClusterARN || task.TaskDefinitionARN != expected.TaskDefinitionARN || len(task.Containers) != 1 || !strings.Contains(task.StoppedReason, "CannotPullContainerError") {
+	if json.Unmarshal([]byte(artifacts.ScreenTaskCause(rawCause)), &task) != nil || task.StopCode != "TaskFailedToStart" || !task.StartedAt.IsZero() || task.TaskARN == "" || task.CreatedAt.IsZero() || task.StoppedAt.IsZero() || task.ClusterARN != expected.ClusterARN || task.TaskDefinitionARN != expected.TaskDefinitionARN || len(task.Containers) != 1 {
+		return nil, false
+	}
+	if !strings.Contains(task.StoppedReason, "CannotPullContainerError") && !transientInitialization(task.StoppedReason) {
 		return nil, false
 	}
 	container := task.Containers[0]
@@ -181,6 +184,22 @@ func PrestartPullRequest(errorName, rawCause string, expected PullTaskIdentity) 
 		return nil, false
 	}
 	return json.RawMessage(rawRequest), true
+}
+
+var (
+	initializationThrottled = regexp.MustCompile(`\b(Throttling|ThrottlingException|ThrottledException|TooManyRequestsException|RequestLimitExceeded|RequestTimeout|RequestTimeoutException): `)
+	initializationRejected  = regexp.MustCompile(`(?i)\bstatus ?code: 4\d\d\b|AccessDenied|NotFound|UnrecognizedClient|InvalidSignature`)
+	initializationTransient = regexp.MustCompile(`(?i)\bstatus ?code: 5\d\d\b|request send failed|send request failed|tls: |x509: |\bEOF\b|i/o timeout|handshake timeout|context deadline exceeded|connection reset`)
+)
+
+// ECS embeds the AWS SDK error in the stop reason. Throttling and request
+// timeouts can be 400s, but other 4xx responses override transport hints.
+func transientInitialization(reason string) bool {
+	if !strings.Contains(reason, "ResourceInitializationError") || !strings.Contains(reason, "unable to pull secrets or registry auth") {
+		return false
+	}
+	return initializationThrottled.MatchString(reason) ||
+		(!initializationRejected.MatchString(reason) && initializationTransient.MatchString(reason))
 }
 
 func RetryableNormalizationPull(errorName, rawCause string, expected NormalizationPullFailure) bool {
@@ -1101,7 +1120,7 @@ func makeEvidence(e Event, cause taskCause, failures []manifests.ProviderLaunchF
 
 // retryDecision returns the retained retry verdict, its prose reason, and a
 // stable reason code for logs: pull_failure_retryable,
-// placement_failure_retryable or not_retryable.
+// initialization_failure_retryable, placement_failure_retryable or not_retryable.
 func retryDecision(cause taskCause, failures []manifests.ProviderLaunchFailure, probe manifests.ProviderLaunchECRProbe) (bool, string, string) {
 	if len(failures) > 0 {
 		for _, item := range failures {
@@ -1121,6 +1140,9 @@ func retryDecision(cause taskCause, failures []manifests.ProviderLaunchFailure, 
 	retryable := strings.Contains(cause.StoppedReason, "CannotPullContainerError") && probe.Status != "not_found"
 	if retryable {
 		return true, "pre-start image pull failed and current image state does not prove deterministic absence", "pull_failure_retryable"
+	}
+	if transientInitialization(cause.StoppedReason) && probe.Status != "not_found" {
+		return true, "pre-start secret or registry-auth initialization failed transiently and current image state does not prove deterministic absence", "initialization_failure_retryable"
 	}
 	return false, "pre-start failure is not a transient image-pull candidate", "not_retryable"
 }

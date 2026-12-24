@@ -45,7 +45,7 @@ type StageRetryProbe struct {
 type NormalizationRetryProbe = StageRetryProbe
 
 // ConsolidationRetryProbe asks the same least-privileged host reader to prove
-// a pre-start aggregate pull failure. Fixture flags are frozen by the workflow.
+// a retryable pre-start aggregate launch failure. Fixture flags are frozen by the workflow.
 type ConsolidationRetryProbe struct {
 	TaskFailure *TaskFailure    `json:"task_failure"`
 	Task        StageRetryProbe `json:"task"`
@@ -64,7 +64,7 @@ func (r Reporter) consolidationRetry(ctx context.Context, req cloudstage.Prepare
 		retry = retry && aggregateInputMatches(req, request.StoredInputPath, request.StoredInput, request.Providers, probe.Fixture)
 	}
 	if retry {
-		slog.DebugContext(ctx, "normalization_prestart_pull_retry", "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
+		slog.DebugContext(ctx, "normalization_prestart_launch_retry", "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
 	}
 	*result = Result{RunID: req.RunID, ConsolidationRetry: &retry}
 	return nil
@@ -83,7 +83,7 @@ func (r Reporter) publicationRetry(ctx context.Context, req cloudstage.PrepareRe
 		retry = err == nil && request.RunID == req.RunID && request.Bucket == req.Bucket && request.Repository == req.Repository && request.PullNumber == req.PullNumber && request.ConsolidationAttemptID == req.ConsolidationAttemptID && request.Fixture == probe.Fixture && request.SkipGitHub == probe.SkipGitHub && request.Recovery == nil && aggregateInputMatches(req, request.StoredInputPath, request.StoredInput, request.Providers, probe.Fixture)
 	}
 	if retry {
-		slog.DebugContext(ctx, "finalization_prestart_pull_retry", "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
+		slog.DebugContext(ctx, "finalization_prestart_launch_retry", "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
 	}
 	*result = Result{RunID: req.RunID, PublicationRetry: &retry}
 	return nil
@@ -183,7 +183,7 @@ func (r Reporter) reportBranch(ctx context.Context, arn string, req cloudstage.P
 			ClusterARN: probe.ClusterARN, TaskDefinitionARN: probe.TaskDefinitionARN, Image: probe.Image,
 		})
 		if retry {
-			slog.DebugContext(ctx, "extraction_prestart_pull_retry", "run_id", req.RunID, "reviewer_id", branch.ReviewerKey(), "provider", branch.Provider, "provider_attempt_id", branch.ProviderAttemptID, "normalization_attempt_id", req.ConsolidationAttemptID, "task_arn", causeTaskARN(report.TaskFailure.Cause))
+			slog.DebugContext(ctx, "extraction_prestart_launch_retry", "run_id", req.RunID, "reviewer_id", branch.ReviewerKey(), "provider", branch.Provider, "provider_attempt_id", branch.ProviderAttemptID, "normalization_attempt_id", req.ConsolidationAttemptID, "task_arn", causeTaskARN(report.TaskFailure.Cause))
 		}
 		*result = Result{RunID: req.RunID, NormalizationRetry: &retry}
 		return nil

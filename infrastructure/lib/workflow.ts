@@ -1753,7 +1753,8 @@ function agentStageFlow(
   );
 }
 
-// Only a trusted pre-start pull verdict admits another launch. Both model
+// Only a trusted pre-start launch verdict (image pull, or transient secret or
+// registry-auth initialization) admits another launch. Both model
 // stages share the normalization policy: three launches, 15/30-second waits, and
 // removal of the old failure before recovery. Started work is never retried.
 function guardedPullFlow(
