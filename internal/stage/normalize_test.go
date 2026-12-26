@@ -396,6 +396,12 @@ func TestIndependentNormalizationsFeedOneConsolidationPublication(t *testing.T) 
 		}
 	}
 
+	store.canWrite = func(string) bool { return false }
+	failed := group(t, store, ids, a)
+	if reviewer.Classify(failed.Err) != ClassificationArtifactTransfer || failed.Manifest.ConsolidatedOutput != nil || failed.Manifest.Warnings != nil {
+		t.Fatalf("failed commit left output=%v warnings=%v err=%v", failed.Manifest.ConsolidatedOutput, failed.Manifest.Warnings, failed.Err)
+	}
+	store.canWrite = nil
 	result := group(t, store, ids, a)
 	if result.Err != nil || result.Review == nil {
 		t.Fatalf("Consolidate failed: %v", result.Err)

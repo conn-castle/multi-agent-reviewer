@@ -407,6 +407,7 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 	}
 	if err != nil {
 		result.Review, result.Warnings = nil, nil
+		result.Manifest.ConsolidatedOutput, result.Manifest.Warnings = nil, nil
 		result.Manifest.Outcome, result.Manifest.Classification = "failed", string(ClassificationArtifactTransfer)
 		result.Err = reviewer.WithSecondary(runErr, &reviewer.Error{Provider: manifests.ScopeAggregate, Classification: ClassificationArtifactTransfer, Phase: "result", Message: "Consolidate result could not be committed", Cause: err})
 	}

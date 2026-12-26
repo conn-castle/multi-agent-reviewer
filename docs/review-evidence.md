@@ -130,7 +130,10 @@ fidelity warnings, frozen instruction and output schema, validated review,
 capture and measurements, and ordered call log. The schema and manifest lead
 each gzip document. Progress readers stop at the manifest. The completion
 broker verifies all members and their linked inputs before signalling.
-The Check can read through the warnings without downloading the call log.
+In `consolidate-result.v1`, the writer places `warnings` immediately after
+`manifest` and flushes the gzip stream after each member. The Check reporter
+relies on this order to read and verify warnings from a bounded prefix
+without downloading the remaining payload or call log.
 The artifacts within these results retain byte lengths and SHA-256 pins.
 
 Normalize and Consolidate capture covers the entire attempt. Its inventory

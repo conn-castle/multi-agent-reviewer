@@ -79,6 +79,18 @@ func TestFindingsResultRejectsOversizedAndCorruptObjects(t *testing.T) {
 	}
 }
 
+func TestFindingsResultRejectsDuplicateKeys(t *testing.T) {
+	m, _ := json.Marshal(validNormalization())
+	m = bytes.Replace(m, []byte(`"path":`), []byte(`"p\u0061th":"wrong","path":`), 1)
+	if _, err := readNormalizeManifestFixture(t, m); err == nil {
+		t.Error("Normalize prefix accepted duplicate path")
+	}
+	raw := json.RawMessage(`{"schema_version":"consolidate-result.v1","manifest":{},"warnings":null,"measurements":{"events":[{"name":"a","name":"b"}]}}`)
+	if _, err := DecodeConsolidateResult(uncheckedFindingsResult(t, raw)); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Errorf("duplicate event name: %v", err)
+	}
+}
+
 func failedConsolidation() ConsolidationAttempt {
 	return ConsolidationAttempt{
 		SchemaVersion: ConsolidationAttemptSchema, RunID: "testrun000000001", ConsolidationAttemptID: "testnorm00000001",
@@ -501,8 +513,14 @@ func TestConsolidateManifestMemberLimit(t *testing.T) {
 	_, err = EncodeConsolidateResult(r)
 	requireMemberSizeError(t, err, "manifest")
 	rejectOversizedConsolidate(t, r, "manifest")
-	_, err = ReadConsolidateManifest(bytes.NewReader(uncheckedFindingsResult(t, r)))
-	requireMemberSizeError(t, err, "manifest")
+	for _, extra := range []int{0, 1024} { // Within and beyond decoder read-ahead.
+		r.Manifest.Model += strings.Repeat("m", extra)
+		raw = uncheckedFindingsResult(t, r)
+		_, err = ReadConsolidateManifest(bytes.NewReader(raw))
+		requireMemberSizeError(t, err, "manifest")
+		_, err = DecodeConsolidateResult(raw)
+		requireMemberSizeError(t, err, "manifest")
+	}
 }
 
 func TestConsolidateWarningsMemberLimit(t *testing.T) {

@@ -468,6 +468,52 @@ func encodedMemberLimit(raw int) int64 {
 	return int64(base64.StdEncoding.EncodedLen(raw)) + 2 // Include JSON quotes.
 }
 
+// Inspect the decoder's buffered value before typed decoding, without
+// retaining another copy of a potentially large capture.
+type structuredResultMember struct{ dest any }
+
+func (m structuredResultMember) UnmarshalJSON(raw []byte) error {
+	keys := json.NewDecoder(bytes.NewReader(raw))
+	keys.UseNumber()
+	if err := checkResultKeys(keys); err != nil {
+		return err
+	}
+	value := json.NewDecoder(bytes.NewReader(raw))
+	value.DisallowUnknownFields()
+	return value.Decode(m.dest)
+}
+
+// Check decoded names per object, including objects inside arrays. The typed
+// decoder alone accepts repeated keys and can overwrite earlier values.
+func checkResultKeys(d *json.Decoder) error {
+	token, err := d.Token()
+	if err != nil {
+		return err
+	}
+	if token != json.Delim('{') && token != json.Delim('[') {
+		return nil
+	}
+	seen := make(map[string]bool)
+	for d.More() {
+		if token == json.Delim('{') {
+			key, err := d.Token()
+			if err != nil {
+				return err
+			}
+			name := key.(string)
+			if seen[name] {
+				return fmt.Errorf("duplicate JSON key %q", name)
+			}
+			seen[name] = true
+		}
+		if err := checkResultKeys(d); err != nil {
+			return err
+		}
+	}
+	_, err = d.Token()
+	return err
+}
+
 func readResultFields(member *io.LimitedReader, schema string, fields []resultField) (*json.Decoder, error) {
 	member.N = resultFieldReadAhead
 	d := json.NewDecoder(member)
@@ -483,7 +529,14 @@ func readResultFields(member *io.LimitedReader, schema string, fields []resultFi
 			return nil, fmt.Errorf("expected result field %q", f.name)
 		}
 		start := d.InputOffset()
-		if err := d.Decode(f.dest); err != nil {
+		dest := f.dest
+		if _, binary := dest.(*[]byte); !binary {
+			dest = &structuredResultMember{dest}
+		}
+		if err := d.Decode(dest); err != nil {
+			if member.N == 0 && (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
+				return nil, &resultMemberSizeError{name: f.name, limit: f.limit}
+			}
 			return nil, fmt.Errorf("invalid result field %q: %w", f.name, err)
 		}
 		// Check the consumed size separately from read-ahead, discounting the colon.

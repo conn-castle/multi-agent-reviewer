@@ -815,6 +815,18 @@ func (s *prefixReadS3) GetObject(context.Context, *s3.GetObjectInput, ...func(*s
 	return &s3.GetObjectOutput{Body: io.NopCloser(body), ContentLength: aws.Int64(int64(len(s.body))), ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(sum[:]))}, nil
 }
 
+func TestReadObjectPrefixSizeLimit(t *testing.T) {
+	body := []byte("manifest payload")
+	store := &S3{Client: &prefixReadS3{body: body}}
+	_, _, err := store.ReadObjectPrefix(t.Context(), "mar-dev-bucket", "result.json.gz", int64(len(body)-1), func(io.Reader) error {
+		t.Fatal("parser called for oversized object")
+		return nil
+	})
+	if !errors.Is(err, ErrSizeLimit) {
+		t.Fatalf("oversized prefix read returned %v", err)
+	}
+}
+
 func TestReadObjectPrefixDistinguishesBodyAndParserFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -831,7 +843,7 @@ func TestReadObjectPrefixDistinguishesBodyAndParserFailures(t *testing.T) {
 				fake := &prefixReadS3{body: body, failures: tc.failures}
 				store := &S3{Client: fake}
 				invalid := errors.New("invalid manifest")
-				size, sum, err := store.ReadObjectPrefix(t.Context(), "mar-dev-bucket", "result.json.gz", 1024, func(r io.Reader) error {
+				size, sum, err := store.ReadObjectPrefix(t.Context(), "mar-dev-bucket", "result.json.gz", int64(len(body)), func(r io.Reader) error {
 					buf := make([]byte, len("manifest"))
 					if _, err := io.ReadFull(r, buf); err != nil || tc.failures == 0 {
 						return invalid
