@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -13,14 +14,25 @@ func TestGrokDispatchReadsAndRefreshesSharedCredentialsAcrossContinuation(t *tes
 	const refreshed = `{"auth_mode":"refreshed-subscription"}`
 	runner := &correctingRunner{t: t}
 	cfg, req := correctionFixture(t, runner)
+	cfg.Binary = "" // Use the pinned Agent Layer to generate the project before the first turn.
 	req.Agent = reviewer.Grok
 	runner.respond = func(attempt int, spec reviewer.ProcessSpec, session string) (string, string) {
+		auth := filepath.Join(filepath.Dir(spec.Dir), "auth")
 		path := envValue(spec.ExtraEnv, "GROK_AUTH_PATH")
+		if envValue(spec.ExtraEnv, "GROK_HOME") != auth || path != filepath.Join(cfg.AuthSource, "auth.json") ||
+			envValue(spec.ExtraEnv, "GROK_FOLDER_TRUST") != "1" {
+			t.Fatal("Grok dispatch did not isolate its home from the workspace and shared credentials")
+		}
 		body, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("Grok cannot read its selected credentials: %v", err)
 		}
 		if attempt == 1 {
+			// Native Grok also materializes its vendor bundle on first use.
+			if err := os.Mkdir(filepath.Join(auth, "bundled"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(auth, "bundled"), "manifest.json", "{}")
 			// Native Grok refreshes with an atomic replacement, so a private
 			// snapshot or a symlink used as the writer path cannot suffice.
 			candidate := filepath.Join(filepath.Dir(path), "refreshed-auth.json")
@@ -47,6 +59,42 @@ func TestGrokDispatchReadsAndRefreshesSharedCredentialsAcrossContinuation(t *tes
 	turns := readTurns(t, req.OutputPath)
 	if len(turns) != 2 || turns[0].SessionID != turns[1].SessionID || turns[1].Classification != "success" {
 		t.Fatalf("shared credentials did not support tool correction: %+v", turns)
+	}
+}
+
+func TestGrokDispatchRejectsNewConfigurationBeforeContinuing(t *testing.T) {
+	for _, tc := range []struct {
+		home bool
+		path string
+		body string
+	}{
+		{false, ".grok/config.toml", "[mcp_servers.fixture]\nenabled = false\n"},
+		{true, "hooks/fixture.json", "{\"hooks\":{}}\n"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			runner := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, session string) (string, string) {
+				if attempt != 1 {
+					t.Fatal("continued after a Grok configuration change")
+				}
+				dir := spec.Dir
+				if tc.home {
+					dir = envValue(spec.ExtraEnv, "GROK_HOME")
+				}
+				dir = filepath.Join(dir, filepath.Dir(tc.path))
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, dir, filepath.Base(tc.path), tc.body)
+				return "Still needs tool submissions.", session
+			}}
+			cfg, req := correctionFixture(t, runner)
+			req.Agent = reviewer.Grok
+			err := NewDispatch(cfg).Run(context.Background(), req)
+			if reviewer.Classify(err) != reviewer.LaunchFailed ||
+				!strings.Contains(err.Error(), "configuration changed before continuation") {
+				t.Fatalf("expected configuration change failure, got %v", err)
+			}
+		})
 	}
 }
 

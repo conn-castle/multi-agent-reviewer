@@ -89,7 +89,10 @@ func TestAllDispatchAgentsReachNativeWithIsolatedSharedCredentials(t *testing.T)
 			case reviewer.Antigravity:
 				binary, version, check = "agy", strings.Split(install.EmbeddedNativeRecipe().Providers[reviewer.Antigravity].Version, "-")[0], `test -r "$JETSKI_APP_DATA_DIR/antigravity-oauth-token"`
 			case reviewer.Grok:
-				binary, version, check = "grok", "1.0.52", `test -r "$GROK_AUTH_PATH"`
+				binary, version, check = "grok", install.EmbeddedNativeRecipe().Providers[reviewer.Grok].Version, `test -r "$GROK_AUTH_PATH"
+test "$GROK_HOME" = "$(dirname "$PWD")/auth"
+test "$GROK_FOLDER_TRUST" = 1
+grep -Fqx "[folders.\"$PWD\"]" "$GROK_HOME/trusted_folders.toml"`
 			case reviewer.Muse:
 				binary, version, check = "muse", "1.4.7-R6101.1", `test -r "$XDG_CONFIG_HOME/muse/auth.json"`
 			}

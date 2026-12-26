@@ -1,16 +1,20 @@
 package reviewer
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -45,7 +49,7 @@ func pinnedMuseBinary(t *testing.T) string {
 		t.Skip("set MAR_MUSE_BINARY to the pinned raw Muse binary")
 	}
 	pin := install.EmbeddedNativeRecipe().Providers[Muse]
-	if pin.Version != "1.4.28-R10562.1" {
+	if pin.Version != "1.5.5-R11585.1" {
 		t.Fatal("requalify native reminder/workflow counts for the new Muse pin")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -188,12 +192,149 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 	t.Logf("mode=%s transport_calls=%d reminder_calls=%d retained_calls=%d status=%s", mode, calls.Load(), reminderCalls.Load(), usage.RequestCount, usage.Status)
 }
 
+// Release builds require HTTPS and a Meta hostname for device login and
+// token refresh. Terminate CONNECT on loopback with a test-only certificate.
+// The proxy never dials a remote host or forwards credentials.
+func museFixtureAuth(t *testing.T, handler http.Handler) []EnvAssignment {
+	t.Helper()
+	const host = "mar-fixture.meta.ai"
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	if out, err := exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+		"-keyout", key, "-out", cert, "-subj", "/CN="+host, "-addext", "subjectAltName=DNS:"+host,
+		"-addext", "basicConstraints=critical,CA:FALSE").CombinedOutput(); err != nil {
+		t.Fatalf("create Muse fixture certificate: %v: %s", err, out)
+	}
+	pair, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var tunnels sync.WaitGroup
+	closing := false
+	active := make(map[net.Conn]struct{})
+	reportTunnelError := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !closing {
+			t.Error(err)
+		}
+	}
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != host+":443" {
+			t.Errorf("unexpected Muse proxy request: %s %s", r.Method, r.Host)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		mu.Lock()
+		if closing {
+			mu.Unlock()
+			return
+		}
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			mu.Unlock()
+			t.Error(err)
+			return
+		}
+		active[conn] = struct{}{}
+		tunnels.Add(1)
+		mu.Unlock()
+		defer func() {
+			_ = conn.Close()
+			mu.Lock()
+			delete(active, conn)
+			mu.Unlock()
+			tunnels.Done()
+		}()
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			reportTunnelError(err)
+			return
+		}
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			reportTunnelError(err)
+			return
+		}
+		local := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{pair}})
+		defer local.Close()
+		req, err := http.ReadRequest(bufio.NewReader(local))
+		if err != nil {
+			reportTunnelError(err)
+			return
+		}
+		defer req.Body.Close()
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		response := recorder.Result()
+		response.Close = true
+		response.ContentLength = int64(recorder.Body.Len())
+		if err := response.Write(local); err != nil {
+			reportTunnelError(err)
+		}
+	}))
+	t.Cleanup(func() {
+		// httptest no longer tracks connections after Hijack.
+		mu.Lock()
+		closing = true
+		for conn := range active {
+			_ = conn.Close()
+		}
+		mu.Unlock()
+		proxy.Close()
+		tunnels.Wait()
+	})
+	return []EnvAssignment{
+		{Name: "TBH_AUTH_BASE_URL", Value: "https://" + host},
+		{Name: "TBH_MINT_BASE_URL", Value: "https://" + host},
+		{Name: "HTTPS_PROXY", Value: proxy.URL},
+		{Name: "SSL_CERT_FILE", Value: cert},
+	}
+}
+
+func TestMuseFixtureAuthClosesIdleTunnel(t *testing.T) {
+	var conn net.Conn
+	if !t.Run("open tunnel", func(t *testing.T) {
+		authEnv := museFixtureAuth(t, http.NotFoundHandler())
+		for _, item := range authEnv {
+			if item.Name == "HTTPS_PROXY" {
+				var err error
+				conn, err = net.DialTimeout("tcp", strings.TrimPrefix(item.Value, "http://"), 3*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		if conn == nil {
+			t.Fatal("fixture did not provide an HTTPS proxy")
+		}
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, "CONNECT mar-fixture.meta.ai:443 HTTP/1.1\r\nHost: mar-fixture.meta.ai:443\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect}); err != nil || response.StatusCode != http.StatusOK {
+			t.Fatalf("proxy CONNECT response = %v, %v", response, err)
+		}
+	}) {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return
+	}
+	defer conn.Close()
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("idle CONNECT tunnel was still open after fixture cleanup: %v", err)
+	}
+}
+
 func TestMuseNativeBrowserLoginAndSharedCredentialWrites(t *testing.T) {
 	binary := os.Getenv("MAR_MUSE_BINARY")
 	if binary == "" {
 		t.Skip("set MAR_MUSE_BINARY to the pinned raw Muse binary")
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	authEnv := museFixtureAuth(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/oidc/device/authorization/":
@@ -201,13 +342,12 @@ func TestMuseNativeBrowserLoginAndSharedCredentialWrites(t *testing.T) {
 		case "/oidc/device/token/":
 			io.WriteString(w, `{"access_token":"fixture-access","refresh_token":"fixture-refresh","expires_in":3600,"token_type":"Bearer"}`)
 		case "/muse-code/key":
-			json.NewEncoder(w).Encode(map[string]any{"api_key": "fixture-minted-key", "base_url": "http://" + r.Host, "user_email": "muse@example.test", "user_full_name": "Fixture"})
+			json.NewEncoder(w).Encode(map[string]any{"api_key": "fixture-minted-key", "base_url": "https://" + r.Host, "user_email": "muse@example.test", "user_full_name": "Fixture"})
 		default:
 			t.Errorf("unexpected native auth request: %s", r.URL.Path)
 			w.WriteHeader(404)
 		}
 	}))
-	defer server.Close()
 	root := t.TempDir()
 	durable := filepath.Join(root, "durable")
 	if err := os.MkdirAll(durable, 0700); err != nil {
@@ -236,8 +376,8 @@ func TestMuseNativeBrowserLoginAndSharedCredentialWrites(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "login")
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TBH_AUTH_BASE_URL=" + server.URL, "TBH_MINT_BASE_URL=" + server.URL}
-	for _, assignment := range MuseEnvironment(home, auth) {
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	for _, assignment := range append(MuseEnvironment(home, auth), authEnv...) {
 		cmd.Env = append(cmd.Env, assignment.Name+"="+assignment.Value)
 	}
 	if output, err := cmd.CombinedOutput(); err != nil {
@@ -308,9 +448,9 @@ func TestMuseNativeAccountFailures(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(durable, "auth.json"), data, 0600); err != nil {
 				t.Fatal(err)
 			}
+			runner := &museNativeObservation{authEnv: museFixtureAuth(t, server.Config.Handler)}
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			runner := &museNativeObservation{authURL: server.URL}
 			err := (MuseReviewer{Config{Binary: binary, AuthSource: durable, Runtime: filepath.Join(root, "runtime"), Runner: runner}}).Review(ctx, req)
 			if Classify(err) != tc.want {
 				t.Fatalf("classification=%s err=%v; synthetic stderr: %s; native terminals: %s", Classify(err), err, runner.stderr, runner.terminals)
@@ -323,14 +463,14 @@ func TestMuseNativeAccountFailures(t *testing.T) {
 }
 
 type museNativeObservation struct {
-	authURL   string
+	authEnv   []EnvAssignment
 	stderr    string
 	terminals []string
 }
 
 func (r *museNativeObservation) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
 	// A 401 triggers native OAuth refresh. Keep that request on loopback too.
-	spec.ExtraEnv = append(spec.ExtraEnv, EnvAssignment{Name: "TBH_AUTH_BASE_URL", Value: r.authURL}, EnvAssignment{Name: "TBH_MINT_BASE_URL", Value: r.authURL})
+	spec.ExtraEnv = append(spec.ExtraEnv, r.authEnv...)
 	result, err := (NativeRunner{}).Run(ctx, spec)
 	r.stderr = string(result.Stderr)
 	for _, line := range strings.Split(string(result.Stdout), "\n") {
@@ -507,20 +647,19 @@ func TestMuseNativeWorkflowDiagnostics(t *testing.T) {
 				t.Fatalf("reminder-free workflow did not reconcile every call: usage=%+v transport calls=%d", usage, calls.Load())
 			}
 			if !hung {
-				// The fixture drives three main calls (read skill, workflow,
-				// final answer) and one submit_result call for each of two
-				// workflow children. Native reminder evaluations are scheduled
-				// independently; they are not a fixed number of transport calls.
+				// The fixture drives four main calls (read skill, start workflow,
+				// initial answer, background task completion) and two children
+				// with one submit_result call each. Reminder counts vary.
 				main, children, reminders := mainCalls.Load(), childCalls.Load(), reminderCalls.Load()
-				if main != 3 || children != 2 || (reminders > 0) != tc.reminders {
+				if main != 4 || children != 2 || (reminders > 0) != tc.reminders {
 					t.Fatalf("unexpected workflow request graph: main=%d children=%d reminders=%d total=%d", main, children, reminders, calls.Load())
 				}
-				if usage.Observed == nil || usage.RequestCount != 5 {
+				if usage.Observed == nil || usage.RequestCount != 6 {
 					t.Fatalf("workflow lost or duplicated per-call evidence: usage=%+v main=%d children=%d", usage, main, children)
 				}
 			}
 			if !hung && tc.reminders {
-				if usage.RequestCount != 5 || usage.Status != "partial" || usage.Total != nil || len(usage.Reasons) != 1 || usage.Reasons[0] != "child_session_usage_missing" || usage.Observed == nil || *usage.Observed != (CodexTokenUsage{InputTokens: 5, OutputTokens: 5, TotalTokens: 10}) {
+				if usage.Status != "partial" || usage.Total != nil || len(usage.Reasons) != 1 || usage.Reasons[0] != "child_session_usage_missing" || *usage.Observed != (CodexTokenUsage{InputTokens: 6, OutputTokens: 6, TotalTokens: 12}) {
 					t.Fatalf("pinned native workflow lost or duplicated per-call evidence: usage=%+v transport_calls=%d", usage, calls.Load())
 				}
 			}

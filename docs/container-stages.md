@@ -68,7 +68,12 @@ private candidate or shared
 credential layouts and publishes credentials after native login succeeds. The root-owned parent permits traversal by the native child.
 `CODEX_HOME`, `GROK_HOME`, and `JETSKI_APP_DATA_DIR` remain private: credential
 links (or Grok's separate `GROK_AUTH_PATH`) point at shared files without sharing
-sessions, caches, or memories. Review-time credential refresh updates the shared store. There is no exit-time copy-back. Native failures, invalid or
+sessions, caches, or memories. For Grok Normalize and Consolidate, MAR keeps
+the Grok home beside the generated Git workspace and seeds its trust file for
+that workspace alone. MAR checks the generated project and Grok home
+configuration before each continuation and fails if it changed. Grok Review
+runs with a fresh home and leaves the PR checkout untrusted.
+Review-time credential refresh updates the shared store. There is no exit-time copy-back. Native failures, invalid or
 missing credentials, and detached credential links are explicit failures.
 Shared storage is not a guarantee against native refresh races.
 

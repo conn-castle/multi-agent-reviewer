@@ -22,7 +22,7 @@ import (
 // agentLayerVersion is the only release the offline findings agent may run.
 // AL_NO_NETWORK makes any other pin exit before dispatch, so the image,
 // CI installer, and generated dispatch project must carry this same release.
-const agentLayerVersion = "1.9.4"
+const agentLayerVersion = "1.14.0"
 
 const (
 	dispatchRunsDir           = ".agent-layer/state/runs"
@@ -535,8 +535,6 @@ mode = "yolo"
 [agents.codex]
 enabled = true
 local_config_dir = false
-[agents.codex.agent_specific]
-web_search = "disabled"
 [agents.claude]
 enabled = false
 [agents.antigravity]
@@ -554,10 +552,14 @@ enabled = false
 [warnings]
 noise_mode = "quiet"
 `
-	if agent != reviewer.Codex {
+	if agent == reviewer.Codex {
+		// An override for an inactive Codex agent makes Grok's sync fail.
+		config += "[agents.codex.agent_specific]\nweb_search = \"disabled\"\n"
+	} else {
 		config = strings.Replace(config, "[agents.codex]\nenabled = true", "[agents.codex]\nenabled = false", 1)
 		selected := "[agents." + agent + "]\nenabled = true"
-		if agent == reviewer.Claude {
+		switch agent {
+		case reviewer.Claude, reviewer.Grok:
 			selected += "\nlocal_config_dir = false"
 		}
 		config = strings.Replace(config, "[agents."+agent+"]\nenabled = false", selected, 1)

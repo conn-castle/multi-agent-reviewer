@@ -275,24 +275,27 @@ requests. Statuses are `complete`, `partial`, `unavailable` and `invalid`, with
 the native review's prose or outcome. The offline reader verifies evidence
 before exposing counters and per-model sums.
 
-**Pinned upstream limitation:** The 2026-12-10 offline qualification of Muse
-1.4.28-R10562.1 observed five controlled headless transport calls with native
+**Pinned upstream limitation:** The 2026-12-26 offline qualification of Muse
+1.5.5-R11585.1 observed five controlled headless transport calls with native
 reminders (four reminder evaluations) and one retained per-call usage record. Its
-completed workflow observed six transport calls: three main calls, two
-workflow-child calls and one reminder evaluation. The five main/workflow-child
-calls have retained per-call records. The 2026-11-21 qualification of
+completed workflow observed eight transport calls, including four main calls,
+two workflow-child calls and two reminder evaluations. Muse made a fourth main
+call when the background workflow completed. All six main and workflow-child
+calls have retained per-call records. The 2026-12-10 qualification of
+1.4.28-R10562.1 observed five headless calls and six workflow calls.
+The 2026-11-21 qualification of
 1.4.25-R9361.1 (468,724,056 bytes, SHA-256
 `c1b728fb9732503c5e1869e3ad2f2c9bdb5b2638fb4cf398d6e2c46aa6d8f94a`) and the
 2026-11-19 qualification of
 1.4.24-R9131.1 (471,370,072 bytes, SHA-256
 `d752c45dce079ee29e118804b091d81ac2b1b89b67f317b4a162fa1af1206465`) observed the
-same counts. The 2026-11-17 qualification of
+same counts as 1.4.28. The 2026-11-17 qualification of
 1.4.23-R8977.1 observed 13 headless and ten workflow transport calls, and the
 earlier local 1.4.18 qualification also observed ten workflow transport calls;
 its hosted qualification observed nine; native reminder evaluations are scheduled
 independently. MAR reports partial
 usage with `child_session_usage_missing`, withholding a full total.
-Reminder-free fixtures reconcile one of one and five of five calls. Native
+Reminder-free fixtures reconcile one of one and six of six calls. Native
 reminder defaults remain unchanged; these counts are observations, not guarantees.
 
 The 2026-11-13 investigation of Muse 1.4.18 captured the native session log
@@ -1114,7 +1117,7 @@ qualification of that lifecycle and its synthetic-provider limitations.
 ### Normalize and Consolidate startup failure recovery
 
 Normalize and Consolidate each allow one startup retry per stage. MAR waits
-one second, then continues the same Agent Layer 1.9.4 handle with the same
+one second, then continues the same Agent Layer 1.14.0 handle with the same
 prompt when enough stage deadline remains for the 30-second launch publication
 bound and at least three seconds of work, and when the retry fits in the call
 log budget. Launch publication keeps its existing uncancellable 30-second bound

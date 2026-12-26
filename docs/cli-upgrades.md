@@ -89,4 +89,7 @@ Muse uses the channel's full build version and its published artifact checksum.
 Its updating shell launcher is excluded from the image. The required integration
 job and release qualification build the Muse image and exercise its raw binary
 against loopback authentication and model endpoints with synthetic browser
-credentials; these tests require no provider account.
+credentials. Muse requires HTTPS and a Meta hostname for login and refresh.
+A test-only loopback proxy terminates TLS locally for that hostname using a
+temporary certificate trusted by the fixture process. No provider account is
+required.

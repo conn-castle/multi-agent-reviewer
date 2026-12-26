@@ -20,9 +20,15 @@ func (c Config) DispatchEnvironment(provider, home, auth, work string) ([]EnvAss
 		if err != nil {
 			return nil, err
 		}
-		// Grok replaces its credentials atomically in the shared directory;
-		// its private native home intentionally has no credential link.
-		env = append(env, EnvAssignment{Name: "GROK_HOME", Value: auth}, EnvAssignment{Name: "GROK_AUTH_PATH", Value: filepath.Join(durable, "auth.json")}, EnvAssignment{Name: "GROK_DISABLE_API_KEY_AUTH", Value: "true"}, EnvAssignment{Name: "GROK_DISABLE_AUTOUPDATER", Value: "true"}, EnvAssignment{Name: "GROK_MEMORY", Value: "0"})
+		// Grok replaces its credentials atomically in the shared directory.
+		env = append(env,
+			EnvAssignment{Name: "GROK_HOME", Value: auth},
+			EnvAssignment{Name: "GROK_AUTH_PATH", Value: filepath.Join(durable, "auth.json")},
+			EnvAssignment{Name: "GROK_DISABLE_API_KEY_AUTH", Value: "true"},
+			EnvAssignment{Name: "GROK_DISABLE_AUTOUPDATER", Value: "true"},
+			EnvAssignment{Name: "GROK_FOLDER_TRUST", Value: "1"},
+			EnvAssignment{Name: "GROK_OFFICIAL_MARKETPLACE_AUTO_REGISTER", Value: "0"},
+			EnvAssignment{Name: "GROK_MEMORY", Value: "0"})
 	case Antigravity:
 		appData, err := projectAntigravityHome(projectedRuntime{Home: home, Auth: auth, Work: work}, c.Credential)
 		if err != nil {

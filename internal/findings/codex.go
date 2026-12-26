@@ -75,6 +75,13 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 	if err := prepareAgentDispatchProject(ctx, spec, agent); err != nil {
 		return err
 	}
+	var grokConfig map[string]string
+	if agent == reviewer.Grok {
+		grokConfig, err = prepareGrokDispatch(ctx, spec, home, auth)
+		if err != nil {
+			return err
+		}
+	}
 	sequence := n.Config.NewProcessSequence(ctx)
 	defer func() { returnedErr = sequence.Finish(returnedErr) }()
 	dispatch := &dispatchConversation{spec: spec, sequence: sequence, agent: agent}
@@ -88,6 +95,11 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 		}
 		if !fitsCallLogBudget(turns, prompt) {
 			return correctionExhausted(dispatch.handle, validationErr)
+		}
+		if attempt > 1 && agent == reviewer.Grok {
+			if err := checkGrokDispatchConfig(grokConfig, work, home, auth); err != nil {
+				return reviewer.WithSecondary(err, lastErr)
+			}
 		}
 		turn := TurnRecord{Number: attempt, Started: time.Now().UTC()}
 		if validationErr != nil {
