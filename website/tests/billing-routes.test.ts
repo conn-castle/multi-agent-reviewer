@@ -451,6 +451,30 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
   assert.match(trialHtml, /Trials never charge automatically\./);
   assert.doesNotMatch(trialHtml, /Trial ends/);
 
+  for (const selectedAccounts of [[], base.selectedAccounts]) {
+    const html = renderToStaticMarkup(
+      createElement(BillingSection, {
+        initialBilling: {
+          ...base,
+          licenseStatus: "trial_expired",
+          selectedAccounts,
+        },
+      }),
+    );
+    assert.match(html, /notice danger" role="alert"/);
+    assert.match(html, /pill danger">Trial expired/);
+    assert.equal(
+      html.match(/Subscribe ·/g)?.length ?? 0,
+      selectedAccounts.length ? 1 : 0,
+    );
+    assert.match(
+      html,
+      selectedAccounts.length
+        ? /Subscribe · \$5/
+        : /href="#accounts">Select accounts to subscribe/,
+    );
+  }
+
   const unparseableTrialHtml = renderToStaticMarkup(
     createElement(BillingSection, {
       accountId: base.accountId,
@@ -958,7 +982,7 @@ test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection 
       },
       github: [{ id: 101, login: "alice", name: "Alice", email: null }],
     },
-    trial: { status: "trial_not_started" as const },
+    trial: { status: "trial_expired" as const },
     installations: [],
   };
 
@@ -1027,5 +1051,7 @@ test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection 
 
   const billingHtml = renderToStaticMarkup(billingEl as never);
   assert.match(billingHtml, /Subscription details/);
+  assert.match(billingHtml, /notice danger" role="alert"/);
+  assert.match(billingHtml, /Subscribe · \$5\.00/);
   assert.doesNotMatch(billingHtml, /Subscription estimate/);
 });

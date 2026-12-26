@@ -67,7 +67,7 @@ const stages: Record<
   aws_complete: {
     step: 3,
     title: "AWS installation complete",
-    next: "Your AWS resources, GitHub connection and MAR account link are ready. Continue to your workspace to connect the required review providers.",
+    next: "AWS resources and GitHub setup are complete.",
   },
   needs_attention: {
     step: null,
@@ -391,7 +391,7 @@ export default function InstallationProgress({
         </ol>
       )}
       <section
-        className="installation-live-progress"
+        className={`installation-live-progress${!historical && progress?.stage === "aws_complete" ? " complete" : ""}`}
         aria-label="Installation status"
       >
         <h2 aria-live="polite" aria-atomic="true">
@@ -441,7 +441,9 @@ export default function InstallationProgress({
         />
         {progress && (
           <p className="quiet-note">
-            Last reported: {recovery ? recovery.title : status?.title} ·{" "}
+            Last reported:{" "}
+            {progress.stage !== "aws_complete" &&
+              `${recovery ? recovery.title : status?.title} · `}
             <time dateTime={progress.observed_at}>
               {new Date(progress.observed_at).toLocaleString()}
             </time>
@@ -461,11 +463,9 @@ export default function InstallationProgress({
           <p>
             MAR account:{" "}
             <strong>
-              {/* The current connection status wins; AWS completion only
-                  fills in a setup the saved list hasn't synced yet. */}
               {installation.status === "unlinked" &&
               progress?.stage === "aws_complete"
-                ? "Linked automatically"
+                ? "Connection unconfirmed"
                 : installation.status === "connected"
                   ? "Connected"
                   : installation.status === "disconnected"

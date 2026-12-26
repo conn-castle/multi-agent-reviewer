@@ -9,6 +9,7 @@ import type {
   InstallationStage,
   InstallationProgress as ProgressReport,
 } from "../lib/installation-status";
+import type { BillingSummary } from "../lib/stripe-types";
 import { readJSONResponse } from "../lib/client-response";
 import InstallationProgress, {
   installationAction,
@@ -98,9 +99,14 @@ export function installationIdentity(item: Installation) {
   return item.details ? `@${item.details.github_account.login} · ${aws}` : aws;
 }
 
+export function hasDashboard(item: Installation) {
+  return (
+    item.status !== "unlinked" && isDashboardURL(item.details?.dashboard_url)
+  );
+}
+
 function installationURL(item: Installation) {
-  return item.status !== "unlinked" &&
-    isDashboardURL(item.details?.dashboard_url)
+  return hasDashboard(item)
     ? item.details!.dashboard_url
     : `/install?installation=${encodeURIComponent(item.id)}&step=continue`;
 }
@@ -158,17 +164,67 @@ function StatusIcon({ status }: { status: string }) {
   );
 }
 
+export type CommercialStatus = BillingSummary["licenseStatus"] | undefined;
+
+export function displayStatus(item: Installation, license: CommercialStatus) {
+  if (item.use === "commercial" && item.status === "connected") {
+    switch (license) {
+      case undefined:
+        return { status: "pending", label: "License unconfirmed" };
+      case "trial_expired":
+        return { status: "blocked", label: "Trial expired" };
+      case "subscription_expired":
+        return { status: "blocked", label: "Subscription expired" };
+      case "payment_paused":
+        return { status: "blocked", label: "Payment paused" };
+    }
+  }
+  return {
+    status: item.status,
+    label: installationStatus(item.status, item.aws_stage),
+  };
+}
+
+function InstallationStatusButton({
+  item,
+  commercialStatus,
+  onClick,
+}: {
+  item: Installation;
+  commercialStatus: CommercialStatus;
+  onClick: () => void;
+}) {
+  const { status, label } = displayStatus(item, commercialStatus);
+  return (
+    <button
+      className={`installation-state ${status}`}
+      aria-label={`${label}. View details for ${installationIdentity(item)}`}
+      aria-haspopup="dialog"
+      title="View installation details"
+      onClick={onClick}
+    >
+      <StatusIcon status={status} />
+      {label}
+      <svg viewBox="0 0 20 20" aria-hidden="true">
+        <path d="m8 5 5 5-5 5" />
+      </svg>
+    </button>
+  );
+}
+
 export default function Installations({
   initial,
   onChange,
   selectedSeats,
   commercialRelevant = true,
+  commercialStatus,
   onNotice,
 }: {
   initial?: Installation[];
   onChange?: (items: Installation[]) => void;
   selectedSeats: number;
   commercialRelevant?: boolean;
+  commercialStatus?: CommercialStatus;
   onNotice?: (message: string) => void;
 }) {
   const [items, setItems] = useState<Installation[]>(initial ?? []),
@@ -434,6 +490,7 @@ export default function Installations({
       setBusy(false);
     }
   }
+  const viewedStatus = viewing && displayStatus(viewing, commercialStatus);
   return (
     <>
       {loading ? (
@@ -465,7 +522,7 @@ export default function Installations({
                 connected
               </strong>
             </p>
-            <span>Continue a setup or choose a status for details.</span>
+            <span>Choose a status for details.</span>
           </div>
           <div className="installation-table-frame">
             <table
@@ -581,19 +638,11 @@ export default function Installations({
                       </div>
                     </td>
                     <td data-label="Status">
-                      <button
-                        className={`installation-state ${item.status}`}
-                        aria-label={`${installationStatus(item.status, item.aws_stage)}. View details for ${installationIdentity(item)}`}
-                        aria-haspopup="dialog"
-                        title="View installation details"
+                      <InstallationStatusButton
+                        item={item}
+                        commercialStatus={commercialStatus}
                         onClick={() => setViewing(item)}
-                      >
-                        <StatusIcon status={item.status} />
-                        {installationStatus(item.status, item.aws_stage)}
-                        <svg viewBox="0 0 20 20" aria-hidden="true">
-                          <path d="m8 5 5 5-5 5" />
-                        </svg>
-                      </button>
+                      />
                     </td>
                     <td data-label="Actions">
                       {item.details?.installed_version && (
@@ -723,9 +772,7 @@ export default function Installations({
                 <span className="installation-dialog-eyebrow">
                   Installation details
                 </span>
-                <h2 id="installation-progress-title">
-                  {installationStatus(viewing.status, viewing.aws_stage)}
-                </h2>
+                <h2 id="installation-progress-title">{viewedStatus?.label}</h2>
               </div>
               <button
                 className="close"
@@ -736,6 +783,14 @@ export default function Installations({
               </button>
             </div>
             <div className="installation-dialog-body">
+              {viewedStatus?.status === "blocked" && (
+                <div className="notice danger">
+                  <div>
+                    Commercial reviews are paused.{" "}
+                    <a href="#billing">Check billing</a>
+                  </div>
+                </div>
+              )}
               {viewing.details && (
                 <p>
                   Installed for{" "}
@@ -773,20 +828,26 @@ export default function Installations({
                   showSteps
                 />
               )}
-              {!["unlinked", "pending"].includes(viewing.status) && (
-                <div className="installation-connection-detail">
-                  <h3>MAR account connection</h3>
-                  <p>
-                    {viewing.status === "connected"
-                      ? "This installation is linked to your MAR account. Manage provider connections and review settings in your AWS dashboard."
-                      : viewing.status === "disconnected"
-                        ? "This installation is disconnected from your MAR account. Open your AWS dashboard and choose Connect MAR account to reconnect your existing installation."
-                        : viewing.status === "connection_incomplete"
-                          ? "The MAR account connection has not finished. Open your AWS dashboard to check the connection and complete the remaining steps."
-                          : "We could not determine this installation’s connection status. Open your existing AWS setup to check its current state."}
-                  </p>
-                </div>
-              )}
+              {!(
+                viewing.status === "connected" &&
+                (viewing.selection || viewedStatus?.status !== "connected")
+              ) &&
+                !["unlinked", "pending"].includes(viewing.status) && (
+                  <div
+                    className={`installation-connection-detail ${viewing.status}`}
+                  >
+                    <h3>MAR account connection</h3>
+                    <p>
+                      {viewing.status === "connected"
+                        ? "This installation is linked to your MAR account. Manage provider connections and review settings in your AWS dashboard."
+                        : viewing.status === "disconnected"
+                          ? "This installation is disconnected from your MAR account. Open your AWS dashboard and choose Connect MAR account to reconnect your existing installation."
+                          : viewing.status === "connection_incomplete"
+                            ? "The MAR account connection has not finished. Open your AWS dashboard to check the connection and complete the remaining steps."
+                            : "We could not determine this installation’s connection status. Open your existing AWS setup to check its current state."}
+                    </p>
+                  </div>
+                )}
             </div>
             <div className="dialog-actions">
               <button onClick={() => setViewing(null)}>Close</button>

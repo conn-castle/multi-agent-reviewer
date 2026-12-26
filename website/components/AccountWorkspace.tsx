@@ -6,7 +6,11 @@ import Installations, {
   type Installation,
 } from "./Installations";
 import AccountHome from "./AccountHome";
-import BillingSection, { type BillingSectionProps } from "./BillingSection";
+import BillingSection, {
+  readBillingSummary,
+  statusBadge,
+  type BillingSectionProps,
+} from "./BillingSection";
 import type { AccountTrial } from "../lib/licensing";
 import type { BillingSummary } from "../lib/stripe-types";
 import { readJSONResponse } from "../lib/client-response";
@@ -85,9 +89,10 @@ export default function AccountWorkspace({
   const [installations, setInstallations] = useState<Installation[]>(
     initial && "installations" in initial ? initial.installations : [],
   );
-  const [billingSummary, setBillingSummary] = useState<BillingSummary | null>(
+  const [savedBilling, setBillingSummary] = useState<BillingSummary | null>(
     null,
   );
+  const [billingError, setBillingError] = useState("");
   const [view, setView] = useState<View>("home");
   const [error, setError] = useState(
     initial && "error" in initial ? initial.error : "",
@@ -249,35 +254,60 @@ export default function AccountWorkspace({
     ),
   );
   const monthly = `$${github.length * 5}`;
-  const effectiveBillingStatus =
-    billingSummary?.licenseStatus ?? trial?.status ?? "trial_not_started";
+  const currentBilling =
+    savedBilling &&
+    savedBilling.accountId === workspace?.account.id &&
+    savedBilling.accountRevision === workspace.account.revision
+      ? savedBilling
+      : undefined;
+  const billingSummary =
+    billingError || currentBilling?.staleReason ? undefined : currentBilling;
+  const commercialStatus = billingSummary?.licenseStatus;
   const subscriptionActive =
-    billingSummary !== null &&
+    billingSummary !== undefined &&
     (billingSummary.licenseStatus === "paid" ||
       billingSummary.licenseStatus === "payment_recovery" ||
       billingSummary.licenseStatus === "payment_paused");
   const subscriptionExpired =
     billingSummary?.licenseStatus === "subscription_expired";
-  const panelBadge =
-    effectiveBillingStatus === "paid"
-      ? billingSummary?.cancelAtPeriodEnd
-        ? { label: "Canceling at period end", tone: "pill warning" }
-        : { label: "Active", tone: "pill" }
-      : effectiveBillingStatus === "payment_recovery"
-        ? { label: "Payment recovery", tone: "pill warning" }
-        : effectiveBillingStatus === "payment_paused"
-          ? { label: "Paused", tone: "pill danger" }
-          : effectiveBillingStatus === "subscription_expired"
-            ? { label: "Subscription expired", tone: "pill warning" }
-            : effectiveBillingStatus === "trial_active"
-              ? { label: "Trial active", tone: "pill neutral" }
-              : effectiveBillingStatus === "trial_expired"
-                ? { label: "Trial expired", tone: "pill warning" }
-                : { label: "Trial not started", tone: "pill neutral" };
+  const panelBadge = billingSummary
+    ? statusBadge(
+        billingSummary.licenseStatus,
+        billingSummary.cancelAtPeriodEnd,
+      )
+    : null;
+  // Trial history alone cannot tell us whether a subscription supersedes it.
+  const needsBilling =
+    commercialRelevant &&
+    (view === "accounts" ||
+      view === "installations" ||
+      (view === "home" &&
+        installations.some(
+          (item) => item.use === "commercial" && item.status === "connected",
+        )));
+  useEffect(() => {
+    if (!needsBilling || loading || error) return;
+    let current = true;
+    setBillingError("");
+    readBillingSummary().then(
+      (summary) => {
+        if (current) setBillingSummary(summary);
+      },
+      (failure) => {
+        if (current) {
+          setBillingError(message(failure));
+        }
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [needsBilling, loading, error, workspace?.account.revision]);
+  const trialExpired = commercialStatus === "trial_expired";
   const panelAmount = subscriptionActive
     ? `$${((billingSummary.paidCapacity * billingSummary.unitAmountCents) / 100).toFixed(billingSummary.unitAmountCents % 100 === 0 ? 0 : 2)}`
     : monthly;
-  const subscription = (
+  const subscription = panelBadge && (
     <aside className="subscription-panel" aria-label="Subscription summary">
       <div className="panel-heading">
         <h2>Commercial licensing</h2>
@@ -384,7 +414,20 @@ export default function AccountWorkspace({
       )}
       {!loading && !error && workspace && (
         <>
-          {view === "home" && <AccountHome installations={installations} />}
+          {needsBilling && (billingError || currentBilling?.staleReason) && (
+            <div className="notice danger" role="alert">
+              <div>
+                Could not confirm commercial licensing. {billingError}{" "}
+                <a href="#billing">Check billing</a>
+              </div>
+            </div>
+          )}
+          {view === "home" && (
+            <AccountHome
+              installations={installations}
+              commercialStatus={commercialStatus}
+            />
+          )}
           {(view === "accounts" || view === "billing") &&
             !commercialRelevant && (
               <>
@@ -398,7 +441,7 @@ export default function AccountWorkspace({
                   </div>
                 </div>
                 <a className="button" href="#home">
-                  Continue setup
+                  Back to Home
                 </a>
               </>
             )}
@@ -420,26 +463,33 @@ export default function AccountWorkspace({
                   + Add GitHub account
                 </button>
               </div>
-              <div className="notice">
-                <div>
-                  <strong>
-                    {trial?.status === "trial_expired"
-                      ? "Your original 14-day trial has ended"
-                      : trial?.status === "trial_active"
-                        ? `Trial ends ${new Date(trial.trial_ends_at!).toLocaleDateString()}`
-                        : "Your first commercial review starts the 14-day trial"}
-                  </strong>
-                  {trial?.status === "trial_expired" ? (
-                    <>
-                      Your original trial is retained. Visit{" "}
-                      <a href="#billing">Billing settings</a> to start or manage
-                      a paid subscription.
-                    </>
-                  ) : (
-                    "All accounts can review during the trial. This list selects who will be licensed after purchase. No card is required to try MAR."
-                  )}
-                </div>
-              </div>
+              {billingSummary &&
+                !subscriptionActive &&
+                !subscriptionExpired && (
+                  <div className={trialExpired ? "notice danger" : "notice"}>
+                    <div>
+                      <strong>
+                        {trialExpired
+                          ? "Your original 14-day trial has ended"
+                          : commercialStatus === "trial_active"
+                            ? billingSummary.trial.trial_ends_at
+                              ? `Trial ends ${new Date(billingSummary.trial.trial_ends_at).toLocaleDateString()}`
+                              : "Trial active"
+                            : "Your first commercial review starts the 14-day trial"}
+                      </strong>
+                      {trialExpired
+                        ? github.length
+                          ? "Review your selected accounts before subscribing."
+                          : "Add a GitHub account above, then continue to Billing to subscribe."
+                        : "All accounts can review during the trial. This list selects who will be licensed after purchase. No card is required to try MAR."}
+                    </div>
+                    {trialExpired && github.length > 0 && (
+                      <a className="button primary" href="#billing">
+                        Continue to subscribe
+                      </a>
+                    )}
+                  </div>
+                )}
               <div className="accounts-layout">
                 <section className="table-section">
                   <div className="table-frame">
@@ -526,11 +576,11 @@ export default function AccountWorkspace({
                         ? `${filtered.length} matching · ${github.length} selected`
                         : `${github.length} selected`}{" "}
                       ·{" "}
-                      {trial?.status === "trial_active"
+                      {commercialStatus === "trial_active"
                         ? "Trial active (no card required)."
-                        : trial?.status === "trial_expired"
+                        : trialExpired
                           ? "Original trial ended."
-                          : "No payment or trial has been started."}
+                          : (panelBadge?.label ?? "License unconfirmed")}
                     </div>
                   </div>
                   <details className="help-disclosure">
@@ -543,7 +593,13 @@ export default function AccountWorkspace({
                     </p>
                   </details>
                 </section>
-                {subscription}
+                {subscription ?? (
+                  <div>
+                    <a className="button" href="#billing">
+                      View billing
+                    </a>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -564,6 +620,7 @@ export default function AccountWorkspace({
                 selectedAccounts: github,
                 trial,
                 onWorkspaceChanged: () => refresh({ silent: true }),
+                initialBilling: currentBilling,
                 onBillingChanged: setBillingSummary,
               })}
             </>
@@ -574,8 +631,7 @@ export default function AccountWorkspace({
                 <div>
                   <h1>Installations</h1>
                   <p>
-                    Manage MAR in your AWS accounts. Open an installation or
-                    pick up where you left off.
+                    Open a workspace or check the status of an AWS installation.
                   </p>
                 </div>
                 <a className="button" href="/install">
@@ -583,6 +639,7 @@ export default function AccountWorkspace({
                 </a>
               </div>
               <Installations
+                commercialStatus={commercialStatus}
                 initial={installations}
                 onChange={setInstallations}
                 selectedSeats={github.length}

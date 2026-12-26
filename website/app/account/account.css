@@ -67,6 +67,11 @@
   font-size: 16px;
   font-weight: 600;
 }
+.account-workspace .notice > .primary {
+  flex: none;
+  max-width: 100%;
+}
+
 .account-workspace .muted {
   color: var(--muted);
 }
@@ -1912,6 +1917,8 @@
 .account-workspace .installation-state:hover {
   box-shadow: 0 2px 6px #1d211b1f;
 }
+.account-workspace .installation-live-progress.complete,
+.account-workspace .installation-connection-detail.connected,
 .account-workspace .installation-state.connected {
   background: #eef4e9;
   border-color: #c4d4b7;
@@ -1923,6 +1930,7 @@
   border-color: #e7cda3;
   color: #795119;
 }
+.account-workspace .installation-state.blocked,
 .account-workspace .installation-state.connection_incomplete {
   background: #fff0e9;
   border-color: #e2b3a3;
@@ -2005,8 +2013,10 @@
   line-height: 1.7;
   margin: 0;
 }
+.account-workspace .installation-live-progress .installation-refresh {
+  padding-block: 10px 4px;
+}
 .account-workspace .installation-live-progress .quiet-note {
-  padding-top: 16px;
   font-size: 12px;
   color: var(--muted);
 }
@@ -2528,6 +2538,9 @@
 }
 .account-workspace .installation-progress-dialog .dialog-header {
   flex-shrink: 0;
+}
+.account-workspace .installation-dialog-body > :first-child {
+  margin-top: 0;
 }
 .account-workspace .installation-dialog-body {
   min-height: 0;

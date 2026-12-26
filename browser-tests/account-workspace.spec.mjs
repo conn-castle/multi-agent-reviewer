@@ -93,7 +93,7 @@ const workspace = {
   },
   github: [],
 };
-async function responses(page, mode) {
+async function responses(page, mode, trial = { status: "trial_not_started" }) {
   await page.route("**/api/account/installations/*/progress", (r) =>
     r.fulfill({
       json: {
@@ -109,7 +109,7 @@ async function responses(page, mode) {
   await page.route("**/api/account/license", (route) =>
     route.fulfill({
       json:
-        mode === "malformed" ? {} : { trial: { status: "trial_not_started" } },
+        mode === "malformed" ? {} : { trial },
     }),
   );
   await page.route("**/api/account/billing", (route) =>
@@ -117,9 +117,9 @@ async function responses(page, mode) {
       json: {
         accountId: workspace.account.id,
         accountRevision: workspace.account.revision,
-        licenseStatus: "trial_not_started",
+        licenseStatus: trial.status,
         billingLicense: null,
-        trial: { status: "trial_not_started" },
+        trial,
         selectedAccounts: [],
         paidCapacity: 0,
         reusableSeats: 0,
@@ -588,12 +588,9 @@ async function savedInstallations(
   items,
   trial = { status: "trial_not_started" },
 ) {
-  await responses(page, "new");
+  await responses(page, "new", trial);
   await page.route("**/api/account/installations", (r) =>
     r.fulfill({ json: { installations: items } }),
-  );
-  await page.route("**/api/account/license", (r) =>
-    r.fulfill({ json: { trial } }),
   );
 }
 for (const width of [1280, 390]) {
@@ -674,6 +671,14 @@ for (const status of [
     await expect(
       page.getByRole("link", { name: "Billing", exact: true }),
     ).toHaveCount(0);
+    if (status === "connected") {
+      await expect(page.getByRole("heading", { name: "Your workspace" })).toBeVisible();
+      await expect(page.getByText(/Continue setup|Pick up where you left off/)).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "Manage installations" })).toHaveAttribute("href", "#installations");
+      await expect(page.getByRole("link", { name: "Open installation guide" })).toHaveAttribute("href", `/install?installation=${installation.id}&step=continue`);
+      return;
+    }
+    await expect(page.getByRole("heading", { name: "Pick up where you left off" })).toBeVisible();
     if (status === "unlinked") {
       await expect(
         page.getByRole("link", { name: "Continue installation", exact: true }),
@@ -703,12 +708,6 @@ for (const status of [
         "href",
         `/install?installation=${installation.id}&step=continue`,
       );
-      if (status === "connected")
-        await expect(
-          page.getByText(
-            /Your AWS dashboard confirms GitHub and provider readiness/,
-          ),
-        ).toBeVisible();
       await expect(
         page.getByRole("link", { name: /Try a review/ }),
       ).toHaveCount(0);
@@ -728,14 +727,14 @@ test("multiple installations have an explicit selection and retain their own con
       id: "8a9683eb-20a2-4004-8db1-6ce6e098f980",
       label: "Work AWS",
       status: "unlinked",
-      cleanup_available: true,
+      aws_stage: "aws_complete",
       selection:{administrator:{id:123,login:"setup-admin"},awsAccountId:"012345678901",region:"us-east-1"},
       use: "commercial",
     },
   ]);
   await page.goto(origin + "/account");
   await expect(
-    page.getByRole("link", { name: "Continue in AWS", exact: true }),
+    page.getByRole("link", { name: "Open installation guide", exact: true }),
   ).toBeVisible();
   await page
     .getByRole("combobox", { name: "Installation", exact: true })
@@ -746,6 +745,8 @@ test("multiple installations have an explicit selection and retain their own con
     "href",
     "/install?installation=8a9683eb-20a2-4004-8db1-6ce6e098f980&step=continue",
   );
+  await expect(page.getByText("MAR account connected")).toHaveCount(0);
+  await expect(page.getByText(/AWS setup complete · MAR connection unconfirmed/)).toBeVisible();
   await expect(
     page.getByRole("link", { name: "Billing", exact: true }),
   ).toHaveCount(0);
@@ -785,10 +786,13 @@ test("trial history remains accessible when no commercial installation is connec
     trial_started_at: "2026-09-01T00:00:00Z",
     trial_ends_at: "2026-09-15T00:00:00Z",
   });
-  await page.goto(origin + "/account#accounts");
-  await expect(
-    page.getByText("Your original 14-day trial has ended", { exact: true }),
-  ).toBeVisible();
+  await page.route("**/api/account/billing", r => r.fulfill({ status: 503, json: { message: "Billing unavailable" } }));
+  await page.goto(origin + "/account#billing");
+  await expect(page.getByText("Billing request could not be completed")).toBeVisible();
+  await page.getByRole("link", { name: "Select accounts to subscribe" }).click();
+  await expect(page.getByRole("button", { name: "+ Add GitHub account" })).toBeVisible();
+  await expect(page.getByText(/Could not confirm commercial licensing/)).toBeVisible();
+  await expect(page.getByText("Your original 14-day trial has ended")).toHaveCount(0);
   await expect(
     page.getByRole("link", { name: "Billing", exact: true }),
   ).toBeVisible();
@@ -1116,6 +1120,7 @@ for (const width of [1280, 390]) test("attention preserves completed steps and r
   await page.clock.runFor(15001);
   await expect(dialog.locator("#installation-progress-title")).toHaveText("AWS setup complete");
   await expect(dialog.locator(".installation-progress-steps .complete")).toHaveCount(3);
+  await expect(dialog.getByRole("region", { name: "Installation status" })).toHaveCSS("background-color", "rgb(238, 244, 233)");
   // The account page has no verified dashboard link; it opens the guide.
   await expect(dialog.getByRole("link", { name: "Open installation →", exact: true })).toBeInViewport();
   // The row agrees: no unfinished-setup cleanup or Continue setup after completion.
@@ -1159,6 +1164,8 @@ test("installation list distinguishes installed accounts from the shared install
     details: { github_account: { id: 102, login: "example-org", type: "Organization" }, dashboard_url: "https://org123.lambda-url.us-east-1.on.aws/" },
   };
   await savedInstallations(page, [personal, organization]);
+  await page.goto(origin + "/account");
+  await expect(page.getByRole("link", { name: "Open workspace" })).toHaveAttribute("href", personal.details.dashboard_url);
   await page.goto(origin + "/account#installations");
   const table = page.getByRole("table", { name: "AWS installations" });
   for (const item of [personal, organization]) {
@@ -1340,11 +1347,11 @@ test("Accounts footer tracks trial status and unlinked commercial setups hide de
   await page.goto(origin + "/account#accounts");
   await expect(page.locator(".table-footer")).toContainText("Trial active (no card required).");
 
-  currentTrial = {
+  Object.assign(currentTrial, {
     status: "trial_expired",
     trial_started_at: "2026-09-01T00:00:00Z",
     trial_ends_at: "2026-09-15T00:00:00Z",
-  };
+  });
   await page.reload();
   await expect(page.locator(".table-footer")).toContainText("Original trial ended.");
   await expect(page.getByText(/preview yet/i)).toHaveCount(0);
@@ -1543,13 +1550,19 @@ test("BillingSection mounts in #billing, manages seats and renewal, updates #acc
   await expect(dialog.getByRole("alert")).toContainText("Manage GitHub seats in Billing");
 });
 
-for (const [licenseStatus, expectedBanner] of [
+for (const [licenseStatus, expectedBanner, staleReason] of [
+  ["trial_expired", "Billing synchronization needs attention", "stripe_reconciliation_failed"],
+  ["paid", null],
+  ["trial_expired", "Your 14-day commercial trial has ended"],
   ["payment_recovery", "Payment recovery active"],
   ["payment_paused", "Commercial reviews paused after 14-day recovery window"],
   ["subscription_expired", "Subscription expired"],
 ]) {
-  test(`#billing renders ${licenseStatus} alert banner`, async ({ page }) => {
-    await savedInstallations(page, [{ ...installation, use: "commercial" }]);
+  test(`#billing handles ${staleReason ?? licenseStatus} after trial expiry`, async ({ page }) => {
+    await savedInstallations(page, [
+      { ...installation, use: "commercial" },
+      { ...installation, id: "free", label: "Free AWS" },
+    ], { status: "trial_expired" });
     await page.route("**/api/account", (route) =>
       route.fulfill({
         json: {
@@ -1565,7 +1578,7 @@ for (const [licenseStatus, expectedBanner] of [
           accountRevision: 0,
           licenseStatus,
           billingLicense: null,
-          trial: { status: "trial_not_started" },
+          trial: { status: "trial_expired" },
           selectedAccounts: [{ id: 101, login: "alice", name: "Alice", email: null }],
           paidCapacity: licenseStatus === "subscription_expired" ? 0 : 1,
           reusableSeats: 0,
@@ -1577,14 +1590,70 @@ for (const [licenseStatus, expectedBanner] of [
           currency: "usd",
           unitAmountCents: 500,
           pendingSeats: [],
-          staleReason: null,
+          staleReason: staleReason ?? null,
         },
       }),
     );
+    if (licenseStatus === "paid") {
+      await page.goto(origin + "/account#accounts");
+      await expect(page.getByLabel("Subscription summary")).toContainText("Active");
+      await expect(page.getByText(/Continue to subscribe|original 14-day trial/)).toHaveCount(0);
+      await page.route("**/api/account/billing", r => r.fulfill({ status: 503, json: { message: "Billing unavailable" } }));
+      await page.goto(origin + "/account#billing");
+      await expect(page.getByText("Billing request could not be completed")).toBeVisible();
+      await expect(page.getByText("Active", { exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: /Subscribe/ })).toHaveCount(0);
+      return;
+    }
+    await page.goto(origin + "/account#installations");
+    if (staleReason) {
+      await expect(page.getByRole("alert")).toContainText("Could not confirm commercial licensing");
+      await expect(page.getByRole("button", {name:/View details for Personal AWS/})).toHaveText("License unconfirmed");
+      await page.goto(origin + "/account#billing");
+      await expect(page.getByRole("alert")).toContainText(expectedBanner);
+      await expect(page.getByRole("button", { name: /Subscribe/ })).toHaveCount(0);
+      return;
+    }
+    const blocked = {
+      trial_expired: "Trial expired",
+      payment_paused: "Payment paused",
+      subscription_expired: "Subscription expired",
+    }[licenseStatus];
+    await expect(page.getByRole("button", { name: /View details for Free AWS/ })).toHaveText("Connected");
+    const status = page.getByRole("button", { name: /View details for Personal AWS/ });
+    await expect(status).toHaveText(blocked ?? "Connected");
+    if (blocked) {
+      await expect(status).toHaveCSS("color", "rgb(146, 63, 48)");
+      await status.click();
+      await expect(page.getByRole("dialog").getByRole("heading", {name:blocked})).toBeVisible();
+      await page.keyboard.press("Escape");
+      await page.goto(origin + "/account#home");
+      await expect(page.locator(".notice.danger")).toContainText(blocked);
+    }
     await page.goto(origin + "/account#billing");
     await expect(
       page.getByRole("alert").getByText(expectedBanner, { exact: true }),
     ).toBeVisible();
+    if (licenseStatus === "trial_expired") {
+      const alert = page.getByRole("alert");
+      await expect(alert).toHaveCSS("background-color", "rgb(253, 245, 243)");
+      await page.route("**/api/account/billing/checkout", r => r.fulfill({ json: { url: origin + "/checkout" } }));
+      const subscribe = alert.getByRole("button", { name: /Subscribe · \$5/ });
+      expect(await subscribe.evaluate(button => {
+        const text = document.createRange();
+        text.selectNodeContents(button);
+        return text.getClientRects().length;
+      })).toBe(1);
+      await subscribe.click();
+      await expect(page).toHaveURL(origin + "/checkout");
+      // A fresh visit with an unresponsive summary must still reach checkout.
+      await page.route("**/api/account/billing", () => {});
+      await page.goto(origin + "/account#accounts");
+      await page.getByRole("link", { name: "View billing" }).click();
+      await expect(page.getByText("Loading billing status…")).toBeVisible();
+      await subscribe.click();
+      await expect(page).toHaveURL(origin + "/checkout");
+    }
   });
 }
 

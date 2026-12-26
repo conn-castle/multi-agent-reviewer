@@ -55,7 +55,7 @@ function formatDate(iso: string | null | undefined): string {
   });
 }
 
-function statusBadge(
+export function statusBadge(
   status: BillingSummary["licenseStatus"],
   cancelAtPeriodEnd: boolean,
 ): { label: string; tone: string } {
@@ -69,11 +69,11 @@ function statusBadge(
     case "payment_paused":
       return { label: "Paused", tone: "pill danger" };
     case "subscription_expired":
-      return { label: "Subscription expired", tone: "pill warning" };
+      return { label: "Subscription expired", tone: "pill danger" };
     case "trial_active":
       return { label: "Trial active", tone: "pill neutral" };
     case "trial_expired":
-      return { label: "Trial expired", tone: "pill warning" };
+      return { label: "Trial expired", tone: "pill danger" };
     default:
       return { label: "Trial not started", tone: "pill neutral" };
   }
@@ -112,6 +112,9 @@ const isSummary = (value: Record<string, unknown>) =>
   typeof value.accountId === "string" &&
   Number.isSafeInteger(value.accountRevision) &&
   typeof value.licenseStatus === "string";
+
+export const readBillingSummary = () =>
+  fetchBillingJSON<BillingSummary>("", undefined, isSummary);
 
 export function reconcilePendingActionUrl(
   currentUrl: string | null,
@@ -163,7 +166,7 @@ export default function BillingSection({
       try {
         const next = syncFirst
           ? await fetchBillingJSON<BillingSummary>("/sync", {}, isSummary)
-          : await fetchBillingJSON<BillingSummary>("", undefined, isSummary);
+          : await readBillingSummary();
         applySummary(next);
       } catch (failure) {
         setError(errorMessage(failure));
@@ -179,10 +182,8 @@ export default function BillingSection({
       typeof window !== "undefined" &&
       new URLSearchParams(window.location.search).get("billing") ===
         "checkout_success";
-    if (initialBilling === null || hasCheckoutReturn) {
-      void loadSummary(hasCheckoutReturn);
-    }
-  }, [initialBilling, loadSummary]);
+    void loadSummary(hasCheckoutReturn);
+  }, [loadSummary]);
 
   useEffect(() => {
     if (dialog && !dialogRef.current?.open) dialogRef.current?.showModal();
@@ -441,10 +442,9 @@ export default function BillingSection({
     return `${days} days left in trial · ends ${formatted}`;
   })();
 
-  return (
-    <div data-account-id={accountId}>
+  const feedback = (
+    <>
       {loading && <p role="status">Loading billing status…</p>}
-
       {error && (
         <div className="notice danger" role="alert">
           <div>
@@ -456,13 +456,11 @@ export default function BillingSection({
           </button>
         </div>
       )}
-
       {notice && (
         <div className="toast" role="status">
           {notice}
         </div>
       )}
-
       {summary?.staleReason && (
         <div className="notice warning" role="alert">
           <div>
@@ -475,7 +473,14 @@ export default function BillingSection({
           </button>
         </div>
       )}
+    </>
+  );
+  // A stale projection can fall back to trial history even for a paying customer.
+  if (summary?.staleReason && !summary.billingLicense) return feedback;
 
+  return (
+    <div data-account-id={accountId}>
+      {feedback}
       {effectiveStatus === "payment_recovery" && (
         <div className="notice warning" role="alert">
           <div>
@@ -516,17 +521,31 @@ export default function BillingSection({
       )}
 
       {effectiveStatus === "trial_expired" && (
-        <div className="notice warning" role="alert">
+        <div className="notice danger" role="alert">
           <div>
             <strong>Your 14-day commercial trial has ended</strong>
-            New commercial reviews are paused until you subscribe. Your selected
-            GitHub accounts, dashboards, and review history are retained.
+            {summary
+              ? "New commercial reviews are paused until you subscribe. Your selected GitHub accounts, dashboards, and review history are retained."
+              : "Subscription status is unconfirmed. If you already subscribe, you don’t need to subscribe again."}
           </div>
+          {effectiveAccounts.length ? (
+            <button
+              className="primary"
+              onClick={() => void startCheckout()}
+              disabled={busy}
+            >
+              {`Subscribe · ${monthlyCost} / month`}
+            </button>
+          ) : (
+            <a className="button primary" href="#accounts">
+              Select accounts to subscribe
+            </a>
+          )}
         </div>
       )}
 
       {effectiveStatus === "subscription_expired" && (
-        <div className="notice warning" role="alert">
+        <div className="notice danger" role="alert">
           <div>
             <strong>Subscription expired</strong>
             Your subscription ended on {formatDate(summary?.currentPeriodEnd)}.
@@ -616,16 +635,13 @@ export default function BillingSection({
               )}
 
             <div className="actions">
-              {(!hasSubscription ||
-                effectiveStatus === "subscription_expired") && (
+              {!hasSubscription && effectiveStatus !== "trial_expired" && (
                 <button
                   className="primary"
                   onClick={() => void startCheckout()}
                   disabled={busy || effectiveAccounts.length === 0}
                 >
-                  {effectiveStatus === "subscription_expired"
-                    ? `Resubscribe · ${monthlyCost} / month`
-                    : `Subscribe · ${monthlyCost} / month`}
+                  {`Subscribe · ${monthlyCost} / month`}
                 </button>
               )}
 
