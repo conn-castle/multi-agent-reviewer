@@ -779,7 +779,7 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 	}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{Account: account}, nil }
 	f.detailsFailure = true
-	if view := read(); !view.AccountLinked || !strings.Contains(view.AccountMessage, "could not be updated") {
+	if view := read(); !view.AccountLinked || view.AccountWarning != "Installation reporting failed" || !strings.Contains(view.AccountMessage, "could not be updated") {
 		t.Fatal("report failure was hidden or broke licensing", view.AccountMessage)
 	}
 	record := logs.find("installation_details_report_failed", "")
@@ -790,7 +790,7 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 	}
 	logs.excludes(qaKey, qaClaim)
 	f.detailsFailure = false
-	if view := read(); !view.AccountLinked || strings.Contains(view.AccountMessage, "could not be updated") {
+	if view := read(); !view.AccountLinked || view.AccountWarning != "" || strings.Contains(view.AccountMessage, "could not be updated") {
 		t.Fatal("report did not recover", view.AccountMessage)
 	}
 	if len(f.details) != 2 || f.details[1].Account != account || f.details[1].DashboardURL != "https://workspace123.lambda-url.us-east-1.on.aws/" {
@@ -828,7 +828,7 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 	}
 	account.Login = "another-org"
 	f.detailsScope = true
-	if view := read(); !strings.Contains(view.AccountMessage, "Open Manage MAR account connection and reconnect") {
+	if view := read(); view.AccountWarning != "MAR account reconnect required" || !strings.Contains(view.AccountMessage, "Open Manage MAR account connection and reconnect") {
 		t.Fatal("owner did not receive reconnection guidance", view.AccountMessage)
 	}
 	f.user = User{ID: 20, Login: "alice", Type: "User"}
@@ -836,7 +836,7 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 		t.Fatal(err)
 	}
 	admin := f.login(t)
-	if view := read(admin); !strings.Contains(view.AccountMessage, "Ask @"+f.config.Owner.Login+" to reconnect") || strings.Contains(view.AccountMessage, "Open Manage") {
+	if view := read(admin); view.AccountWarning == "" || !strings.Contains(view.AccountMessage, "Ask @"+f.config.Owner.Login+" to reconnect") || strings.Contains(view.AccountMessage, "Open Manage") {
 		t.Fatal("administrator received owner-only instructions", view.AccountMessage)
 	}
 	// A lifecycle read failure remains visible but must not silently skip the

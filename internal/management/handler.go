@@ -116,6 +116,7 @@ type page struct {
 	// inert JSON, so the application starts without repeating these checks.
 	Bootstrap            *workspaceView
 	Update               *lifecycle.Summary
+	AccountWarning       string
 	AccountLinked        bool
 	InstallationContext  branding.Installation
 	Settings             *settingsView

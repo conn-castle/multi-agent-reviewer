@@ -50,3 +50,16 @@ export function isDashboardURL(value: unknown): value is string {
     return false;
   }
 }
+
+// The lifecycle catalog only offers newer, non-withdrawn releases.
+export function updateNotice(update?: {
+  phase: string;
+  available: string;
+  blocker: string;
+}) {
+  if (!update) return "";
+  if (update.phase === "checks_failed") return "MAR update needs attention";
+  if (update.blocker) return "MAR update check failed";
+  if (update.phase) return "MAR update in progress";
+  return update.available ? `MAR ${update.available} available` : "";
+}

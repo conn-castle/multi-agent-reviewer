@@ -347,6 +347,39 @@ select {
   height: 70px;
   padding: 0 38px;
 }
+.installation-alerts {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  column-gap: 28px;
+  padding: 0 12px;
+  background: var(--soft);
+  color: var(--coral);
+  border-bottom: 1px solid #edd7cc;
+}
+.installation-alerts a {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.installation-alerts a:hover {
+  text-decoration: underline;
+}
+.installation-alerts .icon {
+  width: 17px;
+  height: 17px;
+}
+@media (max-width: 760px) {
+  .workspace .installation-alerts {
+    top: 61px;
+  }
+}
 .breadcrumb {
   display: flex;
   min-width: 0;

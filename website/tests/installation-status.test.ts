@@ -8,6 +8,7 @@ import {
   DynamoDBClient,
   ScanCommand,
 } from "@aws-sdk/client-dynamodb";
+import { updateNotice } from "../lib/installation-details.ts";
 import { LicenseStore, change } from "../lib/license-store.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import { installationDownloads } from "../lib/installation-downloads-aws.ts";
@@ -709,3 +710,15 @@ finally:fixture.doCleanups()
     );
   },
 );
+
+test("workspace update alerts distinguish paused updates from catalog failures", () => {
+  for (const [phase, available, blocker, expected] of [
+    ["", "", "", ""],
+    ["", "v2.0.0", "", "MAR v2.0.0 available"],
+    ["backup", "v2.0.0", "", "MAR update in progress"],
+    ["checks_failed", "v2.0.0", "", "MAR update needs attention"],
+    ["", "", "Catalog unavailable", "MAR update check failed"],
+  ]) {
+    assert.equal(updateNotice({ phase, available, blocker }), expected);
+  }
+});

@@ -64,6 +64,7 @@ export type Workspace = {
   administrators: User[];
   accountLinked: boolean;
   accountMessage: string;
+  accountWarning?: string;
   installed: boolean;
   installationMessage: string;
   ready: boolean;

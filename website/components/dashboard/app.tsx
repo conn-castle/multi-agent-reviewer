@@ -13,6 +13,7 @@ import {
 import { createRoot } from "react-dom/client";
 import { createPortal } from "react-dom";
 import { InfrastructureStartup } from "./InfrastructureStartup";
+import { updateNotice } from "../../lib/installation-details";
 import { estimatedProgress } from "../../lib/estimated-progress";
 import {
   APIError,
@@ -303,6 +304,33 @@ function WorkspaceFooter() {
   );
 }
 
+function InstallationAlerts() {
+  const { update, accountWarning, user, owner } = useWorkspace();
+  const notice = updateNotice(update);
+  return (
+    <>
+      <span className="sr-only" aria-live="polite" aria-atomic="true">
+        {[notice, accountWarning].filter(Boolean).join(". ")}
+      </span>
+      {(notice || accountWarning) && (
+        <nav className="installation-alerts" aria-label="Installation alerts">
+          {notice && (
+            <a href={update?.url || "#installation"}>
+              <Icon name="cloud" />
+              {notice} <Icon name="arrow" />
+            </a>
+          )}
+          {accountWarning && (
+            <a href={user.id === owner.id ? "/license" : "#installation"}>
+              <Icon name="alert" /> {accountWarning} <Icon name="arrow" />
+            </a>
+          )}
+        </nav>
+      )}
+    </>
+  );
+}
+
 function Shell({
   view,
   onNavigate,
@@ -453,6 +481,7 @@ function Shell({
             </button>
           </div>
         </header>
+        <InstallationAlerts />
         <main id="main" tabIndex={-1}>
           {children}
         </main>
@@ -4447,6 +4476,36 @@ function App({ initial }: { initial: Workspace }) {
     if (!signal?.aborted) setSnapshot(fresh);
     return fresh;
   };
+  // Refresh installation details without replacing settings drafts or review
+  // history. A foreground workspace refresh supersedes an outstanding poll.
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const { update, accountWarning, accountMessage } =
+          await request<Workspace>(
+            "/api/workspace",
+            undefined,
+            AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+          );
+        if (!controller.signal.aborted)
+          setSnapshot((current) => ({
+            ...current,
+            update,
+            accountWarning,
+            accountMessage,
+          }));
+      } catch (error) {
+        if (!controller.signal.aborted)
+          console.warn("Installation status refresh failed", message(error));
+      }
+    }, 60000);
+    return () => {
+      clearInterval(timer);
+      controller.abort();
+    };
+  }, [snapshot.update, snapshot.accountWarning]);
   const refreshSecondaryPage = async () => {
     if (secondaryRefresh.current) return;
     const controller = new AbortController();
@@ -4934,6 +4993,7 @@ function App({ initial }: { initial: Workspace }) {
                 {actionError}
               </div>
             )}
+            <InstallationAlerts />
             <SetupWalkthrough
               onSave={save}
               onRefresh={refresh}

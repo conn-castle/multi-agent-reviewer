@@ -3032,6 +3032,66 @@ test("a running review detail keeps polling through a failed check and can be re
   expect(details[stopped.id]).toBe(2);
 });
 
+test("workspace installation alerts persist and link to the relevant action", async ({ page }) => {
+  await page.clock.install();
+  await open(page);
+  const base = await snapshot(page);
+  const alerts = page.getByRole("navigation", { name: "Installation alerts" });
+  const url = base.update.url;
+  const reconnect = "MAR account reconnect required";
+  let workspace = base;
+  await page.route("**/api/workspace", route => route.fulfill({ json: workspace }));
+  for (const destination of [url, origin + "/license"])
+    await page.route(destination, route => route.fulfill({ body: "Destination" }));
+  for (const [view, update, accountWarning, label, destination] of [
+    ["reviews", {}, "", "MAR v1.2.3 available", url],
+    ["connections", { phase: "backup" }, "", "MAR update in progress", url],
+    ["review-settings", { blocker: "Offline", available: "" }, "", "MAR update check failed", url],
+    ["installation", { phase: "checks_failed" }, "", "MAR update needs attention", url],
+    ["repositories", {}, reconnect, reconnect, origin + "/license"],
+    ["connections", {}, "Installation reporting failed", "Installation reporting failed", origin + "/license"],
+  ]) {
+    workspace = { ...base, update: { ...base.update, ...update }, accountWarning };
+    await page.goto(origin + "/#" + view);
+    const link = alerts.getByRole("link", { name: label });
+    await expect(link).toBeInViewport();
+    await link.click();
+    await expect(page).toHaveURL(destination);
+  }
+  await page.setViewportSize({ width: 390, height: 800 });
+  workspace = { ...base, user: { ...base.user, id: 99 }, accountWarning: "Installation reporting failed" };
+  await page.goto(origin + "/#connections");
+  await expect(alerts.getByRole("link")).toHaveCount(2);
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  const warning = alerts.getByText("Installation reporting failed");
+  await expect(warning).toBeInViewport();
+  await warning.click();
+  await expect(page).toHaveURL(origin + "/#installation");
+  workspace = { ...base, update: { ...base.update, available: "" } };
+  for (const view of ["repositories", "setup/workspace", "reviews"]) {
+    await page.goto(origin + "/#" + view);
+    await expect(alerts).toHaveCount(0);
+  }
+  const live = page.locator('[aria-live="polite"].sr-only');
+  await expect(live).toBeEmpty();
+  const healthy = workspace;
+  workspace = { ...base, update: { ...base.update, phase: "backup" }, accountWarning: reconnect };
+  await page.clock.fastForward(61000);
+  await expect(live).toContainText("MAR update in progress");
+  await expect(alerts.getByRole("link")).toHaveCount(2);
+  workspace = healthy;
+  await page.clock.fastForward(61000);
+  await expect(alerts).toHaveCount(0);
+  await expect(live).toBeEmpty();
+  workspace = base;
+  await page.goto(origin + "/#setup/workspace");
+  await page.clock.fastForward(61000);
+  const setupLink = alerts.getByRole("link", { name: "MAR v1.2.3 available" });
+  await expect(setupLink).toBeInViewport();
+  await setupLink.click();
+  await expect(page).toHaveURL(url);
+});
+
 test("customer installation displays real API version metadata and one persistent update entry", async ({
   page,
 }) => {

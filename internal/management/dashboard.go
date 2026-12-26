@@ -60,9 +60,11 @@ func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
 		return
 	}
 	if err := h.sendInstallationDetails(ctx, p.Installation.Account, p.Update); err != nil {
+		p.AccountWarning = "Installation reporting failed"
 		p.AccountConnection = "Connected to your MAR account. Installation account details and dashboard link could not be updated. Reload this workspace to retry."
 		var remote *licensing.Error
 		if errors.As(err, &remote) && remote.Code == "installation_scope_required" {
+			p.AccountWarning = "MAR account reconnect required"
 			if p.User.ID == p.Owner.ID {
 				p.AccountConnection = "Connected to your MAR account. Open Manage MAR account connection and reconnect to enable account display and direct dashboard links."
 			} else {
