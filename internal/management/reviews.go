@@ -1,6 +1,7 @@
 package management
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -948,6 +949,15 @@ func (h Handler) workspaceActiveReview(w http.ResponseWriter, r *http.Request, i
 		}
 		detail.Agents = append(detail.Agents, a)
 	}
+	// Read Consolidate first so a new result cannot appear alongside stale branch progress.
+	if commit, _, err := stage.LoadConsolidateManifest(r.Context(), h.Reviews.Artifacts, req.Bucket, req.RunID, req.ConsolidationAttemptID); err == nil {
+		if commit.Manifest.Outcome == "failed" {
+			detail.Message = "Consolidate failed. " + cmp.Or(commit.Manifest.Failure, commit.Manifest.Classification)
+		}
+	} else if !errors.Is(err, stage.ErrMissing) {
+		operationFailed(r.Context(), 503, "consolidation_progress_invalid", err, "run_id", req.RunID)
+		detail.Message = "Consolidate progress could not be verified. Check GitHub or retry shortly."
+	}
 	var progress sync.WaitGroup
 	for i, p := range req.Providers {
 		progress.Add(1)
@@ -957,13 +967,5 @@ func (h Handler) workspaceActiveReview(w http.ResponseWriter, r *http.Request, i
 		}(i, p)
 	}
 	progress.Wait()
-	if commit, _, err := stage.LoadConsolidateManifest(r.Context(), h.Reviews.Artifacts, req.Bucket, req.RunID, req.ConsolidationAttemptID); err == nil {
-		if commit.Manifest.Outcome == "failed" {
-			detail.Message = "Consolidate failed. " + commit.Manifest.Failure
-		}
-	} else if !errors.Is(err, stage.ErrMissing) {
-		operationFailed(r.Context(), 503, "consolidation_progress_invalid", err, "run_id", req.RunID)
-		detail.Message = "Consolidate progress could not be verified. Check GitHub or retry shortly."
-	}
 	workspaceJSON(r.Context(), w, 200, detail)
 }

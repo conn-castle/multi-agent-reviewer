@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -650,4 +651,35 @@ func TestReviewDetailStreamsNewConsolidationAttribution(t *testing.T) {
 			t.Fatalf("detail after retry status=%d streamed reads=%d detail=%+v", code, wrapped.reads, result)
 		}
 	})
+}
+
+func TestActiveReviewConsolidateProgress(t *testing.T) {
+	const run, attempt = "abcdefghijklmnop", "normattempt00001"
+	f, _, cloud, store, _, detail := findingsFixture(t)
+	f.h.Reviews.Executions = &activeCloud{reviewCloud: cloud, inputs: map[string]string{run: executionInput(t, run, 0)}}
+	result, err := manifests.EncodeConsolidateResult(manifests.ConsolidateResult{
+		Measurements: telemetry.UnstartedMeasurements(),
+		Manifest: manifests.ConsolidationAttempt{
+			SchemaVersion: manifests.ConsolidationAttemptSchema, RunID: run, ConsolidationAttemptID: attempt,
+			Agent: "codex", Model: "test", Reasoning: "low", Outcome: "failed", Classification: "native_failed",
+			StartedAt: "2026-09-07T00:00:00Z", CompletedAt: "2026-09-07T00:00:00Z",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := manifests.ConsolidateResultPath(attempt)
+	publishedRun{store: store}.put(t, run, path, result)
+	code, got := detail(run)
+	if code != 200 || got.Message != "Consolidate failed. native_failed" {
+		t.Errorf("detail status=%d message=%q", code, got.Message)
+	}
+	prefix := artifacts.RunPrefix(run) + "/"
+	consolidate := slices.Index(store.probes, prefix+path)
+	firstReviewer := slices.IndexFunc(store.probes, func(key string) bool {
+		return strings.HasPrefix(key, prefix+"review/")
+	})
+	if consolidate < 0 || consolidate >= firstReviewer {
+		t.Errorf("expected Consolidate then reviewer reads, got %v", store.probes)
+	}
 }

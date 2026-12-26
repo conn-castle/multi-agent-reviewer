@@ -29,6 +29,7 @@ type memoryArtifacts struct {
 	mu       sync.Mutex
 	objects  map[string][]byte
 	reads    int
+	probes   []string
 	probeErr error
 }
 
@@ -74,6 +75,7 @@ func (m *memoryArtifacts) GetVerified(_ context.Context, _, key string, out io.W
 func (m *memoryArtifacts) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.probes = append(m.probes, key)
 	if m.probeErr != nil {
 		return false, m.probeErr
 	}
