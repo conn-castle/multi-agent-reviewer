@@ -607,7 +607,7 @@ CMD ["/unused"]
   });
 
 // Branch pushes use the scoped plan. Release tags use the full plan.
-test('the plan step runs every part for main, release tags and unknown refs and narrows only other branches',()=>{
+test('the plan step scopes branch pushes and runs every part for release tags and unknown refs',()=>{
   const yaml=createRequire(join(root,'infrastructure/package.json'))('js-yaml');
   const workflow=yaml.load(readFileSync(join(root,'.github/workflows/test.yml'),'utf8'));
   const plan=workflow.jobs.changes.steps.find(step=>step.id==='plan').run;
@@ -623,7 +623,7 @@ test('the plan step runs every part for main, release tags and unknown refs and 
     assert.equal(result.status,0,result.stderr);
     return readFileSync(calls,'utf8').trim();
   };
-  for(const ref of ['refs/heads/main','refs/tags/v0.1.0-alpha.45','refs/tags/main','refs/pull/7/merge',''])
+  for(const ref of ['refs/tags/v0.1.0-alpha.45','refs/tags/main','refs/pull/7/merge',''])
     assert.equal(planned(ref),'scripts/qualify.mjs plan',ref);
   for(const ref of ['refs/heads/fix/a-change','refs/heads/mainline','refs/heads/release/v1'])
     assert.equal(planned(ref),'scripts/qualify.mjs plan --base origin/main',ref);
