@@ -61,6 +61,9 @@ func initGitCheckout(t *testing.T, dir string) string {
 	if err := os.WriteFile(filepath.Join(dir, "README"), []byte("checkout\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("mar-test-root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", args...)
@@ -181,17 +184,8 @@ func TestReviewContractRejectsMalformedInputBeforeNativeLaunch(t *testing.T) {
 func TestCodexPromotesLastMessageFromRuntime(t *testing.T) {
 	req, root := testRequest(t)
 	runtime := filepath.Join(root, "runtime")
-	auth := filepath.Join(root, "auth")
-	if err := os.Mkdir(auth, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	runner := &recordingRunner{body: []byte("codex native review from runtime")}
-	adapter := testAdapter(t, Codex, Config{
-		Binary:     "/bin/true",
-		AuthSource: auth,
-		Runtime:    runtime,
-		Runner:     runner,
-	})
+	adapter := testAdapter(t, Codex, Config{Binary: "/bin/true", AuthSource: filepath.Join(root, "auth"), Runtime: runtime, Runner: runner})
 	if err := adapter.Review(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -210,9 +204,9 @@ func TestCodexPromotesLastMessageFromRuntime(t *testing.T) {
 		t.Fatal("Codex must review the pinned checkout")
 	}
 	reviewAt := argIndex(runner.spec.Args, "review")
-	for _, config := range []string{"approval_policy=never", "sandbox_mode=danger-full-access"} {
+	for _, config := range []string{"approval_policy=never", "sandbox_mode=danger-full-access", "project_doc_max_bytes=0", "skills.include_instructions=false"} {
 		if !containsAdjacentArgs(runner.spec.Args, "-c", config) {
-			t.Fatalf("Codex missing YOLO config %s", config)
+			t.Fatalf("Codex missing config %s", config)
 		}
 	}
 	if containsArg(runner.spec.Args, "--sandbox") {
@@ -271,12 +265,7 @@ type recordingRunner struct {
 
 func (r *recordingRunner) Run(_ context.Context, spec ProcessSpec) (ProcessResult, error) {
 	r.spec = spec
-	path := ""
-	for i, arg := range spec.Args {
-		if arg == "--output-last-message" && i+1 < len(spec.Args) {
-			path = spec.Args[i+1]
-		}
-	}
+	path := argValue(spec.Args, "--output-last-message")
 	if path == "" {
 		return ProcessResult{}, classified(Codex, "test", LaunchFailed, "missing last-message path")
 	}
@@ -342,9 +331,6 @@ func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *
 				req.ReviewIntensity = "low"
 			}
 			auth := filepath.Join(root, "auth")
-			if err := os.Mkdir(auth, 0o700); err != nil {
-				t.Fatal(err)
-			}
 			runner := &captureRunner{stdout: []byte(test.stdout)}
 			adapter := testAdapter(t, test.provider, Config{
 				Binary:     "/bin/true",
@@ -357,6 +343,11 @@ func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *
 			}
 			prompt := argValue(runner.spec.Args, test.promptFlag)
 			if test.provider == Claude {
+				args := runner.spec.Args
+				if !containsArg(args, "--safe-mode") || !containsAdjacentArgs(args, "--setting-sources", "") ||
+					!containsArg(args, "--strict-mcp-config") || !containsAdjacentArgs(args, "--mcp-config", `{"mcpServers":{}}`) {
+					t.Fatalf("Claude project settings enabled: %q", args)
+				}
 				want := "/review low " + req.BaseCommit + "..." + req.HeadCommit
 				if prompt != want {
 					t.Fatalf("Claude native review target: got %q, want %q", prompt, want)
@@ -377,6 +368,9 @@ func TestNativeCommandContractsIncludeReviewRangeAndSelectionsWithoutContext(t *
 				t.Fatalf("%s %s=%q, want %q", test.provider, test.wantEnv, got, test.wantValue)
 			}
 			if test.provider == Grok {
+				if containsArg(runner.spec.Args, "--trust") || envValue(runner.spec, "GROK_FOLDER_TRUST") != "1" || envValue(runner.spec, "GROK_MEMORY") != "0" {
+					t.Fatal("Grok must enforce folder trust and disable memory")
+				}
 				if got := argValue(runner.spec.Args, "--permission-mode"); got != "bypassPermissions" {
 					t.Fatalf("grok permission-mode=%q", got)
 				}
@@ -1055,9 +1049,6 @@ func TestCodexCommandContractIncludesSelectionsAndIsolation(t *testing.T) {
 	req, root := testRequest(t)
 	req.Model, req.Reasoning = "provider-model", "xhigh"
 	auth := filepath.Join(root, "auth")
-	if err := os.Mkdir(auth, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	runner := &recordingRunner{body: []byte("codex native review")}
 	adapter := testAdapter(t, Codex, Config{Binary: "/bin/true", AuthSource: auth, Runtime: filepath.Join(root, "runtime"), Runner: runner})
 	if err := adapter.Review(context.Background(), req); err != nil {
@@ -1069,7 +1060,7 @@ func TestCodexCommandContractIncludesSelectionsAndIsolation(t *testing.T) {
 	if !containsAdjacentArgs(runner.spec.Args, "-c", "model_reasoning_effort="+tomlQuoted(req.Reasoning)) {
 		t.Fatalf("reasoning selection missing: %v", runner.spec.Args)
 	}
-	for _, flag := range []string{"--ignore-user-config"} {
+	for _, flag := range []string{"--ignore-user-config", "--ignore-rules"} {
 		if !containsArg(runner.spec.Args, flag) {
 			t.Fatalf("missing isolation flag %s: %v", flag, runner.spec.Args)
 		}

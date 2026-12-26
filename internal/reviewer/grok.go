@@ -67,6 +67,7 @@ func (r GrokReviewer) Review(ctx context.Context, req ReviewRequest) error {
 			{Name: "GROK_AUTH_PATH", Value: filepath.Join(inv.durable, "auth.json")},
 			{Name: "GROK_DISABLE_API_KEY_AUTH", Value: "true"},
 			{Name: "GROK_DISABLE_AUTOUPDATER", Value: "true"},
+			{Name: "GROK_FOLDER_TRUST", Value: "1"},
 			{Name: "GROK_MEMORY", Value: "0"},
 		}, gitSafeEnv(req.CheckoutPath)...),
 		Credential:        r.Credential,

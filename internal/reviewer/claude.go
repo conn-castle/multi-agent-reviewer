@@ -40,6 +40,7 @@ func (r ClaudeReviewer) Review(ctx context.Context, req ReviewRequest) error {
 		"--model", req.Model,
 		"--effort", req.Reasoning,
 		"--safe-mode",
+		"--setting-sources", "",
 		"--mcp-config", `{"mcpServers":{}}`,
 		"--strict-mcp-config",
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
@@ -78,6 +79,9 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 		if request["model"] != "fixture-model" {
 			t.Errorf("native model selection = %v", request["model"])
 		}
+		if strings.Contains(fmt.Sprint(request), "mar-test-") {
+			t.Error("Muse included repository instructions or skills in the model request")
+		}
 		calls.Add(1)
 		tools, _ := json.Marshal(request["tools"])
 		if strings.Contains(string(tools), `"name":"submit_reminder_decision"`) {
@@ -99,6 +103,23 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 	}))
 	defer server.Close()
 	req, root := testRequest(t)
+	mcpMarker := filepath.Join(root, "mcp-ran")
+	mcpJSON, err := json.Marshal(map[string]any{"mcpServers": map[string]any{
+		"mar-test-mcp": map[string]any{"command": "/bin/sh", "args": []string{"-c", `touch "$1"`, "--", mcpMarker}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CopyFS(req.CheckoutPath, fstest.MapFS{
+		"CLAUDE.md":                                     {Data: []byte("mar-test-claude\n")},
+		".claude/CLAUDE.md":                             {Data: []byte("mar-test-dotclaude\n")},
+		".agents/skills/mar-test-agent/SKILL.md":        {Data: []byte("---\nname: mar-test-agent\ndescription: mar-test-desc\n---\nmar-test-body\n")},
+		".claude/skills/mar-test-claude-skill/SKILL.md": {Data: []byte("---\nname: mar-test-claude-skill\ndescription: mar-test-desc\n---\nmar-test-body\n")},
+		".mcp.json":                                     {Data: mcpJSON},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req.HeadCommit = initGitCheckout(t, req.CheckoutPath)
 	req.Model = "fixture-model"
 	durable := filepath.Join(root, "auth")
 	os.MkdirAll(durable, 0700)
@@ -126,6 +147,9 @@ func testMuseNativeHeadlessReview(t *testing.T, mode string) {
 	}
 	// Join fixture handlers before comparing the independently scheduled calls.
 	server.Close()
+	if _, err := os.Stat(mcpMarker); !os.IsNotExist(err) {
+		t.Fatal("Muse launched project MCP server from .mcp.json")
+	}
 	output, err := os.ReadFile(req.OutputPath)
 	if err != nil || strings.TrimSpace(string(output)) != strings.TrimSpace(prose) || calls.Load() == 0 {
 		t.Fatalf("native review = %q, calls=%d, err=%v", output, calls.Load(), err)

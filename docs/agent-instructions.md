@@ -53,11 +53,20 @@ are not maintained by MAR and cannot be fully enumerated from this repository.
 Their emitted diagnostics are retained where accessible; that does not imply
 all internal prompts or reasoning are exposed.
 
-Reviewed repositories may contain their own instruction files (for example
-`AGENTS.md`, `CLAUDE.md`, or provider configuration). The immutable checkout is
-the source of truth for those files. Whether a native mode reads them is
-provider-owned behavior; isolation flags are listed in the adapter files above.
-Do not claim that a particular file was read without emitted evidence.
+## Repository instructions during Review
+
+Native reviewers run inside the immutable Git checkout. MAR limits automatic
+instruction loading with the [pinned CLIs](../internal/install/native-tools.json).
+Reviewers can still read these files and review their diffs. Check retained
+execution evidence before claiming a reviewer read a particular file.
+
+| Provider | Native controls | Effect in the pinned version |
+| --- | --- | --- |
+| Claude `2.1.347` | `--safe-mode`, `--setting-sources ""`, `--mcp-config '{"mcpServers":{}}'`, `--strict-mcp-config` | Keeps built-in `/review` and OAuth. Skips root and nested `CLAUDE.md` (including on file reads), `CLAUDE.local.md`, `AGENTS.md` via `cc-plugin-agents-md`, `.claude/CLAUDE.md`, project rules, skills, commands, settings and hooks. |
+| Codex `0.177.4` | `-c project_doc_max_bytes=0`, `-c skills.include_instructions=false`, `--ignore-user-config`, `--ignore-rules` | Skips root and nested `AGENTS.md` and `AGENTS.override.md`, user config, untrusted `.codex/config.toml` and exec policy rules. Omitting `<skills_instructions>` removes both repository skills (`.agents/skills/`, `.codex/skills/`) and bundled system skills from the prompt. |
+| Grok `1.0.112` | `GROK_FOLDER_TRUST=1`, `GROK_MEMORY=0`, fresh `GROK_HOME`, no `--trust` | Enforces folder trust and leaves the checkout untrusted. Skips `AGENTS.md`, `Agents.md`, `AGENT.md`, `CLAUDE.md`, `Claude.md`, `CLAUDE.local.md`, `.claude/CLAUDE*.md`, Grok, Claude and Cursor rules, project skills, commands, hooks, MCP servers, `.grok/config.toml`, `.claude/settings*.json` and `.envrc`. |
+| Muse `1.4.28-R10562.1` | `--disable-approval`, `--disable-sandbox`, `--no-foreign-personal-context`, no `--yolo` or `--trust-workspace` | Runs unattended with the workspace untrusted. Skips `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `.agents/skills/`, `.claude/skills/` and `.mcp.json`. |
+| Antigravity `1.5.30-6546581994995712` | No verified suppression control | Still loads `AGENTS.md`, `GEMINI.md`, `.agents/rules/`, `.agent/rules/` and `.agents/skills/`. Discovery continued with `--disable-slash-commands`, `--new-project`, `trustedWorkspaces: []` or `acp --include-default-customizations=false`. MAR keeps native slash commands available. |
 
 ## Transport and orchestration files, not additional review prompts
 

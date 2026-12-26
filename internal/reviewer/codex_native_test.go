@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
@@ -37,7 +38,12 @@ func TestCodexNativeReviewSessionAccounting(t *testing.T) {
 	}
 	req, root := testRequest(t)
 	req.BaseCommit = req.HeadCommit
-	if err := os.WriteFile(filepath.Join(req.CheckoutPath, "price.py"), []byte("def discount(price, percent):\n    return price * (1 - percent)\n"), 0644); err != nil {
+	if err := os.CopyFS(req.CheckoutPath, fstest.MapFS{
+		"price.py":                              {Data: []byte("def discount(price, percent):\n    return price * (1 - percent)\n")},
+		"AGENTS.override.md":                    {Data: []byte("mar-test-override")},
+		".agents/skills/mar-test-repo/SKILL.md": {Data: []byte("---\nname: mar-test-repo\ndescription: mar-test-skill\n---\nmar-test-body\n")},
+		".codex/skills/mar-test-codex/SKILL.md": {Data: []byte("---\nname: mar-test-codex\ndescription: mar-test-skill\n---\nmar-test-body\n")},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	req.HeadCommit = initGitCheckout(t, req.CheckoutPath) // isolated synthetic Git fixture only
@@ -164,6 +170,9 @@ func TestCodexNativeReviewSessionAccounting(t *testing.T) {
 	// Compare every model-visible field, including instructions, prompt and tools.
 	// Only native transport item IDs and session/cache metadata are nondeterministic.
 	for _, request := range requests {
+		if body := fmt.Sprint(request); strings.Contains(body, "mar-test-") || strings.Contains(body, "<skills_instructions>") {
+			t.Fatal("Codex included repository instructions or skills in the model request")
+		}
 		delete(request, "client_metadata")
 		delete(request, "prompt_cache_key")
 		for _, item := range request["input"].([]any) {
@@ -175,8 +184,7 @@ func TestCodexNativeReviewSessionAccounting(t *testing.T) {
 		b, _ := json.Marshal(requests[1])
 		t.Fatalf("persistence changed model-visible request:\nephemeral: %s\nretained: %s", a, b)
 	}
-	prompt, _ := json.Marshal(requests[1]["input"])
-	if !strings.Contains(string(prompt), req.BaseCommit) {
+	if !strings.Contains(fmt.Sprint(requests[1]["input"]), req.BaseCommit) {
 		t.Fatal("native review prompt lost the production --base target")
 	}
 	t.Log("pinned native review --base: identical model-visible requests, unchanged output, reconciled 100/40/20 token fixture")

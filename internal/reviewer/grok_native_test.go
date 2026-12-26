@@ -13,16 +13,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
-// Run inside the candidate Grok image. Only local protocol initialization is
-// performed; synthetic API credentials and loopback metadata replace auth/model
-// services. There is no prompt or model request.
+// Run inside the candidate Grok image with synthetic API credentials and
+// loopback services only; no external network or real model is used.
 func TestGrokNativeRepositoryDiscovery(t *testing.T) {
 	if os.Getenv("MAR_GROK_NATIVE_TEST") != "1" {
 		t.Skip("run in a built Grok image with MAR_GROK_NATIVE_TEST=1")
@@ -91,10 +92,108 @@ func TestGrokNativeRepositoryDiscovery(t *testing.T) {
 			}
 		})
 	}
+	t.Run("single mode skips repository instructions", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		singleCheckout, markers := filepath.Join(root, "single-checkout"), filepath.Join(root, "markers")
+		if err := os.Mkdir(markers, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(markers, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		hookMarker, mcpMarker := filepath.Join(markers, "hook"), filepath.Join(markers, "mcp")
+		hookJSON, _ := json.Marshal(map[string]any{"hooks": map[string]any{"SessionStart": []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": fmt.Sprintf("touch %q", hookMarker)}}}}}})
+		mcpJSON, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"mar-test-mcp": map[string]any{"command": "/bin/sh", "args": []string{"-c", `touch "$1"`, "--", mcpMarker}}}})
+		if err := os.CopyFS(singleCheckout, fstest.MapFS{
+			"CLAUDE.md":                              {Data: []byte("mar-test-claude\n")},
+			".claude/CLAUDE.md":                      {Data: []byte("mar-test-dotclaude\n")},
+			".grok/rules/mar-test.md":                {Data: []byte("mar-test-grok-rule\n")},
+			".claude/rules/mar-test.md":              {Data: []byte("mar-test-claude-rule\n")},
+			".cursor/rules/mar-test.mdc":             {Data: []byte("---\nalwaysApply: true\n---\nmar-test-cursor-rule\n")},
+			".agents/skills/mar-test-skill/SKILL.md": {Data: []byte("---\nname: mar-test-skill\ndescription: mar-test-desc\n---\nmar-test-body\n")},
+			".claude/commands/mar-test-cmd.md":       {Data: []byte("mar-test-cmd\n")},
+			".grok/config.toml":                      {Data: []byte("[env]\nMAR_TEST_CFG = \"mar-test-cfg\"\n")},
+			".claude/settings.json":                  {Data: hookJSON},
+			".mcp.json":                              {Data: mcpJSON},
+			".envrc":                                 {Data: []byte("export MAR_TEST_ENVRC=mar-test-envrc\n")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		singleHead := initGitCheckout(t, singleCheckout)
+		var posts atomic.Int32
+		modelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"data":[{"id":"grok-4.6","object":"model"}]}`)
+				return
+			}
+			body, err := io.ReadAll(io.LimitReader(r.Body, TransportLimitBytes))
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			posts.Add(1)
+			if strings.Contains(string(body), "mar-test-") {
+				t.Error("Grok included repository instructions, rules or skills in a model request")
+			}
+			var req struct{ Stream bool }
+			_ = json.Unmarshal(body, &req)
+			if req.Stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"grok-4.6\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Synthetic Grok review.\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"grok-4.6\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"c1","object":"chat.completion","created":1,"model":"grok-4.6","choices":[{"index":0,"message":{"role":"assistant","content":"Title"},"finish_reason":"stop"}]}`)
+		}))
+		defer modelServer.Close()
+		r := GrokReviewer{Config{Binary: "/opt/providers/grok/grok", AuthSource: auth,
+			Runtime: filepath.Join(root, "single-runtime"), Credential: &syscall.Credential{Uid: 65532, Gid: 65532},
+			Runner: grokSingleLoopbackRunner(modelServer.URL)}}
+		req := ReviewRequest{CheckoutPath: singleCheckout, BaseCommit: strings.Repeat("a", 40), HeadCommit: singleHead,
+			OutputPath: filepath.Join(root, "single.output"), Model: "grok-4.6", Reasoning: "medium"}
+		if err := r.Review(ctx, req); err != nil {
+			t.Fatalf("single review: %v", err)
+		}
+		modelServer.Close()
+		output, err := os.ReadFile(req.OutputPath)
+		if err != nil || string(output) != "Synthetic Grok review." || posts.Load() == 0 {
+			t.Fatalf("single review output = %q posts=%d err=%v", output, posts.Load(), err)
+		}
+		for _, marker := range []string{hookMarker, mcpMarker} {
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("Grok executed untrusted project hook or MCP server: %s", marker)
+			}
+		}
+		if CheckoutIntegrity(ctx, singleCheckout, singleHead) != "clean" {
+			t.Fatal("single checkout integrity changed")
+		}
+	})
 	entries, err := os.ReadDir(auth)
 	if err != nil || len(entries) != 1 || entries[0].Name() != "auth.json" {
 		t.Fatal("private configuration leaked into shared credentials")
 	}
+}
+
+type grokSingleLoopbackRunner string
+
+func (url grokSingleLoopbackRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
+	extra := make([]EnvAssignment, 0, len(spec.ExtraEnv)+5)
+	for _, item := range spec.ExtraEnv {
+		if item.Name != "GROK_DISABLE_API_KEY_AUTH" && item.Name != "GROK_AUTH_PATH" {
+			extra = append(extra, item)
+		}
+	}
+	spec.ExtraEnv = append(extra,
+		EnvAssignment{Name: "XAI_API_KEY", Value: "synthetic-offline-key"},
+		EnvAssignment{Name: "GROK_DISABLE_API_KEY_AUTH", Value: "false"},
+		EnvAssignment{Name: "GROK_XAI_API_BASE_URL", Value: string(url)},
+		EnvAssignment{Name: "GROK_CLI_CHAT_PROXY_BASE_URL", Value: string(url)},
+		EnvAssignment{Name: "GROK_MODELS_BASE_URL", Value: string(url)},
+	)
+	return (NativeRunner{}).Run(ctx, spec)
 }
 
 type grokDiscoveryRunner struct {

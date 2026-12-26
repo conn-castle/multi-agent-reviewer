@@ -41,7 +41,15 @@ instruction files (`AGENTS.md`, `CLAUDE.md`, native slash-command files) are
   - Claude (`claude`): `--dangerously-skip-permissions`, `--permission-prompts none`
   - Antigravity (`agy`): `--dangerously-skip-permissions`
   - Grok (`grok`): `--permission-mode bypassPermissions`, `--always-approve`
-  - Muse (`muse`): `--yolo`
+  - Muse (`muse`): `--disable-approval`, `--disable-sandbox`
+- **Repository instructions:** During Review, Claude skips project instructions,
+  settings and commands. Codex skips project documents and rules and omits
+  both repository and bundled skills from its prompt. Grok enforces folder
+  trust and disables memory. Muse omits `--yolo` and `--trust-workspace` so
+  project rules, skills and MCP servers stay untrusted. **Antigravity still
+  loads** `AGENTS.md`, `GEMINI.md`, workspace rules and skills inside the checkout.
+  The [native controls](docs/agent-instructions.md#repository-instructions-during-review)
+  leave all files and diffs readable. They cannot prevent prompt injection.
 - **Normalization and consolidation:** The Normalize and Consolidate stages run
   via Agent Layer with `mode = "yolo"` (`max_depth = 1`), inside an isolated
   empty Git workspace without the PR checkout.

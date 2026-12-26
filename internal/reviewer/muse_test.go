@@ -85,10 +85,10 @@ func TestMuseNativeCommandContract(t *testing.T) {
 			t.Errorf("%s=%q, want %q", flag, got, want)
 		}
 	}
-	if containsArg(runner.spec.Args, "--no-session-log") {
-		t.Fatal("Muse session accounting was disabled")
+	if containsArg(args, "--no-session-log") || containsArg(args, "--yolo") || containsArg(args, "--trust-workspace") {
+		t.Fatalf("Muse must log sessions and leave the workspace untrusted: %v", args)
 	}
-	for _, flag := range []string{"--json", "--no-foreign-personal-context", "--user-input-auto-resolve", "--yolo"} {
+	for _, flag := range []string{"--json", "--no-foreign-personal-context", "--user-input-auto-resolve", "--disable-approval", "--disable-sandbox"} {
 		if !containsArg(args, flag) {
 			t.Errorf("missing headless flag %s: %v", flag, args)
 		}
