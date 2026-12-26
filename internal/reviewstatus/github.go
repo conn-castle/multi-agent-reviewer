@@ -47,18 +47,24 @@ type Output struct {
 	Text    string `json:"text,omitempty"`
 }
 
-// Only reads and idempotent Check updates retry. Check/reaction creation is a
-// single POST attempt; later invocations reconcile by exact external ID.
+var errResponseTooLarge = failure.New("GitHub reporting response exceeds the size limit")
+
 func (g GitHub) request(ctx context.Context, method, path string, body, result any) error {
-	if method == "GET" || method == "PATCH" {
-		return retry.Do(ctx, "github_reporting_"+method, func() error {
-			return g.requestOnce(ctx, method, path, body, result)
-		}, githubcli.TransientHTTPFailure)
-	}
-	return g.requestOnce(ctx, method, path, body, result)
+	return g.requestWithLimit(ctx, method, path, body, result, 2<<20)
 }
 
-func (g GitHub) requestOnce(ctx context.Context, method, path string, body, result any) error {
+// Only reads and idempotent Check updates retry. Check/reaction creation is a
+// single POST attempt; later invocations reconcile by exact external ID.
+func (g GitHub) requestWithLimit(ctx context.Context, method, path string, body, result any, limit int64) error {
+	if method == "GET" || method == "PATCH" {
+		return retry.Do(ctx, "github_reporting_"+method, func() error {
+			return g.requestOnce(ctx, method, path, body, result, limit)
+		}, githubcli.TransientHTTPFailure)
+	}
+	return g.requestOnce(ctx, method, path, body, result, limit)
+}
+
+func (g GitHub) requestOnce(ctx context.Context, method, path string, body, result any, limit int64) error {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -97,8 +103,11 @@ func (g GitHub) requestOnce(ctx context.Context, method, path string, body, resu
 		return githubcli.HTTPFailure(method, req.URL.Path, resp.StatusCode, resp.Header, body, nil)
 	}
 	if result != nil {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		if int64(len(body)) > limit {
+			return errResponseTooLarge
+		}
 		// A complete answer stands even if the connection fails after it.
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		if err := json.Unmarshal(body, result); err != nil {
 			if readErr != nil {
 				return githubcli.HTTPFailure(method, req.URL.Path, resp.StatusCode, resp.Header, nil, readErr)
@@ -125,12 +134,19 @@ func (g GitHub) FindCheck(ctx context.Context, repository, head, run string) (*C
 // checks lists this App's review Checks on head that match.
 func (g GitHub) checks(ctx context.Context, repository, head string, match func(CheckIdentity) bool) ([]CheckIdentity, error) {
 	var found []CheckIdentity
-	for page := 1; ; page++ {
+	for offset, size := 0, 100; ; {
 		var list struct {
 			Runs []CheckIdentity `json:"check_runs"`
 		}
-		path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?check_name=%s&filter=all&per_page=100&page=%d", repository, head, url.QueryEscape(CheckName), page)
-		if err := g.request(ctx, "GET", path, nil, &list); err != nil {
+		path := fmt.Sprintf("/repos/%s/commits/%s/check-runs?check_name=%s&filter=all&per_page=%d&page=%d", repository, head, url.QueryEscape(CheckName), size, offset/size+1)
+		err := g.requestWithLimit(ctx, "GET", path, nil, &list, 16<<20)
+		if err == errResponseTooLarge && size > 1 {
+			// Each smaller size divides the previous one, so the next
+			// request starts at the same run even after several full pages.
+			size /= 10
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
 		for _, item := range list.Runs {
@@ -138,9 +154,10 @@ func (g GitHub) checks(ctx context.Context, repository, head string, match func(
 				found = append(found, item)
 			}
 		}
-		if len(list.Runs) < 100 {
+		if len(list.Runs) < size {
 			return found, nil
 		}
+		offset += size
 	}
 }
 

@@ -54,6 +54,22 @@ func TestAmbiguousCreateRecoversExistingCheckOnRetry(t *testing.T) {
 }
 
 func TestLookupPaginatesAndDoesNotUpdateAnotherAppsCheck(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	summary, escaped := strings.Repeat("x", checkSummaryLimit), strings.Repeat("&", checkSummaryLimit)
+	runs := make([]CheckIdentity, 123)
+	for i := range runs {
+		runs[i] = CheckIdentity{ID: int64(i + 1), Head: head, RunID: runID, Output: Output{Summary: summary}}
+		runs[i].App.ID = 99
+		if i >= 100 {
+			runs[i].Output = Output{Summary: escaped, Text: escaped}
+		}
+	}
+	runs[122].App.ID = 17
+	// The first page exceeds 2 MiB. The second exceeds 16 MiB until split.
+	pages := map[string][]CheckIdentity{
+		"100/1": runs[:100], "100/2": runs[100:],
+		"10/11": runs[100:110], "10/12": runs[110:120], "10/13": runs[120:],
+	}
 	gets, patches := 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "PATCH" {
@@ -61,30 +77,38 @@ func TestLookupPaginatesAndDoesNotUpdateAnotherAppsCheck(t *testing.T) {
 			if !strings.HasSuffix(r.URL.Path, "/123") {
 				t.Errorf("updated wrong check %s", r.URL.Path)
 			}
-			fmt.Fprintf(w, `{"id":123,"external_id":%q,"head_sha":%q,"app":{"id":17}}`, runID, strings.Repeat("a", 40))
+			fmt.Fprintf(w, `{"id":123,"external_id":%q,"head_sha":%q,"app":{"id":17}}`, runID, head)
 			return
 		}
 		gets++
 		if r.URL.Query().Get("filter") != "all" || r.URL.Query().Get("check_name") != CheckName {
 			t.Error("check lookup could omit existing checks")
 		}
-		items := []any{}
-		if r.URL.Query().Get("page") == "1" {
-			for i := 0; i < 100; i++ {
-				items = append(items, map[string]any{"id": i + 1, "external_id": runID, "head_sha": strings.Repeat("a", 40), "app": map[string]int{"id": 99}})
-			}
-		} else {
-			items = append(items, map[string]any{"id": 123, "external_id": runID, "head_sha": strings.Repeat("a", 40), "app": map[string]int{"id": 17}})
+		items, ok := pages[r.URL.Query().Get("per_page")+"/"+r.URL.Query().Get("page")]
+		if !ok {
+			t.Errorf("unexpected page: %s", r.URL.RawQuery)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"check_runs": items})
 	}))
 	defer server.Close()
 	g := GitHub{URL: server.URL, AppID: 17}
-	if _, err := g.Upsert(context.Background(), "acme/widget", Check{RunID: runID, Head: strings.Repeat("a", 40)}, 0); err != nil {
+	if _, err := g.Upsert(context.Background(), "acme/widget", Check{RunID: runID, Head: head}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if gets != 2 || patches != 1 {
+	if gets != len(pages) || patches != 1 {
 		t.Fatalf("gets=%d patches=%d", gets, patches)
+	}
+}
+
+func TestFindCheckRejectsOversizedPage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"check_runs":[]}`)
+		io.WriteString(w, strings.Repeat(" ", 16<<20))
+	}))
+	defer server.Close()
+	g := GitHub{URL: server.URL}
+	if _, err := g.FindCheck(t.Context(), "acme/widget", "head", runID); err == nil || !strings.Contains(err.Error(), "size limit") {
+		t.Fatalf("oversized page error = %v", err)
 	}
 }
 
