@@ -263,8 +263,17 @@ continue to work without this change.
 
 ## Recover a paused or failed review
 
-An eligible failed or licensing-paused Check offers **Resume review**. GitHub's
-generic **Re-run** button is not this action. For provider usage-limit failures,
+On the latest failed **Multi-Agent Review** Check, the MAR owner or a management
+administrator can choose GitHub's **Re-run**. MAR resumes eligible reviews.
+If the review cannot resume, MAR starts a fresh manual review of the current PR
+head with the repository's saved settings. This uses paid capacity and creates a
+new Check. Repeat clicks start at most one fresh review per failed Check.
+If the failed run already published its review, **Re-run** does not start another.
+For another review, comment `/mar review`. During an update, MAR refuses
+**Re-run**. Try again afterward. MAR ignores **Re-run all checks**.
+
+An eligible failed or licensing-paused Check also offers **Resume review**.
+For provider usage-limit failures,
 restore provider capacity by reconnecting/switching accounts or waiting for
 reset; for commercial trial, billing, or seat-assignment pauses, resolve access
 in [multiagentreviewer.com/account](https://multiagentreviewer.com/account). Then

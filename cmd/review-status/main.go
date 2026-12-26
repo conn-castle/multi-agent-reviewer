@@ -83,8 +83,7 @@ type awsClients struct {
 	SFN           reviewstatus.Executions
 	SSM           parameterClient
 	LicenseClient *licensing.Client
-	// ManualReview builds the submission for requests from skipped
-	// review-limit Checks; only the reporter that handles Check actions uses it.
+	// ManualReview submits manual requests from GitHub Check actions.
 	ManualReview func(table, replay string) func(context.Context, lifecycle.Intent) error
 }
 
@@ -499,7 +498,11 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 		if table == "" || replay == "" || c.ManualReview == nil {
 			return nil, &startupError{Reason: "manual_review_unavailable"}
 		}
-		controller := recovery.Controller{Store: reporter.Evidence, Progress: progress, SFN: executions, Tasks: c.ECS, Cluster: env("MAR_CLUSTER_ARN"), Machine: env("MAR_STATE_MACHINE_ARN"), Bucket: bucket, AppID: appID, InstallationID: installation, GitHub: reporter.GitHub, StartManualReview: c.ManualReview(table, replay),
+		machine := env("MAR_STATE_MACHINE_ARN")
+		if machine == "" {
+			return nil, &startupError{Reason: "review_workflow_unavailable"}
+		}
+		controller := recovery.Controller{Store: reporter.Evidence, Progress: progress, SFN: executions, Tasks: c.ECS, Cluster: env("MAR_CLUSTER_ARN"), Machine: machine, CanaryMachine: env("MAR_CANARY_MACHINE_ARN"), Bucket: bucket, AppID: appID, InstallationID: installation, GitHub: reporter.GitHub, StartManualReview: c.ManualReview(table, replay),
 			Authorize: management.PaidAuthorizer(c.Lambda, authorizer, "resume"),
 			Deployment: func(ctx context.Context) (deployment.Snapshot, error) {
 				out, err := c.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(deployment.Parameter)})

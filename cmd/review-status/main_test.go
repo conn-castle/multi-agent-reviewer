@@ -1413,13 +1413,17 @@ func TestAdmissionModeExtractionAndDispatch(t *testing.T) {
 }
 
 // The reporter that handles Check actions refuses to start without the
-// lifecycle table and replay function, so a misconfigured deployment fails at
-// startup instead of on the first Run review click.
-func TestResumeReporterRequiresManualReviewConfiguration(t *testing.T) {
+// lifecycle table, replay function and live workflow, so a misconfigured
+// deployment fails at startup instead of on the first click.
+func TestResumeReporterRequiresCheckActionConfiguration(t *testing.T) {
 	client := sfn.New(sfn.Options{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}})
-	for _, missing := range []string{"MAR_LIFECYCLE_TABLE", "MAR_LIFECYCLE_REPLAY"} {
+	for missing, reason := range map[string]string{
+		"MAR_LIFECYCLE_TABLE":   "manual_review_unavailable",
+		"MAR_LIFECYCLE_REPLAY":  "manual_review_unavailable",
+		"MAR_STATE_MACHINE_ARN": "review_workflow_unavailable",
+	} {
 		t.Run(missing, func(t *testing.T) {
-			values := map[string]string{"MAR_RESUME_AUTHORIZER": "authorizer", "MAR_LIFECYCLE_TABLE": "lifecycle", "MAR_LIFECYCLE_REPLAY": "replay"}
+			values := map[string]string{"MAR_RESUME_AUTHORIZER": "authorizer", "MAR_LIFECYCLE_TABLE": "lifecycle", "MAR_LIFECYCLE_REPLAY": "replay", "MAR_STATE_MACHINE_ARN": "machine"}
 			for key, value := range githubEnv {
 				values[key] = value
 			}
@@ -1431,7 +1435,7 @@ func TestResumeReporterRequiresManualReviewConfiguration(t *testing.T) {
 				return nil
 			}})
 			var startup *startupError
-			if handler != nil || !errors.As(err, &startup) || startup.Reason != "manual_review_unavailable" || built {
+			if handler != nil || !errors.As(err, &startup) || startup.Reason != reason || built {
 				t.Fatalf("handler=%v err=%v built=%t", handler, err, built)
 			}
 		})

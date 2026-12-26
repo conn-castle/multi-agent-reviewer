@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
@@ -43,6 +44,7 @@ type Controller struct {
 	SFN                      Executions
 	Tasks                    Tasks
 	Cluster, Machine, Bucket string
+	CanaryMachine            string
 	AppID, InstallationID    int64
 	Authorize                func(context.Context, int64) (bool, error)
 	GitHub                   func(context.Context, string) (reviewstatus.GitHub, error)
@@ -65,8 +67,7 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 	}
 	evidence, err := Inspect(ctx, c.Store, req)
 	if err != nil {
-		// A missing reviewer record after the workflow has finished will not appear later.
-		if errors.Is(err, ErrIneligible) || errors.Is(err, stage.ErrMissing) || artifacts.IsNotFound(err) {
+		if ineligible(err) {
 			return false, nil
 		}
 		return false, err
@@ -122,6 +123,26 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 	return true, nil
 }
 
+// After the workflow finishes, missing results will never appear. A missing
+// bucket is a storage failure and says nothing about the results.
+func ineligible(err error) bool {
+	if api, ok := errors.AsType[smithy.APIError](err); ok && api.ErrorCode() == "NoSuchBucket" {
+		return false
+	}
+	return errors.Is(err, ErrIneligible) || errors.Is(err, stage.ErrMissing) || artifacts.IsNotFound(err)
+}
+
+func unresumable(status st.ExecutionStatus, inspected error) bool {
+	switch status {
+	case st.ExecutionStatusFailed, st.ExecutionStatusTimedOut, st.ExecutionStatusAborted:
+		return true
+	case st.ExecutionStatusSucceeded:
+		return ineligible(inspected) || errors.Is(inspected, stage.ErrSnapshotUnavailable)
+	default:
+		return false
+	}
+}
+
 func (c Controller) Handle(ctx context.Context, a reviewstatus.CheckActionRequest) (string, error) {
 	if !c.validAction(a) {
 		return "", failure.New("invalid resume action identity")
@@ -170,32 +191,56 @@ func (c Controller) withoutRoot(ctx context.Context, a reviewstatus.CheckActionR
 			slog.InfoContext(ctx, "review_resume_ineligible", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "review_limit_reached")
 			return nil
 		}
-		return c.manualReviewFromSkipped(ctx, a, *admission)
+		if a.Generation != 0 || admission.RepositoryID != a.RepositoryID || admission.Admission.Head != a.Head {
+			return failure.New("skipped Check event differs from its admission")
+		}
+		return c.manualReviewFromCheck(ctx, a, true)
 	}
-	// The completed Check can exist before Offer registers a root. Do not
-	// record this delivery: success would drop the click, and a receipt
-	// would stop the asynchronous retry from spending it once the root
-	// exists. The same applies to requested_action. A Check that never
-	// gets a root exhausts those retries unused.
+	if a.Action == "rerequested" && a.Generation == 0 {
+		ended, err := c.endedWithoutRoot(ctx, a.RunID)
+		if err != nil {
+			return err
+		}
+		if ended {
+			return c.manualReviewFromCheck(ctx, a, false)
+		}
+	}
+	// Leave the delivery unspent so a retry can resume once Offer registers the root.
 	slog.InfoContext(ctx, "review_resume_stale_check", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "reason", "no_recovery_root")
 	return failure.New("recovery root is not registered yet")
 }
 
-// manualReviewFromSkipped turns an authorized action on a skipped review-limit
-// Check into the same waiting manual request the workspace saves: replay
-// rechecks authorization and reviews the PR's current head. The run's stored
-// artifacts and GitHub's copy of the Check, not the webhook, identify the PR.
-// Every request from one skipped Check shares the run's delivery identity and
-// a receipt that never expires, so the Check starts at most one review. Only
-// this path writes that receipt, after Handle authorizes the sender; the
-// webhook refuses these requests while paused.
-func (c Controller) manualReviewFromSkipped(ctx context.Context, a reviewstatus.CheckActionRequest, admission cloudstage.AdmissionHandoff) error {
-	if a.Generation != 0 {
-		return failure.New("skipped Check event has a recovery generation")
+// Only a terminal execution on the live workflow can start a fresh review.
+// A succeeded workflow may still have recoverable usage or licensing failures.
+func (c Controller) endedWithoutRoot(ctx context.Context, run string) (bool, error) {
+	// Every original execution is named by its run ID.
+	arn := executionARN(c.Machine, run)
+	ex, err := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(arn)})
+	if _, absent := errors.AsType[*st.ExecutionDoesNotExist](err); absent {
+		return false, nil
 	}
-	if c.StartManualReview == nil {
-		return failure.New("manual review submission is unavailable")
+	if err != nil {
+		return false, artifacts.ServiceFailure(ctx, "StepFunctions", "DescribeExecution", arn, err)
 	}
+	var inspected error
+	if ex.Status == st.ExecutionStatusSucceeded {
+		req, err := cloudstage.DecodeExecutionInput([]byte(aws.ToString(ex.Input)))
+		if err != nil {
+			return false, err
+		}
+		if req.RunID != run || req.Bucket != c.Bucket {
+			return false, failure.New("original execution input differs from this run")
+		}
+		_, inspected = Inspect(ctx, c.Store, req)
+	}
+	if unresumable(ex.Status, inspected) {
+		return true, nil
+	}
+	return false, inspected
+}
+
+// Verify the PR and Check independently of the webhook before spending the request.
+func (c Controller) manualReviewFromCheck(ctx context.Context, a reviewstatus.CheckActionRequest, skipped bool) error {
 	key, err := artifacts.RunKey(a.RunID, cloudstage.StoredInputPath)
 	if err != nil {
 		return err
@@ -208,9 +253,9 @@ func (c Controller) manualReviewFromSkipped(ctx context.Context, a reviewstatus.
 	if err != nil {
 		return err
 	}
-	if input.RunID != a.RunID || input.Repository != a.Repository || input.PullNumber < 1 ||
-		admission.RepositoryID != a.RepositoryID || admission.Admission.Head != a.Head {
-		return failure.New("skipped Check event differs from its canonical review request")
+	if input.RunID != a.RunID || input.Bucket != c.Bucket || input.Repository != a.Repository || input.PullNumber < 1 ||
+		!skipped && (input.Settings == nil || input.Settings.RepositoryID != a.RepositoryID) {
+		return failure.New("Check event differs from its canonical review request")
 	}
 	gh, err := c.GitHub(ctx, input.Repository)
 	if err != nil {
@@ -220,19 +265,52 @@ func (c Controller) manualReviewFromSkipped(ctx context.Context, a reviewstatus.
 	if err != nil {
 		return err
 	}
-	if check.ID != a.CheckID || check.App.ID != c.AppID || check.Head != admission.Admission.Head || !reviewstatus.ReviewLimitCheck(check, a.RunID) {
-		return failure.New("GitHub Check differs from canonical skipped review")
+	if check.ID != a.CheckID || check.App.ID != c.AppID || check.Head != a.Head || check.RunID != reviewstatus.CheckExternalID(a.RunID, a.Generation) {
+		return failure.New("GitHub Check differs from its event")
 	}
-	err = c.StartManualReview(ctx, lifecycle.Intent{RepositoryID: admission.RepositoryID, Repository: input.Repository, Pull: input.PullNumber, SenderID: a.SenderID, InstallationID: a.InstallationID, Delivery: reviewstatus.SkippedCheckDelivery(a.RunID), Kind: "manual"})
+	if skipped {
+		if !reviewstatus.ReviewLimitCheck(check, a.RunID) {
+			return failure.New("GitHub Check differs from canonical skipped review")
+		}
+		return c.requestManualReview(ctx, a, input.PullNumber, check)
+	}
+	if !reviewstatus.FailedCheck(check, a.RunID, a.Generation) {
+		slog.InfoContext(ctx, "review_rerun_ignored", "run_id", a.RunID, "check_id", a.CheckID, "reason", "check_not_failed")
+		return nil
+	}
+	// The workflow can fail after GitHub accepted its review.
+	published, err := gh.Published(ctx, input.Repository, input.PullNumber, publish.MarkerLine(a.RunID), check.Head, check.App.Slug+"[bot]")
+	if err != nil {
+		return err
+	}
+	if published {
+		slog.InfoContext(ctx, "review_rerun_ignored", "run_id", a.RunID, "check_id", a.CheckID, "reason", "already_published")
+		return nil
+	}
+	return c.requestManualReview(ctx, a, input.PullNumber, check)
+}
+
+// Key the permanent receipt by the verified Check, across clicks and senders.
+func (c Controller) requestManualReview(ctx context.Context, a reviewstatus.CheckActionRequest, pull int, check reviewstatus.CheckIdentity) error {
+	if c.StartManualReview == nil {
+		return failure.New("manual review submission is unavailable")
+	}
+	var delivery string
+	if check.Conclusion == "skipped" {
+		delivery = reviewstatus.SkippedCheckDelivery(a.RunID)
+	} else {
+		_, delivery = artifacts.HashBytes([]byte("rerun-check-review:" + check.RunID))
+	}
+	err := c.StartManualReview(ctx, lifecycle.Intent{RepositoryID: a.RepositoryID, Repository: a.Repository, Pull: pull, SenderID: a.SenderID, InstallationID: a.InstallationID, Delivery: delivery, Kind: "manual"})
 	if errors.Is(err, lifecycle.ErrDeliveryConflict) {
 		// Another administrator already spent this Check's one request.
-		slog.InfoContext(ctx, "review_limit_manual_reused", "run_id", a.RunID, "check_id", a.CheckID)
+		slog.InfoContext(ctx, "review_check_manual_reused", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "conclusion", check.Conclusion)
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	slog.InfoContext(ctx, "review_limit_manual_requested", "run_id", a.RunID, "check_id", a.CheckID, "pull_number", input.PullNumber, "action", a.Action)
+	slog.InfoContext(ctx, "review_check_manual_requested", "run_id", a.RunID, "check_id", a.CheckID, "generation", a.Generation, "pull_number", pull, "action", a.Action, "conclusion", check.Conclusion)
 	return nil
 }
 
@@ -253,12 +331,9 @@ func (c Controller) verify(ctx context.Context, a reviewstatus.CheckActionReques
 	if !strings.Contains(root.OriginalExecution, ":execution:") {
 		return nil, failure.New("original workflow identity is invalid")
 	}
-	// A recovery runs on its original execution's workflow, so it never moves
-	// a review between the live and resume-canary workflows; IAM limits the
-	// workflows it can start. A configured Machine must match. Keep machine
-	// local because this Lambda reports both live and canary workflows.
+	// Recovery stays on the original live or canary workflow.
 	machine := strings.Replace(root.OriginalExecution[:strings.LastIndex(root.OriginalExecution, ":")], ":execution:", ":stateMachine:", 1)
-	if c.Machine != "" && machine != c.Machine {
+	if machine != c.Machine && machine != c.CanaryMachine {
 		return nil, failure.New("original execution is not on the configured recovery workflow")
 	}
 	req, raw, err := c.input(ctx, root)
@@ -341,7 +416,7 @@ func (r *resume) handle(ctx context.Context) (string, error) {
 	if seen || r.a.Generation < r.root.Generation {
 		return r.root.Execution, nil
 	}
-	return r.launchNext(ctx)
+	return r.launchNext(ctx, ex.Status)
 }
 
 func (r *resume) remember(ctx context.Context) error {
@@ -355,7 +430,16 @@ func (r *resume) expiryDelivery() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Only a live attempt's failed Check can request a fresh review. The stored
+// request and GitHub Check were verified before handling this delivery.
+func (r *resume) rerunOfLiveFailure() bool {
+	return r.machine == r.c.Machine && r.a.Action == "rerequested" && reviewstatus.FailedCheck(r.check, r.a.RunID, r.a.Generation)
+}
+
 func (r *resume) snapshotUnavailable(ctx context.Context) (string, error) {
+	if r.rerunOfLiveFailure() {
+		return "", r.c.requestManualReview(ctx, r.a, r.req.PullNumber, r.check)
+	}
 	if err := r.gh.MarkSnapshotUnavailable(ctx, r.req.Repository, r.check); err != nil {
 		return "", err
 	}
@@ -374,13 +458,16 @@ func (r *resume) relaunch(ctx context.Context) (string, error) {
 	return r.c.authorizedStart(ctx, r.a.SenderID, r.machine, r.root, r.raw)
 }
 
-func (r *resume) launchNext(ctx context.Context) (string, error) {
+func (r *resume) launchNext(ctx context.Context, status st.ExecutionStatus) (string, error) {
 	evidence, err := Inspect(ctx, r.c.Store, r.req)
+	if r.rerunOfLiveFailure() && unresumable(status, err) {
+		return "", r.c.requestManualReview(ctx, r.a, r.req.PullNumber, r.check)
+	}
 	if err != nil {
 		if errors.Is(err, stage.ErrSnapshotUnavailable) {
 			return r.snapshotUnavailable(ctx)
 		}
-		if errors.Is(err, ErrIneligible) {
+		if ineligible(err) {
 			if e := r.remember(ctx); e != nil {
 				return "", e
 			}

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,7 +43,7 @@ import (
 
 const bucket = "resume-test-bucket"
 const runID = "resumetest000001"
-const originalARN = "arn:aws:states:us-east-1:123456789012:execution:review:original"
+const originalARN = "arn:aws:states:us-east-1:123456789012:execution:review:" + runID
 
 type missing struct{}
 
@@ -290,7 +291,10 @@ func newFixture(t *testing.T) *fixture {
 		if strings.Contains(r.URL.Path, "check-runs") {
 			var id int64
 			fmt.Sscanf(r.URL.Path, "/repos/acme/repo/check-runs/%d", &id)
-			fmt.Fprintf(w, `{"id":%d,"name":"Multi-Agent Review","status":"completed","conclusion":%q,"output":{"title":%q},"external_id":%q,"head_sha":%q,"app":{"id":9,"slug":"mar"}}`, id, f.conclusion, f.title, reviewstatus.CheckExternalID(runID, id-7), manifest.HeadCommit)
+			// An update returns the summary it was sent; a read has none.
+			var sent reviewstatus.CheckIdentity
+			_ = json.NewDecoder(r.Body).Decode(&sent)
+			fmt.Fprintf(w, `{"id":%d,"name":"Multi-Agent Review","status":"completed","conclusion":%q,"output":{"title":%q,"summary":%q},"external_id":%q,"head_sha":%q,"app":{"id":9,"slug":"mar"}}`, id, f.conclusion, f.title, sent.Output.Summary, reviewstatus.CheckExternalID(runID, id-7), manifest.HeadCommit)
 			return
 		}
 		if f.published {
@@ -722,6 +726,7 @@ func TestRerunBeforeRootRegistrationStaysRetryable(t *testing.T) {
 	rerun.Delivery = strings.Repeat("e", 64)
 	requested := f.action
 	requested.Delivery = strings.Repeat("c", 64)
+	f.conclusion = "failure"
 	for _, a := range []reviewstatus.CheckActionRequest{rerun, rerun, requested} {
 		arn, err := f.controller.Handle(context.Background(), a)
 		if err == nil || !strings.Contains(err.Error(), "recovery root is not registered yet") || arn != "" || f.ex.starts != 0 || f.pr.receipts[a.Delivery] {
@@ -744,13 +749,101 @@ func cappedFixture(t *testing.T) (*fixture, *[]lifecycle.Intent) {
 	f.pr.r = reviewprogress.Recovery{}
 	f.conclusion, f.title = "skipped", "Not reviewed — automatic review limit reached"
 	put(t, f.s, cloudstage.AdmissionPath, encoded(cloudstage.AdmissionHandoff{Schema: cloudstage.AdmissionSchema, InputSHA256: strings.Repeat("f", 64), RepositoryID: 42, Admission: reviewprogress.Admission{RunID: runID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Rejection: "review_limit_reached"}}))
+	f.action.Identifier = reviewstatus.RunReviewAction
+	return f, f.manualReviews()
+}
+
+func (f *fixture) manualReviews() *[]lifecycle.Intent {
 	saved := &[]lifecycle.Intent{}
 	f.controller.StartManualReview = func(_ context.Context, i lifecycle.Intent) error {
 		*saved = append(*saved, i)
 		return nil
 	}
-	f.action.Identifier = reviewstatus.RunReviewAction
-	return f, saved
+	return saved
+}
+
+func TestRerunOfFailedCheck(t *testing.T) {
+	const consolidated = "runs/" + runID + "/consolidate/normaloriginal01/result.json.gz"
+	failed := func(f *fixture) { f.ex.status[originalARN] = st.ExecutionStatusFailed }
+	expired := func(f *fixture) { delete(f.s.objects, f.snapshotKey(t)) }
+	agedOut := func(f *fixture) { delete(f.ex.input, originalARN) }
+	canary := func(f *fixture) { f.controller.CanaryMachine, f.controller.Machine = f.controller.Machine, "live" }
+	attempt := func(f *fixture) {
+		arn, err := f.controller.Handle(t.Context(), f.action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.ex.status[arn] = st.ExecutionStatusFailed
+		f.pr.r.LatestCheckID, f.action.Generation, f.action.CheckID, f.action.Delivery = 8, 1, 8, strings.Repeat("f", 64)
+	}
+	unreadable := func(f *fixture) {
+		f.controller.Store = storeScript{Store: f.s, get: func(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
+			if strings.Contains(k, "/normalize/") {
+				return 0, "", snapshotReadFailure(http.StatusServiceUnavailable)
+			}
+			return f.s.GetExact(ctx, b, k, w, max)
+		}}
+	}
+	for _, tc := range []struct {
+		name, conclusion string
+		rooted           bool
+		setup            func(*fixture)
+		manual           bool
+		wantErr          string
+	}{
+		{"execution failed", "failure", false, failed, true, ""},
+		{"ineligible", "timed_out", false, func(f *fixture) { delete(f.s.objects, consolidated) }, true, ""},
+		{"snapshot expired", "action_required", false, expired, true, ""},
+		{"snapshot expired with root", "action_required", true, expired, true, ""},
+		{"recovery failed", "failure", true, attempt, true, ""},
+		{"aged out and expired with root", "action_required", true, func(f *fixture) { expired(f); agedOut(f) }, true, ""},
+		{"canary recovery", "failure", true, func(f *fixture) { attempt(f); canary(f) }, false, ""},
+		{"canary expired", "action_required", true, func(f *fixture) { expired(f); canary(f) }, false, ""},
+		{"canary aged out and expired", "action_required", true, func(f *fixture) { expired(f); agedOut(f); canary(f) }, false, ""},
+		{"canary without root", "failure", false, func(f *fixture) { failed(f); canary(f) }, false, "not registered yet"},
+		{"already published", "failure", false, func(f *fixture) { failed(f); f.published = true }, false, ""},
+		{"running", "failure", false, func(f *fixture) { f.ex.status[originalARN] = st.ExecutionStatusRunning }, false, "not registered yet"},
+		{"unreadable", "failure", false, unreadable, false, "could not be read from storage"},
+		{"unreadable with root", "failure", true, unreadable, false, "could not be read from storage"},
+		{"corrupt", "failure", false, func(f *fixture) { f.s.objects[consolidated] = []byte("corrupt") }, false, "could not be verified"},
+		{"unauthorized", "failure", false, func(f *fixture) {
+			failed(f)
+			f.controller.Authorize = func(context.Context, int64) (bool, error) { return false, nil }
+		}, false, ""},
+		{"success", "success", false, func(f *fixture) { delete(f.s.objects, consolidated) }, false, ""},
+		{"wrong head", "failure", false, func(f *fixture) { failed(f); f.action.Head = strings.Repeat("c", 40) }, false, "differs"},
+		{"wrong repository", "failure", false, func(f *fixture) { failed(f); f.action.RepositoryID++ }, false, "differs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			tc.setup(f)
+			if !tc.rooted {
+				f.pr.r = reviewprogress.Recovery{}
+			}
+			saved, starts, a := f.manualReviews(), f.ex.starts, f.action
+			a.Action, a.Identifier, f.conclusion = "rerequested", "", tc.conclusion
+			for _, delivery := range []string{a.Delivery, a.Delivery, strings.Repeat("e", 64)} {
+				a.Delivery = delivery
+				arn, err := f.controller.Handle(t.Context(), a)
+				// Redelivering a spent click only reports the existing execution.
+				if arn != "" && arn != f.pr.r.Execution || f.ex.starts != starts || (err == nil) != (tc.wantErr == "") || err != nil && !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("arn=%q err=%v starts=%d", arn, err, f.ex.starts)
+				}
+			}
+			// Redelivery and another click must share one permanent receipt.
+			var want []lifecycle.Intent
+			if tc.manual {
+				if len(*saved) == 0 || !artifacts.ValidSHA256((*saved)[0].Delivery) {
+					t.Fatal("missing manual review receipt")
+				}
+				i := lifecycle.Intent{RepositoryID: 42, Repository: "acme/repo", Pull: 31, SenderID: 1, InstallationID: 8, Kind: "manual", Delivery: (*saved)[0].Delivery}
+				want = []lifecycle.Intent{i, i, i}
+			}
+			if !slices.Equal(*saved, want) {
+				t.Fatalf("saved=%+v want=%+v", *saved, want)
+			}
+		})
+	}
 }
 
 func TestSkippedLimitCheckRequestsManualReview(t *testing.T) {
@@ -992,8 +1085,8 @@ func TestRecoveryStaysOnOriginalWorkflow(t *testing.T) {
 	for _, tc := range []struct {
 		name, machine, want string
 	}{
-		{"canary original", "", "arn:aws:states:us-east-1:123456789012:execution:canary:resume-" + runID + "-1"},
-		{"configured live workflow", "arn:aws:states:us-east-1:123456789012:stateMachine:review", ""},
+		{"canary original", "arn:aws:states:us-east-1:123456789012:stateMachine:canary", "arn:aws:states:us-east-1:123456789012:execution:canary:resume-" + runID + "-1"},
+		{"live workflow only", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -1001,10 +1094,10 @@ func TestRecoveryStaysOnOriginalWorkflow(t *testing.T) {
 			f.ex.input[canaryARN], f.ex.status[canaryARN] = f.ex.input[originalARN], st.ExecutionStatusSucceeded
 			f.ex.mu.Unlock()
 			f.pr.r.OriginalExecution, f.pr.r.Execution = canaryARN, canaryARN
-			f.controller.Machine = tc.machine
+			f.controller.CanaryMachine = tc.machine
 			arn, err := f.controller.Handle(context.Background(), f.action)
-			if f.controller.Machine != tc.machine {
-				t.Fatalf("Handle pinned machine %q; controller was %q", f.controller.Machine, tc.machine)
+			if f.controller.CanaryMachine != tc.machine {
+				t.Fatalf("Handle changed canary machine from %q to %q", tc.machine, f.controller.CanaryMachine)
 			}
 			if tc.want == "" {
 				if err == nil || f.ex.starts != 0 {

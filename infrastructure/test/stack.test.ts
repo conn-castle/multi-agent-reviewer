@@ -7658,7 +7658,7 @@ test("application lifecycle writes cannot change update control and no secret ha
   ).toBe(true);
 });
 
-test("ReviewStatus sets MAR_STATE_MACHINE_ARN to ReviewMachine only when canary is absent", () => {
+test("ReviewStatus distinguishes the live workflow from the optional canary", () => {
   const defaultTemplate = synth();
   const defaultFunctions = defaultTemplate.findResources(
     "AWS::Lambda::Function",
@@ -7673,6 +7673,10 @@ test("ReviewStatus sets MAR_STATE_MACHINE_ARN to ReviewMachine only when canary 
     defaultStatus.Properties.Environment.Variables.MAR_STATE_MACHINE_ARN,
   ).toEqual({ Ref: defaultReviewMachineId });
 
+  expect(
+    defaultStatus.Properties.Environment.Variables.MAR_CANARY_MACHINE_ARN,
+  ).toBeUndefined();
+
   const canaryTemplate = synthCanary();
   const canaryFunctions = canaryTemplate.findResources("AWS::Lambda::Function");
   const canaryStatus = Object.entries(canaryFunctions).find(([id]) =>
@@ -7680,7 +7684,12 @@ test("ReviewStatus sets MAR_STATE_MACHINE_ARN to ReviewMachine only when canary 
   )![1];
   expect(
     canaryStatus.Properties.Environment.Variables.MAR_STATE_MACHINE_ARN,
-  ).toBeUndefined();
+  ).toEqual({ Ref: defaultReviewMachineId });
+  expect(
+    canaryStatus.Properties.Environment.Variables.MAR_CANARY_MACHINE_ARN,
+  ).toEqual({
+    Ref: expect.stringMatching(/^ResumeCanaryMachine[A-F0-9]{8}$/),
+  });
 });
 
 test("application stack emits baseline CloudWatch alarms without SNS, alarmName, or ReviewRecorder prefix", () => {

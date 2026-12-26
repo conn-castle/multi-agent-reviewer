@@ -71,8 +71,7 @@ export default function ReviewsGuide() {
       <p>
         MAR ignores ordinary discussion, app mentions, edits, deletions, and
         unauthorized users. Redelivering the same comment starts at most one
-        review. GitHub’s generic <strong>Re-run</strong> button on a normal
-        check does not start a fresh review.
+        review.
       </p>
       <p>
         In your MAR dashboard, go to{" "}
@@ -146,9 +145,17 @@ export default function ReviewsGuide() {
       </p>
       <p>
         Resume uses the original commits and settings, reuses successful native
-        reviews, and retries the unfinished or paused work. If the button is
-        missing, read the check to see what failed. To start over on the current
-        head, use the <a href="#start-a-fresh-review">dashboard action</a>.
+        reviews, and retries the unfinished or paused work. To start over on the
+        current head, use the{" "}
+        <a href="#start-a-fresh-review">dashboard action</a>.
+      </p>
+      <p>
+        A MAR owner or management administrator can also choose GitHub’s{" "}
+        <strong>Re-run</strong> on the latest failed check. MAR resumes eligible
+        reviews. If recovery is impossible, MAR starts one fresh review of the
+        current PR head, even if you click again. During an update, wait until
+        it finishes and try again. <strong>Re-run all checks</strong> has no
+        effect.
       </p>
 
       <h2 id="github-actions">GitHub Actions minutes</h2>

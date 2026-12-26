@@ -169,8 +169,11 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 		}
 		_, err := stage.LoadNormalization(ctx, store, req.Bucket, run, p, req.ConsolidationAttemptID)
 		if err != nil {
-			var e *stage.NormalizationLoadError
-			if !errors.As(err, &e) || e.Reason != stage.NormalizationNotOK || e.Classification != reviewer.UsageLimit {
+			e, ok := errors.AsType[*stage.NormalizationLoadError](err)
+			if !ok || e.Reason == stage.NormalizationTransfer {
+				return out, err
+			}
+			if e.Reason != stage.NormalizationNotOK || e.Classification != reviewer.UsageLimit {
 				return out, ErrIneligible
 			}
 			limited = true

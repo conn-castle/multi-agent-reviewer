@@ -70,20 +70,8 @@ func (h Handler) reviewIssueComment(d *delivery, body []byte, deliveryID string)
 		d.fields = append(d.fields, "code", "sender_not_authorized")
 		return d.reply(200, "unauthorized comment ignored")
 	}
-	if h.Authorize == nil {
-		return d.reply(503, "comment authorization is unavailable")
-	}
-	// Authorize before saving to lifecycle storage so an unauthorized comment can
-	// never overwrite or replace a pending automatic or manual review intent.
-	done := d.operation("authorize_comment")
-	allowed, err := h.Authorize(d.ctx, event.Sender.ID)
-	done(err)
-	if err != nil {
-		return d.fail("authorize_comment", err, 503, "comment authorization could not be verified; redeliver from GitHub")
-	}
-	if !allowed {
-		d.fields = append(d.fields, "code", "sender_not_authorized")
-		return d.reply(200, "unauthorized comment ignored")
+	if resp, ok := h.authorizeSender(d, "authorize_comment", "comment", event.Sender.ID); !ok {
+		return resp
 	}
 	// Key the permanent receipt by comment, even if GitHub changes the delivery ID.
 	sum := sha256.Sum256([]byte(fmt.Sprintf("comment-review:%d:%d:%d", event.Repository.ID, event.Issue.Number, event.Comment.ID)))
@@ -97,4 +85,23 @@ func (h Handler) reviewIssueComment(d *delivery, body []byte, deliveryID string)
 		Kind:           "manual",
 	}
 	return h.saveReview(d, intent)
+}
+
+// authorizeSender runs before saving to lifecycle storage so an unauthorized
+// request can never overwrite or replace a pending automatic or manual intent.
+func (h Handler) authorizeSender(d *delivery, operation, subject string, sender int64) (events.LambdaFunctionURLResponse, bool) {
+	if h.Authorize == nil {
+		return d.reply(503, subject+" authorization is unavailable"), false
+	}
+	done := d.operation(operation)
+	allowed, err := h.Authorize(d.ctx, sender)
+	done(err)
+	if err != nil {
+		return d.fail(operation, err, 503, subject+" authorization could not be verified; redeliver from GitHub"), false
+	}
+	if !allowed {
+		d.fields = append(d.fields, "code", "sender_not_authorized")
+		return d.reply(200, "unauthorized "+subject+" ignored"), false
+	}
+	return events.LambdaFunctionURLResponse{}, true
 }

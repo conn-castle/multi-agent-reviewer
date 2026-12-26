@@ -612,10 +612,14 @@ export function createWorkflow(
           imageRepository: props.imageRepositoryName,
           imageRepositoryURI: props.repository.repositoryUri,
         });
-  if (!canaryMachine) {
+  reporting.addEnvironment(
+    "MAR_STATE_MACHINE_ARN",
+    reviewMachine.stateMachineArn,
+  );
+  if (canaryMachine) {
     reporting.addEnvironment(
-      "MAR_STATE_MACHINE_ARN",
-      reviewMachine.stateMachineArn,
+      "MAR_CANARY_MACHINE_ARN",
+      canaryMachine.stateMachineArn,
     );
   }
   const reportedMachines = canaryMachine

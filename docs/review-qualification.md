@@ -534,8 +534,11 @@ delivery require separate negative tests.
 
 If the optional generic **Re-run** click delivers `check_suite.rerequested`,
 MAR ignores that suite event. That observation does not prove recovery
-controller idempotence. The direct `check_run.rerequested` compatibility path
-remains implemented; **Resume review** is the documented recovery action.
+controller idempotence. A direct `check_run.rerequested` resumes an eligible
+Check, or starts a fresh manual review from a failed Check that can never be
+resumed. Only failed Checks from the live workflow start a fresh review; a
+canary run's failed Check does not. **Resume review** remains the documented
+recovery action.
 
 The canary does not prove a provider's own usage-limit wording, real provider
 capacity or provider review content; normal `ship-pr` remains the first real

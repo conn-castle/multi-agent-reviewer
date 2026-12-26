@@ -184,8 +184,11 @@ Signed GitHub App webhooks retain a durable intent for supported open-PR
 actions, including drafts. For a standalone `/mar review` comment on an open
 PR, `ReviewAuthorizer` checks the sender before the webhook saves a manual
 intent. A permanent receipt keyed by comment prevents duplicate reviews on
-redelivery. Lifecycle replay resolves the latest eligible request, current
-authorization, and current settings.
+redelivery. The reporter saves the same kind of intent, with a receipt keyed by
+Check, for an authorized **Run review** or **Re-run** on a skipped review-limit
+Check, and for **Re-run** on a failed Check whose execution and evidence prove
+it can never be resumed. Lifecycle replay resolves the latest eligible request,
+current authorization, and current settings.
 Workflow admission resolves the current head, and preparation validates and
 preserves the admitted commits. Automatic admission claims deduplicate heads.
 No-change updates start no

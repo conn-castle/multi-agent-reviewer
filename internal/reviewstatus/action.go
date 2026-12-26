@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -62,6 +63,13 @@ func ReviewLimitCheck(c CheckIdentity, run string) bool {
 func SkippedCheckDelivery(run string) string {
 	sum := sha256.Sum256([]byte("skipped-check-review:" + run))
 	return hex.EncodeToString(sum[:])
+}
+
+// FailedCheck reports whether c is the completed, unsuccessful Check of this
+// attempt at run's review. Callers verify the app.
+func FailedCheck(c CheckIdentity, run string, generation int64) bool {
+	return c.RunID == CheckExternalID(run, generation) && c.Name == CheckName && c.Status == "completed" &&
+		slices.Contains([]string{"failure", "action_required", "timed_out", "cancelled"}, c.Conclusion)
 }
 
 type Action struct {

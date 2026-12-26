@@ -276,21 +276,18 @@ func (h Handler) resumeCheckRun(d *delivery, body []byte, deliveryID string) eve
 	return d.reply(202, "resume request queued for administrator authorization")
 }
 
-// A resume arriving while paused joins the same latest-eligible-PR catch-up
-// contract as other requests. Read its canonical saved input to identify the PR;
-// never trust a webhook-supplied PR or acknowledge before the retained write.
-// A skipped review-limit Check is different: its one manual review is spent by
-// a permanent receipt that only the reporter writes, after it confirms the
-// sender is an administrator. Saving here, before authorization, would let any
-// contributor's paused click spend or block it, so the request is refused and
-// must be repeated (or redelivered) after the update.
+// Only the reporter can verify a Check and spend its one manual request.
+// While paused, retain only authorized Resume actions for catch-up.
 func (h Handler) savePausedCheck(d *delivery, action reviewstatus.CheckActionRequest, limit bool) events.LambdaFunctionURLResponse {
 	// Each button belongs to one kind of Check; anything else is stale or forged.
 	if limit && action.Identifier == reviewstatus.ResumeAction || !limit && action.Identifier == reviewstatus.RunReviewAction {
 		return d.reply(200, "Check action ignored")
 	}
-	if limit {
+	if limit || action.Action == "rerequested" {
 		return d.reply(503, "reviews are paused for an update; request the review from this Check again, or redeliver, after it finishes")
+	}
+	if resp, ok := h.authorizeSender(d, "authorize_check_action", "Check action", action.SenderID); !ok {
+		return resp
 	}
 	st, e := h.Lifecycle.Read(d.ctx)
 	if e != nil {

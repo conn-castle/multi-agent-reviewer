@@ -128,14 +128,23 @@ func TestPausedCheckActionSavesCanonicalRequest(t *testing.T) {
 				queued++
 				return maintenance.ErrPaused
 			}
-			body := `{"action":"requested_action","requested_action":{"identifier":"resume_review"},"sender":{"id":77},"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"check_run":{"id":88,"external_id":"` +
-				reviewstatus.CheckExternalID("abcdefghijklmnop", 2) + `","head_sha":"` + strings.Repeat("a", 40) + `","app":{"id":9}},"pull_requests":[{"number":999}]}`
-			req := signedBody(body, signature(body))
-			req.Headers["x-github-event"] = "check_run"
-			out, err := h.Handle(t.Context(), req)
-			if err != nil || out.StatusCode != 202 || db.writes != 1 || (queued == 0) != closed {
-				t.Fatalf("response=%+v err=%v queued=%d writes=%d", out, err, queued, db.writes)
+			click := func(action, conclusion string, sender, status, writes int) {
+				t.Helper()
+				body := fmt.Sprintf(`{%s,"sender":{"id":%d},"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"check_run":{"id":88,"name":"Multi-Agent Review","status":"completed","conclusion":%q,"external_id":%q,"head_sha":%q,"app":{"id":9}},"pull_requests":[{"number":999}]}`,
+					action, sender, conclusion, reviewstatus.CheckExternalID("abcdefghijklmnop", 2), strings.Repeat("a", 40))
+				req := signedBody(body, signature(body))
+				req.Headers["x-github-event"] = "check_run"
+				out, err := h.Handle(t.Context(), req)
+				if err != nil || out.StatusCode != status || db.writes != writes || (queued == 0) != closed {
+					t.Fatalf("response=%+v err=%v queued=%d writes=%d", out, err, queued, db.writes)
+				}
 			}
+			for _, conclusion := range []string{"action_required", "failure", "success"} {
+				click(`"action":"rerequested"`, conclusion, 77, 503, 0)
+			}
+			const resume = `"action":"requested_action","requested_action":{"identifier":"resume_review"}`
+			click(resume, "action_required", 66, 200, 0) // not an administrator
+			click(resume, "action_required", 77, 202, 1)
 			raw, ok := db.items["intent/42/79"]["data"].(*types.AttributeValueMemberS)
 			var intent lifecycle.Intent
 			if !ok || json.Unmarshal([]byte(raw.Value), &intent) != nil ||
@@ -147,7 +156,7 @@ func TestPausedCheckActionSavesCanonicalRequest(t *testing.T) {
 }
 
 // A skipped review-limit Check may start one review in total, and only an
-// administrator may spend it. The webhook cannot authorize, so a paused click
+// administrator may spend it. The webhook cannot verify it, so a paused click
 // (here from a contributor) saves nothing; after reopen an administrator's
 // click reaches the reporter and its request is still available.
 func TestPausedSkippedCheckCannotSpendItsReview(t *testing.T) {

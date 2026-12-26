@@ -116,7 +116,7 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 		},
 	}
 	if authorizer := getenv("MAR_REVIEW_AUTHORIZER"); authorizer != "" {
-		handler.Authorize = management.PaidAuthorizer(rawLambda, authorizer, "comment")
+		handler.Authorize = management.PaidAuthorizer(rawLambda, authorizer, "review")
 	}
 	return handler, nil
 }

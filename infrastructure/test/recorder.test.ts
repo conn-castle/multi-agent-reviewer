@@ -15,7 +15,7 @@ const productionContext = JSON.parse(
 // Regenerate them only for an intended change outside the recorder.
 const baseline = {
   default: "501fc6e75de922be239198be94fa04d52c985ecae69e69cf3f713a75910ca78a",
-  canary: "8ca5ca8712fcd4f87924b8f670125a4eb40d35a8d5408e694d88a9b13886c05f",
+  canary: "93b125cef72a810ae8ef19761a2078d1556c0a339f666a288bf9d30a33eb4a02",
 };
 
 function synth(canary: boolean) {
