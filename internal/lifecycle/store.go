@@ -104,7 +104,7 @@ func (s Store) Read(ctx context.Context) (State, error) {
 }
 func (s Store) get(ctx context.Context, key string, v any) error {
 	if s.API == nil || s.Table == "" {
-		return errors.New("retained lifecycle storage is not configured")
+		return errors.New("the lifecycle table in DynamoDB is not configured")
 	}
 	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: maintenance.Key(key), ConsistentRead: aws.Bool(true)})
 	if e != nil {
@@ -135,7 +135,7 @@ func (s Store) Save(ctx context.Context, before, after State) error {
 		return e
 	}
 	if len(raw) > 350000 {
-		return errors.New("lifecycle control exceeds safe DynamoDB record size")
+		return errors.New("the saved update state is too large for DynamoDB")
 	}
 	item := maintenance.Key(maintenance.Control)
 	item["data"] = maintenance.S(string(raw))
@@ -167,12 +167,12 @@ func (s Store) Save(ctx context.Context, before, after State) error {
 func (s Store) Barrier() maintenance.Store { return maintenance.Store{API: s.API, Table: s.Table} }
 func (s Store) Initialize(ctx context.Context, b Binding) error {
 	if b.Account == "" || b.Region == "" || b.OwnerID <= 0 || b.AppID <= 0 || b.InstallationID <= 0 || b.AppStack == "" || b.AssetsStack == "" || b.Origin == "" || !hashPattern.MatchString(b.Installed) {
-		return errors.New("lifecycle installation binding is incomplete")
+		return errors.New("the saved installation details are incomplete")
 	}
 	old, e := s.Read(ctx)
 	if e == nil {
 		if fingerprint(old.Binding) != fingerprint(b) {
-			return errors.New("lifecycle binding already belongs to another installation or revision")
+			return errors.New("the lifecycle table already belongs to another installation")
 		}
 		return nil
 	}

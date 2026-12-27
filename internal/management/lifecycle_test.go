@@ -81,7 +81,7 @@ func TestUnadmittedReplayRefreezesOnlyAfterEpochChanges(t *testing.T) {
 		execution.Status = "FAILED"
 	}
 	for range 3 {
-		if _, e := f.h.ReplayIntent(ctx, intent, state.AdmissionEpoch); e == nil || !strings.Contains(e.Error(), "ended before admission") {
+		if _, e := f.h.ReplayIntent(ctx, intent, state.AdmissionEpoch); e == nil || !strings.Contains(e.Error(), "stopped before it started reviewing") {
 			t.Fatalf("missing saved blocker: %v", e)
 		}
 	}

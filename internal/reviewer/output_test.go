@@ -173,7 +173,7 @@ func TestStreamsRejectConcatenatedJSONDocuments(t *testing.T) {
 		"max_turn_requests": "max_turn_requests",
 		"refusal":           "refusal",
 		"cancelled":         "cancelled",
-		"future_reason":     "unrecognized incomplete",
+		"future_reason":     "a reason MAR does not recognize",
 	} {
 		_, err := extractGrokStream([]byte(`{"stopReason":"` + reason + `","text":"partial"}`))
 		if Classify(err) != InvalidOutput || !strings.Contains(err.Error(), want) {
@@ -227,10 +227,10 @@ func TestTomlQuotedUsesTOMLEscapes(t *testing.T) {
 // boundary and publish no output.
 func TestGrokRejectsErrorEmptyReasonAndEmptyStream(t *testing.T) {
 	for _, tc := range []struct{ name, stdout, want string }{
-		{name: "empty stream", stdout: "", want: "native output is empty"},
-		{name: "whitespace stream", stdout: " \n", want: "native output is empty"},
-		{name: "error terminal", stdout: `{"type":"error","stopReason":"end_turn","text":"x"}`, want: "review envelope is an error result"},
-		{name: "empty stopReason", stdout: `{"stopReason":"","text":"x"}`, want: "review envelope is missing stopReason"},
+		{name: "empty stream", stdout: "", want: "Grok returned no output"},
+		{name: "whitespace stream", stdout: " \n", want: "Grok returned no output"},
+		{name: "error terminal", stdout: `{"type":"error","stopReason":"end_turn","text":"x"}`, want: "Grok returned an error instead of a review"},
+		{name: "empty stopReason", stdout: `{"stopReason":"","text":"x"}`, want: "Grok did not say whether it finished the review"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, root := testRequest(t)

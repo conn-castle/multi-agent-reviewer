@@ -37,7 +37,7 @@ func SafeDiagnostic(err error) string {
 	if reflect.TypeOf(err).String() == "*errors.errorString" {
 		return err.Error()
 	}
-	return fmt.Sprintf("dependency failure (%T)", err)
+	return fmt.Sprintf("unexpected error (%T)", err)
 }
 
 // failureList holds independent failures, each still reported in full: one

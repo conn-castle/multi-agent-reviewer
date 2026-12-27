@@ -13,7 +13,7 @@ import (
 type PrepareCapacity struct{}
 
 func (*PrepareCapacity) Error() string {
-	return "preparation scratch capacity exhausted before immutable upload"
+	return "the task ran out of disk space while preparing the code; increase the Prepare task's storage"
 }
 func (*PrepareCapacity) AuthoredFailure() {}
 

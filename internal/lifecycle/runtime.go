@@ -77,7 +77,7 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 	}
 	task := hosted.LifecycleSQL
 	if task.Definition == "" || task.Cluster == "" || len(task.Subnets) == 0 || len(task.SecurityGroups) == 0 {
-		return false, errors.New("the application stack does not publish its schema helper task")
+		return false, errors.New("the application stack does not list its database update task")
 	}
 	if o.MigrationTask == "" {
 		if o.MigrationToken == "" {
@@ -121,7 +121,7 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 			if code, rejected := maintenance.TaskLaunchRejection(start, out, metadata); rejected {
 				o.MigrationToken = ""
 				_ = save()
-				return false, errors.New("schema migration helper launch was rejected (" + code + ")")
+				return false, errors.New("AWS rejected the database update task (" + code + ")")
 			}
 			if start != nil {
 				return false, start
@@ -129,7 +129,7 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 			if out == nil || len(out.Failures) > 0 || len(out.Tasks) != 1 {
 				o.MigrationToken = ""
 				_ = save()
-				return false, errors.New("schema migration helper launch did not return one native task")
+				return false, errors.New("AWS did not confirm that exactly one database update task started; check the tasks in ECS")
 			}
 			o.MigrationTask = aws.ToString(out.Tasks[0].TaskArn)
 			if e := save(); e != nil {
@@ -158,7 +158,7 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 		o.MigrationToken = ""
 		o.MigrationTask = ""
 		_ = save()
-		return false, fmt.Errorf("schema migration failed; inspect task %s", failedTask)
+		return false, fmt.Errorf("the database update failed; check the logs for task %s", failedTask)
 	}
 	receiptKey := "initialization/migration-" + o.MigrationToken + ".json"
 	raw, e := a.Cache.Read(ctx, receiptKey, 16<<20)
@@ -167,10 +167,10 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 	}
 	var receipt SQLReceipt
 	if json.Unmarshal(raw, &receipt) != nil || receipt.Operation != o.MigrationToken || !hashPattern.MatchString(receipt.Baseline.Schema) || !hashPattern.MatchString(receipt.Baseline.Catalog) {
-		return false, errors.New("schema migration receipt is invalid")
+		return false, errors.New("the database update did not report a valid result")
 	}
 	if receipt.Baseline.Schema == postgres.R1SchemaSourceID {
-		return false, errors.New("schema migration did not advance from R1 schema")
+		return false, errors.New("the database update finished but the database is still at the old version")
 	}
 	o.Migrated = true
 	if e := save(); e != nil {
@@ -294,7 +294,7 @@ func (a *AWS) replay(ctx context.Context, attempt int) error {
 		appOnce.Do(func() {
 			appErr = a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &app)
 			if appErr == nil && (app.ReplayFunction == "" || app.Table == "") {
-				appErr = errors.New("automatic replay application binding is missing")
+				appErr = errors.New("starting saved review requests is not configured")
 			}
 		})
 		return appErr
@@ -311,17 +311,17 @@ func (a *AWS) replay(ctx context.Context, attempt int) error {
 			return e
 		}
 		if out == nil || out.FunctionError != nil {
-			return errors.New("waiting request eligibility/start failed; intent remains saved")
+			return errors.New("the waiting review could not start; the request is still saved")
 		}
 		var result ReplayResult
 		if json.Unmarshal(out.Payload, &result) != nil {
-			return errors.New("waiting request replay result is invalid")
+			return errors.New("starting the waiting review returned an invalid result")
 		}
 		if result.Skipped {
 			return nil
 		}
 		if result.RunID == "" || result.RepositoryID != intent.RepositoryID || result.Pull != intent.Pull {
-			return errors.New("waiting request native identity differs from intent")
+			return errors.New("the review that started does not match the waiting request")
 		}
 		// A StartExecution receipt is not a review admission. Only the real claim
 		// proves the request crossed the same atomic maintenance gate; poll briefly
@@ -400,7 +400,7 @@ func (a *AWS) waitForReplayClaim(ctx context.Context, table string, intent Inten
 	return false, nil
 }
 
-var ErrReplayPending = errors.New("review admission is pending; waiting request remains durable")
+var ErrReplayPending = errors.New("the review is still waiting to start; the request is still saved")
 
 func (a *AWS) Summary(ctx context.Context) (Summary, error) {
 	// Bound background observations too, leaving room for the independent
@@ -506,7 +506,7 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 		return e
 	}
 	if outputs.Function == "" {
-		return errors.New("durable status replay function binding is missing")
+		return errors.New("resending saved review statuses is not configured")
 	}
 	logctx.Phase(ctx, "replay_saved_status")
 	var cursor struct{ Key string }
@@ -534,7 +534,7 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 	for _, row := range rows {
 		raw, ok := row["data"].(*dt.AttributeValueMemberS)
 		if !ok {
-			return errors.New("durable status envelope is invalid")
+			return errors.New("the saved review status is damaged")
 		}
 		cursor.Key = keyOf(row)
 		if e = a.Store.Record(ctx, "status-replay-cursor", cursor, previous); errors.Is(e, ErrStale) {
@@ -557,7 +557,7 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 			continue
 		}
 		if out == nil || out.FunctionError != nil {
-			failures = append(failures, errors.New("saved status replay failed; its durable envelope remains retained"))
+			failures = append(failures, errors.New("the saved review status could not be sent; it is still saved"))
 			continue
 		}
 		key := map[string]dt.AttributeValue{"pk": row["pk"], "sk": row["sk"]}

@@ -803,8 +803,8 @@ func TestRerunOfFailedCheck(t *testing.T) {
 		{"canary without root", "failure", false, func(f *fixture) { failed(f); canary(f) }, false, "not registered yet"},
 		{"already published", "failure", false, func(f *fixture) { failed(f); f.published = true }, false, ""},
 		{"running", "failure", false, func(f *fixture) { f.ex.status[originalARN] = st.ExecutionStatusRunning }, false, "not registered yet"},
-		{"unreadable", "failure", false, unreadable, false, "could not be read from storage"},
-		{"unreadable with root", "failure", true, unreadable, false, "could not be read from storage"},
+		{"unreadable", "failure", false, unreadable, false, "could not be read from S3"},
+		{"unreadable with root", "failure", true, unreadable, false, "could not be read from S3"},
 		{"corrupt", "failure", false, func(f *fixture) { f.s.objects[consolidated] = []byte("corrupt") }, false, "could not be verified"},
 		{"unauthorized", "failure", false, func(f *fixture) {
 			failed(f)

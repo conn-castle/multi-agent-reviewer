@@ -7,6 +7,8 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
@@ -28,9 +30,8 @@ func (s *ReviewService) providerProgress(ctx context.Context, req cloudstage.Pre
 	}
 	agent.Model, agent.Reasoning, agent.State = attempt.Model, attempt.Reasoning, attempt.Outcome
 	agent.Duration = reviewDuration(time.Duration(attempt.ElapsedMS) * time.Millisecond)
-	agent.Message = attempt.Failure
-	if agent.Message == "" && attempt.Classification != "success" {
-		agent.Message = attempt.Classification
+	if attempt.Classification != "success" {
+		agent.Message = failureText(reviewer.ProviderOutcomeText(p.Provider, attempt.Classification, attempt.Failure), attempt.Failure)
 	}
 	if attempt.Outcome == "success" && artifacts.ValidID(req.ConsolidationAttemptID) {
 		id := stage.NormalizationIdentity{RunID: req.RunID, ReviewerID: p.ReviewerID, Provider: p.Provider, ProviderAttemptID: p.ProviderAttemptID, ConsolidationAttemptID: req.ConsolidationAttemptID}
@@ -42,12 +43,18 @@ func (s *ReviewService) providerProgress(ctx context.Context, req cloudstage.Pre
 			agent.State, agent.Message = "Status unavailable", "Normalize progress could not be verified. Check GitHub or retry shortly."
 		case commit.Manifest.Outcome == "failed":
 			agent.State = "failed"
-			detail := commit.Manifest.Failure
-			if detail == "" {
-				detail = commit.Manifest.Classification
-			}
-			agent.Message = "Normalize failed (" + detail + ")."
+			agent.Message = findings.StageHeading("Normalize", commit.Manifest.Agent) + ": " + failureText(stage.NormalizeOutcomeText(commit.Manifest), commit.Manifest.Failure)
 		}
 	}
 	return agent
+}
+
+// failureText explains a failed stage as the GitHub Check does: MAR's guidance,
+// then the saved diagnostic without its labels.
+func failureText(guidance, failure string) string {
+	text := guidance + "."
+	if failure != "" {
+		text += " Details: " + reviewer.DiagnosticText(failure)
+	}
+	return text
 }

@@ -29,13 +29,13 @@ func prepareGrokDispatch(ctx context.Context, spec reviewer.ProcessSpec, home, a
 	quoted := strings.ReplaceAll(string(key), "\x7f", "\\u007f")
 	body := fmt.Appendf(nil, "[folders.%s]\ntrusted = true\ndecided_at = %d\n", quoted, time.Now().Unix())
 	if err := writeDispatchFile(filepath.Join(auth, "trusted_folders.toml"), body, spec); err != nil {
-		return nil, classified(reviewer.LaunchFailed, "dispatch-project", "could not seed the private Grok workspace trust file")
+		return nil, classified(reviewer.LaunchFailed, "dispatch-project", "MAR could not prepare Grok's work folder; check the task's disk space and permissions")
 	}
 	// The fresh home has no legacy marketplace installs. Set the migration
 	// marker Grok 1.0.116 otherwise adds to config.toml during session setup.
 	const config = "[marketplace]\ndefault_skills_installs_purged = true\n"
 	if err := writeDispatchFile(filepath.Join(auth, "config.toml"), []byte(config), spec); err != nil {
-		return nil, classified(reviewer.LaunchFailed, "dispatch-project", "could not initialize the private Grok configuration")
+		return nil, classified(reviewer.LaunchFailed, "dispatch-project", "MAR could not prepare Grok's settings; check the task's disk space and permissions")
 	}
 
 	// Capture the generated configuration before the agent can modify it.
@@ -47,7 +47,7 @@ func prepareGrokDispatch(ctx context.Context, spec reviewer.ProcessSpec, home, a
 		return nil, ctx.Err()
 	}
 	if err != nil || result.ExitCode != 0 {
-		return nil, classified(reviewer.LaunchFailed, "dispatch-project", "Agent Layer could not sync the private Grok project")
+		return nil, classified(reviewer.LaunchFailed, "dispatch-project", "Agent Layer could not prepare Grok's work folder; check the logs for this run")
 	}
 	return grokDispatchConfig(spec.Dir, home, auth)
 }
@@ -58,7 +58,7 @@ func checkGrokDispatchConfig(initial map[string]string, work, home, auth string)
 		return err
 	}
 	if !maps.Equal(initial, current) {
-		return classified(reviewer.LaunchFailed, "dispatch-project", "Grok workspace or home configuration changed before continuation")
+		return classified(reviewer.LaunchFailed, "dispatch-project", "Grok's settings changed during the run, so MAR did not continue")
 	}
 	return nil
 }
@@ -78,7 +78,7 @@ func grokDispatchConfig(work, home, auth string) (map[string]string, error) {
 	for dir, selected := range paths {
 		root, err := os.OpenRoot(dir)
 		if err != nil {
-			return nil, classified(reviewer.LaunchFailed, "dispatch-project", "could not open Grok configuration root")
+			return nil, classified(reviewer.LaunchFailed, "dispatch-project", "MAR could not open Grok's settings folder")
 		}
 		err = snapshotGrokConfig(root, selected, snapshot)
 		_ = root.Close()
@@ -135,7 +135,7 @@ func snapshotGrokConfig(root *os.Root, selected []string, snapshot map[string]st
 			return nil
 		})
 		if err != nil {
-			return classified(reviewer.LaunchFailed, "dispatch-project", "could not verify Grok configuration at "+name)
+			return classified(reviewer.LaunchFailed, "dispatch-project", "MAR could not verify Grok's settings file "+name)
 		}
 	}
 	return nil

@@ -84,8 +84,8 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 		reason       string
 		message      string
 	}{
-		{name: "throttled manifest read", suffix: manifestKey, api: s3APIError{"SlowDown", 503}, reason: NormalizationTransfer, message: "Normalize result could not be read from storage"},
-		{name: "denied manifest read", suffix: manifestKey, api: s3APIError{"AccessDenied", 403}, reason: NormalizationTransfer, message: "Normalize result could not be read from storage"},
+		{name: "throttled manifest read", suffix: manifestKey, api: s3APIError{"SlowDown", 503}, reason: NormalizationTransfer, message: "the Normalize result could not be read from S3"},
+		{name: "denied manifest read", suffix: manifestKey, api: s3APIError{"AccessDenied", 403}, reason: NormalizationTransfer, message: "the Normalize result could not be read from S3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := storageFailureStore{memStore: base, suffix: tc.suffix, api: tc.api}
@@ -123,7 +123,7 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 		store := storageFailureStore{memStore: base, suffix: manifestKey, api: s3APIError{"SlowDown", 503}}
 		result := group(t, store, ids, reviewAgent)
 		m := loadConsolidation(t, base, result)
-		if m.Outcome != "failed" || !strings.Contains(m.Failure, "reviewer codex Normalize result could not be read from storage") {
+		if m.Outcome != "failed" || !strings.Contains(m.Failure, "reviewer codex: MAR could not read the Normalize result from S3") {
 			t.Fatalf("outcome=%s failure=%q", m.Outcome, m.Failure)
 		}
 	})

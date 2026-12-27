@@ -90,8 +90,8 @@ func TestRunFailuresAreExplainedBySafeDiagnostic(t *testing.T) {
 		{"credential-shaped AWS code", "AWS error", "", fmt.Errorf("PRIVATE wrapper: %w", credentialCode)},
 		{"MAR sentinel", "record not found", "", fmt.Errorf("PRIVATE wrapper: %w", management.ErrMissing)},
 		{"MAR sentence", "lifecycle source does not match this setup release", "", errors.New("lifecycle source does not match this setup release")},
-		{"wrapped text", "dependency failure (*fmt.wrapError)", "", fmt.Errorf("PRIVATE download from %s failed: %w", "host.invalid", io.EOF)},
-		{"operating system error", "dependency failure (*fs.PathError)", "", &os.PathError{Op: "open", Path: "/PRIVATE/path", Err: syscall.EACCES}},
+		{"wrapped text", "unexpected error (*fmt.wrapError)", "", fmt.Errorf("PRIVATE download from %s failed: %w", "host.invalid", io.EOF)},
+		{"operating system error", "unexpected error (*fs.PathError)", "", &os.PathError{Op: "open", Path: "/PRIVATE/path", Err: syscall.EACCES}},
 		{"authored", "cached release unavailable", "AccessDeniedException", failure.Wrap("cached release unavailable", remote)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,9 +196,9 @@ func TestInstallFailureKeepsLifecycleExplanations(t *testing.T) {
 		{"invalid record", "invalid lifecycle record", read(map[string]dynamotypes.AttributeValue{"data": &dynamotypes.AttributeValueMemberN{Value: "1"}})},
 		{"missing record", "lifecycle record is missing", read(nil)},
 		{"stale state", "update state changed; reload the review before continuing", lifecycle.ErrStale},
-		{"empty stack inventory", "empty stack inventory", inventoryErr},
+		{"empty stack inventory", "AWS returned an empty list of stacks; retry shortly", inventoryErr},
 		{"AWS read failure", "AWS ThrottlingException", awsErr},
-		{"truncated recovery object", "dependency failure (*fmt.wrapError); the data ended before its expected end", truncated},
+		{"truncated recovery object", "could not read the update file from S3 because the download ended early; try again, and check the MAR logs if this repeats", truncated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.err == nil {

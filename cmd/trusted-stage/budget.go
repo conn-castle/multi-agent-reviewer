@@ -12,11 +12,11 @@ import (
 // Stage timestamp validation stays before expired-hour checking, as before.
 func originalContext(ctx context.Context, input preparationInput) (context.Context, context.CancelFunc, error) {
 	if input.StageStartedAt.After(time.Now().Add(cloudstage.ExecutionClockSkewAllowance)) {
-		return ctx, func() {}, failure.New("original stage start timestamp exceeds the five-second clock skew allowance; verify the stage timestamp and clock synchronization")
+		return ctx, func() {}, failure.New("this step's start time is more than five seconds in the future; check that the clock is correct")
 	}
 	bounded, cancel, err := cloudstage.ExecutionContext(ctx, input.ExecutionDeadline)
 	if reviewer.Classify(err) == reviewer.TimedOut {
-		err = failure.Wrap("original review execution hour exhausted", cloudstage.ErrExecutionDeadline)
+		err = failure.Wrap(cloudstage.ExecutionDeadlineMessage, cloudstage.ErrExecutionDeadline)
 	}
 	return bounded, cancel, err
 }

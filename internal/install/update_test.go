@@ -304,7 +304,7 @@ func TestExistingApplicationCannotBeRedirectedToNewStorage(t *testing.T) {
 		t.Fatal("post-assets output redirected app")
 	}
 	assets.Outputs[0].OutputValue = aws.String("replacement")
-	if err := checkAssetBindings(assets, app); err == nil || !strings.Contains(err.Error(), "refusing") {
+	if err := checkAssetBindings(assets, app); err == nil || !strings.Contains(err.Error(), "protect existing data") {
 		t.Fatal("replacement storage accepted")
 	}
 	if err := checkAssetBindings(nil, app); err == nil {

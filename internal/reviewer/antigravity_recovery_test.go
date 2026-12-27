@@ -104,11 +104,11 @@ func TestAntigravityDeclaredErrorDescription(t *testing.T) {
 		name, nativeError, exit, want, reason string
 		exitCode                              *int
 	}{
-		{"observed exit zero", observed, "0", "upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired", "native_api_error", nil},
-		{"observed exit three", observed, "3", "upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired", "native_api_error", ptr(3)},
-		{"unrecognized detail", "API error (attempt 2): RESOURCE_EXHAUSTED (code 429): quota for project private-project-7 exceeded", "0", "upstream model capacity or rate limit exhausted (RESOURCE_EXHAUSTED, code 429)", "native_api_error", nil},
-		{"unrecognized status", "API error (attempt 1): PERMISSION_DENIED (code 403): caller private@example.test lacks access", "3", "native result reported ERROR; consult retained execution evidence", "native_error_result", ptr(3)},
-		{"free-form error", "backend said: token ya29.private-value rejected", "0", "native result reported ERROR; consult retained execution evidence", "native_error_result", nil},
+		{"observed exit zero", observed, "0", "Antigravity's model service was unavailable (UNAVAILABLE, code 503); the request timed out", "native_api_error", nil},
+		{"observed exit three", observed, "3", "Antigravity's model service was unavailable (UNAVAILABLE, code 503); the request timed out", "native_api_error", ptr(3)},
+		{"unrecognized detail", "API error (attempt 2): RESOURCE_EXHAUSTED (code 429): quota for project private-project-7 exceeded", "0", "Antigravity's model service was at capacity or limiting requests (RESOURCE_EXHAUSTED, code 429)", "native_api_error", nil},
+		{"unrecognized status", "API error (attempt 1): PERMISSION_DENIED (code 403): caller private@example.test lacks access", "3", "Antigravity reported an error; check the saved provider output for this run", "native_error_result", ptr(3)},
+		{"free-form error", "backend said: token ya29.private-value rejected", "0", "Antigravity reported an error; check the saved provider output for this run", "native_error_result", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			process := successfulRecoveryProcess()
@@ -461,7 +461,7 @@ func TestAntigravityRecoveryReportsIndexFailureWithoutDiscardingNativeOutcome(t 
 				if inspectErr != nil || output.Classification != Success || string(output.Body) != "Recovered native review.\n" {
 					t.Fatalf("capture failure discarded useful review: %+v %v", output, inspectErr)
 				}
-			} else if !strings.Contains(FailureMessage(err), antigravityStreamInterrupted) {
+			} else if !strings.Contains(FailureMessage(err), "response was interrupted before the review finished") {
 				t.Fatalf("capture replaced useful native failure: %v", err)
 			}
 		})
@@ -528,7 +528,7 @@ func TestAntigravityContinuationMustSucceedInOriginalConversation(t *testing.T) 
 			if err == nil || len(process.specs) != 2 {
 				t.Fatalf("bounded failed continuation: calls=%d err=%v", len(process.specs), err)
 			}
-			if test.name == "second interruption" && !strings.Contains(FailureMessage(err), antigravityStreamInterrupted) {
+			if test.name == "second interruption" && !strings.Contains(FailureMessage(err), "response was interrupted before the review finished") {
 				t.Fatalf("lost useful safe error: %v", err)
 			}
 			if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {

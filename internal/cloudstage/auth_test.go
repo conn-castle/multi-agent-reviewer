@@ -179,7 +179,7 @@ func TestAuthObserverPreservesHandoffPublishError(t *testing.T) {
 	if err == nil {
 		t.Fatal("publish failure was swallowed")
 	}
-	if strings.Contains(err.Error(), "native authentication failed") {
+	if strings.Contains(err.Error(), "Antigravity sign-in did not complete; start the connection again") {
 		t.Fatalf("handoff error collapsed: %v", err)
 	}
 	if !strings.Contains(err.Error(), "could not be published") {
@@ -544,7 +544,7 @@ func TestAuthenticateFailureReportsClassifiedOutcomeAndErrorLog(t *testing.T) {
 	if err == nil {
 		t.Fatal("missing durable auth source was accepted")
 	}
-	want := Outcome{Status: "auth_failed", Stage: "auth", Provider: "grok", Classification: "authentication_required", Phase: "auth-source", Message: "subscription auth source is absent"}
+	want := Outcome{Status: "auth_failed", Stage: "auth", Provider: "grok", Classification: "authentication_required", Phase: "auth-source", Message: "provider sign-in storage is not available; check the provider sign-in storage mount in AWS"}
 	if out.Status != want.Status || out.Stage != want.Stage || out.Provider != want.Provider || out.Classification != want.Classification || out.Phase != want.Phase || out.Message != want.Message {
 		t.Fatalf("outcome=%+v", out)
 	}
@@ -566,7 +566,7 @@ func TestAuthenticateFailureReportsClassifiedOutcomeAndErrorLog(t *testing.T) {
 	for key, value := range map[string]any{
 		"level": "ERROR", "msg": "provider_auth_progress", "provider": "grok", "attempt_id": "grokattempt00001",
 		"success": false, "deadline_exceeded": false, "status": "auth_failed",
-		"classification": "authentication_required", "phase": "auth-source", "message": "subscription auth source is absent",
+		"classification": "authentication_required", "phase": "auth-source", "message": want.Message,
 	} {
 		if finished[key] != value {
 			t.Fatalf("task_finished %s=%v want %v: %v", key, finished[key], value, finished)
@@ -661,7 +661,7 @@ func TestFinishAuthTaskClassifiesDeadlineAndSuccess(t *testing.T) {
 	records := captureAuthLogs(t)
 	req := AuthRequest{Provider: "codex", AttemptID: "codexattempt0001"}
 	out, err := finishAuthTask(context.Background(), req, time.Now(), Outcome{}, context.DeadlineExceeded)
-	if !errors.Is(err, context.DeadlineExceeded) || out.Classification != "timed_out" || out.Message != "authentication did not finish before its deadline" {
+	if !errors.Is(err, context.DeadlineExceeded) || out.Classification != "timed_out" || out.Message != "sign-in was not completed in time; start the connection again" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	if finished := authEvent(records(), "task_finished"); finished["level"] != "ERROR" || finished["deadline_exceeded"] != true || finished["classification"] != "timed_out" {

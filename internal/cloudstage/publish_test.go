@@ -187,7 +187,7 @@ func TestRequestFromExactKeysRequiresCommittedConsolidationWhenAProviderSucceede
 	if err == nil {
 		t.Fatal("missing normalization completion succeeded")
 	}
-	if got := err.Error(); !strings.Contains(got, "consolidation completion manifest was not committed") {
+	if got := err.Error(); !strings.Contains(got, "Consolidate did not save its result") {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -609,10 +609,10 @@ func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 		probeErr              error
 		noProbe               bool
 	}{
-		{name: "normalization absent", remove: normKey, message: "consolidation completion manifest was not committed"},
-		{name: "provider absent", remove: providerKey, message: "provider completion manifest was not committed"},
-		{name: "normalization not found without probe", remove: normKey, message: "consolidation completion manifest was not committed", noProbe: true},
-		{name: "denied probe is a failure", probeErr: denied, message: "provider completion manifest could not be read"},
+		{name: "normalization absent", remove: normKey, message: "Consolidate did not save its result"},
+		{name: "provider absent", remove: providerKey, message: "a reviewer did not save its result"},
+		{name: "normalization not found without probe", remove: normKey, message: "Consolidate did not save its result", noProbe: true},
+		{name: "denied probe is a failure", probeErr: denied, message: "MAR could not read a reviewer's saved result"},
 		{name: "present manifests", message: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -662,13 +662,13 @@ func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 }
 
 // Decode and re-verification failures carry a MAR-authored message instead
-// of the generic "stage failed".
+// of the generic step-failed message.
 func TestPublicationManifestFailuresAreAuthored(t *testing.T) {
 	t.Run("invalid provider manifest", func(t *testing.T) {
 		store, _, _ := consolidationPublish(t, "success")
 		put(store, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", []byte("{\"schema_version\":\"PRIVATE_NOT_A_MANIFEST\"}\n"))
 		_, err := RequestFromExactKeys(context.Background(), store, publishRequestFor("aggregatenorm000"))
-		if got := withFailureDetail(Outcome{}, err).Message; got != "provider completion manifest is invalid" {
+		if got := withFailureDetail(Outcome{}, err).Message; got != "a reviewer's saved result is damaged or does not match this run" {
 			t.Fatalf("message=%q err=%v", got, err)
 		}
 	})
@@ -680,7 +680,7 @@ func TestPublicationManifestFailuresAreAuthored(t *testing.T) {
 			t.Fatal("minted a token for an unverified normalization")
 			return "", nil
 		}}, store, "mar-dev-bucket", run, req)
-		if got := withFailureDetail(Outcome{}, err).Message; got != "consolidation completion manifest is invalid" {
+		if got := withFailureDetail(Outcome{}, err).Message; got != "the saved Consolidate result is damaged or does not match this run" {
 			t.Fatalf("message=%q err=%v", got, err)
 		}
 	})
@@ -710,9 +710,9 @@ func TestPublishPreRunFailuresNamePhase(t *testing.T) {
 			store: func(*testing.T) artifacts.Store { return &memStore{} }},
 		{name: "task metadata unavailable", raw: valid, phase: "capture_task_metadata", metadata: "invalid", diagnosticsIncomplete: true,
 			store: func(*testing.T) artifacts.Store { return &memStore{} }},
-		{name: "missing run manifest", raw: valid, phase: "resolve_finalization_artifacts", message: "run manifest could not be read",
+		{name: "missing run manifest", raw: valid, phase: "resolve_finalization_artifacts", message: "MAR could not read this run's saved record",
 			store: func(*testing.T) artifacts.Store { return &memStore{} }},
-		{name: "uncommitted normalization", raw: valid, phase: "resolve_finalization_artifacts", message: "consolidation completion manifest was not committed",
+		{name: "uncommitted normalization", raw: valid, phase: "resolve_finalization_artifacts", message: "Consolidate did not save its result",
 			store: func(t *testing.T) artifacts.Store {
 				mem, _, _ := consolidationPublish(t, "success")
 				delete(mem.objects, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz")
@@ -751,7 +751,7 @@ func TestPublishPreRunFailuresNamePhase(t *testing.T) {
 			if tc.message != "" && out.Message != tc.message {
 				t.Fatalf("message=%q", out.Message)
 			}
-			if out.Message == "stage failed" || out.Message == "" {
+			if out.Message == "this step failed; check the MAR logs for details" || out.Message == "" {
 				t.Fatalf("unauthored message=%q err=%v", out.Message, err)
 			}
 			record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "stage_failure")

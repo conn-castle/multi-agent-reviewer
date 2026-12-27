@@ -282,7 +282,7 @@ func TestCheckReportsNormalizationSeparatelyFromNativeOutcome(t *testing.T) {
 	h.execution.description.Status = types.ExecutionStatusSucceeded
 	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
 	c := h.report(t)
-	for _, want := range []string{"**codex:** finished successfully", "**codex Normalize:** finished successfully", "**claude:** finished successfully", "**claude Normalize:** ended without a completion record", "Recorded by the workflow after the Normalize task ended"} {
+	for _, want := range []string{"**codex:** finished successfully", "**codex Normalize:** finished successfully", "**claude:** finished successfully", "**claude Normalize (Codex):** stopped without saving a result", "The Normalize task stopped before it could report what went wrong"} {
 		if !strings.Contains(c.Output.Summary, want) {
 			t.Fatalf("missing %q:\n%s", want, c.Output.Summary)
 		}
@@ -377,7 +377,7 @@ func TestCheckNormalizationProgressAndInvalidRecords(t *testing.T) {
 		h.store.objects[normalizationKey("codex")] = []byte("[]\n\n")
 		h.execution.description.Status = types.ExecutionStatusFailed
 		c := h.report(t)
-		if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**codex Normalize:** invalid completion record") {
+		if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**codex Normalize:** the saved result is damaged") {
 			t.Fatalf("summary = %s", c.Output.Summary)
 		}
 	})
@@ -387,7 +387,7 @@ func TestCheckNormalizationProgressAndInvalidRecords(t *testing.T) {
 		h.provider(0, "success")
 		h.r.Evidence = &unreadableStore{h.store}
 		err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN})
-		if err == nil || len(h.checks) != 1 || !strings.Contains(h.checks[0].Output.Summary, "**codex Normalize:** artifact transfer failed") {
+		if err == nil || len(h.checks) != 1 || !strings.Contains(h.checks[0].Output.Summary, "**codex Normalize:** MAR could not save or read this run's files in S3") {
 			t.Fatalf("err=%v checks=%+v", err, h.checks)
 		}
 	})
@@ -431,7 +431,7 @@ func TestNormalizationStorageFailureIsARetryableReportingError(t *testing.T) {
 			t.Fatalf("err=%v checks=%d", err, len(h.checks))
 		}
 		summary := h.checks[0].Output.Summary
-		if !strings.Contains(summary, "**codex Normalize:** artifact transfer failed") || strings.Contains(summary, "invalid completion record") {
+		if !strings.Contains(summary, "**codex Normalize:** MAR could not save or read this run's files in S3") || strings.Contains(summary, "the saved result is damaged") {
 			t.Fatalf("summary = %s", summary)
 		}
 	})
@@ -493,7 +493,7 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 		if strings.Contains(logs.String(), `"msg":"review_report_fidelity_warnings"`) {
 			t.Fatalf("verified warning count repeated in logs: %s", logs)
 		}
-		for _, want := range []string{"**Fidelity warnings:** 2 advisory", "codex-entry-1 from codex: published comment", "claude-entry-1 from claude: grouped duplicate, not the published comment", "retained privately for run"} {
+		for _, want := range []string{"**Fidelity warnings:** 2 advisory", "codex-entry-1 from codex: published comment", "claude-entry-1 from claude: grouped duplicate, not the published comment", "saved privately for run"} {
 			if !strings.Contains(c.Output.Summary, want) {
 				t.Fatalf("missing %q:\n%s", want, c.Output.Summary)
 			}
@@ -590,7 +590,7 @@ func TestInProgressNormalizationAbsenceLogsNoServiceFailure(t *testing.T) {
 		h := setup(t, false)
 		logs := captureLogs(t)
 		c := h.report(t)
-		if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**codex Normalize:**") || strings.Contains(c.Output.Summary, "**codex Normalize:** artifact transfer failed") {
+		if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**codex Normalize:**") || strings.Contains(c.Output.Summary, "**codex Normalize:** MAR could not save or read this run's files in S3") {
 			t.Fatalf("summary = %s", c.Output.Summary)
 		}
 		for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
@@ -606,7 +606,7 @@ func TestInProgressNormalizationAbsenceLogsNoServiceFailure(t *testing.T) {
 		if d, ok := artifacts.ServiceDetails(err); !ok || d.Operation != "ListObjectsV2" || d.Code != "AccessDenied" {
 			t.Fatalf("denied listing was hidden: %v", err)
 		}
-		if len(h.checks) != 1 || !strings.Contains(h.checks[0].Output.Summary, "**codex Normalize:** artifact transfer failed") {
+		if len(h.checks) != 1 || !strings.Contains(h.checks[0].Output.Summary, "**codex Normalize:** MAR could not save or read this run's files in S3") {
 			t.Fatalf("denied listing was reported as absence: %+v", h.checks)
 		}
 	})

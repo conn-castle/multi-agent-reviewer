@@ -52,7 +52,7 @@ func run() error {
 	}
 	workerHash := sha256.Sum256(workerRaw)
 	if hex.EncodeToString(workerHash[:]) != bundle.NativeWorkerSHA {
-		return fmt.Errorf("worker differs from the exact native-pin computation binary")
+		return fmt.Errorf("the --worker binary is not the one that computed the review tool checksums in release.json")
 	}
 	if err = os.WriteFile(filepath.Join(*out, "worker"), workerRaw, 0500); err != nil {
 		return err

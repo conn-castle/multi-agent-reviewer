@@ -283,7 +283,7 @@ func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 		t.Fatalf("missing request exit=%d", code)
 	}
 	record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_request_invalid")
-	if record["level"] != "ERROR" || record["stage"] != nil || record["detail"] == "" || record["detail"] == "execution failed; inspect correlated stage diagnostics" {
+	if record["level"] != "ERROR" || record["stage"] != nil || record["detail"] == "" || record["detail"] == "an unexpected error occurred; check the MAR logs for details" {
 		t.Fatalf("record=%v", record)
 	}
 	t.Setenv("MAR_CLOUD_REQUEST", `{"run_id":"abcdefghijklmnop"}`)

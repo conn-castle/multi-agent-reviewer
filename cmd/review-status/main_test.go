@@ -392,7 +392,7 @@ func TestStatusReaderProvesAbsenceByExactListing(t *testing.T) {
 		}
 		stub.bodies[key] = append(stub.bodies[key], 'a')
 		body, err := statusReader(stub, testBucket)(context.Background(), key)
-		if body != nil || reviewer.FailureMessage(err) != "reporting artifact "+key+" exceeds the status read limit" {
+		if body != nil || reviewer.FailureMessage(err) != "the saved file "+key+" is too large to read for the GitHub status" {
 			t.Fatalf("oversized read: %d %v", len(body), err)
 		}
 	})
@@ -420,7 +420,7 @@ func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
 		{"out-of-prefix execution", "ReportFailed.invalid_request", "reviewer report: invalid_request: reporting execution is outside the configured workflow",
 			reviewstatus.Reporter{ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"],
 				ReadProviderManifest: providerManifestReader(&artifacts.S3{Client: objects}, testBucket)}.ReportResult},
-		{"unauthored failure", "ReportFailed.unclassified", "execution failed; inspect correlated stage diagnostics",
+		{"unauthored failure", "ReportFailed.unclassified", "an unexpected error occurred; check the MAR logs for details",
 			func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
 				return reviewstatus.Result{}, fmt.Errorf("record reviewed commit: %w", errors.New("PRIVATE_SDK_TEXT"))
 			}},
@@ -470,7 +470,7 @@ func TestNormalizationFailureLogNamesBranchAndTask(t *testing.T) {
 		branch[0]["run_id"] != "testrun000000001" || branch[0]["reviewer_id"] != "codex-security" || branch[0]["provider"] != "codex" ||
 		branch[0]["provider_attempt_id"] != "codexattempt0001" || branch[0]["task_arn"] != logbudget.TaskARN ||
 		branch[0]["task_failure"] != true || branch[0]["failure_recorded"] == nil ||
-		update[0]["execution_arn"] != arn || update[0]["failure"] != "normalize s3-download: artifact_transfer_failed: run manifest could not be verified" ||
+		update[0]["execution_arn"] != arn || update[0]["failure"] != "normalize s3-download: artifact_transfer_failed: MAR could not verify this run's saved record" ||
 		strings.Contains(logs.String(), "PRIVATE_CAUSE_TEXT") {
 		t.Fatalf("unusable Normalize failure records: %s", logs)
 	}
@@ -658,7 +658,7 @@ func TestJoinedReportKeepsDecisionWhenCheckReadFails(t *testing.T) {
 	}
 	report := handler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))
 	_, err = report(context.Background(), reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run", Join: &reviewstatus.JoinObservation{Decision: "passed"}})
-	const primary = "reviewer evidence: invalid_output: reporting artifact runs/testrun000000001/admission.json exceeds the status read limit"
+	const primary = "reviewer evidence: invalid_output: the saved file runs/testrun000000001/admission.json is too large to read for the GitHub status"
 	if lambdaErr := invokeError(t, err); lambdaErr.Type != "ReportFailed.invalid_output" || lambdaErr.Message != primary {
 		t.Fatalf("err = %#v", lambdaErr)
 	}

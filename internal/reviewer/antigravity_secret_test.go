@@ -193,13 +193,14 @@ func TestAntigravitySecretRejectsSymlinkedNestedProfile(t *testing.T) {
 		t.Fatalf("unsafe nested profile failure=%v", err)
 	}
 	var failure *Error
-	if !errors.As(err, &failure) || failure.Provider != Antigravity || failure.Phase != "auth-source" || failure.Message != "credential path contains an unsafe symlink" {
+	const want = "this provider's saved sign-in contains an unexpected file link, so MAR did not use it; check the provider sign-in storage in AWS"
+	if !errors.As(err, &failure) || failure.Provider != Antigravity || failure.Phase != "auth-source" || failure.Message != want {
 		t.Fatalf("unsafe nested profile storage error=%v", err)
 	}
 	if !errors.Is(err, errCredentialSymlink) {
 		t.Fatal("unsafe nested profile lost the credential safety cause")
 	}
-	wantMessage := "antigravity auth-source: launch_failed: credential path contains an unsafe symlink"
+	wantMessage := "antigravity auth-source: launch_failed: " + want
 	if err.Error() != wantMessage || FailureMessage(err) != wantMessage {
 		t.Fatalf("unsafe nested profile exposed unsafe diagnostic detail: %v", err)
 	}
@@ -310,7 +311,7 @@ func TestAntigravitySecretInstallFailureCauses(t *testing.T) {
 			} else if pathErr.Op != "open" || (origin == "source" && pathErr.Path != src) || (origin == "store" && filepath.Dir(pathErr.Path) != dest) {
 				t.Errorf("%s failure has wrong filesystem origin: %v", origin, pathErr)
 			}
-			wantMessage := "antigravity auth-source: launch_failed: Antigravity secret could not be installed"
+			wantMessage := "antigravity auth-source: launch_failed: MAR could not prepare Antigravity's saved sign-in; check the provider sign-in storage in AWS"
 			if err.Error() != wantMessage || FailureMessage(err) != wantMessage {
 				t.Errorf("%s failure changed the safe diagnostic: %v", origin, err)
 			}

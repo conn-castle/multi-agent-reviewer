@@ -268,8 +268,8 @@ func TestAntigravityDeclaredAPIErrorReachesProviderManifest(t *testing.T) {
 		failure string
 		code    *int
 	}{
-		{"0", "antigravity native_result: native_failed: upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired", nil},
-		{"3", "antigravity native_result: native_failed: upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired (exit code 3)", func() *int { v := 3; return &v }()},
+		{"0", "antigravity native_result: native_failed: Antigravity's model service was unavailable (UNAVAILABLE, code 503); the request timed out", nil},
+		{"3", "antigravity native_result: native_failed: Antigravity's model service was unavailable (UNAVAILABLE, code 503); the request timed out (exit code 3)", func() *int { v := 3; return &v }()},
 	} {
 		t.Run("exit "+tc.exit, func(t *testing.T) {
 			req, cfg := nativeContractRequest(t, reviewer.Antigravity)
@@ -339,14 +339,14 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 		{"native diagnostic", failed(notice), "muse: workspace root: /private/work\n" + diagnostic, "1", quota + reset, reviewer.UsageLimit},
 		{"owned terminal zero exit", failed(notice), "", "0", quota + reset, reviewer.UsageLimit},
 		{"owned terminal nonzero exit", failed(notice), "", "1", quota + reset, reviewer.UsageLimit},
-		{"unknown 429", failed("API error 429: Too many requests. (rate_limit_error)"), "run ended with Failed: API error 429: Too many requests. (rate_limit_error)", "1", "native process exited nonzero", reviewer.NativeFailed},
-		{"capacity failure", failed("API error 429: Service capacity exceeded. (rate_limit_error)"), "run ended with Failed: API error 429: Service capacity exceeded. (rate_limit_error)", "1", "native process exited nonzero", reviewer.NativeFailed},
-		{"quoted stderr", failed("unrelated failure"), "> " + diagnostic, "1", "native process exited nonzero", reviewer.NativeFailed},
-		{"quoted review on failed process", completed(diagnostic), "", "1", "native process exited nonzero", reviewer.NativeFailed},
+		{"unknown 429", failed("API error 429: Too many requests. (rate_limit_error)"), "run ended with Failed: API error 429: Too many requests. (rate_limit_error)", "1", "the provider's tool stopped with an error", reviewer.NativeFailed},
+		{"capacity failure", failed("API error 429: Service capacity exceeded. (rate_limit_error)"), "run ended with Failed: API error 429: Service capacity exceeded. (rate_limit_error)", "1", "the provider's tool stopped with an error", reviewer.NativeFailed},
+		{"quoted stderr", failed("unrelated failure"), "> " + diagnostic, "1", "the provider's tool stopped with an error", reviewer.NativeFailed},
+		{"quoted review on failed process", completed(diagnostic), "", "1", "the provider's tool stopped with an error", reviewer.NativeFailed},
 		{"quota prose in completed review", completed(diagnostic), "", "0", "", reviewer.Success},
 		{"invalid calendar reset", failed(strings.ReplaceAll(notice, "2026-10-05", "2026-02-30")), "", "0", quota, reviewer.UsageLimit},
 		{"secret reset", failed(strings.ReplaceAll(notice, "2026-10-05T00:00:00Z", "sk-ant-api03-"+strings.Repeat("A", 24))), "", "0", quota, reviewer.UsageLimit},
-		{"foreign child terminal", started + terminal("child", "child-session", "failed", notice, "") + terminal("owned-run", "owned-session", "failed", "unrelated failure", ""), "", "0", "Muse review did not complete; consult execution evidence", reviewer.NativeFailed},
+		{"foreign child terminal", started + terminal("child", "child-session", "failed", notice, "") + terminal("owned-run", "owned-session", "failed", "unrelated failure", ""), "", "0", "Muse stopped before finishing the review; check the saved provider output for this run", reviewer.NativeFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req, cfg := nativeContractRequest(t, reviewer.Muse)

@@ -67,7 +67,7 @@ func TestNativeReplayAttemptsIntentAndStatusIndependently(t *testing.T) {
 			cfg := syntheticConfig(server.URL)
 			a := &AWS{Store: store, Dynamo: api, SSM: ssm.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg)}
 			e := a.Replay(ctx)
-			if e == nil || !strings.Contains(e.Error(), "eligibility/start failed") {
+			if e == nil || !strings.Contains(e.Error(), "waiting review could not start") {
 				t.Fatalf("intent failure omitted: %v", e)
 			}
 			for _, stage := range []string{"replay", "status"} {
@@ -78,7 +78,7 @@ func TestNativeReplayAttemptsIntentAndStatusIndependently(t *testing.T) {
 			if visited["metadata"] != 0 {
 				t.Fatalf("Replay should no longer invoke lifecycle_metadata: %+v", visited)
 			}
-			if strings.Contains(failures, "status") && !strings.Contains(e.Error(), "saved status replay failed") {
+			if strings.Contains(failures, "status") && !strings.Contains(e.Error(), "the saved review status could not be sent") {
 				t.Fatalf("independent status failure omitted: %s", e)
 			}
 			pending, _ := store.Pending(ctx)

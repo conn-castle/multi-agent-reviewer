@@ -41,12 +41,12 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	phase(err)
 	if err != nil {
 		ctx = logctx.With(ctx, "operation", "open_store", slog.Attr{Key: "dependency_cause", Value: logctx.CauseOf(err).Attr().Value})
-		return uncommittedNormalize(req, reviewer.LaunchFailed, "S3 store could not be opened")
+		return uncommittedNormalize(req, reviewer.LaunchFailed, storeFailureMessage)
 	}
 	path := manifests.NormalizeResultPath(id.ReviewerKey(), id.ConsolidationAttemptID)
 	prefix, err := artifacts.RunKey(req.RunID, reviewer.StepCapturePath(path))
 	if err != nil {
-		return uncommittedNormalize(req, reviewer.InvalidRequest, "invalid Normalize identity")
+		return uncommittedNormalize(req, reviewer.InvalidRequest, "the Normalize request has an invalid run or attempt ID")
 	}
 	telemetry.RecordTaskMetadata(ctx)
 	started := host.Now()
@@ -67,7 +67,7 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 		return commitNormalize(ctx, host, store, req, work, started, findings.PipelineResult{}, nil, err)
 	}
 	if req.Agent != "" && req.Agent != work.Agent {
-		return commitNormalize(ctx, host, store, req, work, started, findings.PipelineResult{}, nil, reviewerClass(work.Agent, reviewer.InvalidRequest, "selection", "scheduled Normalize agent differs from frozen run settings"))
+		return commitNormalize(ctx, host, store, req, work, started, findings.PipelineResult{}, nil, reviewerClass(work.Agent, reviewer.InvalidRequest, "selection", "Normalize was started for a provider that does not match the settings saved for this run"))
 	}
 	if req.Fixture && req.ProductOutcome == "extraction_usage_limit" {
 		return commitNormalize(ctx, host, store, req, work, started, findings.PipelineResult{}, nil, reviewerClass(work.Agent, reviewer.UsageLimit, "normalize", "fixture subscription usage limit"))
@@ -139,7 +139,7 @@ func commitNormalize(ctx context.Context, host Host, store artifacts.Store, req 
 		if agent == "" {
 			agent = req.Agent
 		}
-		return out, reviewerClass(agent, stage.ClassificationArtifactTransfer, "manifest", "Normalize result could not be uploaded")
+		return out, reviewerClass(agent, stage.ClassificationArtifactTransfer, "manifest", "MAR could not save the Normalize result to S3; check S3 access")
 	}
 	out := Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: manifest.Classification}
 	return withFailureDetail(out, committed.Err), nil

@@ -175,17 +175,28 @@ func requireCurrentReview(review findings.Review, run prepare.Manifest, provider
 	return nil
 }
 
-// The diagnostic is optional presentation; the guidance sentence is the
-// verified availability statement. During mixed-version rollouts where Review
-// and Publish are newer than Consolidate, accept the legacy OutcomeText
-// sentence alongside the current startup-specific sentence.
+// Only the guidance sentence is required. During an upgrade, Consolidate
+// may have used the general guidance or the wording from an earlier release.
 func hasAvailabilityLine(overall string, run prepare.Manifest, provider manifests.ProviderAttempt) bool {
 	source := providerSource(run, provider, nil)
 	if strings.Contains(overall, source.UnavailableSentence()) {
 		return true
 	}
-	legacy := fmt.Sprintf("%s unavailable: %s.", source.DisplayName(), reviewer.OutcomeText(source.Classification))
-	return legacy != source.UnavailableSentence() && strings.Contains(overall, legacy)
+	prefix := source.DisplayName() + " unavailable: "
+	earlier := earlierOutcomeText[source.Classification]
+	return strings.Contains(overall, prefix+reviewer.OutcomeText(source.Classification)+".") ||
+		earlier != "" && strings.Contains(overall, prefix+earlier+".")
+}
+
+var earlierOutcomeText = map[string]string{
+	"authentication_required":  "login required — ask the operator to reconnect this provider account",
+	"timed_out":                "timed out — ask the operator to inspect the execution",
+	"launch_failed":            "could not start — ask the operator to inspect the worker setup",
+	"artifact_transfer_failed": "artifact transfer failed — ask the operator to inspect S3 access and uploads",
+	"credential_detected":      "output rejected by credential protection — ask the operator to investigate",
+	"invalid_output":           "provider returned unusable output — ask the operator to inspect the retained diagnostics",
+	"native_failed":            "provider process failed — ask the operator to inspect its logs",
+	"invalid_request":          "failed — ask the operator to inspect the execution logs",
 }
 
 // providerSource mirrors the consolidation stage's source: the model selection

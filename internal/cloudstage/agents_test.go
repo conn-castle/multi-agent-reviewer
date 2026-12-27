@@ -22,8 +22,8 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 		for _, tc := range []struct {
 			name, path, phase, diagnostic string
 		}{
-			{"provider", "review/codex/codex/codex00000000001/result.json.gz", "download_provider_results", "provider completion manifest could not be verified"},
-			{"run", artifacts.PrepareResultPath, "download_run_manifest", "run manifest could not be verified"},
+			{"provider", "review/codex/codex/codex00000000001/result.json.gz", "download_provider_results", "MAR could not verify the reviewers' saved results"},
+			{"run", artifacts.PrepareResultPath, "download_run_manifest", "MAR could not verify this run's saved record"},
 		} {
 			t.Run(agent+"/"+tc.name, func(t *testing.T) {
 				store, providers := fixtureRun(t, reviewer.Codex)
@@ -76,7 +76,7 @@ func TestConsolidateUncommittedFailurePrefersVerifiedAgent(t *testing.T) {
 	}
 	out, err := Consolidate(context.Background(), raw, Host{Store: consolidationManifestFailureStore{store}, Schemas: repoSchemas})
 	var failure *reviewer.Error
-	if !errors.As(err, &failure) || failure.Provider != reviewer.Codex || out.Status != "normalize_failed" || !strings.Contains(err.Error(), "scheduled consolidation agent differs from frozen run settings") {
+	if !errors.As(err, &failure) || failure.Provider != reviewer.Codex || out.Status != "normalize_failed" || !strings.Contains(err.Error(), "Consolidate was started for a provider that does not match the settings saved for this run") {
 		t.Fatalf("scheduled hint overrode verified frozen selection: outcome=%+v err=%v", out, err)
 	}
 }
@@ -117,7 +117,7 @@ func TestWrongStageImageFailsBeforeCredentialOrNativeSetup(t *testing.T) {
 	// must be diagnosed before those can start or fail native work.
 	err := n.Run(context.Background(), findings.Request{Agent: reviewer.Claude, Model: "haiku", Reasoning: "medium"})
 	var failure *reviewer.Error
-	if !errors.As(err, &failure) || failure.Classification != reviewer.InvalidRequest || failure.Message != "stage runtime agent differs from frozen run settings" {
+	if !errors.As(err, &failure) || failure.Classification != reviewer.InvalidRequest || failure.Message != "this step was started for a provider that does not match the settings saved for this run" {
 		t.Fatalf("wrong image was not rejected at selection: %v", err)
 	}
 }

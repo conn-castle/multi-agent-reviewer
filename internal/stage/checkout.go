@@ -36,10 +36,10 @@ func ExtractAndVerifyCheckout(ctx context.Context, provider, archive, dest, want
 	}
 	head, err := GitRevParse(ctx, dest)
 	if err != nil || head != wantHead {
-		return Classified(provider, reviewer.InvalidRequest, "checkout", "extracted checkout is not the reviewed head")
+		return Classified(provider, reviewer.InvalidRequest, "checkout", "the saved code is not at the commit under review")
 	}
 	if CheckoutIntegrity(ctx, dest, wantHead) != "clean" {
-		return Classified(provider, reviewer.InvalidRequest, "checkout", "extracted checkout is not clean")
+		return Classified(provider, reviewer.InvalidRequest, "checkout", "the saved code does not exactly match the commit under review")
 	}
 	return nil
 }

@@ -121,7 +121,7 @@ func parameterNotFound(err error) bool {
 // a rename and reassignment. Only trusted AWS setup code may call this method.
 func ConfigureGeneratedOwner(ctx context.Context, p Parameters, u User, clientID, clientSecret string) error {
 	if !u.valid() || strings.TrimSpace(clientID) == "" || strings.TrimSpace(clientSecret) == "" || len(clientID) > 128 || len(clientSecret) > 512 {
-		return fail("config_input_invalid", "valid generated management credentials and approved administrator identity are required", nil)
+		return fail("config_input_invalid", "the saved management sign-in settings or administrator are missing or invalid; retry setup from the installation page", nil)
 	}
 	origin, err := LoadOrigin(ctx, p)
 	if err != nil {
@@ -154,7 +154,7 @@ func ConfigureGeneratedOwner(ctx context.Context, p Parameters, u User, clientID
 	// when it is this same App and owner.
 	existing, err = LoadConfig(ctx, p)
 	if err != nil {
-		return fail("config_write_failed", "management configuration was stored concurrently but could not be read back", err)
+		return fail("config_write_failed", "another request saved the management configuration at the same time and it could not be read; retry setup", err)
 	}
 	if generatedMatches(existing, u, clientID, clientSecret) {
 		return nil

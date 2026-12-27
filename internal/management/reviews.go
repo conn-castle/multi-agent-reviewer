@@ -1,7 +1,6 @@
 package management
 
 import (
-	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -26,6 +25,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
@@ -565,7 +565,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 			messages = append(messages, fmt.Sprintf("Findings counts for %d %s could not be verified and are not shown. Open the review or GitHub for its published findings.", unverified, map[bool]string{true: "review", false: "reviews"}[unverified == 1]))
 		}
 		if unattributed > 0 {
-			messages = append(messages, fmt.Sprintf("%d published %s no verified consolidation evidence, so %s findings count is not shown. Open the review for its published summary and comments.", unattributed, map[bool]string{true: "review has", false: "reviews have"}[unattributed == 1], map[bool]string{true: "its", false: "their"}[unattributed == 1]))
+			messages = append(messages, fmt.Sprintf("%d published %s no verified record of how findings were combined, so %s findings count is not shown. Open the review for its published summary and comments.", unattributed, map[bool]string{true: "review has", false: "reviews have"}[unattributed == 1], map[bool]string{true: "its", false: "their"}[unattributed == 1]))
 		}
 	}
 	h.Reviews.enrich(r.Context(), rows)
@@ -751,13 +751,13 @@ func (h Handler) workspaceReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(records) != 1 {
-		workspaceError(r, w, 503, "review_history_invalid", "Review identity could not be confirmed.")
+		workspaceError(r, w, 503, "review_history_invalid", "MAR could not confirm which review this is. Open the GitHub Check for details.")
 		return
 	}
 	rec := records[0]
 	published, err := h.Reviews.verifiedFindings(r.Context(), rec)
 	if errors.Is(err, errRunUnverified) {
-		workspaceError(r, w, 503, "review_artifact_invalid", "The review's immutable configuration could not be verified.")
+		workspaceError(r, w, 503, "review_artifact_invalid", "The settings saved for this review could not be verified. Open the GitHub Check for details.")
 		return
 	}
 	if err != nil {
@@ -777,11 +777,11 @@ func (h Handler) workspaceReview(w http.ResponseWriter, r *http.Request) {
 				label = instance.Label
 			}
 		}
-		detail.Agents = append(detail.Agents, reviewAgent{key, label, providerNames[attempt.Scope], attempt.Model, attempt.Reasoning, attempt.Outcome, reviewDuration(time.Duration(attempt.ElapsedMS) * time.Millisecond), attempt.Classification})
+		detail.Agents = append(detail.Agents, reviewAgent{key, label, providerNames[attempt.Scope], attempt.Model, attempt.Reasoning, attempt.Outcome, reviewDuration(time.Duration(attempt.ElapsedMS) * time.Millisecond), reviewer.OutcomeText(attempt.Classification)})
 	}
 	if published.AttributionErr != nil {
 		operationFailed(r.Context(), 503, "review_attribution_unavailable", published.AttributionErr, "run_id", id)
-		detail.Message = "The published review is available, but its consolidation evidence could not be verified, so source attribution and the total finding count are unavailable. Some findings may appear only in the review summary. Open GitHub for publication details."
+		detail.Message = "The published review is available, but MAR could not verify how its findings were combined, so it cannot show the total count or which reviewers found each one. Some findings may appear only in the review summary. Open GitHub for publication details."
 	} else {
 		detail.Message = "Findings and source agreement come from the run’s verified consolidation evidence. Source panels show the original native reviews. Open GitHub for published inline context and recovery actions."
 	}
@@ -952,7 +952,8 @@ func (h Handler) workspaceActiveReview(w http.ResponseWriter, r *http.Request, i
 	// Read Consolidate first so a new result cannot appear alongside stale branch progress.
 	if commit, _, err := stage.LoadConsolidateManifest(r.Context(), h.Reviews.Artifacts, req.Bucket, req.RunID, req.ConsolidationAttemptID); err == nil {
 		if commit.Manifest.Outcome == "failed" {
-			detail.Message = "Consolidate failed. " + cmp.Or(commit.Manifest.Failure, commit.Manifest.Classification)
+			agent, text := stage.ConsolidateOutcome(commit.Manifest)
+			detail.Message = findings.StageHeading("Consolidate", agent) + ": " + failureText(text, commit.Manifest.Failure)
 		}
 	} else if !errors.Is(err, stage.ErrMissing) {
 		operationFailed(r.Context(), 503, "consolidation_progress_invalid", err, "run_id", req.RunID)

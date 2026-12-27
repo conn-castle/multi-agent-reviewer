@@ -45,7 +45,7 @@ func checkStack(stack *types.Stack, bundleID string) error {
 	}
 	name := stackLabel(aws.ToString(stack.StackName))
 	if tags["mar:managed-by"] != "mar" {
-		return &Error{Reason: "stack_not_owned", Message: fmt.Sprintf("stack %s is not owned by mar; refusing to adopt it", name), StackID: aws.ToString(stack.StackId)}
+		return &Error{Reason: "stack_not_owned", Message: fmt.Sprintf("stack %s is not tagged as a MAR stack, so MAR will not change it", name), StackID: aws.ToString(stack.StackId)}
 	}
 	if _, err := readReleaseID(stack.Parameters); err != nil {
 		return withStack(err, aws.ToString(stack.StackId), "")
@@ -69,7 +69,7 @@ func ensureStack(ctx context.Context, api cloudFormationAPI, input *cloudformati
 // finish before this function takes its own snapshot.
 func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *cloudformation.CreateStackInput, bundleID string, completing bool, observed *types.Stack, onCreate ...types.Parameter) (map[string]string, error) {
 	if !releaseidentity.Valid(bundleID) {
-		return nil, fail("release_identity_invalid", "requested release must be a lowercase SHA-256 identity", nil)
+		return nil, fail("release_identity_invalid", "the requested release ID must be a lowercase SHA-256 value", nil)
 	}
 	stack, err := findStack(ctx, api, aws.ToString(input.StackName))
 	if err != nil {
@@ -131,7 +131,7 @@ func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *clou
 		}
 		err = checkStack(stack, bundleID)
 		if identity != "" && aws.ToString(stack.StackId) != identity {
-			err = fail("stack_replaced", fmt.Sprintf("stack %s was replaced during deployment; refusing to report its outputs", name), nil)
+			err = fail("stack_replaced", fmt.Sprintf("stack %s was replaced by another stack during setup; check it in CloudFormation before retrying", name), nil)
 		} else if identity == "" {
 			identity = aws.ToString(stack.StackId)
 		}
@@ -144,7 +144,7 @@ func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *clou
 			err = fail("stack_rolled_back", fmt.Sprintf("stack %s update rolled back; inspect its CloudFormation events before retrying", name), nil)
 		}
 		if initial != nil && releaseID(stack) != bundleID && releaseID(stack) != releaseID(initial) {
-			err = fail("stack_update_other_release", fmt.Sprintf("stack %s now belongs to a different release; refusing to claim update success", name), nil)
+			err = fail("stack_update_other_release", fmt.Sprintf("stack %s was changed to a different MAR release during the update; check it in CloudFormation before retrying", name), nil)
 		}
 		if err != nil {
 			// Raw AWS failure reasons remain in private CloudFormation events.
@@ -164,7 +164,7 @@ func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *clou
 		}
 		select {
 		case <-ctx.Done():
-			return nil, &Error{Reason: "local_wait_interrupted", Message: "local wait interrupted; AWS deployment continues", StackID: identity, Cause: ctx.Err()}
+			return nil, &Error{Reason: "local_wait_interrupted", Message: "setup stopped waiting, but AWS is still working; retry setup to check the result", StackID: identity, Cause: ctx.Err()}
 		case <-time.After(stackPollInterval):
 		}
 	}
@@ -209,7 +209,7 @@ func preserveBootstrapOutputs(initial *types.Stack, after map[string]string) err
 func preservePermanentOutputs(before, after map[string]string) error {
 	for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
 		if before[key] != "" && strings.TrimRight(before[key], "/") != strings.TrimRight(after[key], "/") {
-			return fail("bootstrap_endpoint_changed", "bootstrap completion changed a permanent endpoint or authentication table", nil)
+			return fail("bootstrap_endpoint_changed", "setup changed a dashboard address, webhook address or sign-in table that must stay the same; keep the saved setup records and check the original installation", nil)
 		}
 	}
 	return nil
@@ -221,13 +221,13 @@ func checkJoinedUpdate(initial, current *types.Stack) error {
 		return nil
 	}
 	if current == nil || aws.ToString(current.StackId) != aws.ToString(initial.StackId) {
-		return withStack(fail("stack_replaced", "application stack disappeared or changed while joining its update", nil), aws.ToString(initial.StackId), "")
+		return withStack(fail("stack_replaced", "the application stack was removed or replaced while MAR was waiting for its update; check it in CloudFormation", nil), aws.ToString(initial.StackId), "")
 	}
 	if err := checkStack(current, releaseID(initial)); err != nil {
 		return err
 	}
 	if current.StackStatus == types.StackStatusUpdateRollbackComplete {
-		return withStack(fail("stack_rolled_back", "joined application update rolled back; inspect its CloudFormation events before retrying", nil), aws.ToString(current.StackId), aws.ToString(current.ChangeSetId))
+		return withStack(fail("stack_rolled_back", "the application update failed and CloudFormation restored the previous version; check the stack events before retrying", nil), aws.ToString(current.StackId), aws.ToString(current.ChangeSetId))
 	}
 	return nil
 }

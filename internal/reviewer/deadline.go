@@ -37,7 +37,7 @@ const ReserveStopReason = "deadline_reserve"
 // work fails or would start after the reserve's bound has fired: a timeout
 // carrying that bound's stop reason, whatever the adapter returned.
 func NativeDeadlineError(work context.Context, provider string) error {
-	return &Error{Provider: provider, Phase: "native_work", Classification: TimedOut, Reason: logctx.StopReason(work), Message: "native work deadline exceeded", Cause: work.Err()}
+	return &Error{Provider: provider, Phase: "native_work", Classification: TimedOut, Reason: logctx.StopReason(work), Message: "the provider did not finish within the time allowed", Cause: work.Err()}
 }
 
 // ReserveFailure replaces failed's primary failure with the reserve timeout

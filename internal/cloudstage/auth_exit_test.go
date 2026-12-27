@@ -93,7 +93,7 @@ func TestDeviceLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				err := runDeviceAuth(ctx, provider, writeLoginScript(t, tc.script), nil, []string{"PATH=/usr/bin:/bin"}, t.TempDir(), nil, exitHandoff(t, provider))
-				assertNativeExit(t, records, provider, err, tc.exitCode, tc.signal, "native authentication failed")
+				assertNativeExit(t, records, provider, err, tc.exitCode, tc.signal, "the provider's sign-in did not complete; start the connection again")
 			})
 		}
 	}
@@ -108,7 +108,7 @@ func TestAntigravityLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 			defer cancel()
 			root := t.TempDir()
 			err := runAntigravityAuthProcess(ctx, writeLoginScript(t, tc.script), []string{"PATH=/usr/bin:/bin", "TERM=xterm-256color"}, exitHandoff(t, reviewer.Antigravity), nil, root, root)
-			assertNativeExit(t, records, reviewer.Antigravity, err, tc.exitCode, tc.signal, "native authentication failed")
+			assertNativeExit(t, records, reviewer.Antigravity, err, tc.exitCode, tc.signal, "Antigravity sign-in did not complete; start the connection again")
 		})
 	}
 }

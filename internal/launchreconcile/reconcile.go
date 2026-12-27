@@ -600,7 +600,7 @@ func (r Reconciler) handle(ctx context.Context, event Event) (Result, outcome, e
 		SchemaVersion: manifests.ProviderAttemptSchema, RunID: event.RunID, ProviderAttemptID: event.ProviderAttemptID, Provider: event.Provider,
 		Input: manifests.InputIdentity{RunManifestPath: "run-manifest.json", RunManifestSHA256: loaded.SHA256, RunManifestSizeBytes: loaded.Size},
 		Model: model, Reasoning: reasoning, Outcome: "failed", Classification: string(reviewer.LaunchFailed),
-		Failure:   "provider task failed before the native reviewer started; inspect retained launch evidence",
+		Failure:   "the review task stopped before the reviewer could start; check the task and its logs in AWS",
 		StartedAt: started.UTC().Format(time.RFC3339Nano), CompletedAt: stopped.UTC().Format(time.RFC3339Nano), ElapsedMS: max(0, stopped.Sub(started).Milliseconds()),
 		CheckoutIntegrity: "unknown", RecordedBy: "orchestration",
 		LaunchEvidence: &manifests.LinkedObject{Path: evidencePath, SizeBytes: evidenceSize, SHA256: evidenceSHA},

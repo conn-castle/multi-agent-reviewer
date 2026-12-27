@@ -148,21 +148,22 @@ func callModel(ctx context.Context, n Agent, work PipelineWork, op Operation, in
 	if err := reserveCall(result, record); err != nil {
 		return InspectedRaw{}, err
 	}
+	const workFolderFailure = "MAR could not create a work folder for this run; check the task's disk space and permissions"
 	dir := filepath.Join(work.WorkDir, fmt.Sprintf("call-%02d", seq))
 	inputDir := filepath.Join(dir, "input")
 	schemaDir := filepath.Join(dir, "schema")
 	outputDir := filepath.Join(dir, "output")
 	if err := os.MkdirAll(inputDir, 0o755); err != nil || os.MkdirAll(schemaDir, 0o755) != nil || os.MkdirAll(outputDir, 0o755) != nil {
-		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "findings work directories could not be created")
+		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", workFolderFailure)
 	}
 	inputPath := filepath.Join(inputDir, ModelInputFileName)
 	schemaPath := filepath.Join(schemaDir, schemaName)
 	outputPath := filepath.Join(outputDir, OutputFileName)
 	if err := os.WriteFile(inputPath, input, 0o600); err != nil {
-		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "findings work directories could not be created")
+		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", workFolderFailure)
 	}
 	if err := os.WriteFile(schemaPath, schema, 0o600); err != nil {
-		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", "findings work directories could not be created")
+		return InspectedRaw{}, classified(reviewer.LaunchFailed, "output", workFolderFailure)
 	}
 	started := time.Now()
 	record.Started = started.UTC()

@@ -706,8 +706,8 @@ func TestSettingsMalformedBlocksAreNotSaved(t *testing.T) {
 		{name: "reset of an unknown block", edit: func(f url.Values) { f.Set("reset_field", "reviewers") }, message: "Invalid settings block reset.", field: "document"},
 		{name: "duplicate reviewer ID", edit: func(f url.Values) { f.Add("reviewer_order", "codex") }, message: "reviewer IDs must be unique lowercase identifiers", field: "document"},
 		{name: "invalid reviewer ID", edit: func(f url.Values) { addReviewer(f, "Bad ID", "codex") }, message: "reviewer IDs must be unique lowercase identifiers", field: "document"},
-		{name: "unknown provider", edit: func(f url.Values) { addReviewer(f, "extra", "unknown") }, message: "Reviewer provider does not match its saved identity or is unknown.", field: "document"},
-		{name: "saved reviewer changes provider", edit: func(f url.Values) { f.Set("grok_provider", "codex") }, message: "Reviewer provider does not match its saved identity or is unknown.", field: "document"},
+		{name: "unknown provider", edit: func(f url.Values) { addReviewer(f, "extra", "unknown") }, message: "The provider for this reviewer is unknown or does not match the saved reviewer.", field: "document"},
+		{name: "saved reviewer changes provider", edit: func(f url.Values) { f.Set("grok_provider", "codex") }, message: "The provider for this reviewer is unknown or does not match the saved reviewer.", field: "document"},
 		{name: "Claude without review intensity", edit: func(f url.Values) { f.Del("claude_review_intensity") }, message: "Choose low, medium, or high review intensity.", field: "review_intensity"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -779,7 +779,7 @@ func TestSettingsModelChoicesFollowTheCatalog(t *testing.T) {
 				if got := fmt.Sprint(record["error_types"]); got != "[*smithy.GenericAPIError]" {
 					t.Fatalf("images cause = %s", got)
 				}
-				if !strings.Contains(body, "Deployment model metadata could not be read. Previous choices are retained; retry shortly.") {
+				if !strings.Contains(body, "The current model list could not be read. Your previous choices are still available; retry shortly.") {
 					t.Fatal("settings lost the deployment failure message")
 				}
 			case tc.provider != "":

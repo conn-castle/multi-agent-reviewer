@@ -546,9 +546,9 @@ func measureConsolidationDeadline(t *testing.T, lifetime time.Duration, overrun 
 			t.Fatalf("deadline did not end Consolidate: %+v, %v\n%s", out, err, logs)
 		}
 		// cmd/reviewer's Consolidate deadline budget case writes the overrun outcome.
-		want := Outcome{RunID: fixtureRunID, Stage: "normalize", Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "native work deadline exceeded"}
+		want := Outcome{RunID: fixtureRunID, Stage: "normalize", Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "the provider did not finish within the time allowed"}
 		if overrun {
-			want.Phase, want.Message = "", "stage deadline exceeded"
+			want.Phase, want.Message = "", "this step ran out of time"
 		}
 		if out != want || err != nil {
 			t.Fatalf("deadline outcome = %+v, %v, want %+v", out, err, want)

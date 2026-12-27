@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -61,14 +62,14 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 	req.Now = now
 	result := ConsolidateResult{AttemptID: req.ConsolidationAttemptID}
 	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.ConsolidationAttemptID) || !artifacts.ValidBucket(req.Bucket) {
-		result.Err = aggregateFailure(reviewer.InvalidRequest, "request", "consolidation identity is invalid")
+		result.Err = aggregateFailure(reviewer.InvalidRequest, "request", "the Consolidate request has an invalid run or attempt ID")
 		return result
 	}
 	phase := telemetry.Start(ctx, "download_provider_results")
 	loaded, err := LoadProviderAttempts(ctx, req.Store, req.Bucket, req.RunID, req.Providers)
 	phase(err)
 	if err != nil {
-		result.Err = reviewer.WithSecondary(aggregateFailure(ClassificationArtifactTransfer, "s3-download", "provider completion manifest could not be verified"), err)
+		result.Err = reviewer.WithSecondary(aggregateFailure(ClassificationArtifactTransfer, "s3-download", "MAR could not verify the reviewers' saved results"), err)
 		return result
 	}
 	if AllProvidersFailed(loaded) {
@@ -80,7 +81,7 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 	run, err := LoadPreparedRun(ctx, req.Store, req.Bucket, req.RunID)
 	phase(err)
 	if err != nil {
-		result.Err = reviewer.WithSecondary(aggregateFailure(ClassificationArtifactTransfer, "s3-download", "run manifest could not be verified"), err)
+		result.Err = reviewer.WithSecondary(aggregateFailure(ClassificationArtifactTransfer, "s3-download", "MAR could not verify this run's saved record"), err)
 		return result
 	}
 	selection := ConsolidateSelection(run.Manifest)
@@ -96,16 +97,16 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 		StartedAt:              work.started.Format(time.RFC3339),
 	}
 	if req.Agent != "" && req.Agent != selection.Agent {
-		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(reviewer.InvalidRequest, "selection", "scheduled consolidation agent differs from frozen run settings"))
+		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(reviewer.InvalidRequest, "selection", "Consolidate was started for a provider that does not match the settings saved for this run"))
 	}
 	for _, p := range loaded {
 		if err := selectedReviewer(run.Manifest, p.Provider, p.Manifest.ReviewerKey()); err != nil {
-			return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(reviewer.InvalidRequest, "request", "consolidation provider list does not match the run manifest"))
+			return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(reviewer.InvalidRequest, "request", "the reviewers sent to Consolidate do not match the settings saved for this run"))
 		}
 	}
 	diffObj, ok := artifactByPath(run.Manifest.Artifacts, "diff.patch")
 	if !ok {
-		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(reviewer.InvalidRequest, "diff", "reviewed diff identity is missing"))
+		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(reviewer.InvalidRequest, "diff", "this run's saved record does not include the code changes"))
 	}
 	input := ConsolidationInput{
 		RunManifest: LinkedObject{Path: "run-manifest.json", SizeBytes: run.Size, SHA256: run.SHA256},
@@ -165,6 +166,25 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 	return commitConsolidation(ctx, work, piped, warnings, runErr)
 }
 
+// ConsolidateOutcome names the failing agent only when Consolidate could run.
+// A missing Normalize result blocks it and can supply its classification. A
+// credential or S3 failure keeps its own advice: Normalize may have succeeded.
+func ConsolidateOutcome(m ConsolidationManifest) (agent, text string) {
+	text = reviewer.OutcomeText(m.Classification)
+	if m.Outcome != "failed" {
+		return "", text
+	}
+	if m.Input != nil && slices.ContainsFunc(m.Input.Providers, func(p manifests.ConsolidationProviderInput) bool {
+		return p.NativeOutput != nil && p.Normalization == nil
+	}) {
+		if m.Classification != string(reviewer.CredentialDetected) && m.Classification != string(ClassificationArtifactTransfer) {
+			text = "could not run because Normalize did not produce a usable result for every review — resolve the Normalize failure first"
+		}
+		return "", text
+	}
+	return m.Agent, text
+}
+
 // normalizationAggregateFailure names every unusable Normalize result. A credential
 // rejection upstream has no aggregate discarded output, so it is reported as
 // invalid aggregate input rather than a second credential finding.
@@ -207,13 +227,13 @@ func normalizationFailurePart(e error) string {
 	}
 	switch loadErr.Reason {
 	case NormalizationMissing:
-		return fmt.Sprintf("reviewer %s has no committed Normalize result", loadErr.ReviewerKey)
+		return fmt.Sprintf("reviewer %s: Normalize did not save a result", loadErr.ReviewerKey)
 	case NormalizationTransfer:
-		return fmt.Sprintf("reviewer %s Normalize result could not be read from storage", loadErr.ReviewerKey)
+		return fmt.Sprintf("reviewer %s: MAR could not read the Normalize result from S3", loadErr.ReviewerKey)
 	case NormalizationNotOK:
-		return fmt.Sprintf("reviewer %s Normalize result failed (%s)", loadErr.ReviewerKey, loadErr.Classification)
+		return fmt.Sprintf("reviewer %s: %v", loadErr.ReviewerKey, loadErr.Err)
 	default:
-		return fmt.Sprintf("reviewer %s Normalize result failed verification: %v", loadErr.ReviewerKey, loadErr.Err)
+		return fmt.Sprintf("reviewer %s: the Normalize result could not be verified: %v", loadErr.ReviewerKey, loadErr.Err)
 	}
 }
 
@@ -276,7 +296,7 @@ func freezeConsolidationConfig(work *consolidateWork) error {
 	work.retained.Instruction = []byte(instruction)
 	work.manifest.Instruction = versionedObject(findings.InstructionFileName, version, work.retained.Instruction)
 	if len(work.Schemas.Final) == 0 {
-		return aggregateFailure(reviewer.LaunchFailed, "schema", "consolidated review schema is missing")
+		return aggregateFailure(reviewer.LaunchFailed, "schema", "a required MAR schema file is missing; check the MAR worker image")
 	}
 	work.retained.OutputSchema = work.Schemas.Final
 	work.manifest.OutputSchema = versionedObject(findings.SchemaObjectName, findings.SchemaVersion, work.retained.OutputSchema)
@@ -349,17 +369,17 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 	if runErr == nil {
 		switch {
 		case piped.Final == nil:
-			fail(reviewer.InvalidOutput, "output", "consolidated output is missing")
+			fail(reviewer.InvalidOutput, "output", "Consolidate did not return a review")
 		case manifest.CallLog == nil:
-			fail(ClassificationArtifactTransfer, "s3-upload", "Consolidate call log is missing")
+			fail(ClassificationArtifactTransfer, "s3-upload", "MAR could not save the Consolidate logs")
 		case warnings == nil:
-			fail(reviewer.InvalidOutput, "output", "fidelity warnings are missing")
+			fail(reviewer.InvalidOutput, "output", "Consolidate did not return its fidelity warnings")
 		}
 	}
 	if runErr == nil {
 		raw, err := json.Marshal(warnings)
 		if err != nil {
-			fail(reviewer.InvalidOutput, "output", "fidelity warnings could not be encoded")
+			fail(reviewer.InvalidOutput, "output", "MAR could not save the fidelity warnings")
 		} else {
 			doc.Warnings = append(raw, '\n')
 			manifest.Warnings = retainedObject(manifests.ConsolidationWarningsName, doc.Warnings)
@@ -384,7 +404,7 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 	}
 	if class == reviewer.CredentialDetected && manifest.DiscardedConsolidatedOutput == nil {
 		class = reviewer.InvalidOutput
-		runErr = reviewer.WithSecondary(aggregateFailure(class, "output", "credential-rejected consolidation has no discarded output identity"), runErr)
+		runErr = reviewer.WithSecondary(aggregateFailure(class, "output", "MAR discarded the Consolidate output because it appeared to contain a credential, but could not record which output it discarded"), runErr)
 	}
 	if class != reviewer.Success {
 		manifest.ConsolidatedOutput, manifest.Warnings = nil, nil
@@ -409,7 +429,7 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 		result.Review, result.Warnings = nil, nil
 		result.Manifest.ConsolidatedOutput, result.Manifest.Warnings = nil, nil
 		result.Manifest.Outcome, result.Manifest.Classification = "failed", string(ClassificationArtifactTransfer)
-		result.Err = reviewer.WithSecondary(runErr, &reviewer.Error{Provider: manifests.ScopeAggregate, Classification: ClassificationArtifactTransfer, Phase: "result", Message: "Consolidate result could not be committed", Cause: err})
+		result.Err = reviewer.WithSecondary(runErr, &reviewer.Error{Provider: manifests.ScopeAggregate, Classification: ClassificationArtifactTransfer, Phase: "result", Message: "MAR could not save the Consolidate result; check S3 access", Cause: err})
 	}
 	return result
 }

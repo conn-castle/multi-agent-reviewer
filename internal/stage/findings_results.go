@@ -113,7 +113,7 @@ func loadConsolidate(ctx context.Context, store artifacts.Store, bucket, runID, 
 	return ref, err
 }
 
-var ErrInvalidFindingsCommit = errors.New("invalid findings completion")
+var ErrInvalidFindingsCommit = errors.New("the saved result is not valid")
 
 func loadFindingsCommit(ctx context.Context, store artifacts.Store, bucket, runID, path string, read findingsRead, parse func(io.Reader) error) (manifests.ObjectIdentity, error) {
 	var ref manifests.ObjectIdentity

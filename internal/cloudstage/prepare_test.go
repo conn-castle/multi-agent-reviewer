@@ -346,7 +346,7 @@ func TestPrepareMetadataFailureMarksDiagnosticsIncomplete(t *testing.T) {
 }
 
 // Each Prepare failure reaches the outcome and stage_failure as its phase and
-// MAR-authored reason, never as the opaque "stage failed".
+// MAR-authored reason, never as the generic step-failed message.
 func TestPrepareReportsSpecificFailures(t *testing.T) {
 	now := time.Date(2026, 8, 23, 20, 0, 0, 0, time.UTC)
 	wrongScope := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -268,16 +268,23 @@ func TestResumeAtGitHubSummaryLimitClearsActionAndConsumesDelivery(t *testing.T)
 	gh, click := snapshotCheckFIFO(t, f)
 	gh.normalizePatch = true
 	out := gh.checks[0]["output"].(map[string]any)
-	const instruction = "No review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action."
+	const end = ", then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action."
+	var instructions string // current wording, then wording saved by earlier releases
+	for _, start := range []string{
+		"Switch to a provider account with available usage, or wait for the usage limit to reset", "Fix the license or seat problem above",
+		"Restore provider capacity", "Resolve licensing or seat access",
+	} {
+		instructions += "No review was published. " + start + end + "\n"
+	}
 	const details = "Provider usage limit reached.\n\n"
-	prefix := details + instruction + "\n\n"
+	prefix := details + instructions + "\n"
 	out["summary"] = prefix + strings.Repeat("界", (65535-len(prefix))/3) + strings.Repeat("x", (65535-len(prefix))%3)
 	click("same-delivery")
 	click("same-delivery")
 	result := gh.checks[0]["output"].(map[string]any)
 	summary := result["summary"].(string)
 	if gh.patches != 1 || len(f.pr.receipts) != 1 || fmt.Sprint(gh.checks[0]["actions"]) != "[]" ||
-		!strings.HasPrefix(summary, details) || strings.Contains(summary, instruction) ||
+		!strings.HasPrefix(summary, details) || strings.Contains(summary, "Resume review") ||
 		strings.Count(summary, snapshotNotice) != 1 || len(summary) > 65535 || !utf8.ValidString(summary) {
 		t.Fatalf("summary size %d, patches %d, receipts %d, actions %v", len(summary), gh.patches, len(f.pr.receipts), gh.checks[0]["actions"])
 	}

@@ -78,7 +78,7 @@ func TestResumeActionAndManagementLinkProjection(t *testing.T) {
 	}
 	for _, want := range []string{
 		"https://mar.example/connections/codex",
-		"Restore provider capacity, then choose **Resume review**",
+		"wait for the usage limit to reset, then choose **Resume review**",
 		"Only the MAR owner or a management administrator may start this paid action",
 	} {
 		if !strings.Contains(check.Output.Summary, want) {
@@ -373,7 +373,7 @@ func TestRecoveryUsesDistinctCheckAndPreservesFailureHistory(t *testing.T) {
 	if old.Status != "completed" || old.Conclusion != "action_required" || len(old.Actions) != 0 || !strings.Contains(old.Output.Summary, "/runs/2") || !strings.Contains(old.Output.Summary, oldSummary) {
 		t.Fatalf("lost old failure: %+v", old)
 	}
-	if current.Status != "in_progress" || current.Conclusion != "" || current.RunID != CheckExternalID(runID, 1) || current.Name != first.Name || current.Head != first.Head || !strings.Contains(current.Output.Summary, "PR head has changed") {
+	if current.Status != "in_progress" || current.Conclusion != "" || current.RunID != CheckExternalID(runID, 1) || current.Name != first.Name || current.Head != first.Head || !strings.Contains(current.Output.Summary, "PR has new commits") {
 		t.Fatalf("recovery Check=%+v", current)
 	}
 	h.execution.description.Status = types.ExecutionStatusSucceeded
@@ -413,13 +413,13 @@ func TestDescribedNativeFailureShowsCauseWithoutResume(t *testing.T) {
 	h.prepared()
 	h.execution.description.Status = types.ExecutionStatusSucceeded
 	h.provider(0, "native_failed")
-	const cause = "antigravity native_result: native_failed: upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired\n\n# Success\n- retry"
+	const cause = "upstream model service unavailable (UNAVAILABLE, code 503); request deadline expired\n\n# Success\n- retry"
 	key := manifests.ReviewResultPath(h.input.Providers[0].Provider, h.input.Providers[0].ReviewerKey(), h.input.Providers[0].ProviderAttemptID)
 	m, err := h.reviewResult(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.Failure = cause
+	m.Failure = "antigravity native_result: native_failed: " + cause
 	h.putReview(m, nil, nil)
 	h.provider(1, "success")
 	h.r.OfferResume = func(context.Context, cloudstage.PrepareRequest, string) (bool, error) {

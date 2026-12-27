@@ -89,7 +89,7 @@ func (d *dispatchConversation) command(ctx context.Context, args ...string) (dis
 	result, err := d.sequence.Run(ctx, spec)
 	defer result.Zero()
 	if err == nil && result.ExitCode != 0 {
-		err = classified(reviewer.NativeFailed, "dispatch", "Agent Layer command failed; see execution evidence")
+		err = classified(reviewer.NativeFailed, "dispatch", "the Agent Layer command failed; check the logs for this run")
 	}
 	var observation dispatchObservation
 	if decodeErr := json.Unmarshal(result.Stdout, &observation); decodeErr != nil && err == nil {
@@ -217,7 +217,7 @@ func (d *dispatchConversation) recoverLaunch(ctx context.Context, prior map[stri
 			continue
 		}
 		if candidate != "" {
-			return dispatchObservation{}, classified(reviewer.NativeFailed, "dispatch-recovery", "multiple new Agent Layer invocations require operator inspection")
+			return dispatchObservation{}, classified(reviewer.NativeFailed, "dispatch-recovery", "Agent Layer started more than one run, so MAR could not tell which one to use; check the logs for this run")
 		}
 		candidate = id
 	}
@@ -229,7 +229,7 @@ func (d *dispatchConversation) recoverLaunch(ctx context.Context, prior map[stri
 	d.invocation = candidate
 	observation, err := d.command(ctx, "inspect", candidate)
 	if err == nil && (observation.Invocation != candidate || observation.Handle == "") {
-		err = classified(reviewer.NativeFailed, "dispatch-recovery", "Agent Layer launch identity could not be recovered; inspect the isolated invocation directory")
+		err = classified(reviewer.NativeFailed, "dispatch-recovery", "MAR could not find the Agent Layer run it started; check the logs for this run")
 	}
 	return observation, err
 }
@@ -282,7 +282,7 @@ func (d *dispatchConversation) close(workCtx context.Context) error {
 		return err
 	}
 	if !d.matches(observation) || !observation.Stopped {
-		return classified(reviewer.NativeFailed, "dispatch-cancel", "Agent Layer worker termination could not be confirmed")
+		return classified(reviewer.NativeFailed, "dispatch-cancel", "MAR could not confirm that the Agent Layer run had stopped")
 	}
 	d.stopped = true
 	return nil
@@ -504,7 +504,7 @@ func prepareAgentDispatchProject(ctx context.Context, spec reviewer.ProcessSpec,
 	// so host/system Git hooks cannot enter the isolated invocation.
 	git, err := exec.LookPath("git")
 	if err != nil {
-		return classified(reviewer.LaunchFailed, "dispatch-project", "git is required for the isolated Agent Layer workspace")
+		return classified(reviewer.LaunchFailed, "dispatch-project", "Git is not installed; check the MAR worker image")
 	}
 	initSpec := spec
 	initSpec.Path = git
@@ -515,7 +515,7 @@ func prepareAgentDispatchProject(ctx context.Context, spec reviewer.ProcessSpec,
 		return ctx.Err()
 	}
 	if err != nil || result.ExitCode != 0 {
-		return classified(reviewer.LaunchFailed, "dispatch-project", "could not initialize isolated Agent Layer workspace")
+		return classified(reviewer.LaunchFailed, "dispatch-project", "MAR could not prepare the Agent Layer work folder; check the task's disk space and permissions")
 	}
 	root := filepath.Join(spec.Dir, ".agent-layer")
 	for _, path := range []string{root, filepath.Join(root, "instructions"), filepath.Join(root, "skills")} {

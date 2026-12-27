@@ -87,7 +87,7 @@ func CommitProvider(ctx context.Context, req ProviderCommit) ProviderResult {
 
 	} else if runErr == nil {
 		class = reviewer.InvalidOutput
-		runErr = Classified(req.Manifest.Provider, class, "output", "native output is missing")
+		runErr = Classified(req.Manifest.Provider, class, "output", "the provider did not return a review")
 	}
 	var classified *reviewer.Error
 	if errors.As(runErr, &classified) {
@@ -133,7 +133,7 @@ func writeProviderResult(ctx context.Context, req ProviderCommit, result Provide
 		}
 	}
 	result.Err = &reviewer.Error{Provider: req.Manifest.Provider, Classification: ClassificationArtifactTransfer, Phase: "result",
-		Message: "review result could not be committed", Cause: err}
+		Message: "MAR could not save this review's result; check S3 access", Cause: err}
 	result.Manifest = markAttemptUncommitted(manifest)
 	return result
 }

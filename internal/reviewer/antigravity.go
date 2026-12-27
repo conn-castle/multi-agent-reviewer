@@ -18,6 +18,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
+const antigravityHomeFailure = "MAR could not prepare Antigravity's private folder for this run; check the task's disk space and permissions"
+
 // AntigravityReviewer invokes `agy --print` and extracts the successful
 // terminal stream-json result event.
 type AntigravityReviewer struct {
@@ -154,18 +156,18 @@ func projectAntigravityHome(runtime projectedRuntime, cred *syscall.Credential) 
 	_ = os.RemoveAll(geminiHome)
 	if antigravityProfileRel(runtime.Auth) == "" {
 		if err := os.Mkdir(geminiHome, credentialDirMode); err != nil {
-			return "", classified(Antigravity, "runtime", LaunchFailed, "could not create Antigravity home state")
+			return "", classified(Antigravity, "runtime", LaunchFailed, antigravityHomeFailure)
 		}
 		if err := applyCredential(geminiHome, cred); err != nil {
-			return "", classified(Antigravity, "runtime", LaunchFailed, "could not hand off Antigravity home state")
+			return "", classified(Antigravity, "runtime", LaunchFailed, antigravityHomeFailure)
 		}
 		if err := os.Symlink(runtime.Auth, filepath.Join(geminiHome, "antigravity-cli")); err != nil {
-			return "", classified(Antigravity, "runtime", LaunchFailed, "could not project Antigravity home state")
+			return "", classified(Antigravity, "runtime", LaunchFailed, antigravityHomeFailure)
 		}
 		return runtime.Auth, nil
 	}
 	if err := os.Symlink(runtime.Auth, geminiHome); err != nil {
-		return "", classified(Antigravity, "runtime", LaunchFailed, "could not project Antigravity home state")
+		return "", classified(Antigravity, "runtime", LaunchFailed, antigravityHomeFailure)
 	}
 	return filepath.Join(runtime.Auth, antigravityProfileRel(runtime.Auth)), nil
 }
@@ -252,7 +254,7 @@ func classifyAntigravityRun(ctx context.Context, result ProcessResult, runErr er
 		body, err = extractAntigravityResult(result.Stdout)
 	}
 	if err == nil && conversation != "" && (session == "" || session != conversation) {
-		err = classifiedReason(provider, "native_result", InvalidOutput, "continuation did not confirm the original conversation", "continuation_identity_mismatch")
+		err = classifiedReason(provider, "native_result", InvalidOutput, "Antigravity did not resume the same review after an interruption, so MAR discarded the result", "continuation_identity_mismatch")
 	}
 	if ctx.Err() != nil {
 		err = classifyRunError(provider, "print", ctx.Err())
@@ -318,14 +320,16 @@ const antigravityStreamInterrupted = "The stream was interrupted. Please continu
 const (
 	antigravityStartupPhase       = "startup"
 	antigravityStartupMessage     = "provider failed to start before any review work began"
-	antigravityStartupDeadlineMsg = antigravityStartupMessage + "; insufficient original deadline remained to retry"
+	antigravityStartupDeadlineMsg = antigravityStartupMessage + "; not enough review time was left to try again"
 	antigravityStartupOutcomeText = "provider failed to start before this reviewer began work — rerunning is safe for this reviewer; an authorized user can start a fresh manual review in the MAR workspace, though a fresh review can repeat completed work and consume usage"
 )
 
-// antigravityStartupFailure matches only the two MAR-authored failure
-// summaries of a proven zero-work startup failure.
+// antigravityStartupFailure matches only the MAR-authored failure summaries of
+// a proven zero-work startup failure, including the deadline wording that
+// earlier releases saved in manifests.
 var antigravityStartupFailure = regexp.MustCompile(`^antigravity startup: native_failed: (?:` +
-	antigravityStartupMessage + `|` + antigravityStartupDeadlineMsg + `)(?: \(exit code [1-9][0-9]*\))?$`)
+	antigravityStartupMessage + `|` + antigravityStartupDeadlineMsg + `|` +
+	antigravityStartupMessage + `; insufficient original deadline remained to retry)(?: \(exit code [1-9][0-9]*\))?$`)
 
 var antigravityJSONZero = regexp.MustCompile(`^0(?:\.0+)?(?:[eE][+-]?[0-9]+)?$`)
 
@@ -423,7 +427,7 @@ func verifyAntigravityStartupCheckout(ctx context.Context, req ReviewRequest) er
 		return classifyRunError(Antigravity, antigravityStartupPhase, err)
 	}
 	if state != "clean" {
-		return classifiedReason(Antigravity, antigravityStartupPhase, InvalidOutput, "startup failed; reviewed checkout changed", "startup_checkout_changed")
+		return classifiedReason(Antigravity, antigravityStartupPhase, InvalidOutput, "Antigravity failed to start and the code under review was changed, so MAR did not retry", "startup_checkout_changed")
 	}
 	return nil
 }
@@ -433,7 +437,7 @@ func projectAntigravityRetryHome(inv invocationRuntime, cred *syscall.Credential
 	retry.Home, retry.Auth, retry.links = filepath.Join(inv.Root, "home-retry"), filepath.Join(inv.Root, "auth-retry"), nil
 	for _, dir := range []string{retry.Home, retry.Auth} {
 		if err := resetPrivateDir(dir, cred); err != nil {
-			return projectedRuntime{}, "", classified(Antigravity, "runtime", LaunchFailed, "private retry runtime directory could not be created")
+			return projectedRuntime{}, "", classified(Antigravity, "runtime", LaunchFailed, "MAR could not create a private work folder for the retry; check the task's disk space and permissions")
 		}
 	}
 	var err error
@@ -479,14 +483,14 @@ func antigravityRetryEnv(original []EnvAssignment, home, appData string) []EnvAs
 var antigravityAPIError = regexp.MustCompile(`^API error \(attempt [0-9]{1,3}\): ([A-Z_]{1,32}) \(code ([0-9]{3})\): (.{0,512})$`)
 
 var antigravityAPIStatus = map[string]string{
-	"UNAVAILABLE":        "upstream model service unavailable",
-	"DEADLINE_EXCEEDED":  "upstream model request deadline exceeded",
-	"RESOURCE_EXHAUSTED": "upstream model capacity or rate limit exhausted",
-	"INTERNAL":           "upstream model service internal error",
+	"UNAVAILABLE":        "Antigravity's model service was unavailable",
+	"DEADLINE_EXCEEDED":  "Antigravity's model service took too long to respond",
+	"RESOURCE_EXHAUSTED": "Antigravity's model service was at capacity or limiting requests",
+	"INTERNAL":           "Antigravity's model service had an internal error",
 }
 
 var antigravityAPIDetail = map[string]string{
-	"Deadline expired before operation could complete.": "request deadline expired",
+	"Deadline expired before operation could complete.": "the request timed out",
 }
 
 // antigravityResultError describes a declared ERROR result. The
@@ -494,11 +498,11 @@ var antigravityAPIDetail = map[string]string{
 // recovery eligibility.
 func antigravityResultError(nativeError string) error {
 	if nativeError == antigravityStreamInterrupted {
-		return classifiedReason(Antigravity, "native_result", NativeFailed, antigravityStreamInterrupted, "native_stream_interrupted")
+		return classifiedReason(Antigravity, "native_result", NativeFailed, "Antigravity's response was interrupted before the review finished", "native_stream_interrupted")
 	}
 	match := antigravityAPIError.FindStringSubmatch(nativeError)
 	if match == nil || antigravityAPIStatus[match[1]] == "" {
-		return classifiedReason(Antigravity, "native_result", NativeFailed, "native result reported ERROR; consult retained execution evidence", "native_error_result")
+		return classifiedReason(Antigravity, "native_result", NativeFailed, "Antigravity reported an error; check the saved provider output for this run", "native_error_result")
 	}
 	message := fmt.Sprintf("%s (%s, code %s)", antigravityAPIStatus[match[1]], match[1], match[2])
 	if detail := antigravityAPIDetail[match[3]]; detail != "" {
@@ -512,7 +516,7 @@ func waitAntigravityContinuation(ctx context.Context, req ReviewRequest) error {
 	// at least one second of native execution, and a one-second bounded wait.
 	deadline, ok := ctx.Deadline()
 	if !ok || time.Until(deadline) < 4*time.Second {
-		return classifiedReason(Antigravity, "continue", TimedOut, "stream interrupted; insufficient original deadline remains for continuation", "continuation_deadline_insufficient")
+		return classifiedReason(Antigravity, "continue", TimedOut, "Antigravity's response was interrupted and there was not enough time left to continue the review", "continuation_deadline_insufficient")
 	}
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
@@ -525,10 +529,10 @@ func waitAntigravityContinuation(ctx context.Context, req ReviewRequest) error {
 		if ctx.Err() != nil {
 			return classifyRunError(Antigravity, "continue", ctx.Err())
 		}
-		return classifiedReason(Antigravity, "continue", InvalidOutput, "stream interrupted; reviewed checkout changed before continuation", "continuation_checkout_changed")
+		return classifiedReason(Antigravity, "continue", InvalidOutput, "Antigravity's response was interrupted and the code under review was changed, so MAR did not continue", "continuation_checkout_changed")
 	}
 	if time.Until(deadline) < 3*time.Second {
-		return classifiedReason(Antigravity, "continue", TimedOut, "stream interrupted; insufficient original deadline remains for continuation", "continuation_deadline_insufficient")
+		return classifiedReason(Antigravity, "continue", TimedOut, "Antigravity's response was interrupted and there was not enough time left to continue the review", "continuation_deadline_insufficient")
 	}
 	if err := ctx.Err(); err != nil {
 		return classifyRunError(Antigravity, "continue", err)
@@ -668,7 +672,7 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		}
 		payload, ok := antigravityObject(line)
 		if !ok {
-			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "stream line is not a JSON object", "stream_event_invalid")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "Antigravity returned output that MAR could not read", "stream_event_invalid")
 		}
 		kind := jsonRawString(payload["event"])
 		if kind == "" {
@@ -676,35 +680,35 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 		}
 		if kind != "result" {
 			if kind == "error" {
-				return nil, classifiedReason(Antigravity, "native_result", NativeFailed, "native stream reported an error event", "native_stream_error_event")
+				return nil, classifiedReason(Antigravity, "native_result", NativeFailed, "Antigravity reported an error; check the saved provider output for this run", "native_stream_error_event")
 			}
 			continue
 		}
 		results++
 		result, ok := antigravityObject(payload["result"])
 		if !ok {
-			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "result event is invalid", "result_event_invalid")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "Antigravity returned a final result that MAR could not read", "result_event_invalid")
 		}
 		if jsonRawString(result["status"]) != "SUCCESS" {
 			if jsonRawString(result["status"]) == "ERROR" {
 				return nil, antigravityResultError(jsonRawString(result["error"]))
 			}
-			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "result status is not SUCCESS", "result_status_invalid")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "Antigravity did not report that the review succeeded; check the saved provider output for this run", "result_status_invalid")
 		}
 		text := jsonRawString(result["response"])
 		if strings.TrimSpace(text) == "" {
-			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "successful result response is empty", "result_response_empty")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "Antigravity returned an empty review", "result_response_empty")
 		}
 		body = []byte(text)
 	}
 	if results == 0 {
 		if len(bytes.TrimSpace(stdout)) == 0 {
-			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "native output is empty; consult execution evidence", "stream_empty")
+			return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "Antigravity returned no output; check the saved provider output for this run", "stream_empty")
 		}
-		return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "missing result event", "result_missing")
+		return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "Antigravity stopped before returning a final result", "result_missing")
 	}
 	if results != 1 {
-		return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "multiple result events", "result_duplicate")
+		return nil, classifiedReason(Antigravity, "native_result", InvalidOutput, "Antigravity returned more than one final result", "result_duplicate")
 	}
 	return body, nil
 }

@@ -18,6 +18,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
+const storeFailureMessage = "MAR could not connect to S3; check the task's AWS credentials and region"
+
 func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr error) {
 	defer func() { describeStage(ctx, "review", raw, &outcome, &retErr) }()
 	ctx = telemetry.Local(ctx, "review", StageRunID(raw))
@@ -41,12 +43,12 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	phase(err)
 	if err != nil {
 		ctx = logctx.With(ctx, "operation", "load_artifact_store", slog.Attr{Key: "dependency_cause", Value: logctx.CauseOf(err).Attr().Value})
-		return uncommittedReview(req, host, reviewer.LaunchFailed, "S3 store could not be opened")
+		return uncommittedReview(req, host, reviewer.LaunchFailed, storeFailureMessage)
 	}
 	started := host.Now()
 	prefix, err := artifacts.RunKey(req.RunID, manifests.ReviewPrefix(req.Provider, req.ReviewerKey(), req.ProviderAttemptID))
 	if err != nil {
-		return uncommittedReview(req, host, reviewer.InvalidRequest, "invalid attempt identity")
+		return uncommittedReview(req, host, reviewer.InvalidRequest, "the review request has an invalid run or attempt ID")
 	}
 	telemetry.RecordTaskMetadata(ctx)
 	if req.Fixture {
@@ -59,7 +61,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	err = os.MkdirAll(outputDir, 0o700)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, reviewer.LaunchFailed, "output", "private output directory could not be created"), nil, nil)
+		return commitReview(ctx, host, store, req, started, nil, reviewerClass(req.Provider, reviewer.LaunchFailed, "output", workFolderFailure), nil, nil)
 	}
 	phase = telemetry.StartStage(ctx, "prepare_native_runtime")
 	err = host.PrepareRuntime()
@@ -72,7 +74,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	loaded, err := stage.ConsumeRun(ctx, store, req.Bucket, inputDir, req.RunID)
 	phase(err)
 	if err != nil {
-		message := "verified S3 input could not be consumed"
+		message := "MAR could not load the saved code from S3; check S3 access and the logs for this run"
 		if errors.Is(err, stage.ErrSnapshotUnavailable) {
 			message = stage.ErrSnapshotUnavailable.Error()
 		}
@@ -82,7 +84,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	selection, err := runSelection(loaded.Manifest, req.ReviewerKey(), req.Provider)
 	phase(err)
 	if err != nil {
-		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: reviewer.LaunchFailed, Phase: "settings", Reason: "settings_resolution_failed", Message: "verified run settings could not be resolved", Cause: err}, nil, nil)
+		return commitReview(ctx, host, store, req, started, nil, &reviewer.Error{Provider: req.Provider, Classification: reviewer.LaunchFailed, Phase: "settings", Reason: "settings_resolution_failed", Message: "MAR could not read the settings saved for this run; check the logs for this run", Cause: err}, nil, nil)
 	}
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, selection.Model, selection.Reasoning, loaded.SHA256, loaded.Size, started)
 	manifest.ReviewIntensity = selection.ReviewIntensity
@@ -115,7 +117,7 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	if identity.ECS == "" {
 		identity.Local, err = artifacts.NewID()
 		if err != nil {
-			return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.LaunchFailed, "evidence", "capture invocation identity could not be created"), nil, nil)
+			return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.LaunchFailed, "evidence", "MAR could not start saving logs for this run"), nil, nil)
 		}
 	}
 	phase = telemetry.StartStage(ctx, "configure_evidence")
@@ -176,9 +178,9 @@ func Review(ctx context.Context, raw []byte, host Host) (outcome Outcome, retErr
 	phase = telemetry.StartStage(ctx, "check_checkout_integrity")
 	manifest.CheckoutIntegrity = stage.CheckoutIntegrity(checkCtx, checkoutDir, loaded.Manifest.HeadCommit)
 	if manifest.CheckoutIntegrity != "clean" {
-		phase(reviewerClass(req.Provider, reviewer.InvalidOutput, "checkout", "provider mutated the reviewed checkout"))
+		phase(reviewerClass(req.Provider, reviewer.InvalidOutput, "checkout", "the provider changed the code it was reviewing, so MAR discarded its review"))
 		_ = os.Remove(outputPath)
-		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.InvalidOutput, "checkout", "provider mutated the reviewed checkout"), &inspected, capture)
+		return commitReview(ctx, host, store, req, started, &manifest, reviewerClass(req.Provider, reviewer.InvalidOutput, "checkout", "the provider changed the code it was reviewing, so MAR discarded its review"), &inspected, capture)
 	}
 	phase(nil)
 	return commitReview(ctx, host, store, req, started, &manifest, nil, &inspected, capture)
@@ -275,7 +277,7 @@ func commitReview(ctx context.Context, host Host, store artifacts.Store, req Rev
 		if committed.Err != nil {
 			return out, committed.Err
 		}
-		return out, reviewerClass(req.Provider, stage.ClassificationArtifactTransfer, "manifest", "attempt manifest could not be uploaded")
+		return out, reviewerClass(req.Provider, stage.ClassificationArtifactTransfer, "manifest", "MAR could not save this review's result to S3; check S3 access")
 	}
 	out := Outcome{Status: StatusRecorded, Provider: req.Provider, Classification: committed.Manifest.Classification}
 	return withFailureDetail(out, runErr), nil

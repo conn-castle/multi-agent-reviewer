@@ -88,12 +88,13 @@ func (s ProviderSource) UnavailableSummary() string {
 	return text
 }
 
-// LiteralMarkdown renders verified host diagnostics as one line of literal
-// text. Diagnostics may span lines, so line breaks collapse to spaces and every
+// LiteralMarkdown removes machine labels from verified host diagnostics and
+// renders them as literal text. Line breaks collapse to spaces and every
 // ASCII punctuation character is escaped; no CommonMark or GFM block or inline
 // construct can form. GitHub reference autolinks without punctuation, such as
 // bare commit SHAs, are outside Markdown syntax and may still link.
 func LiteralMarkdown(s string) string {
+	s = reviewer.DiagnosticText(s)
 	var b strings.Builder
 	b.Grow(len(s) * 2)
 	for i, field := range strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
@@ -171,4 +172,12 @@ func ProviderHeading(provider string) string {
 	default:
 		return provider
 	}
+}
+
+// StageHeading names the agent whose account the failure guidance refers to.
+func StageHeading(stage, agent string) string {
+	if agent == "" { // the stage failed before its agent was confirmed
+		return stage
+	}
+	return stage + " (" + ProviderHeading(agent) + ")"
 }

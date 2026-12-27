@@ -308,7 +308,7 @@ func TestConsolidationWithoutFindingsSkipsModelAndSummarizesAvailability(t *test
 	if len(n.calls) != 0 || len(result.Log) != 0 || string(result.LogBytes) != "[]\n" {
 		t.Fatalf("zero findings called the model: %v", n.calls)
 	}
-	want := "2 of 3 reviewers completed. No findings were reported.\n\nGrok · grok-4 unavailable: timed out — ask the operator to inspect the execution."
+	want := "2 of 3 reviewers completed. No findings were reported.\n\nGrok · grok-4 unavailable: ran out of time before finishing — ask the operator to check the logs for this run."
 	if result.Final == nil || result.Final.Review.OverallMarkdown != want || result.Final.Review.Event != EventComment || len(result.Final.Review.InlineComments) != 0 {
 		t.Fatalf("summary = %+v", result.Final)
 	}
@@ -499,7 +499,7 @@ func TestIndependentNormalizationsFeedOneConsolidationAndPublication(t *testing.
 		t.Fatalf("unexpected call topology: %v", n.calls)
 	}
 	body := result.Final.Review.OverallMarkdown
-	for _, want := range []string{"2 of 3 reviewers completed. 2 findings consolidated into 2 comments (0 inline, 2 general).", "Check widget before rendering.", "Close the file handle.", "Grok · grok-4.6 unavailable: provider process failed — ask the operator to inspect its logs."} {
+	for _, want := range []string{"2 of 3 reviewers completed. 2 findings consolidated into 2 comments (0 inline, 2 general).", "Check widget before rendering.", "Close the file handle.", "Grok · grok-4.6 unavailable: the provider's tool stopped with an error — ask the operator to check the logs for this run."} {
 		if strings.Count(body, want) != 1 {
 			t.Fatalf("publication missing or repeating %q: %s", want, body)
 		}

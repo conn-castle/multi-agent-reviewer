@@ -83,35 +83,35 @@ func extractClaudeStream(stdout []byte) ([]byte, error) {
 		}
 		var envelope map[string]any
 		if json.Unmarshal(line, &envelope) != nil {
-			return nil, classifiedReason(Claude, "native_result", InvalidOutput, "invalid native stream event", "stream_event_invalid")
+			return nil, classifiedReason(Claude, "native_result", InvalidOutput, "Claude returned output that MAR could not read", "stream_event_invalid")
 		}
 		if kind := envelope["type"]; kind != nil {
 			if _, ok := kind.(string); !ok {
-				return nil, classifiedReason(Claude, "native_result", InvalidOutput, "invalid native stream event", "stream_event_invalid")
+				return nil, classifiedReason(Claude, "native_result", InvalidOutput, "Claude returned output that MAR could not read", "stream_event_invalid")
 			}
 		}
 		if jsonString(envelope["type"]) == "result" {
 			if terminal != nil {
-				return nil, classifiedReason(Claude, "native_result", InvalidOutput, "multiple native result events", "terminal_duplicate")
+				return nil, classifiedReason(Claude, "native_result", InvalidOutput, "Claude returned more than one final result", "terminal_duplicate")
 			}
 			terminal = envelope
 		}
 	}
 	if terminal == nil {
 		if len(bytes.TrimSpace(stdout)) == 0 {
-			return nil, classifiedReason(Claude, "native_result", InvalidOutput, "native output is empty", "stream_empty")
+			return nil, classifiedReason(Claude, "native_result", InvalidOutput, "Claude returned no output", "stream_empty")
 		}
-		return nil, classifiedReason(Claude, "native_result", InvalidOutput, "native terminal event missing; consult execution evidence", "terminal_missing")
+		return nil, classifiedReason(Claude, "native_result", InvalidOutput, "Claude stopped before returning a final result; check the saved provider output for this run", "terminal_missing")
 	}
 	if jsonString(terminal["subtype"]) != "success" {
-		return nil, classifiedReason(Claude, "native_result", InvalidOutput, "review envelope is not a successful result", "terminal_unsuccessful")
+		return nil, classifiedReason(Claude, "native_result", InvalidOutput, "Claude did not finish the review; check the saved provider output for this run", "terminal_unsuccessful")
 	}
 	if flag, ok := terminal["is_error"].(bool); ok && flag {
-		return nil, classifiedReason(Claude, "native_result", InvalidOutput, "review envelope is an error result", "terminal_error")
+		return nil, classifiedReason(Claude, "native_result", InvalidOutput, "Claude returned an error instead of a review; check the saved provider output for this run", "terminal_error")
 	}
 	text := jsonString(terminal["result"])
 	if strings.TrimSpace(text) == "" {
-		return nil, classifiedReason(Claude, "native_result", InvalidOutput, "review envelope result is empty", "terminal_text_empty")
+		return nil, classifiedReason(Claude, "native_result", InvalidOutput, "Claude returned an empty review", "terminal_text_empty")
 	}
 	return []byte(text), nil
 }

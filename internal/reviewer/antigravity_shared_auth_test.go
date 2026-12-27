@@ -67,7 +67,7 @@ func TestAntigravityReplacedCredentialLinkFailsReview(t *testing.T) {
 			seedAntigravityAuth(t, durable, rels)
 			adapter := testAdapter(t, Antigravity, Config{Binary: "/bin/true", AuthSource: durable, Runtime: filepath.Join(root, "runtime"), Runner: antigravityAuthRunner{replace: true}})
 			err := adapter.Review(context.Background(), req)
-			if Classify(err) != LaunchFailed || !strings.Contains(err.Error(), "replaced the shared credential link") {
+			if Classify(err) != LaunchFailed || !strings.Contains(err.Error(), "could not confirm that this provider's updated sign-in was saved") {
 				t.Fatalf("err=%v", err)
 			}
 			for _, rel := range rels {
@@ -97,7 +97,7 @@ func TestAntigravityJoinsNativeAndCredentialFailures(t *testing.T) {
 		t.Fatalf("secondary=%+v", secondary)
 	}
 	summary := FailureSummary(err)
-	if !strings.Contains(summary, "native process exited nonzero") || !strings.Contains(summary, "replaced the shared credential link") {
+	if !strings.Contains(summary, "the provider's tool stopped with an error") || !strings.Contains(summary, "could not confirm that this provider's updated sign-in was saved") {
 		t.Fatalf("summary=%q", summary)
 	}
 }

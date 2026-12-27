@@ -151,7 +151,7 @@ func TestCredentialImportRejectsSymlinkAndEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := ProjectCredentials(Codex, runtimeAuth, durable, true)
-	if err == nil || !strings.Contains(err.Error(), "unsafe symlink") {
+	if err == nil || !strings.Contains(err.Error(), "unexpected file link") {
 		t.Fatalf("symlink credential err=%v", err)
 	}
 
@@ -268,7 +268,7 @@ func TestReviewJoinsNativeAndPersistFailures(t *testing.T) {
 		if Classify(item) == NativeFailed {
 			foundNative = true
 		}
-		if strings.Contains(item.Error(), "shared credential link") {
+		if strings.Contains(item.Error(), "could not confirm that this provider's updated sign-in was saved") {
 			foundPersist = true
 		}
 	}
@@ -428,7 +428,7 @@ func TestCheckAuthMissingCredentialsDirectsOperatorToConnections(t *testing.T) {
 	if Classify(err) != AuthenticationRequired {
 		t.Fatalf("classification=%s err=%v", Classify(err), err)
 	}
-	if !strings.Contains(err.Error(), "reconnect this provider in Connections") || strings.Contains(err.Error(), "hosted-auth") {
+	if !strings.Contains(err.Error(), "reconnect it in Connections") || strings.Contains(err.Error(), "hosted-auth") {
 		t.Fatalf("unexpected auth error message: %q", err.Error())
 	}
 }

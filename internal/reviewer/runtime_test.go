@@ -49,7 +49,7 @@ func TestMuseExpiredLoginReturnsReconnectGuidance(t *testing.T) {
 	} {
 		err := ClassifyNativeFailure(Muse, "exec", ProcessResult{ExitCode: 1, Stderr: []byte(diagnostic)}, nil)
 		var failure *Error
-		if !errors.As(err, &failure) || failure.Classification != AuthenticationRequired || failure.Message != "Muse browser sign-in has expired; reconnect Muse" || failure.Reason != "native_authentication_required" {
+		if !errors.As(err, &failure) || failure.Classification != AuthenticationRequired || failure.Message != "Muse browser sign-in has expired; reconnect Muse in Connections" || failure.Reason != "native_authentication_required" {
 			t.Fatalf("diagnostic %q: got %v", diagnostic, err)
 		}
 	}
@@ -61,7 +61,7 @@ func TestMuseExpiredLoginReturnsReconnectGuidance(t *testing.T) {
 	}
 	err = ClassifyNativeFailure(Grok, "exec", ProcessResult{ExitCode: 1, Stderr: []byte("Your saved login is no longer valid. Please login again.")}, nil)
 	var failure *Error
-	if !errors.As(err, &failure) || failure.Message != "subscription authentication is required" {
+	if !errors.As(err, &failure) || failure.Message != "sign-in is required; connect or reconnect this provider in Connections" {
 		t.Fatalf("other provider got Muse guidance: %v", err)
 	}
 }

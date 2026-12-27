@@ -188,10 +188,10 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		return err
 	}
 	if !bootstrap && existing != nil && releaseID(existing) != bundleID {
-		return fail("browser_release_mismatch", "browser completion cannot replace a different installed release; use the guarded update process", nil)
+		return fail("browser_release_mismatch", "a different MAR release is already installed; update it from the MAR update page", nil)
 	}
 	if bootstrap && existing != nil && (releaseID(existing) != bundleID || !isBootstrap(existing) && existing.StackStatus != cfntypes.StackStatusCreateInProgress) {
-		return fail("bootstrap_existing_installation", "browser bootstrap cannot replace an existing installation or another release; use the existing dashboard or guarded update", nil)
+		return fail("bootstrap_existing_installation", "MAR is already installed; open its dashboard, or update it from the MAR update page", nil)
 	}
 	if existing != nil {
 		if err = checkAssetBindings(assetsStack, existing); err != nil {
@@ -205,24 +205,24 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if opts.ApplicationBaseline != nil {
 		baseline := opts.ApplicationBaseline
 		if bootstrap || existing == nil || baseline.ID != aws.ToString(existing.StackId) || baseline.Release != bundleID {
-			return fail("bootstrap_baseline_mismatch", "retained setup identity does not match the application stack/release; preserve setup records and inspect the original installation", nil)
+			return fail("bootstrap_baseline_mismatch", "the saved setup records are for a different installation or MAR release; keep the saved setup records and check the original installation", nil)
 		}
 		for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
 			value := stackOutputs(existing)[key]
 			if value != "" && strings.TrimRight(value, "/") != strings.TrimRight(baseline.Outputs[key], "/") {
-				return fail("bootstrap_endpoint_changed", "retained setup permanent bindings do not match the application stack", nil)
+				return fail("bootstrap_endpoint_changed", "the saved dashboard address, webhook address or sign-in table does not match the application stack; keep the saved setup records and check the original installation", nil)
 			}
 			if baseline.Outputs[key] == "" {
-				return fail("bootstrap_baseline_missing", "retained setup has no complete permanent binding baseline; preserve setup records and inspect the original installation", nil)
+				return fail("bootstrap_baseline_missing", "the saved setup records are missing a dashboard address, webhook address or sign-in table; keep the saved setup records and check the original installation", nil)
 			}
 		}
 	} else if existing != nil && existing.StackStatus != cfntypes.StackStatusCreateInProgress && !bootstrap {
 		if bootstrapBaseline == nil {
-			return fail("bootstrap_baseline_missing", "application appeared after the first inspection; resume with its retained lifecycle setup record", nil)
+			return fail("bootstrap_baseline_missing", "another setup created the application while this one was running; retry the original setup", nil)
 		}
 		for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
 			if stackOutputs(bootstrapBaseline)[key] == "" {
-				return fail("bootstrap_baseline_missing", "application outputs cannot establish the original permanent bindings; resume with the retained lifecycle setup record", nil)
+				return fail("bootstrap_baseline_missing", "the application stack is missing its dashboard address, webhook address or sign-in table; retry the original setup", nil)
 			}
 		}
 	}
@@ -258,14 +258,14 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return err
 		}
 		if existing == nil || releaseID(existing) != bundleID || !isBootstrap(existing) {
-			return fail("browser_release_mismatch", "bootstrap changed after its operation completed; rerun to inspect the installation", nil)
+			return fail("browser_release_mismatch", "the application stack changed after setup created it; retry setup to check it", nil)
 		}
 		if err = checkAssetBindings(assetsStack, existing); err != nil {
 			return err
 		}
 	}
 	if !bootstrap && assetsStack == nil {
-		return fail("image_cache_missing", "prepared private images require existing asset storage", nil)
+		return fail("image_cache_missing", "the storage for MAR images does not exist yet; retry setup from the beginning", nil)
 	}
 	if existing == nil {
 		quota, err := lambda.NewFromConfig(cfg).GetAccountSettings(ctx, &lambda.GetAccountSettingsInput{})
@@ -360,10 +360,10 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return inspectErr
 		}
 		if !bootstrap && existing == nil && existingLifecycle == nil {
-			return fail("lifecycle_catalog_unverified", "independent lifecycle controls are missing; resume the original bootstrap before creating the application", nil)
+			return fail("lifecycle_catalog_unverified", "the MultiAgentReviewerLifecycle stack is missing; retry the original setup before creating the application", nil)
 		}
 		if existingLifecycle != nil && releaseID(existingLifecycle) != bundleID {
-			return fail("lifecycle_exists", "independent lifecycle controls already exist for another release; preserve them and resume the original setup", nil)
+			return fail("lifecycle_exists", "the MultiAgentReviewerLifecycle stack belongs to another MAR release; keep it and retry the original setup", nil)
 		}
 		if bootstrap {
 			templateURL, e := retainInitialTemplate(ctx, s3.NewFromConfig(cfg), opts.LifecycleTemplateBucket, opts.Account, opts.Region, bundleID, b.LifecycleTemplate)
@@ -393,13 +393,13 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 				return e
 			}
 			if retained == nil || existingLifecycle != nil && aws.ToString(retained.StackId) != aws.ToString(existingLifecycle.StackId) || releaseID(retained) != bundleID || stackOutputs(retained)["ReleaseID"] != bundleID {
-				return fail("lifecycle_catalog_unverified", "retained lifecycle identity changed; preserve setup and inspect the original controls before creating the application", nil)
+				return fail("lifecycle_catalog_unverified", "the MultiAgentReviewerLifecycle stack was replaced or changed during setup; keep it and check it in CloudFormation before retrying", nil)
 			}
 			if e = checkStack(retained, bundleID); e != nil {
 				return e
 			}
 			if updating(retained) || retained.StackStatus == cfntypes.StackStatusCreateInProgress {
-				return fail("lifecycle_catalog_unverified", "wait for the retained lifecycle stack to finish before creating the application", nil)
+				return fail("lifecycle_catalog_unverified", "the MultiAgentReviewerLifecycle stack is still changing; wait for it to finish, then retry setup", nil)
 			}
 			catalogURL = ""
 			count := 0
@@ -410,7 +410,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 				}
 			}
 			if count != 1 || catalogURL == "" {
-				return fail("lifecycle_catalog_unverified", "retained lifecycle CatalogURL is missing or ambiguous; preserve setup and inspect its native parameters before creating the application", nil)
+				return fail("lifecycle_catalog_unverified", "the MultiAgentReviewerLifecycle stack must have exactly one CatalogURL parameter; check its parameters in CloudFormation before retrying", nil)
 			}
 		}
 	}
@@ -500,7 +500,7 @@ func applicationStorageParameters(existing *cfntypes.Stack, assets map[string]st
 
 func checkAssetBindings(assets, application *cfntypes.Stack) error {
 	if assets == nil {
-		return fail("assets_stack_missing", "existing application has no MAR asset stack; refusing to create replacement storage", nil)
+		return fail("assets_stack_missing", "the application exists but its MarAssets storage stack is missing, so MAR stopped to protect existing data", nil)
 	}
 	outputs := map[string]string{}
 	for _, value := range assets.Outputs {
@@ -511,7 +511,7 @@ func checkAssetBindings(assets, application *cfntypes.Stack) error {
 		parameters[aws.ToString(value.ParameterKey)] = aws.ToString(value.ParameterValue)
 	}
 	if outputs["Bucket"] == "" || outputs["RepositoryName"] == "" || parameters["ArtifactsBucket"] != outputs["Bucket"] || parameters["ImageRepositoryName"] != outputs["RepositoryName"] {
-		return fail("storage_binding_mismatch", "existing application's storage references do not match MarAssets; refusing to redirect existing data", nil)
+		return fail("storage_binding_mismatch", "the application uses different storage than the MarAssets stack, so MAR stopped to protect existing data", nil)
 	}
 	return nil
 }

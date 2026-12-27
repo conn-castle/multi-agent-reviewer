@@ -91,9 +91,9 @@ func TestConditionedListingStillIdentifiesMissingNormalization(t *testing.T) {
 			}
 			result := group(t, tc.wrap(base), ids, reviewAgent)
 			m := loadConsolidation(t, base, result)
-			want := "reviewer claude Normalize result could not be read from storage"
+			want := "reviewer claude: MAR could not read the Normalize result from S3"
 			if tc.absent {
-				want = "reviewer claude has no committed Normalize result"
+				want = "reviewer claude: Normalize did not save a result"
 			}
 			if m.Outcome != "failed" || !strings.Contains(m.Failure, want) {
 				t.Fatalf("outcome=%s failure=%q want %q", m.Outcome, m.Failure, want)
@@ -109,9 +109,9 @@ func TestConditionedListingStillIdentifiesMissingProviderCompletion(t *testing.T
 			ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
 			delete(base.objects, base.key(manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, ids[0].AttemptID)))
 			_, err := LoadProviderAttempts(context.Background(), tc.wrap(base), testBucket, testRun, ids)
-			want := "provider completion manifest could not be loaded"
+			want := "MAR could not read a reviewer's saved result"
 			if tc.absent {
-				want = "provider completion manifest is missing"
+				want = "a reviewer's saved result is missing"
 			}
 			if err == nil || !strings.HasPrefix(err.Error(), want) {
 				t.Fatalf("err=%v want %q", err, want)
@@ -194,7 +194,7 @@ func TestUnresolvedAttemptPublishesConfiguredSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(published), "Claude · claude-configured · high reasoning · low review unavailable: could not start — ask the operator to inspect the worker setup.") {
+	if !strings.Contains(string(published), "Claude · claude-configured · high reasoning · low review unavailable: could not finish because of a MAR setup problem — ask the operator to check the details and logs for this run.") {
 		t.Fatalf("availability line lacks the configured selection: %s", published)
 	}
 	if strings.Contains(string(published), manifests.UnresolvedSelection) {

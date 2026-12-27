@@ -222,7 +222,7 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 		execution, err = h.Reviews.Executions.DescribeExecution(r.Context(), &sfn.DescribeExecutionInput{ExecutionArn: aws.String(executionARN)})
 	}
 	if err != nil || execution == nil || aws.ToString(execution.ExecutionArn) != executionARN || aws.ToString(execution.Input) != start.Input {
-		workspaceError(r, w, 503, "review_start_unconfirmed", "The saved request's execution identity could not be verified. Retry this dialog safely.")
+		workspaceError(r, w, 503, "review_start_unconfirmed", "MAR could not confirm which review this request started. Retry this dialog; it will not start a second review.")
 		return
 	}
 	// Native visibility does not establish review ownership: an obsolete,
@@ -243,7 +243,7 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 	hydrated := input
 	if err := cloudstage.HydrateExecution(r.Context(), h.Reviews.Artifacts, &hydrated); err != nil {
 		operationFailed(r.Context(), 503, "review_start_configuration_unverified", err, "run_id", input.RunID)
-		workspaceError(r, w, 503, "review_start_configuration_unverified", "The review was submitted, but its frozen configuration could not be verified. Retry this dialog to confirm the same review.")
+		workspaceError(r, w, 503, "review_start_configuration_unverified", "The review was submitted, but its saved settings could not be verified. Retry this dialog to confirm the same review.")
 		return
 	}
 	summary := executionSummary(hydrated, execution)
@@ -339,7 +339,7 @@ func (h Handler) freezeReviewMode(ctx context.Context, repo Repository, pull int
 		return Record{}, err
 	}
 	if outputs.StateMachineArn != h.Reviews.Machine || outputs.Bucket != h.Reviews.Bucket {
-		return Record{}, errors.New("deployed review workflow differs from management configuration")
+		return Record{}, errors.New("the installed review workflow does not match the management settings")
 	}
 	input, err := hosted.NewExecutionInput(hosted.StartOptions{Automatic: automatic, Settings: &settings, Repository: repo.Name, PullNumber: pull, Bucket: outputs.Bucket})
 	if err != nil {

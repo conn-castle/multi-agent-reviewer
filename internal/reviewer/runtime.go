@@ -45,7 +45,7 @@ func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work str
 		c.Runtime, err = os.MkdirTemp(root, "invocation-")
 	}
 	if err != nil {
-		return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "isolated invocation runtime could not be created")
+		return "", "", "", nil, classified(provider, "runtime", LaunchFailed, privateFolderFailure)
 	}
 	inv, err := openInvocation(provider, c)
 	if err != nil {
@@ -59,15 +59,15 @@ func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work str
 		destination := filepath.Join(inv.Work, ".agy")
 		if antigravityProfileRel(inv.Auth) == "" {
 			if err := os.Mkdir(destination, credentialDirMode); err != nil {
-				return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "Antigravity dispatch home could not be created")
+				return "", "", "", nil, classified(provider, "runtime", LaunchFailed, antigravityHomeFailure)
 			}
 			if err := applyCredential(destination, c.Credential); err != nil {
-				return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "Antigravity dispatch home could not be handed off")
+				return "", "", "", nil, classified(provider, "runtime", LaunchFailed, antigravityHomeFailure)
 			}
 			destination = filepath.Join(destination, "antigravity-cli")
 		}
 		if err := os.Rename(inv.Auth, destination); err != nil {
-			return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "Antigravity shared credentials could not be projected into its dispatch home")
+			return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "MAR could not prepare Antigravity's sign-in for this run; check the task's disk space and permissions")
 		}
 		inv.Auth = destination
 	}
@@ -143,7 +143,7 @@ func classifyNativeFailure(provider, phase string, result ProcessResult, runErr 
 				return failure
 			}
 			if result.ExitCode != 0 || result.Signal != "" {
-				failure := withReason(processResultError(provider, phase, NativeFailed, "native process exited nonzero", result), "native_exit_nonzero")
+				failure := withReason(processResultError(provider, phase, NativeFailed, nativeExitMessage, result), "native_exit_nonzero")
 				result.zero()
 				return failure
 			}
@@ -157,7 +157,7 @@ func classifyNativeFailure(provider, phase string, result ProcessResult, runErr 
 			result.zero()
 			return failure
 		}
-		failure := withReason(processResultError(provider, phase, NativeFailed, "native process exited nonzero", result), "native_exit_nonzero")
+		failure := withReason(processResultError(provider, phase, NativeFailed, nativeExitMessage, result), "native_exit_nonzero")
 		result.zero()
 		return failure
 	}
@@ -206,7 +206,7 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 		}
 	}
 	if provider == Muse && strings.Contains(text, "your saved login is no longer valid") {
-		return AuthenticationRequired, "Muse browser sign-in has expired; reconnect Muse", true
+		return AuthenticationRequired, "Muse browser sign-in has expired; reconnect Muse in Connections", true
 	}
 	if provider == Antigravity {
 		if message, ok := antigravityUsageLimitMessage(stderr); ok {
@@ -214,10 +214,10 @@ func classifyProcessFailure(provider string, result ProcessResult) (Classificati
 		}
 	}
 	if authFailureDiagnostic.MatchString(stderr) {
-		return AuthenticationRequired, "subscription authentication is required", true
+		return AuthenticationRequired, signInRequired, true
 	}
 	if strings.Contains(text, "sandbox could not enforce") || strings.Contains(text, "bwrap exec failed") {
-		return LaunchFailed, "native sandbox could not start", true
+		return LaunchFailed, "the provider's security sandbox could not start; check the MAR worker image and task permissions", true
 	}
 	if provider == Claude && (strings.Contains(text, "you've hit your session limit") || strings.Contains(text, "hit your session limit")) {
 		return UsageLimit, "subscription usage limit was reached", true

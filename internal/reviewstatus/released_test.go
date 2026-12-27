@@ -28,7 +28,7 @@ func TestCurrentRunsStillRequireNormalization(t *testing.T) {
 			finishedRun(h)
 			tc.setup(h)
 			c := h.report(t)
-			if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**codex Normalize:** failed to record a completion outcome") {
+			if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**codex Normalize:** stopped without saving a result") {
 				t.Fatalf("missing Normalize was hidden:\n%+v", c)
 			}
 		})

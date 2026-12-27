@@ -89,7 +89,7 @@ func groupedFindings(run prepare.Manifest, evidence *findings.ConsolidationEvide
 			if run.Settings != nil {
 				instance, ok := run.Settings.Settings.FindInstance(key)
 				if !ok {
-					return nil, errors.New("consolidation reviewer differs from frozen configuration")
+					return nil, errors.New("consolidation reviewer differs from the settings saved for this run")
 				}
 				provider, label = instance.Provider, instance.Label
 			}

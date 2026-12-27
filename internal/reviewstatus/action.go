@@ -17,9 +17,15 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
-const resumeInstructions = "No review was published. Restore provider capacity, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action."
-const licenseResumeInstructions = "No review was published. Resolve licensing or seat access, then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action."
-const licenseResumeDescription = "Retry after resolving licensing access"
+const resumeSuffix = ", then choose **Resume review**. Only the MAR owner or a management administrator may start this paid action."
+const resumeInstructions = "No review was published. Switch to a provider account with available usage, or wait for the usage limit to reset" + resumeSuffix
+const licenseResumeInstructions = "No review was published. Fix the license or seat problem above" + resumeSuffix
+
+// Checks written by earlier releases carry these instructions.
+const earlierResumeInstructions = "No review was published. Restore provider capacity" + resumeSuffix
+const earlierLicenseResumeInstructions = "No review was published. Resolve licensing or seat access" + resumeSuffix
+
+const licenseResumeDescription = "Retry after fixing the license problem"
 const checkSummaryLimit = 65535
 
 const ResumeAction = "resume_review"
@@ -107,8 +113,9 @@ func (g GitHub) ReadCheck(ctx context.Context, repo string, id int64) (CheckIden
 func (g GitHub) MarkSnapshotUnavailable(ctx context.Context, repo string, check CheckIdentity) error {
 	message := stage.ErrSnapshotUnavailable.Error()
 	output := check.Output
-	output.Summary = strings.ReplaceAll(output.Summary, resumeInstructions+"\n", "")
-	output.Summary = strings.ReplaceAll(output.Summary, licenseResumeInstructions+"\n", "")
+	for _, instructions := range []string{resumeInstructions, licenseResumeInstructions, earlierResumeInstructions, earlierLicenseResumeInstructions} {
+		output.Summary = strings.ReplaceAll(output.Summary, instructions+"\n", "")
+	}
 	if !strings.Contains(output.Summary, message) {
 		budget := checkSummaryLimit - len(message) - 2
 		if len(output.Summary) > budget {

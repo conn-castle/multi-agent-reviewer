@@ -23,7 +23,7 @@ func TestAntigravityStallNeverContinuesOrPublishesPartialReview(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	err := adapter.Review(ctx, req)
-	if ctx.Err() != nil || Classify(err) != NativeFailed || !strings.Contains(err.Error(), "stalled") || len(p.specs) != 1 {
+	if ctx.Err() != nil || Classify(err) != NativeFailed || !strings.Contains(err.Error(), "without producing output") || len(p.specs) != 1 {
 		t.Fatalf("stall was not isolated: %v invocations=%d", err, len(p.specs))
 	}
 	if _, e := os.Stat(req.OutputPath); !os.IsNotExist(e) {
@@ -88,7 +88,7 @@ func TestNativeAntigravityStallCapturesAndStopsProcess(t *testing.T) {
 	// terminate it. This exercises the real process boundary, not a fake runner.
 	result, err := (NativeRunner{}).Run(ctx, ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `trap 'if [ -s "$1" ]; then echo diagnostic-stack >&2; fi' QUIT; printf partial; while :; do :; done`, "sh", marker}, Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}, antigravityStallTimeout: time.Second})
 	defer result.Zero()
-	if ctx.Err() != nil || err == nil || Classify(err) != NativeFailed || !strings.Contains(err.Error(), "stalled") {
+	if ctx.Err() != nil || err == nil || Classify(err) != NativeFailed || !strings.Contains(err.Error(), "without producing output") {
 		t.Fatalf("incorrect outcome: %v context=%v", err, ctx.Err())
 	}
 	if !strings.Contains(string(result.Stderr), "diagnostic-stack") {
@@ -109,7 +109,7 @@ func TestNativeAntigravityStallCapturesAndStopsProcess(t *testing.T) {
 	if !found || !readEvidenceIndex(t, dir).Complete {
 		t.Fatal("missing complete stall evidence")
 	}
-	if classified := classifyNativeFailure(Antigravity, "print", result, err); !strings.Contains(classified.Error(), "stalled") {
+	if classified := classifyNativeFailure(Antigravity, "print", result, err); !strings.Contains(classified.Error(), "without producing output") {
 		t.Fatalf("stall cause lost at adapter boundary: %v", classified)
 	}
 	// The stopped process's exit is part of the failure, so review_completion

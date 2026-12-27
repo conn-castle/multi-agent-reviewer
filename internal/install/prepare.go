@@ -49,7 +49,7 @@ func prepareImage(ctx context.Context, b Bundle, target, repository string, sour
 		return err
 	}
 	if slices.Contains(NativeTargets, target) && (b.NativeRecipe != EmbeddedNativeRecipe().ID() || b.NativeTools.ID() != b.NativeRecipe) {
-		return fail("native_recipe_mismatch", "target worker native recipe differs from accepted release", nil)
+		return fail("native_recipe_mismatch", "the review tools listed in the MAR worker image do not match this release", nil)
 	}
 	auth, err := source()
 	if err != nil {
@@ -76,7 +76,7 @@ func writePreparedImage(ctx context.Context, image v1.Image, want, tag string, d
 		return err
 	}
 	if digest.String() != want {
-		return fail("native_runtime_mismatch", "prepared runtime differs from the immutable release pin", nil)
+		return fail("native_runtime_mismatch", "the prepared review tools do not match this MAR release", nil)
 	}
 	if err = copyImage(ctx, image, tag, destination); err != nil {
 		// The registry may have committed despite a lost response. Its immutable
@@ -104,7 +104,7 @@ func prepareTargets(ctx context.Context, b Bundle, repository string, source fun
 func privateAuth(ctx context.Context, cfg aws.Config, repository string) (authn.Authenticator, error) {
 	prefix := fmt.Sprintf("%s.dkr.ecr.%s.amazonaws.com/", strings.Split(repository, ".")[0], cfg.Region)
 	if !strings.HasPrefix(repository, prefix) || repository == prefix || !accountPattern.MatchString(strings.Split(repository, ".")[0]) {
-		return nil, fail("image_copy_binding", "release destination binding is invalid", nil)
+		return nil, fail("image_copy_binding", "the image destination for this release is invalid", nil)
 	}
 	token, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
 	if err != nil {

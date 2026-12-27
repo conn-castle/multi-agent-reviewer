@@ -21,20 +21,20 @@ func ValidClaudeSetupToken(token string) bool {
 // setup token. It never imports refresh-token/session state or logs the value.
 func LoadClaudeSetupToken(path string) (string, error) {
 	if !filepath.IsAbs(path) {
-		return "", classified(Claude, "auth-source", InvalidRequest, "setup-token file must be absolute")
+		return "", classified(Claude, "auth-source", InvalidRequest, "the Claude setup-token file must be given as an absolute path")
 	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || strings.ContainsAny(path, ":\n\r") {
-		return "", classified(Claude, "auth-source", AuthenticationRequired, "Claude setup-token file must be a private regular file")
+		return "", classified(Claude, "auth-source", AuthenticationRequired, "the Claude setup-token file must exist, be readable only by its owner (chmod 600) and have no colon in its path")
 	}
 	body, err := readConfinedCredential(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
-		return "", classified(Claude, "auth-source", AuthenticationRequired, "Claude setup-token file is missing or invalid")
+		return "", classified(Claude, "auth-source", AuthenticationRequired, "the Claude setup-token file could not be read, is empty or is too large; create a new token with claude setup-token")
 	}
 	defer zero(body)
 	token := strings.TrimSpace(string(body))
 	if !ValidClaudeSetupToken(token) {
-		return "", classified(Claude, "auth-source", AuthenticationRequired, "Claude setup-token file is invalid")
+		return "", classified(Claude, "auth-source", AuthenticationRequired, "the Claude setup-token file does not contain a valid setup token; create a new one with claude setup-token")
 	}
 	return token, nil
 }

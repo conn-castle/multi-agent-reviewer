@@ -123,20 +123,20 @@ func (a ConnectionAttempt) arn() string {
 
 func (c *Connections) handoff(a ConnectionAttempt) (*authhandoff.Handoff, error) {
 	if a.ResultParameter == "" {
-		return nil, failAttempt("connection_record_invalid", "stored connection result binding is missing", a.ID, nil)
+		return nil, failAttempt("connection_record_invalid", "the saved connection has no result location; start a new connection", a.ID, nil)
 	}
 	r := a.request()
 	raw, _ := json.Marshal(r)
 	if _, err := cloudstage.DecodeAuth(raw); err != nil {
-		return nil, failAttempt("connection_record_invalid", "stored connection attempt is invalid", a.ID, nil)
+		return nil, failAttempt("connection_record_invalid", "the saved connection attempt is invalid; start a new connection", a.ID, nil)
 	}
 	input, err := cloudstage.DecodeAuth([]byte(a.Input))
 	if err != nil || input != r {
-		return nil, failAttempt("connection_record_invalid", "stored connection request is invalid", a.ID, nil)
+		return nil, failAttempt("connection_record_invalid", "the saved connection request is invalid; start a new connection", a.ID, nil)
 	}
 	h, err := authhandoff.New(c.Parameters, authhandoff.Binding{Provider: r.Provider, AttemptID: r.AttemptID, HandoffID: r.HandoffID, CheckpointParameter: r.CheckpointParameter, ResponseParameter: r.ResponseParameter, ResultParameter: r.ResultParameter})
 	if err != nil {
-		return nil, failAttempt("connection_record_invalid", "stored connection handoff is invalid", a.ID, err)
+		return nil, failAttempt("connection_record_invalid", "the saved sign-in session is invalid; start a new connection", a.ID, err)
 	}
 	return h, nil
 }
@@ -197,7 +197,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (conn
 	var missing *sfntypes.ExecutionDoesNotExist
 	if errors.As(err, &missing) {
 		if a.Operation == "disconnect" {
-			v.State, v.Message = "Disconnect start not confirmed", "Retry disconnect to confirm the same credential-removal task."
+			v.State, v.Message = "Disconnect start not confirmed", "AWS has not confirmed that it started removing your saved sign-in. Choose Disconnect again; MAR will continue the same request."
 			v.Start, v.Resume, v.Disconnect = false, true, true
 			return v, nil
 		}
@@ -237,9 +237,9 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (conn
 		case sfntypes.ExecutionStatusRunning:
 			v.State, v.Message, v.Refresh = "Disconnecting", "Removing saved credentials. Active reviews using this account may fail.", true
 		case sfntypes.ExecutionStatusSucceeded:
-			v.State, v.Message, v.Disconnect = "Disconnect not confirmed", "The task ended without a durable credential-removal receipt. Retry disconnect before reconnecting.", true
+			v.State, v.Message, v.Disconnect = "Disconnect not confirmed", "AWS stopped the task before it confirmed that your saved sign-in was removed. Disconnect again before reconnecting.", true
 		case sfntypes.ExecutionStatusFailed, sfntypes.ExecutionStatusTimedOut, sfntypes.ExecutionStatusAborted:
-			v.State, v.Message = "Disconnect incomplete", "Credential removal could not be confirmed. Retry disconnect before reconnecting."
+			v.State, v.Message = "Disconnect incomplete", "MAR could not confirm that your saved sign-in was removed. Disconnect again before reconnecting."
 			v.Disconnect = out.Status == sfntypes.ExecutionStatusFailed || out.StopDate != nil && !now.Before(out.StopDate.Add(17*time.Minute))
 			v.Refresh = !v.Disconnect
 		default:
@@ -314,10 +314,10 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (conn
 		}
 	case sfntypes.ExecutionStatusSucceeded:
 		slog.ErrorContext(ctx, "connection_result_missing", "provider", c.provider(), "attempt_id", a.ID)
-		v.State, v.Message = "Sign-in could not be confirmed", "AWS finished the sign-in task without a saved connection receipt. Start a new connection check. If it happens again, ask your AWS operator to inspect this attempt’s authentication logs."
+		v.State, v.Message = "Sign-in could not be confirmed", "The sign-in task finished, but MAR could not confirm that your account was connected. Start a new connection. If it happens again, ask your AWS operator to check the sign-in task logs for this attempt."
 		v.Start = true
 	case sfntypes.ExecutionStatusFailed:
-		v.State, v.Message = "Connection task failed", "The login task did not complete all steps successfully. Credentials may have been saved if only checkpoint cleanup failed. You can retry; if it keeps failing, ask your AWS operator to inspect the "+name+" authentication task logs."
+		v.State, v.Message = "Connection task failed", "The login task did not complete all steps successfully. Your account may still have been saved. You can retry; if it keeps failing, ask your AWS operator to inspect the "+name+" authentication task logs."
 	case sfntypes.ExecutionStatusTimedOut, sfntypes.ExecutionStatusAborted:
 		v.State, v.Message = "Connection expired", "The login did not finish within its time limit. AWS may still be stopping the task."
 		// Integrated cancellation is best effort. Leave the native task's own
@@ -327,7 +327,7 @@ func (c *Connections) status(ctx context.Context, r Record, now time.Time) (conn
 			v.Message = "The previous login attempt expired. Start a new attempt to receive a fresh approval code."
 		} else if out.StopDate != nil {
 			v.Refresh = true
-			v.Message = fmt.Sprintf("The login expired. Allowing the native task time to stop before another login. Retry becomes available at %s; this page checks automatically.", out.StopDate.Add(17*time.Minute).UTC().Format("15:04 UTC"))
+			v.Message = fmt.Sprintf("The login expired. MAR is waiting for the previous login to stop before you try again. Retry becomes available at %s; this page checks automatically.", out.StopDate.Add(17*time.Minute).UTC().Format("15:04 UTC"))
 		} else {
 			v.Message = "AWS has not reported when this execution stopped. Refresh status before retrying; no new login will be started until that is known."
 		}
@@ -377,7 +377,7 @@ func (c *Connections) Start(ctx context.Context, expected string, now time.Time)
 				return err
 			}
 			if err := h.Cleanup(ctx); err != nil {
-				return failAttempt("connection_cleanup_failed", name+" connection handoff cleanup failed", previous, err)
+				return failAttempt("connection_cleanup_failed", name+" previous sign-in session could not be cleared; retry shortly", previous, err)
 			}
 			if err := h.ForgetResult(ctx); err != nil {
 				return failAttempt("connection_result_forget_failed", name+" previous connection result could not be cleared", previous, err)
@@ -389,7 +389,7 @@ func (c *Connections) Start(ctx context.Context, expected string, now time.Time)
 		}
 		handoff, err := hosted.NewHandoffID()
 		if err != nil {
-			return fail("connection_id_failed", "connection handoff identifier could not be created", err)
+			return fail("connection_id_failed", "a new sign-in session could not be created; retry shortly", err)
 		}
 		next := Record{Connection: &ConnectionAttempt{Provider: c.provider(), ID: id, HandoffID: handoff, Machine: c.Machine, Created: now.Unix()}}
 		next.Connection.ResultParameter = cloudstage.AuthHandoffPrefix + "/ui-" + c.provider() + "/" + id + "/result"

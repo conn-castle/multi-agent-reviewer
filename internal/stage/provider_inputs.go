@@ -17,7 +17,7 @@ import (
 // not-found, or a denied read was resolved as absent by the exact-key probe.
 // A denied or failed probe is never missing.
 var ErrMissing = errors.New("required run artifact is missing")
-var ErrInvalidProviderCommit = errors.New("invalid review completion")
+var ErrInvalidProviderCommit = errors.New("a reviewer's saved result is not valid")
 
 type ProviderAttemptIdentity struct {
 	ReviewerID string
@@ -50,7 +50,7 @@ type ConsolidateResult struct {
 
 func LoadProviderAttempts(ctx context.Context, store artifacts.Store, bucket, runID string, selected []ProviderAttemptIdentity) ([]LoadedProviderAttempt, error) {
 	if len(selected) < 1 {
-		return nil, fmt.Errorf("provider completion manifest is missing")
+		return nil, fmt.Errorf("a reviewer's saved result is missing")
 	}
 	out := make([]LoadedProviderAttempt, 0, len(selected))
 	for _, item := range selected {
@@ -121,12 +121,12 @@ func loadProviderCommit(ctx context.Context, store artifacts.Store, bucket, runI
 
 func providerCommitReadError(err error) error {
 	if errors.Is(err, ErrMissing) {
-		return failure.Wrap("provider completion manifest is missing", err)
+		return failure.Wrap("a reviewer's saved result is missing", err)
 	}
 	if errors.Is(err, manifests.ErrReviewManifest) || errors.Is(err, manifests.ErrReviewResult) || errors.Is(err, artifacts.ErrSizeLimit) {
 		return fmt.Errorf("%w: %w", ErrInvalidProviderCommit, err)
 	}
-	return failure.Wrap("provider completion manifest could not be loaded", err)
+	return failure.Wrap("MAR could not read a reviewer's saved result", err)
 }
 
 func validateProviderCommit(runID string, item ProviderAttemptIdentity, loaded LoadedProviderAttempt) (LoadedProviderAttempt, error) {

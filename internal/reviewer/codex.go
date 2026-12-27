@@ -74,7 +74,7 @@ func (r CodexReviewer) Review(ctx context.Context, req ReviewRequest) error {
 	if err := os.Remove(nativePath); err != nil {
 		result.zero()
 		zero(final)
-		return inv.finish(classified(provider, "output", InvalidOutput, "native temporary output could not be removed"))
+		return inv.finish(classified(provider, "output", InvalidOutput, "MAR could not remove Codex's temporary output file"))
 	}
 	result.zero()
 	_, err = r.Config.writeOutput(provider, req.OutputPath, final)

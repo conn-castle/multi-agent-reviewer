@@ -37,6 +37,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
+const awsConfigFailure = "MAR could not load its AWS settings; check the AWS role and region"
+
 // startupError is a fatal startup failure with a stable log reason. Its
 // message is MAR-authored; the cause is kept only for its type.
 type startupError struct {
@@ -73,7 +75,7 @@ func invocation(mode string) (lambda.Handler, error) {
 	if strings.HasPrefix(mode, "lifecycle-") {
 		cfg, e := awsbody.LoadConfig(context.Background())
 		if e != nil {
-			return nil, &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: e}
+			return nil, &startupError{reason: "aws_config_unavailable", message: awsConfigFailure, cause: e}
 		}
 		handler, e := lifecycleruntime.Handler(mode, cfg, os.Getenv)
 		if e != nil {
@@ -113,7 +115,7 @@ func invocation(mode string) (lambda.Handler, error) {
 	}
 	rawConfig, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
-		return nil, &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: err}
+		return nil, &startupError{reason: "aws_config_unavailable", message: awsConfigFailure, cause: err}
 	}
 	return logctx.Lambda(maintenance.Wrap(management.Invocation(h), rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE"))), nil
 }
@@ -121,7 +123,7 @@ func invocation(mode string) (lambda.Handler, error) {
 func load(ctx context.Context) (management.Handler, error) {
 	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
-		return management.Handler{}, &startupError{reason: "aws_config_unavailable", message: "management AWS configuration could not be loaded", cause: err}
+		return management.Handler{}, &startupError{reason: "aws_config_unavailable", message: awsConfigFailure, cause: err}
 	}
 	return newHandler(cfg, os.Getenv)
 }
@@ -167,7 +169,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	cfg = maintenance.Configure(cfg, lifecycleTable)
 	table := getenv("MAR_AUTH_TABLE")
 	if table == "" {
-		return management.Handler{}, &startupError{reason: "auth_table_unset", message: "management auth table is not configured"}
+		return management.Handler{}, &startupError{reason: "auth_table_unset", message: "the management sign-in table is not configured"}
 	}
 	machine := getenv("MAR_CODEX_AUTH_MACHINE")
 	if machine == "" && getenv("MAR_BOOTSTRAP") != "1" {
@@ -256,7 +258,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 				return err
 			}
 			if config.Owner.ID != identity.Admin.ID {
-				return errors.New("installation administrator does not match AWS approval")
+				return errors.New("the installation administrator does not match the one approved in AWS")
 			}
 			var connected string
 			if err := githubonboarding.ReadSetup(ctx, p, "github-connected", &connected); err != nil {
@@ -295,7 +297,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 				return "", err
 			}
 			if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
-				return "", errors.New("GitHub App private key is absent")
+				return "", errors.New("the GitHub App private key is missing")
 			}
 			return *out.Parameter.Value, nil
 		}}

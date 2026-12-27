@@ -19,6 +19,14 @@ const (
 	claudeCredentialsRel = ".credentials.json"
 )
 
+const (
+	privateFolderFailure = "MAR could not create a private work folder for this run; check the task's disk space and permissions"
+	signInRequired       = "sign-in is required; connect or reconnect this provider in Connections"
+	signInReadFailure    = "MAR could not read this provider's saved sign-in; check the provider sign-in storage in AWS"
+	signInSaveFailure    = "MAR could not save this provider's sign-in; check the provider sign-in storage in AWS, then reconnect it in Connections"
+	signInSetupFailure   = "MAR could not prepare this provider's sign-in for the run; check the task's disk space and permissions"
+)
+
 var (
 	errCredentialMissing    = errors.New("credential file is absent")
 	errCredentialSymlink    = errors.New("credential path contains an unsafe symlink")
@@ -65,7 +73,7 @@ func (inv invocationRuntime) checkAuth() error {
 		return nil
 	}
 	if inv.durable == "" || inv.Auth == "" {
-		return classified(inv.provider, "auth-source", LaunchFailed, "subscription auth source is absent")
+		return classified(inv.provider, "auth-source", LaunchFailed, "MAR could not find the storage for this provider's sign-in; check the task's storage mount in AWS")
 	}
 	// Native writers update the shared store directly. Never copy an invocation's
 	// snapshot back: an unchanged invocation could undo another one's refresh.
@@ -85,7 +93,7 @@ func (inv invocationRuntime) checkAuth() error {
 		link := filepath.Join(inv.Auth, rel)
 		target, err := os.Readlink(link)
 		if err != nil || target != filepath.Join(inv.durable, rel) {
-			return classified(inv.provider, "auth-source", LaunchFailed, "native credential writer replaced the shared credential link; authentication storage requires attention")
+			return classified(inv.provider, "auth-source", LaunchFailed, "MAR could not confirm that this provider's updated sign-in was saved for later reviews; reconnect this provider in Connections")
 		}
 	}
 	_, err := CredentialDigest(inv.provider, inv.durable)
@@ -93,7 +101,7 @@ func (inv invocationRuntime) checkAuth() error {
 		return err
 	}
 	if !HasRequiredCredentials(inv.provider, inv.durable) {
-		return classified(inv.provider, "auth-source", AuthenticationRequired, "shared subscription credentials are missing or empty; reconnect this provider in Connections")
+		return classified(inv.provider, "auth-source", AuthenticationRequired, "this provider's saved sign-in is missing or empty; reconnect it in Connections")
 	}
 	return nil
 }
@@ -129,14 +137,14 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	}
 	work := filepath.Join(root, "work")
 	if err := os.MkdirAll(root, credentialDirMode); err != nil {
-		return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, "private runtime root could not be created")
+		return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, privateFolderFailure)
 	}
 	if err := applyCredential(root, cfg.Credential); err != nil {
-		return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, "private runtime root could not be handed off")
+		return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, "MAR could not set permissions on this run's private work folder; check the task's disk space and permissions")
 	}
 	for _, dir := range []string{home, auth, work} {
 		if err := resetPrivateDir(dir, cfg.Credential); err != nil {
-			return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, "private runtime directory could not be created")
+			return projectedRuntime{}, "", classified(provider, "runtime", LaunchFailed, privateFolderFailure)
 		}
 	}
 	if provider == Antigravity {
@@ -146,7 +154,7 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	require := !login && !(provider == Claude && cfg.ClaudeOAuthToken != "")
 	if provider == Antigravity && !login {
 		if err := installAntigravitySecret(durable, cfg.Credential); err != nil {
-			return projectedRuntime{}, "", &Error{Provider: provider, Phase: "auth-source", Classification: LaunchFailed, Message: credentialMessage(err, "Antigravity secret could not be installed"), Cause: err}
+			return projectedRuntime{}, "", &Error{Provider: provider, Phase: "auth-source", Classification: LaunchFailed, Message: credentialMessage(err, "MAR could not prepare Antigravity's saved sign-in; check the provider sign-in storage in AWS"), Cause: err}
 		}
 	}
 	// Codex device login deletes auth.json before acquiring a new credential.
@@ -167,12 +175,12 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 // providers with an explicit auth path to replace credentials atomically.
 func linkCredentials(provider, durable, auth string, require bool, cred *syscall.Credential) ([]string, error) {
 	if require && !HasRequiredCredentials(provider, durable) {
-		return nil, classified(provider, "auth-source", AuthenticationRequired, "subscription authentication is required")
+		return nil, classified(provider, "auth-source", AuthenticationRequired, signInRequired)
 	}
 	links := []string{}
 	for _, rel := range CredentialRelPaths(provider) {
 		if _, err := confinedCredentialPath(durable, rel); err != nil && !errors.Is(err, errCredentialMissing) {
-			return nil, classified(provider, "auth-source", LaunchFailed, credentialMessage(err, "shared credentials could not be accessed"))
+			return nil, classified(provider, "auth-source", LaunchFailed, credentialMessage(err, signInReadFailure))
 		}
 		if provider == Grok {
 			continue
@@ -183,13 +191,13 @@ func linkCredentials(provider, durable, auth string, require bool, cred *syscall
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(auth, rel)), credentialDirMode); err != nil {
-			return nil, classified(provider, "runtime", LaunchFailed, "private auth directory could not be created")
+			return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
 		}
 		if err := applyCredential(filepath.Dir(filepath.Join(auth, rel)), cred); err != nil {
-			return nil, classified(provider, "runtime", LaunchFailed, "private auth directory could not be handed off")
+			return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
 		}
 		if err := os.Symlink(filepath.Join(durable, rel), filepath.Join(auth, rel)); err != nil {
-			return nil, classified(provider, "runtime", LaunchFailed, "shared credential link could not be created")
+			return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
 		}
 		links = append(links, rel)
 	}
@@ -222,10 +230,10 @@ func ProjectCredentials(provider, src, dst string, require bool) error {
 
 func projectCredentials(provider, src, dst string, require bool, cred *syscall.Credential) error {
 	if err := os.MkdirAll(dst, credentialDirMode); err != nil {
-		return classified(provider, "runtime", LaunchFailed, "private runtime directory could not be created")
+		return classified(provider, "runtime", LaunchFailed, privateFolderFailure)
 	}
 	if err := applyCredential(dst, cred); err != nil {
-		return classified(provider, "runtime", LaunchFailed, "private runtime directory could not be created")
+		return classified(provider, "runtime", LaunchFailed, privateFolderFailure)
 	}
 	present := make(map[string]bool, len(CredentialRelPaths(provider)))
 	for _, rel := range CredentialRelPaths(provider) {
@@ -238,13 +246,13 @@ func projectCredentials(provider, src, dst string, require bool, cred *syscall.C
 		}
 	}
 	if require && len(CredentialRelPaths(provider)) > 0 && len(present) == 0 {
-		return classified(provider, "auth-source", AuthenticationRequired, "subscription authentication is required")
+		return classified(provider, "auth-source", AuthenticationRequired, signInRequired)
 	}
 	if len(present) == 0 {
 		return nil
 	}
 	if err := removeAbsentCredentials(dst, CredentialRelPaths(provider), present); err != nil {
-		return classified(provider, "runtime", LaunchFailed, credentialMessage(err, "subscription auth state could not be projected"))
+		return classified(provider, "runtime", LaunchFailed, credentialMessage(err, signInSaveFailure))
 	}
 	return nil
 }
@@ -280,7 +288,7 @@ func CredentialDigest(provider, root string) (string, error) {
 			continue
 		}
 		if err != nil {
-			return "", classified(provider, "auth", LaunchFailed, credentialMessage(err, "authentication state could not be verified"))
+			return "", classified(provider, "auth", LaunchFailed, credentialMessage(err, signInReadFailure))
 		}
 		sum := sha256.Sum256(body)
 		zero(body)
@@ -295,15 +303,15 @@ func projectCredentialFile(provider, src, dst, rel string, cred *syscall.Credent
 		return false, nil
 	}
 	if err != nil {
-		return false, classified(provider, "runtime", LaunchFailed, credentialMessage(err, "subscription auth state could not be projected"))
+		return false, classified(provider, "runtime", LaunchFailed, credentialMessage(err, signInSaveFailure))
 	}
 	body, err := readConfinedCredential(src, rel)
 	if err != nil {
-		return false, classified(provider, "runtime", LaunchFailed, credentialMessage(err, "subscription auth state could not be projected"))
+		return false, classified(provider, "runtime", LaunchFailed, credentialMessage(err, signInSaveFailure))
 	}
 	if err := writeConfinedFile(dst, rel, body, cred); err != nil {
 		zero(body)
-		return false, classified(provider, "runtime", LaunchFailed, "subscription auth state could not be projected")
+		return false, classified(provider, "runtime", LaunchFailed, signInSaveFailure)
 	}
 	zero(body)
 	return true, nil
@@ -312,15 +320,15 @@ func projectCredentialFile(provider, src, dst, rel string, cred *syscall.Credent
 func credentialMessage(err error, fallback string) string {
 	switch {
 	case errors.Is(err, errCredentialSymlink):
-		return "credential path contains an unsafe symlink"
+		return "this provider's saved sign-in contains an unexpected file link, so MAR did not use it; check the provider sign-in storage in AWS"
 	case errors.Is(err, errCredentialNotRegular):
-		return "credential file is not a regular file"
+		return "this provider's saved sign-in is not a regular file; check the provider sign-in storage in AWS"
 	case errors.Is(err, errCredentialEmpty):
-		return "credential file is empty"
+		return "this provider's saved sign-in is empty; reconnect it in Connections"
 	case errors.Is(err, errCredentialTooLarge):
-		return "credential file exceeds size limit"
+		return "this provider's saved sign-in is larger than MAR accepts; reconnect it in Connections"
 	case errors.Is(err, errCredentialPath):
-		return "credential path is invalid"
+		return "this provider's saved sign-in location is invalid; check the provider sign-in storage in AWS"
 	default:
 		return fallback
 	}

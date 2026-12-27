@@ -219,7 +219,7 @@ test("sign-in stays disabled while a slow GitHub handoff is still pending", asyn
   expect(pending.text).toContain("Connecting to GitHub…");
   expect(pending.recoveryVisible).toBe(true);
   expect(posts).toBe(1);
-  await page.unrouteAll({ behavior: "ignoreErrors" });
+  // Leave the POST held: unrouting would send it and wait for its navigation.
 });
 
 test("a stopped sign-in handoff recovers through an explicit page reload", async ({

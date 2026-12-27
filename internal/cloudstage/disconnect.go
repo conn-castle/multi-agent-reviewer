@@ -37,7 +37,7 @@ func disconnectProvider(ctx context.Context, req AuthRequest) (Outcome, error) {
 		}
 	}
 	if err != nil {
-		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.ArtifactTransfer, "credential-store", "Credential removal could not be confirmed; retry disconnect before reconnecting", artifacts.ServiceFailure(ctx, "CredentialStore", "Disconnect", req.Provider, err))
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.ArtifactTransfer, "credential-store", "MAR could not confirm that the saved sign-in was removed; disconnect again before reconnecting", artifacts.ServiceFailure(ctx, "CredentialStore", "Disconnect", req.Provider, err))
 	}
 	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {

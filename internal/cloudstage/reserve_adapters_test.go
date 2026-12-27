@@ -97,7 +97,7 @@ func recorded(provider string, r adapterReview) adapterReview {
 }
 
 // reserveTimeout is what a review records once the reserve's bound has fired.
-var reserveTimeout = adapterReview{Outcome: Outcome{Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "native work deadline exceeded"}, Reason: "deadline_reserve", Ran: true}
+var reserveTimeout = adapterReview{Outcome: Outcome{Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "the provider did not finish within the time allowed"}, Reason: "deadline_reserve", Ran: true}
 
 // mainTimeout is what main records when a native timeout stops review.
 func mainTimeout(phase string) adapterReview {
@@ -105,7 +105,7 @@ func mainTimeout(phase string) adapterReview {
 }
 
 // mainLaunchFailure is what main records when a native timeout prevents start.
-var mainLaunchFailure = adapterReview{Outcome: Outcome{Status: StatusRecorded, Classification: "launch_failed", Phase: "process", Message: "native process could not start"}, Ran: true}
+var mainLaunchFailure = adapterReview{Outcome: Outcome{Status: StatusRecorded, Classification: "launch_failed", Phase: "process", Message: "the provider's tool could not start; check that it is installed and executable in the MAR worker image"}, Ran: true}
 
 // Once the reserve's bound has fired, a failed review records the reserve
 // timeout whatever its adapter returns, at process start and mid-run. A native
@@ -157,7 +157,7 @@ func TestReserveFiredRecordsReserveTimeoutForEveryAdapter(t *testing.T) {
 					t.Errorf("%s under the native timeout = %+v, want main's %+v", point.name, got, want)
 				}
 			}
-			own := recorded(tc.provider, adapterReview{Outcome: Outcome{Status: StatusRecorded, Classification: "native_failed", Phase: tc.phase, Message: "native process exited nonzero"}, Reason: "native_exit_nonzero", Ran: true})
+			own := recorded(tc.provider, adapterReview{Outcome: Outcome{Status: StatusRecorded, Classification: "native_failed", Phase: tc.phase, Message: "the provider's tool stopped with an error"}, Reason: "native_exit_nonzero", Ran: true})
 			own.Diagnostic = own.Diagnostic.(string) + " (exit code 2)"
 			if got := review(reserve, exits, true); got != own {
 				t.Errorf("failure before the cutoff = %+v, want its own %+v", got, own)
@@ -197,7 +197,7 @@ func TestReserveDuringGrokSetupRecordsReserveTimeout(t *testing.T) {
 		{"deadline_reserve", func(ctx context.Context) context.Context { return WithNativeDeadline(ctx, time.Now().Add(bound)) }, recorded(reviewer.Grok, notStarted(reserveTimeout))},
 		{"native_timeout", func(ctx context.Context) context.Context {
 			return nativeTimeout(bound)(WithNativeDeadline(ctx, time.Now().Add(2*bound)))
-		}, recorded(reviewer.Grok, adapterReview{Outcome: Outcome{Status: StatusRecorded, Classification: "launch_failed", Phase: "runtime", Message: "private Git configuration could not be created"}})},
+		}, recorded(reviewer.Grok, adapterReview{Outcome: Outcome{Status: StatusRecorded, Classification: "launch_failed", Phase: "runtime", Message: "MAR could not prepare Git settings for Grok; check the task's disk space and permissions"}})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_ = os.Remove(marker)
@@ -258,7 +258,7 @@ func TestReserveTimeoutKeepsSecondaryFailures(t *testing.T) {
 		t.Fatalf("secondary_failures = %v, want main's %v", completion["secondary_failures"], mainCompletion["secondary_failures"])
 	}
 	_, mainSecondary, _ := strings.Cut(mainFailure, "; ")
-	if want := got.Diagnostic.(string) + "; " + mainSecondary; !strings.Contains(mainSecondary, "replaced the shared credential link") || failure != want {
+	if want := got.Diagnostic.(string) + "; " + mainSecondary; !strings.Contains(mainSecondary, "could not confirm that this provider's updated sign-in was saved") || failure != want {
 		t.Fatalf("manifest failure = %q, want %q", failure, want)
 	}
 }

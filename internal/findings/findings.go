@@ -260,7 +260,7 @@ func RunConsolidate(ctx context.Context, n Agent, work PipelineWork, sources []P
 		return result, err
 	}
 	if reviewer.ContainsCredential(body) {
-		return result, classified(reviewer.CredentialDetected, "output", "published review withheld for credential safety")
+		return result, classified(reviewer.CredentialDetected, "output", "the review appeared to contain a credential, so MAR did not publish it")
 	}
 	result.Final = &CanonicalResult{Review: review, Canonical: body}
 	return result, nil

@@ -22,7 +22,7 @@ func TestSafeDiagnosticShowsEachJoinedFailure(t *testing.T) {
 		"*fmt.wrapErrors":   fmt.Errorf("raw provider text: %w; %w", first, second),
 		"*errors.joinError": errors.Join(errors.New("raw provider text"), first),
 	} {
-		if got := SafeDiagnostic(wrapped); got != "dependency failure ("+name+")" {
+		if got := SafeDiagnostic(wrapped); got != "unexpected error ("+name+")" {
 			t.Fatalf("%s: %q", name, got)
 		}
 	}

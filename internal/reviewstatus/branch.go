@@ -345,7 +345,7 @@ func writeWarnings(summary *strings.Builder, run prepare.Manifest, runID string,
 	if len(doc.Warnings) == 0 {
 		return
 	}
-	fmt.Fprintf(summary, "- **Fidelity warnings:** %d advisory; the review was published normally. A model judged that these normalized comments may differ in meaning from their source; they are not verified defects.\n", len(doc.Warnings))
+	fmt.Fprintf(summary, "- **Fidelity warnings:** %d advisory; the review was published normally. A model judged that these comments may differ in meaning from the reviewer's original wording; they are not confirmed errors.\n", len(doc.Warnings))
 	for i, w := range doc.Warnings {
 		if i == maxListedWarnings {
 			fmt.Fprintf(summary, "  - …and %d more.\n", len(doc.Warnings)-maxListedWarnings)
@@ -358,5 +358,5 @@ func writeWarnings(summary *strings.Builder, run prepare.Manifest, runID string,
 		key := manifests.ReviewerKey(w.Provider, w.ReviewerID)
 		fmt.Fprintf(summary, "  - Finding %s from %s: %s.\n", findings.EscapeMarkdown(w.FindingID), findings.EscapeMarkdown(run.ReviewerDisplay(key)), role)
 	}
-	fmt.Fprintf(summary, "  Reasons and source evidence are retained privately for run `%s`; ask the operator to inspect them.\n", runID)
+	fmt.Fprintf(summary, "  The reasons and original wording are saved privately for run `%s`; ask the operator for them.\n", runID)
 }

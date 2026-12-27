@@ -24,6 +24,12 @@ import (
 
 const licensePrefix = "/multi-agent-reviewer/license/"
 
+const (
+	licenseAccountChanged = "This installation is connected to a different MAR account than before. Reconnect using the original account."
+	invalidLicenseState   = "The saved MAR account connection is invalid. Ask your AWS operator to check the management logs."
+	licenseCleanupPending = "The connection is confirmed. MAR still needs to remove a saved credential it no longer uses; refresh this page to finish."
+)
+
 type licenseParameters interface {
 	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
 	PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error)
@@ -97,7 +103,7 @@ func (p *LicenseConnection) cacheStore() (LicenseCacheStore, error) {
 func uuid() string {
 	var b [16]byte
 	if _, e := rand.Read(b[:]); e != nil {
-		panic("secure random installation identity is unavailable")
+		panic("MAR could not create an installation ID; retry shortly")
 	}
 	b[6] = (b[6] & 15) | 64
 	b[8] = (b[8] & 63) | 128
@@ -110,10 +116,10 @@ func (p *LicenseConnection) read(ctx context.Context, name string) (string, erro
 		return "", ErrMissing
 	}
 	if e != nil {
-		return "", fail("license_secret_read_failed", "Private licensing storage could not be read.", e)
+		return "", fail("license_secret_read_failed", "The saved MAR account connection could not be read. Retry shortly.", e)
 	}
 	if out == nil || out.Parameter == nil || out.Parameter.Type != ssmtypes.ParameterTypeSecureString || aws.ToString(out.Parameter.Value) == "" {
-		return "", fail("license_secret_invalid", "Private licensing storage is invalid.", nil)
+		return "", fail("license_secret_invalid", "The saved MAR account connection is damaged. Ask your AWS operator to check the management logs.", nil)
 	}
 	return aws.ToString(out.Parameter.Value), nil
 }
@@ -128,7 +134,7 @@ func (p *LicenseConnection) saveSecret(ctx context.Context, name, value string) 
 	if readErr == nil && saved == value {
 		return nil
 	}
-	return fail("license_secret_write_failed", "The private licensing credential could not be saved. Refresh before retrying.", e)
+	return fail("license_secret_write_failed", "Your MAR account connection could not be saved. Refresh this page before trying again.", e)
 }
 
 // SeedLicenseIdentity binds a browser install to the declaration reserved on
@@ -136,14 +142,14 @@ func (p *LicenseConnection) saveSecret(ctx context.Context, name, value string) 
 func SeedLicenseIdentity(ctx context.Context, parameters licenseParameters, id string) error {
 	identityPattern := regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
 	if !identityPattern.MatchString(id) {
-		return fail("license_identity_invalid", "The website installation identity is invalid. Restart from the MAR website.", nil)
+		return fail("license_identity_invalid", "The installation ID from the MAR website is invalid. Start again from the MAR website.", nil)
 	}
 	connection := &LicenseConnection{Parameters: parameters}
 	err := connection.saveSecret(ctx, licensePrefix+"installation", id)
 	if err != nil {
 		saved, readErr := connection.read(ctx, licensePrefix+"installation")
 		if readErr == nil && saved != id && identityPattern.MatchString(saved) {
-			return fail("license_identity_conflict", "This AWS setup already belongs to a saved installation. Use Retry installation at https://multiagentreviewer.com/install?installation="+saved+" with its original administrator and release. The saved identity and credentials were retained.", err)
+			return fail("license_identity_conflict", "This AWS setup already belongs to a saved installation. Use Retry installation at https://multiagentreviewer.com/install?installation="+saved+" with its original administrator and release. Your saved installation and sign-ins were kept.", err)
 		}
 	}
 	return err
@@ -167,7 +173,7 @@ func (p *LicenseConnection) initial(ctx context.Context) (Record, error) {
 		return Record{}, e
 	}
 	if len(id) != 36 {
-		return Record{}, fail("license_identity_invalid", "The saved installation identity is invalid.", nil)
+		return Record{}, fail("license_identity_invalid", "The saved installation ID is invalid. Ask your AWS operator to check the management logs.", nil)
 	}
 	r = Record{License: &licenseState{Installation: id, Connection: "unlinked"}}
 	if e = p.Store.Create(ctx, "licensing", "state", r); errors.Is(e, ErrExists) {
@@ -217,14 +223,14 @@ func (p *LicenseConnection) locked(ctx context.Context, run func(context.Context
 }
 func (p *LicenseConnection) cleanup(ctx context.Context, r Record) (Record, error) {
 	if r.License == nil {
-		return r, errors.New("the saved licensing metadata is invalid")
+		return r, errors.New("the saved MAR account connection is invalid; check the management logs")
 	}
 	state := *r.License
 	for _, name := range state.Cleanup {
 		_, e := p.Parameters.DeleteParameter(ctx, &ssm.DeleteParameterInput{Name: aws.String(name)})
 		var missing *ssmtypes.ParameterNotFound
 		if e != nil && !errors.As(e, &missing) {
-			return r, fail("license_secret_cleanup_failed", "The connection is confirmed, but obsolete private credential cleanup needs another refresh.", e)
+			return r, fail("license_secret_cleanup_failed", licenseCleanupPending, e)
 		}
 	}
 	if len(state.Cleanup) > 0 {
@@ -250,12 +256,12 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 			return e
 		}
 		if r.License == nil {
-			return fail("license_state_invalid", "The saved connection metadata is invalid.", nil)
+			return fail("license_state_invalid", invalidLicenseState, nil)
 		}
 		r, e = p.cleanup(ctx, r)
 		if e != nil {
 			if r.License != nil && r.License.Connection == "connected" {
-				view = licenseView{State: "Previously confirmed connection", Message: "Obsolete private credential cleanup needs another refresh. Your saved connection and original trial are retained.", Use: r.License.Use, Status: r.License.Status}
+				view = licenseView{State: "Previously confirmed connection", Message: "MAR still needs to remove a saved credential it no longer uses; refresh this page to finish. Your saved connection and original trial are unchanged.", Use: r.License.Use, Status: r.License.Status}
 			}
 			return e
 		}
@@ -358,7 +364,7 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 					if _, e = p.update(ctx, r, state); e != nil {
 						return e
 					}
-					view = licenseView{State: "Connection needs approval again", Message: "This private delivery is no longer valid. Reconnect to the same MAR account; setup and original trial are retained."}
+					view = licenseView{State: "Connection needs approval again", Message: "This approval can no longer be used. Reconnect to the same MAR account; your setup and original trial are unchanged."}
 					return nil
 				}
 				return e
@@ -392,7 +398,7 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 			}
 			view = connectedLicenseView(state.Use, state.Status)
 			if _, e = p.cleanup(ctx, r); e != nil {
-				view.Message = "The connection is confirmed. Obsolete private credential cleanup needs another refresh."
+				view.Message = licenseCleanupPending
 				return e
 			}
 			view.detailsPending = true
@@ -414,7 +420,7 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 
 func (p *LicenseConnection) viewActive(ctx context.Context, r Record) (licenseView, error) {
 	if r.License == nil {
-		return licenseView{}, fail("license_state_invalid", "The saved connection metadata is invalid.", nil)
+		return licenseView{}, fail("license_state_invalid", invalidLicenseState, nil)
 	}
 	state := *r.License
 	key, err := p.read(ctx, licensePrefix+"key/"+state.KeyAttempt)
@@ -503,7 +509,7 @@ func (p *LicenseConnection) EvaluateReview(ctx context.Context, req ReviewAdmiss
 		return ReviewAdmissionDecision{}, stateErr
 	}
 	if r.License == nil {
-		return ReviewAdmissionDecision{}, fail("license_state_invalid", "The saved connection metadata is invalid.", nil)
+		return ReviewAdmissionDecision{}, fail("license_state_invalid", invalidLicenseState, nil)
 	}
 	state := *r.License
 	if state.Connection == "" || state.Connection == "unlinked" || state.KeyAttempt == "" {
@@ -642,11 +648,11 @@ func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Re
 		}, nil
 	}
 	if cache.PendingTrialStart == nil {
-		return ReviewAdmissionDecision{}, fail("license_cache_invalid", "Pending trial start could not be persisted.", nil)
+		return ReviewAdmissionDecision{}, fail("license_cache_invalid", "The trial start could not be saved. Retry shortly.", nil)
 	}
 	startedAt, parseErr := time.Parse(time.RFC3339Nano, cache.PendingTrialStart.StartedAt)
 	if parseErr != nil {
-		return ReviewAdmissionDecision{}, fail("license_cache_invalid", "Saved pending trial timestamp is invalid.", parseErr)
+		return ReviewAdmissionDecision{}, fail("license_cache_invalid", "The saved trial start time is invalid. Ask your AWS operator to check the management logs.", parseErr)
 	}
 
 	activated, startErr := p.Client.StartTrial(ctx, key, cache.PendingTrialStart.OperationID, startedAt)
@@ -703,7 +709,7 @@ func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Re
 	}
 
 	if activated.AccountID != state.AccountID {
-		return ReviewAdmissionDecision{Allowed: false, Reason: "license_account_mismatch"}, fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
+		return ReviewAdmissionDecision{Allowed: false, Reason: "license_account_mismatch"}, fail("license_account_changed", licenseAccountChanged, nil)
 	}
 	if state.Use != activated.Use || state.Status != activated.Status {
 		state.Use = activated.Use
@@ -852,11 +858,11 @@ func (p *LicenseConnection) syncConnectedLicense(ctx context.Context, r Record, 
 
 func (p *LicenseConnection) syncConnectedLicenseAttempt(ctx context.Context, r Record, key string, lic licensing.License, now time.Time, allowCommercialRetry bool) (Record, licensing.License, error) {
 	if r.License == nil {
-		return r, licensing.License{}, fail("license_state_invalid", "The saved connection metadata is invalid.", nil)
+		return r, licensing.License{}, fail("license_state_invalid", invalidLicenseState, nil)
 	}
 	state := *r.License
 	if lic.AccountID != state.AccountID {
-		return r, licensing.License{}, fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
+		return r, licensing.License{}, fail("license_account_changed", licenseAccountChanged, nil)
 	}
 	if state.Use != lic.Use || state.Status != lic.Status || state.Connection != "connected" {
 		state.Use = lic.Use
@@ -923,7 +929,7 @@ func (p *LicenseConnection) syncConnectedLicenseAttempt(ctx context.Context, r R
 					return r, lic, refErr
 				}
 				if refreshed.AccountID != state.AccountID {
-					return r, licensing.License{}, fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
+					return r, licensing.License{}, fail("license_account_changed", licenseAccountChanged, nil)
 				}
 				if !allowCommercialRetry && refreshed.Use == "commercial" && refreshed.Status == "trial_not_started" {
 					return r, lic, startErr
@@ -942,7 +948,7 @@ func (p *LicenseConnection) syncConnectedLicenseAttempt(ctx context.Context, r R
 			}
 		}
 		if activated.AccountID != state.AccountID {
-			return r, licensing.License{}, fail("license_account_changed", "The saved connection resolved to another MAR account.", nil)
+			return r, licensing.License{}, fail("license_account_changed", licenseAccountChanged, nil)
 		}
 		lic = activated
 		if state.Use != lic.Use || state.Status != lic.Status {
@@ -992,7 +998,7 @@ func (p *LicenseConnection) recordCacheDenial(ctx context.Context, state license
 func (p *LicenseConnection) ensurePendingTrialStart(ctx context.Context, state licenseState, now time.Time) (LicenseCache, error) {
 	return p.updateCacheForAttempt(ctx, state.KeyAttempt, true, func(current *LicenseCache) (LicenseCache, bool, error) {
 		if current == nil || current.KeyAttempt != state.KeyAttempt {
-			return LicenseCache{}, false, fail("license_cache_missing", "Cannot record pending trial start without a connected license cache.", nil)
+			return LicenseCache{}, false, fail("license_cache_missing", "The trial cannot start until this installation is connected to a MAR account.", nil)
 		}
 		if current.Outcome != "license" || current.License == nil {
 			return *current, false, nil
@@ -1254,7 +1260,7 @@ func installationUpdateDetails(summary *lifecycle.Summary) licensing.UpdateDetai
 // are shared with explicit reconnection. It never starts a trial or a review.
 func (p *LicenseConnection) ConnectSetup(ctx context.Context, installation, release, proof, label string) error {
 	if p.SignSetup == nil {
-		return fail("license_setup_identity_unavailable", "Trusted AWS setup identity is not configured.", nil)
+		return fail("license_setup_identity_unavailable", "The AWS setup role is not configured for this installation. Ask your AWS operator to check the installation.", nil)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -1310,7 +1316,7 @@ func (p *LicenseConnection) connectSetup(ctx context.Context, installation, rele
 	if pending := r.License.Pending; pending != nil {
 		expires, err := time.Parse(time.RFC3339Nano, pending.Expires)
 		if err != nil {
-			return fail("license_attempt_invalid", "The saved setup delivery is invalid.", err)
+			return fail("license_attempt_invalid", "The saved connection from setup is invalid. Retry setup.", err)
 		}
 		if !expires.After(time.Now()) {
 			if _, err := p.view(ctx, false, "", false); err != nil {
@@ -1347,7 +1353,7 @@ func (p *LicenseConnection) connectSetup(ctx context.Context, installation, rele
 		return nil
 	}
 	if r.License == nil || r.License.Pending == nil {
-		return fail("license_attempt_invalid", "The private setup delivery could not be saved.", nil)
+		return fail("license_attempt_invalid", "The connection from setup could not be saved. Retry setup.", nil)
 	}
 	digest := sha256.Sum256([]byte(proof))
 	identity, err := p.SignSetup(ctx, installation+":"+release+":"+r.License.Pending.ID+":"+hex.EncodeToString(digest[:]))

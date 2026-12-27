@@ -115,7 +115,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		return failed(errors.New("invalid preparation mode"))
 	}
 	if input.Execution == "" || input.ExecutionDeadline == "" || input.StageStartedAt.IsZero() || input.RedriveCount < 0 || check == nil {
-		return failed(errors.New("original preparation identity or budget missing"))
+		return failed(errors.New("the preparation request is missing its attempt ID or start time"))
 	}
 	phase = "original_budget"
 	runtime, ok := ctx.Deadline()
@@ -125,7 +125,7 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 		return failed(err)
 	}
 	if !ok {
-		return failed(errors.New("preparation runtime deadline missing"))
+		return failed(errors.New("the preparation step has no time limit"))
 	}
 	deadline, reason, cause := stageDeadline(ctx, runtime, input.StageStartedAt, 900*time.Second, 5*time.Second)
 	// Keep the final generation/liveness check's canonical request budget.
@@ -178,13 +178,13 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 	}
 	phase = "cleanup_workspaces"
 	if err := cleanWorkspaces(scratch); err != nil {
-		return failed(errors.New("preparation workspace cleanup failed"))
+		return failed(errors.New("MAR could not delete the temporary preparation folder"))
 	}
 	phase = "create_workspace"
 	root, err := os.MkdirTemp(scratch, "mar-prepare-")
 	if err != nil {
 		host.CapacityCheck = cloudstage.IsStorageExhausted
-		return failed(cloudstage.ClassifyPreparationCapacity(ctx, []byte(input.Request), host, scratch, failure.Wrap("preparation workspace could not be created", err)))
+		return failed(cloudstage.ClassifyPreparationCapacity(ctx, []byte(input.Request), host, scratch, failure.Wrap("MAR could not create a temporary preparation folder; check disk space", err)))
 	}
 	defer func() {
 		if cleanup := os.RemoveAll(root); cleanup != nil {
@@ -195,11 +195,11 @@ func handlePreparation(ctx context.Context, input preparationInput, mode, scratc
 			}
 			slog.ErrorContext(context.WithoutCancel(ctx), "preparation_workspace_cleanup_failed", attrs...)
 			if err == nil {
-				err = messages.InvokeResponse_Error{Type: "PreparationFailed", Message: "preparation workspace cleanup failed"}
+				err = messages.InvokeResponse_Error{Type: "PreparationFailed", Message: "MAR could not delete the temporary preparation folder"}
 			} else {
 				var primary messages.InvokeResponse_Error
 				if errors.As(err, &primary) {
-					primary.Message += "; preparation workspace cleanup failed"
+					primary.Message += "; MAR could not delete the temporary preparation folder"
 					err = primary
 				}
 			}
@@ -242,7 +242,7 @@ func (s checkedStore) ExactObjectExists(ctx context.Context, bucket, key string)
 		return false, err
 	}
 	if !probed {
-		return false, errors.New("preparation store cannot prove object absence")
+		return false, errors.New("MAR could not check whether the saved code already exists in S3")
 	}
 	return present, nil
 }
@@ -279,7 +279,7 @@ func mintGitHubToken(ctx context.Context, parameters *ssm.Client, owner, repo st
 		return "", artifacts.ServiceFailure(ctx, "SSM", "GetParameter", parameter, err)
 	}
 	if out == nil || out.Parameter == nil || aws.ToString(out.Parameter.Value) == "" {
-		return "", failure.New("GitHub key unavailable")
+		return "", failure.New("MAR could not read the GitHub App private key; check SSM permissions")
 	}
 	app, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_APP_ID"), 10, 64)
 	installation, _ := strconv.ParseInt(os.Getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)

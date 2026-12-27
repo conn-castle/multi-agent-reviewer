@@ -138,7 +138,7 @@ func (c Config) resolvedBinary(provider, defaultName, containerPath string) (str
 		Provider:       provider,
 		Classification: LaunchFailed,
 		Phase:          "resolve-binary",
-		Message:        "native CLI is not available",
+		Message:        "the provider's command-line tool is not installed; check the MAR worker image",
 	}
 }
 
@@ -152,7 +152,7 @@ func (c Config) resolvedAuth(provider string) (string, error) {
 			Provider:       provider,
 			Classification: AuthenticationRequired,
 			Phase:          "auth-source",
-			Message:        "subscription auth source is absent",
+			Message:        "no saved sign-in was found for this provider; connect it in Connections",
 		}
 	}
 	if !filepath.IsAbs(src) {
@@ -160,7 +160,7 @@ func (c Config) resolvedAuth(provider string) (string, error) {
 			Provider:       provider,
 			Classification: InvalidRequest,
 			Phase:          "auth-source",
-			Message:        "auth source must be an absolute path",
+			Message:        "the saved sign-in folder (REVIEWER_AUTH_SOURCE) must be an absolute path",
 		}
 	}
 	info, err := os.Lstat(src)
@@ -169,7 +169,7 @@ func (c Config) resolvedAuth(provider string) (string, error) {
 			Provider:       provider,
 			Classification: AuthenticationRequired,
 			Phase:          "auth-source",
-			Message:        "subscription auth source is absent",
+			Message:        "no saved sign-in was found for this provider; connect it in Connections",
 		}
 	}
 	return src, nil
@@ -185,7 +185,7 @@ func (c Config) resolvedRuntime(provider string) (string, error) {
 			Provider:       provider,
 			Classification: LaunchFailed,
 			Phase:          "runtime",
-			Message:        "private runtime directory is required",
+			Message:        "the private work folder (REVIEWER_RUNTIME) is not set",
 		}
 	}
 	if !filepath.IsAbs(root) {
@@ -193,7 +193,7 @@ func (c Config) resolvedRuntime(provider string) (string, error) {
 			Provider:       provider,
 			Classification: InvalidRequest,
 			Phase:          "runtime",
-			Message:        "runtime directory must be an absolute path",
+			Message:        "the private work folder (REVIEWER_RUNTIME) must be an absolute path",
 		}
 	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -201,7 +201,7 @@ func (c Config) resolvedRuntime(provider string) (string, error) {
 			Provider:       provider,
 			Classification: LaunchFailed,
 			Phase:          "runtime",
-			Message:        "private runtime directory could not be created",
+			Message:        privateFolderFailure,
 		}
 	}
 	return root, nil

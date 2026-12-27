@@ -199,7 +199,7 @@ func (c *ModelCatalog) Views(ctx context.Context, force, trigger bool) ([]catalo
 				slog.ErrorContext(ctx, "model_catalog_request_failed", "provider", p, "reason", "catalog_unavailable", logctx.CauseOf(readErr).Attr())
 				err = errors.Join(err, readErr)
 			}
-			views = append(views, catalogView{Provider: p, Models: cached.Choices.Models, Efforts: cached.Choices.Efforts, Updated: cached.Updated, Failed: true, Message: "Deployment model metadata could not be read. Previous choices are retained; retry shortly."})
+			views = append(views, catalogView{Provider: p, Models: cached.Choices.Models, Efforts: cached.Choices.Efforts, Updated: cached.Updated, Failed: true, Message: "The current model list could not be read. Your previous choices are still available; retry shortly."})
 		}
 		return views, err
 	}

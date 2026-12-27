@@ -202,7 +202,7 @@ func TestCatalogResponseWriteFailureUsesWorkspaceLog(t *testing.T) {
 		imagesErr     error
 	}{
 		{"readable catalog", "Model choices are refreshed automatically each day.", 200, nil},
-		{"unavailable images", "Deployment model metadata could not be read. Previous choices are retained; retry shortly.", 503, errors.New("private image dependency failure")},
+		{"unavailable images", "The current model list could not be read. Your previous choices are still available; retry shortly.", 503, errors.New("private image dependency failure")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, cloud := connectionFixture(t)

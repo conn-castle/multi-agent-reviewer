@@ -82,7 +82,7 @@ func TestReportingFailuresAreClassifiedAndAuthored(t *testing.T) {
 		h.execution.description.Status = types.ExecutionStatusFailed
 		logs := captureLogs(t)
 		_, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
-		assertClassified(t, err, reviewer.InvalidOutput, "report", "reviewer codex completion does not match the run: successful reviewer input does not match run manifest")
+		assertClassified(t, err, reviewer.InvalidOutput, "report", "reviewer codex result does not match this run: the reviewer did not review the code saved for this run")
 		// The returned failure is review_status_update_failed's; it is not logged twice.
 		if strings.Contains(logs.String(), "review_evidence_unavailable") {
 			t.Fatalf("returned failure also logged as invalid evidence: %s", logs)

@@ -69,7 +69,7 @@ func (s Store) AcceptPaused(ctx context.Context, i Intent, epoch int64) error {
 
 func (s Store) accept(ctx context.Context, i Intent, pausedEpoch *int64, expires bool) error {
 	if i.RepositoryID <= 0 || i.Pull <= 0 || i.Repository == "" || i.Delivery == "" || len(i.Delivery) > 128 || i.InstallationID <= 0 {
-		return errors.New("waiting request identity is invalid")
+		return errors.New("the waiting review request has an invalid ID")
 	}
 	deliveryKey := "delivery/" + fingerprint(i.Delivery)
 	request := i
@@ -114,7 +114,7 @@ func (s Store) accept(ctx context.Context, i Intent, pausedEpoch *int64, expires
 			return nil
 		}
 		if !maintenance.Conflict(e) {
-			return fmt.Errorf("waiting request was not durably accepted: %w", e)
+			return fmt.Errorf("the waiting review request could not be saved: %w", e)
 		}
 		if pausedEpoch != nil {
 			st, read := s.Read(ctx)
@@ -126,7 +126,7 @@ func (s Store) accept(ctx context.Context, i Intent, pausedEpoch *int64, expires
 			}
 		}
 	}
-	return errors.New("waiting request remained busy; acceptance was not confirmed")
+	return errors.New("the waiting review request was busy, so MAR could not confirm that it was saved; retry shortly")
 }
 
 // PendingCount is display-only. Count server-side without decoding intent
@@ -164,7 +164,7 @@ func (s Store) Pending(ctx context.Context) ([]Intent, error) {
 		d, ok := row["data"].(*types.AttributeValueMemberS)
 		var i Intent
 		if !ok || json.Unmarshal([]byte(d.Value), &i) != nil || i.Revision <= 0 {
-			invalid = append(invalid, errors.New("invalid waiting request record remains retained; inspect customer lifecycle storage"))
+			invalid = append(invalid, errors.New("a saved waiting review request is damaged and was kept; check the lifecycle table in DynamoDB"))
 			continue
 		}
 		result = append(result, i)

@@ -330,9 +330,9 @@ func TestIncompleteEvidenceNotesFollowReviewAndNormalizeStatus(t *testing.T) {
 
 	got := h.report(t).Output.Summary
 	want := "- **codex:** finished successfully\n" +
-		"- **codex diagnostics:** incomplete capture; inspect the private Review result for this attempt.\n" +
+		"- **codex logs:** some logs from this run were not saved; the operator can check the private Review result for this attempt.\n" +
 		"- **codex Normalize:** finished successfully\n" +
-		"- **codex Normalize diagnostics:** incomplete capture; inspect the private Normalize result for this attempt."
+		"- **codex Normalize logs:** some logs from this run were not saved; the operator can check the private Normalize result for this attempt."
 	if !strings.Contains(got, want) {
 		t.Fatalf("diagnostics notes must follow their stage status:\n%s", got)
 	}
@@ -550,8 +550,8 @@ func TestOperationalOutcomes(t *testing.T) {
 		want, detail         string
 	}{
 		{"success", "success", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "success", "Review completed"},
-		{"login", "authentication_required", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "action_required", "login required"},
-		{"native timeout", "timed_out", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "failure", "timed out"},
+		{"login", "authentication_required", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "action_required", "sign-in required"},
+		{"native timeout", "timed_out", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "failure", "ran out of time before finishing"},
 		{"normalization failure", "success", "invalid_output", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "failure", "no review published"},
 		{"publication failure", "success", "success", types.ExecutionStatusFailed, types.HistoryEventTypeTaskFailed, "failure", "**Publish:** failed"},
 		{"workflow timeout", "success", "success", types.ExecutionStatusTimedOut, types.HistoryEventTypeTaskTimedOut, "timed_out", "workflow timed out"},
@@ -641,7 +641,7 @@ func TestFourReviewerCompletedReportLogBudget(t *testing.T) {
 // normalization, so nothing published. The Check must ask for operator action and
 // name the limited findings agent instead of a generic provider-process failure.
 func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
-	for _, operation := range []string{"extraction", "combination"} {
+	for _, operation := range []string{"extraction", "combination", "blocked combination"} {
 		t.Run(operation, func(t *testing.T) {
 			h := newHarness(t)
 			h.r.ManagementURL = "https://management.example.test"
@@ -655,7 +655,7 @@ func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
 			for i := range h.input.Providers {
 				h.provider(i, "success")
 				var err error
-				if operation == "extraction" {
+				if operation != "combination" {
 					err = &reviewer.Error{Classification: reviewer.UsageLimit, Message: "fixture subscription limit"}
 				}
 				h.normalization(i, err)
@@ -668,9 +668,20 @@ func TestStageFailuresLinkToSelectedProviderAccounts(t *testing.T) {
 				h.objects[manifests.ConsolidateResultPath(normID)] = testevidence.Gzip(h.t, result)
 				want = reviewer.Grok
 			}
+			consolidate := "**Consolidate"
+			if operation == "blocked combination" { // Grok never ran, so its account is not the problem.
+				var ids []stage.ProviderAttemptIdentity
+				for _, p := range h.input.Providers {
+					ids = append(ids, stage.ProviderAttemptIdentity{Provider: p.Provider, ReviewerID: p.ReviewerID, AttemptID: p.ProviderAttemptID})
+				}
+				if r := stage.ExecuteConsolidate(t.Context(), stage.ConsolidateRequest{Store: h.store, Bucket: h.input.Bucket, RunID: runID, ConsolidationAttemptID: normID, Providers: ids}); reviewer.Classify(r.Err) != reviewer.UsageLimit {
+					t.Fatalf("blocked Consolidate: %+v", r)
+				}
+				consolidate = "**Consolidate:** could not run because Normalize did not produce a usable result"
+			}
 			h.execution.description.Status = types.ExecutionStatusSucceeded
 			check := h.report(t)
-			if check.Conclusion != "action_required" || !strings.Contains(check.Output.Summary, "/connections/"+want+")") || strings.Contains(check.Output.Summary, "/connections/codex") {
+			if check.Conclusion != "action_required" || !strings.Contains(check.Output.Summary, " ("+findings.ProviderHeading(want)+"):** ") || !strings.Contains(check.Output.Summary, "/connections/"+want+")") || strings.Count(check.Output.Summary, "/connections/") != 1 || !strings.Contains(check.Output.Summary, consolidate) {
 				t.Fatalf("wrong stage account guidance: %+v", check)
 			}
 		})
@@ -691,8 +702,8 @@ func TestCodexUsageLimitDuringNormalizationRequiresAction(t *testing.T) {
 		t.Fatalf("check = %+v", c)
 	}
 	for _, want := range []string{
-		"**claude Normalize:** subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically",
-		"Diagnostic: " + findings.LiteralMarkdown("normalizer dispatch: usage_limit: Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM"),
+		"**claude Normalize (Codex):** subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically",
+		"Diagnostic: " + findings.LiteralMarkdown("Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM"),
 		"no review published",
 	} {
 		if !strings.Contains(c.Output.Summary, want) {
@@ -716,8 +727,8 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 		{"Muse invalid reset", reviewer.Muse, "run ended with Failed: API error 429: Subscription quota exhausted. Your usage window resets at 2026-02-30T00:00:00Z. (rate_limit_error)", usageGuidance, "subscription quota was exhausted", "action_required", reviewer.UsageLimit},
 		{"Muse secret reset", reviewer.Muse, "run ended with Failed: API error 429: Subscription quota exhausted. Your usage window resets at sk-ant-api03-" + strings.Repeat("A", 24) + ". (rate_limit_error)", usageGuidance, "subscription quota was exhausted", "action_required", reviewer.UsageLimit},
 		{"Antigravity individual quota", reviewer.Antigravity, `AGY_ERROR: {"short_error":"Model request failed: Individual quota reached. Resets in 75h0m2s; private@example.test","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true,"error_id":"private-error-id"}`, usageGuidance, "vendor reports reset in 75h0m2s", "action_required", reviewer.UsageLimit},
-		{"Antigravity unknown 429", reviewer.Antigravity, "API error 429: capacity exhausted", "provider process failed — ask the operator to inspect its logs", "native process exited nonzero", "failure", reviewer.NativeFailed},
-		{"Muse reconnect", reviewer.Muse, "Your saved login is no longer valid.", "login required — ask the operator to reconnect this provider account", "Muse browser sign-in has expired; reconnect Muse", "action_required", reviewer.AuthenticationRequired},
+		{"Antigravity unknown 429", reviewer.Antigravity, "API error 429: capacity exhausted", "the provider's tool stopped with an error — ask the operator to check the logs for this run", "the provider's tool stopped with an error", "failure", reviewer.NativeFailed},
+		{"Muse reconnect", reviewer.Muse, "Your saved login is no longer valid.", "sign-in required — ask the operator to reconnect this provider in MAR Connections", "Muse browser sign-in has expired; reconnect Muse in Connections", "action_required", reviewer.AuthenticationRequired},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -791,7 +802,7 @@ func TestAntigravityStartupFailureCheckGuidance(t *testing.T) {
 	const (
 		startupMessage  = "provider failed to start before any review work began"
 		startupGuidance = "provider failed to start before this reviewer began work — rerunning is safe for this reviewer; an authorized user can start a fresh manual review in the MAR workspace, though a fresh review can repeat completed work and consume usage"
-		nativeGuidance  = "provider process failed — ask the operator to inspect its logs"
+		nativeGuidance  = "the provider's tool stopped with an error — ask the operator to check the logs for this run"
 	)
 	exit1 := 1
 	failed := func(phase, message string) error {
@@ -803,8 +814,9 @@ func TestAntigravityStartupFailureCheckGuidance(t *testing.T) {
 		want   string
 	}{
 		{"proven startup failure", failed("startup", startupMessage), startupGuidance},
-		{"proven startup failure with insufficient retry deadline", failed("startup", startupMessage+"; insufficient original deadline remained to retry"), startupGuidance},
-		{"native failure outside the startup phase", failed("print", "native process exited nonzero"), nativeGuidance},
+		{"proven startup failure without time to retry", failed("startup", startupMessage+"; not enough review time was left to try again"), startupGuidance},
+		{"startup failure saved with earlier deadline wording", failed("startup", startupMessage+"; insufficient original deadline remained to retry"), startupGuidance},
+		{"native failure outside the startup phase", failed("print", "the provider's tool stopped with an error"), nativeGuidance},
 		{"unrecognized text in the startup phase", failed("startup", "invalid model selection"), nativeGuidance},
 		{"startup failure joined with an auth-source error", reviewer.CombineRunAuthCheck(failed("startup", startupMessage),
 			&reviewer.Error{Provider: reviewer.Antigravity, Phase: "auth-source", Classification: reviewer.LaunchFailed, Message: "shared subscription credentials are missing or empty"}), nativeGuidance},
@@ -1031,7 +1043,7 @@ func TestPreparationFailureBeforeAndAfterHeadResolution(t *testing.T) {
 			if c.Head != wantHead || c.Conclusion != "failure" || h.eyes != 0 {
 				t.Fatalf("check=%+v eyes=%d", c, h.eyes)
 			}
-			if !resolved && !strings.Contains(c.Output.Summary, "does not indicate that this commit was reviewed") {
+			if !resolved && !strings.Contains(c.Output.Summary, "that commit was not reviewed") {
 				t.Fatal("missing unresolved-head explanation")
 			}
 		})
@@ -1225,7 +1237,7 @@ func TestInvalidCompletionRecordIsAnExplicitStageFailure(t *testing.T) {
 	logs.Reset()
 	h.execution.description.Status = types.ExecutionStatusFailed
 	c := h.report(t)
-	if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**claude:** invalid completion record") || strings.Contains(c.Output.Summary, "private text") {
+	if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**claude:** the saved result is damaged") || strings.Contains(c.Output.Summary, "private text") {
 		t.Fatalf("check=%+v", c)
 	}
 	// Codex's normalization, which the failed execution never recorded, is not
@@ -1245,7 +1257,7 @@ func TestStoppedExecutionLogsNoEvidenceLoss(t *testing.T) {
 	h.execution.description.Status = types.ExecutionStatusAborted
 	logs := captureLogs(t)
 	c := h.report(t)
-	if c.Conclusion != "cancelled" || !strings.Contains(c.Output.Summary, "The workflow was stopped.") || !strings.Contains(c.Output.Summary, "failed to record a completion outcome") {
+	if c.Conclusion != "cancelled" || !strings.Contains(c.Output.Summary, "The workflow was stopped.") || !strings.Contains(c.Output.Summary, "stopped without saving a result") {
 		t.Fatalf("check=%+v", c)
 	}
 	if strings.Contains(logs.String(), "review_evidence_unavailable") {
@@ -1301,7 +1313,7 @@ func TestWholeExecutionTimeoutPreservesCompletedSiblingAndMissingTail(t *testing
 	if terminal.Status != "completed" || terminal.Conclusion != "timed_out" || len(h.checks) != 1 {
 		t.Fatalf("terminal=%+v checks=%d", terminal, len(h.checks))
 	}
-	for _, text := range []string{"**codex:** finished successfully", "**claude:** failed to record a completion outcome", "**Consolidate:** did not run", "**Publish:** did not run", "workflow timed out"} {
+	for _, text := range []string{"**codex:** finished successfully", "**claude:** stopped without saving a result", "**Consolidate:** did not run", "**Publish:** did not run", "workflow timed out"} {
 		if !strings.Contains(terminal.Output.Summary, text) {
 			t.Fatalf("missing %q:\n%s", text, terminal.Output.Summary)
 		}
@@ -1580,7 +1592,7 @@ func TestInvalidConsolidationRecordIsAnExplicitStageFailure(t *testing.T) {
 	h.execution.description.Status = types.ExecutionStatusFailed
 	logs := captureLogs(t)
 	c := h.report(t)
-	if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "- **Consolidate:** invalid completion record") || strings.Contains(c.Output.Summary, "private text") {
+	if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "- **Consolidate:** the saved result is damaged") || strings.Contains(c.Output.Summary, "private text") {
 		t.Fatalf("check=%+v", c)
 	}
 	if record := oneRecord(t, logs, "review_evidence_unavailable"); record["level"] != "ERROR" || record["evidence"] != "normalization" || record["classification"] != "invalid_manifest" {

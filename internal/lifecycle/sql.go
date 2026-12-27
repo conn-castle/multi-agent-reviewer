@@ -32,7 +32,7 @@ func RunSQL(ctx context.Context, a *AWS, getenv func(string) string) error {
 		return e
 	}
 	if getenv("MAR_INIT_STACK_ARN") != st.Binding.AppStack {
-		return errors.New("schema helper stack is outside installation binding")
+		return errors.New("the database setup task belongs to a different installation")
 	}
 	if e = schemaWindow(st); e != nil {
 		return e
@@ -61,7 +61,7 @@ func RunSQL(ctx context.Context, a *AWS, getenv func(string) string) error {
 		}
 	case "migrate":
 		if st.Binding.Setup {
-			return errors.New("schema migration requires a completed installation")
+			return errors.New("the database can only be updated after installation has finished")
 		}
 		logctx.Phase(ctx, "apply_schema_migration")
 		if e = postgres.MigrateLifecycleSchema(ctx, url); e != nil {

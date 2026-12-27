@@ -38,7 +38,7 @@ type authResponse struct {
 func runAntigravityAuth(ctx context.Context, path string, env []string, handoff *authhandoff.Handoff, authRoot, workDir string) error {
 	geminiHome := filepath.Join(workDir, ".gemini")
 	if err := os.Symlink(authRoot, geminiHome); err != nil {
-		return reviewerClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "could not project Antigravity home state")
+		return reviewerClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "MAR could not prepare Antigravity's sign-in folder; check the task's disk space and permissions")
 	}
 	return runAntigravityAuthProcess(ctx, path, env, handoff, NativeCredential(), authRoot, workDir)
 }
@@ -67,7 +67,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 
 	terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 120})
 	if err != nil {
-		return authClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "native authentication could not start", err)
+		return authClass(reviewer.Antigravity, reviewer.LaunchFailed, "auth", "Antigravity sign-in could not start; check the MAR worker image", err)
 	}
 	defer terminal.Close()
 	handoff.Progress(ctx, "native_started")
@@ -102,7 +102,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 				return ctx.Err()
 			}
 			if result != nil {
-				return nativeAuthExit(reviewer.Antigravity, "native authentication failed", result)
+				return nativeAuthExit(reviewer.Antigravity, "Antigravity sign-in did not complete; start the connection again", result)
 			}
 			current, digestErr := antigravityTokenDigest(authRoot)
 			if digestErr != nil {
@@ -111,17 +111,17 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 			if submitted && current != "" && current != baseline {
 				return nil
 			}
-			return reviewerClass(reviewer.Antigravity, reviewer.AuthenticationRequired, "auth", "native authentication ended before credentials were stored")
+			return reviewerClass(reviewer.Antigravity, reviewer.AuthenticationRequired, "auth", "Antigravity sign-in ended before the account was saved; start the connection again")
 		case item := <-reads:
 			if item.err != nil {
 				if !errors.Is(item.err, io.EOF) && !errors.Is(item.err, syscall.EIO) {
-					return reviewerClass(reviewer.Antigravity, reviewer.NativeFailed, "auth", "native authentication output failed")
+					return reviewerClass(reviewer.Antigravity, reviewer.NativeFailed, "auth", "MAR could not read the Antigravity sign-in screen; start the connection again")
 				}
 				continue
 			}
 			total += len(item.body)
 			if total > antigravityPTYLimit {
-				return reviewerClass(reviewer.Antigravity, reviewer.InvalidOutput, "auth", "native authentication output exceeded the limit")
+				return reviewerClass(reviewer.Antigravity, reviewer.InvalidOutput, "auth", "the Antigravity sign-in screen returned too much output; start the connection again")
 			}
 			visible = append(visible, item.body...)
 			if len(visible) > 65536 {
@@ -130,7 +130,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 			plain := stripANSI(visible)
 			if !menuSelected && strings.Contains(plain, "Select login method:") && strings.Contains(plain, "Google OAuth") {
 				if _, err := terminal.Write([]byte{'\r'}); err != nil {
-					return reviewerClass(reviewer.Antigravity, reviewer.NativeFailed, "auth", "native authentication input failed")
+					return reviewerClass(reviewer.Antigravity, reviewer.NativeFailed, "auth", "MAR could not send input to Antigravity sign-in; start the connection again")
 				}
 				menuSelected = true
 			}
@@ -140,21 +140,21 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 				}
 			}
 			if submitted && antigravityDenied(plain) {
-				return reviewerClass(reviewer.Antigravity, reviewer.AuthenticationRequired, "auth", "authorization was rejected")
+				return reviewerClass(reviewer.Antigravity, reviewer.AuthenticationRequired, "auth", "Antigravity rejected the sign-in code; start the connection again and paste the full code")
 			}
 		case response := <-responses:
 			if response.err != nil {
 				return response.err
 			}
 			if !observer.published || !validAntigravityResponse(response.value) {
-				return reviewerClass(reviewer.Antigravity, reviewer.InvalidRequest, "auth", "authorization response is invalid")
+				return reviewerClass(reviewer.Antigravity, reviewer.InvalidRequest, "auth", "the Antigravity sign-in code is not valid; start the connection again and paste the full code")
 			}
 			baseline, err = antigravityTokenDigest(authRoot)
 			if err != nil {
 				return err
 			}
 			if _, err := io.WriteString(terminal, response.value+"\r"); err != nil {
-				return reviewerClass(reviewer.Antigravity, reviewer.NativeFailed, "auth", "native authentication input failed")
+				return reviewerClass(reviewer.Antigravity, reviewer.NativeFailed, "auth", "MAR could not send input to Antigravity sign-in; start the connection again")
 			}
 			submitted = true
 			handoff.Progress(ctx, "response_written_to_native")
@@ -178,7 +178,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 				case <-waited:
 					return nil
 				case <-time.After(5 * time.Second):
-					return reviewerClass(reviewer.Antigravity, reviewer.NativeFailed, "auth", "native authentication did not stop")
+					return reviewerClass(reviewer.Antigravity, reviewer.NativeFailed, "auth", "the Antigravity sign-in process did not stop; start the connection again")
 				}
 			}
 		}

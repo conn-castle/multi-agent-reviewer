@@ -5,12 +5,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
+	"net"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	stypes "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 )
 
 type memoryCacheObjects struct {
@@ -126,5 +131,33 @@ func TestCacheSupportsAES256AndKMSEncryptionModes(t *testing.T) {
 				t.Fatal("Read accepted mismatched sha256 metadata")
 			}
 		})
+	}
+}
+
+type interruptedObjects struct{ getErr error }
+
+func (interruptedObjects) PutObject(context.Context, *s3.PutObjectInput, ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	return nil, errors.New("private upload text")
+}
+
+func (o interruptedObjects) GetObject(context.Context, *s3.GetObjectInput, ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	return &s3.GetObjectOutput{Body: io.NopCloser(iotest.ErrReader(&net.OpError{Op: "read", Err: errors.New("private transport text")}))}, o.getErr
+}
+
+func TestInterruptedCacheCallsAreExplained(t *testing.T) {
+	logs := logbudgettest.Capture(t, "lifecycle")
+	c := Cache{API: interruptedObjects{}, Bucket: "cache", Account: "111122223333", KeyARN: "none"}
+	const advice = "; try again, and check the MAR logs if this repeats"
+	if _, err := c.Read(t.Context(), "initialization/r.json", 4096); SafeDiagnostic(err) != "could not read the update file from S3"+advice {
+		t.Fatalf("read: %q", SafeDiagnostic(err))
+	}
+	for _, getErr := range []error{nil, errors.New("private download text")} {
+		c.API = interruptedObjects{getErr}
+		if _, err := c.Write(t.Context(), "initialization/r.json", "receipt"); SafeDiagnostic(err) != "could not confirm that the update file was saved to S3"+advice {
+			t.Fatalf("write: %q", SafeDiagnostic(err))
+		}
+	}
+	if got := logs.String(); !strings.Contains(got, `"*net.OpError"`) || strings.Count(got, "lifecycle_cache_read_failed") != 2 || strings.Count(got, "lifecycle_cache_write_unconfirmed") != 2 || strings.Contains(got, "private") {
+		t.Fatalf("log: %s", got)
 	}
 }

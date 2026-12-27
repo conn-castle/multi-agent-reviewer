@@ -210,7 +210,7 @@ func TestReviewCompletionPrimaryCredentialFailureIsAnError(t *testing.T) {
 	req := ReviewRequest{RunID: "abcdefghijklmnop", Bucket: "test-bucket", Provider: reviewer.Codex, ProviderAttemptID: "providerattempt1"}
 	start := time.Now().UTC()
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, "model", "high", strings.Repeat("a", 64), 100, start)
-	runErr := &reviewer.Error{Provider: req.Provider, Phase: "auth-source", Classification: reviewer.LaunchFailed, Message: "native credential writer replaced the shared credential link; authentication storage requires attention"}
+	runErr := &reviewer.Error{Provider: req.Provider, Phase: "auth-source", Classification: reviewer.LaunchFailed, Message: "MAR could not confirm that this provider's updated sign-in was saved for later reviews; reconnect this provider in Connections"}
 	store := &memStore{objects: map[string][]byte{}}
 	if out, err := commitReview(context.Background(), Host{}.defaults(), store, req, start, &manifest, runErr, nil, nil); err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.LaunchFailed) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
@@ -256,7 +256,7 @@ func TestReviewCompletionKeepsCredentialFailureBehindNativeFailure(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(committed.Failure, "native process exited nonzero") || !strings.Contains(committed.Failure, "replaced the shared credential link") {
+			if !strings.Contains(committed.Failure, "the provider's tool stopped with an error") || !strings.Contains(committed.Failure, "could not confirm that this provider's updated sign-in was saved") {
 				t.Fatalf("manifest failure=%q", committed.Failure)
 			}
 			record := onlyRecord(t, records(), "review_completion")
@@ -268,7 +268,7 @@ func TestReviewCompletionKeepsCredentialFailureBehindNativeFailure(t *testing.T)
 				t.Fatalf("secondary_failures=%v", record["secondary_failures"])
 			}
 			item, _ := secondary[0].(map[string]any)
-			if item["classification"] != "launch_failed" || item["phase"] != "auth-source" || !strings.Contains(item["message"].(string), "replaced the shared credential link") {
+			if item["classification"] != "launch_failed" || item["phase"] != "auth-source" || !strings.Contains(item["message"].(string), "could not confirm that this provider's updated sign-in was saved") {
 				t.Fatalf("secondary failure=%v", item)
 			}
 		})

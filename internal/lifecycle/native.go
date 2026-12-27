@@ -150,7 +150,7 @@ func (a *AWS) findSQL(ctx context.Context, task SQLTask, token string) (string, 
 		}
 	}
 	if len(ids) != 1 {
-		return "", errors.New("SQL task start is unconfirmed or duplicated; reconcile the retained client token")
+		return "", errors.New("AWS did not confirm that exactly one database task started; check the running tasks in ECS")
 	}
 	for id := range ids {
 		return id, nil

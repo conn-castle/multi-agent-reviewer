@@ -46,13 +46,13 @@ func InspectIdentity(ctx context.Context, api GuardedAPI, id string) (StackIdent
 // Use one native snapshot for status admission and identity inspection.
 func inspectStackIdentity(ctx context.Context, api GuardedAPI, id string, stack *types.Stack) (StackIdentity, error) {
 	if stack == nil || aws.ToString(stack.StackId) != id {
-		return StackIdentity{}, fail("stack_identity_changed", "exact installed stack is missing; no replacement will be created", nil)
+		return StackIdentity{}, fail("stack_identity_changed", "the installed stack no longer exists; MAR did not create a new one", nil)
 	}
 	if e := checkStack(stack, releaseID(stack)); e != nil {
 		return StackIdentity{}, e
 	}
 	if updating(stack) || stack.StackStatus == types.StackStatusCreateInProgress {
-		return StackIdentity{}, fail("stack_busy", "stack has an unresolved update", nil)
+		return StackIdentity{}, fail("stack_busy", "the stack has an update that has not finished; check it in CloudFormation", nil)
 	}
 	identity := StackIdentity{ID: id, Release: releaseID(stack), Revision: StackRevision(stack), Outputs: map[string]string{}, Resources: map[string]string{}, Parameters: stack.Parameters, Tags: stack.Tags}
 	for _, o := range stack.Outputs {
@@ -65,7 +65,7 @@ func inspectStackIdentity(ctx context.Context, api GuardedAPI, id string, stack 
 			return identity, e
 		}
 		if out == nil {
-			return identity, errors.New("empty stack inventory")
+			return identity, errors.New("AWS returned an empty list of stacks; retry shortly")
 		}
 		for _, r := range out.StackResourceSummaries {
 			key := aws.ToString(r.LogicalResourceId) + "|" + aws.ToString(r.ResourceType)

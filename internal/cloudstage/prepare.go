@@ -205,7 +205,7 @@ func preparationFailed(phase string, err error) (Outcome, error) {
 func createPrepareWorkDir(root string) (string, error) {
 	workDir := filepath.Join(root, "prepare")
 	if err := os.Mkdir(workDir, 0o700); err != nil {
-		return "", failure.Wrap("run directory could not be created", err)
+		return "", failure.Wrap(workFolderFailure, err)
 	}
 	return workDir, nil
 }
@@ -219,7 +219,7 @@ func preparationContext(ctx context.Context) (context.Context, context.CancelFun
 	}
 	deadline, err := time.Parse(time.RFC3339Nano, value)
 	if err != nil {
-		return ctx, func() {}, failure.New("original preparation budget expired or invalid")
+		return ctx, func() {}, failure.New("the review ran out of time to prepare; start a new review")
 	}
 	cause := errStageDeadline
 	// The ECS override is min(captured stage+900s, original hour)-5s.
@@ -238,13 +238,13 @@ func preparationContext(ctx context.Context) (context.Context, context.CancelFun
 		if errors.Is(context.Cause(bounded), ErrExecutionDeadline) {
 			return ctx, func() {}, preparationHourFailure(context.DeadlineExceeded)
 		}
-		return ctx, func() {}, failure.New("original preparation budget expired or invalid")
+		return ctx, func() {}, failure.New("the review ran out of time to prepare; start a new review")
 	}
 	return bounded, cancel, nil
 }
 
 func preparationHourFailure(err error) error {
-	return &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution_deadline", Reason: "execution_deadline", Message: "original review execution hour exhausted", Cause: errors.Join(err, ErrExecutionDeadline)}
+	return &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution_deadline", Reason: "execution_deadline", Message: ExecutionDeadlineMessage, Cause: errors.Join(err, ErrExecutionDeadline)}
 }
 
 // Attribute work failure before phase/evidence cleanup can expire its context.

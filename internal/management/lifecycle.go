@@ -22,10 +22,10 @@ import (
 // A nil lifecycle binding keeps admitted confirmations independent of control reads.
 func (h Handler) reviewClaim(ctx context.Context, binding *lifecycle.Binding, repo int64, pull int, run string) (reviewprogress.Admission, bool, error) {
 	if h.Reviews == nil || h.Reviews.Claims == nil {
-		return reviewprogress.Admission{}, false, errors.New("application admission storage is unavailable")
+		return reviewprogress.Admission{}, false, errors.New("the table that tracks running reviews is not configured")
 	}
 	if binding != nil && h.Reviews.Claims.Table != binding.AppTable {
-		return reviewprogress.Admission{}, false, errors.New("lifecycle admission table differs from the application binding")
+		return reviewprogress.Admission{}, false, errors.New("the table that tracks running reviews does not match this installation")
 	}
 	return h.Reviews.Claims.Lookup(ctx, repo, pull, run)
 }
@@ -99,7 +99,7 @@ func (h Handler) acceptReview(w http.ResponseWriter, r *http.Request, s Record, 
 			// claim. A prior claim must already be visible to this strong read.
 			claim, claimed, read := h.reviewClaim(r.Context(), &st.Binding, repo.ID, pull, frozen.RunID)
 			if read != nil {
-				workspaceError(r, w, 503, "review_start_unconfirmed", "The original review's admission could not be ruled out. Retry this dialog to confirm its execution; no replacement request was saved.", read)
+				workspaceError(r, w, 503, "review_start_unconfirmed", "MAR could not tell whether the original review already started. Retry this dialog to check; no second request was saved.", read)
 				return true
 			}
 			if claimed {
@@ -145,14 +145,14 @@ func (h Handler) acceptReview(w http.ResponseWriter, r *http.Request, s Record, 
 func (h Handler) ReplayIntent(ctx context.Context, i lifecycle.Intent, epoch int64) (lifecycle.ReplayResult, error) {
 	result := lifecycle.ReplayResult{RepositoryID: i.RepositoryID, Pull: i.Pull}
 	if h.Lifecycle == nil || h.Reviews == nil || h.Reviews.Pulls == nil {
-		return result, errors.New("application replay is not configured")
+		return result, errors.New("starting saved review requests is not configured")
 	}
 	st, e := h.Lifecycle.Store.Read(ctx)
 	if e != nil {
 		return result, e
 	}
 	if !st.AdmissionOpen || st.AdmissionEpoch != epoch {
-		return result, errors.New("review admission changed during replay")
+		return result, errors.New("reviews were paused or resumed while a saved request was starting; it will be retried")
 	}
 	if st.Binding.InstallationID != i.InstallationID {
 		return result, errors.New("waiting request belongs to another GitHub installation")
@@ -235,7 +235,7 @@ func (h Handler) ReplayIntent(ctx context.Context, i lifecycle.Intent, epoch int
 		if input.LifecycleEpoch != epoch {
 			newAttempt = true
 		} else if errors.As(e, &missing) || (native != nil && native.Status != sf.ExecutionStatusRunning && native.Status != sf.ExecutionStatusPendingRedrive) {
-			return result, errors.New("saved review ended before admission; inspect its execution diagnostics or submit a new manual request")
+			return result, errors.New("the saved review stopped before it started reviewing; check its logs in AWS or start a new manual review")
 		}
 	}
 	if newAttempt {
@@ -265,7 +265,7 @@ func (h Handler) ReplayIntent(ctx context.Context, i lifecycle.Intent, epoch int
 		}
 	}
 	if record.ReviewStart == nil {
-		return result, errors.New("waiting request has no frozen native attempt")
+		return result, errors.New("the saved review request is missing its reviewer details; start a new manual review")
 	}
 	input, e := cloudstage.DecodeExecutionInput([]byte(record.ReviewStart.Input))
 	if e != nil {

@@ -38,7 +38,7 @@ func (a *AWS) retainNative(ctx context.Context, r NativeReceipt) error {
 	e := a.Store.get(ctx, key, &old)
 	if e == nil {
 		if fingerprint(old) != fingerprint(r) {
-			return errors.New("native terminal receipt identity changed")
+			return errors.New("the saved record of a finished task does not match that task")
 		}
 	}
 	if e != nil && !errors.Is(e, ErrMissing) {
@@ -59,7 +59,7 @@ func (a *AWS) retainNative(ctx context.Context, r NativeReceipt) error {
 				return e
 			}
 			if prior.ARN != r.ARN {
-				return errors.New("multiple tasks share one native launch identity")
+				return errors.New("more than one ECS task has the same launch ID; check the tasks in ECS")
 			}
 			return nil
 		}
@@ -616,7 +616,7 @@ func (a *AWS) observeStoppedTask(ctx context.Context, cluster, arn string) (Nati
 		return NativeReceipt{}, false, e
 	}
 	if out == nil || len(out.Failures) > 0 || len(out.Tasks) != 1 {
-		return NativeReceipt{}, false, errors.New("native task termination has no retained receipt; inspect the saved launch identity")
+		return NativeReceipt{}, false, errors.New("the task stopped but MAR has no saved record of how it ended; check the task in ECS")
 	}
 	if aws.ToString(out.Tasks[0].LastStatus) != "STOPPED" {
 		return NativeReceipt{}, false, nil

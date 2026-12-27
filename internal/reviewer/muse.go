@@ -72,7 +72,7 @@ func MuseEnvironment(home, auth string) []EnvAssignment {
 func requireMuseSubscription(root string) error {
 	body, err := readConfinedCredential(root, "auth.json")
 	if err != nil {
-		return classified(Muse, "auth-source", AuthenticationRequired, "Muse browser sign-in is required; connect Muse")
+		return classified(Muse, "auth-source", AuthenticationRequired, "Muse browser sign-in is required; connect Muse in Connections")
 	}
 	defer zero(body)
 	var auth struct {
@@ -87,14 +87,14 @@ func requireMuseSubscription(root string) error {
 	// The native mechanism, rather than the presence of api_key, distinguishes
 	// subscription login from an independently supplied API key.
 	if json.Unmarshal(body, &auth) != nil || auth.Providers.Meta.Mechanism != "oauth" || auth.Providers.Meta.AccessToken == "" {
-		return classified(Muse, "auth-source", AuthenticationRequired, "Muse browser sign-in is required; API-key billing is not supported")
+		return classified(Muse, "auth-source", AuthenticationRequired, "Muse must be signed in through the browser, not with an API key; reconnect Muse in Connections")
 	}
 	return nil
 }
 
 func extractMuseStream(stdout []byte) ([]byte, error) {
 	invalid := func(reason string) ([]byte, error) {
-		return nil, classifiedReason(Muse, "native_result", InvalidOutput, "Muse did not emit a complete native review; consult execution evidence", reason)
+		return nil, classifiedReason(Muse, "native_result", InvalidOutput, "Muse did not return a complete review; check the saved provider output for this run", reason)
 	}
 	var runID string
 	var sessionID, continuation string
@@ -176,7 +176,7 @@ func extractMuseStream(stdout []byte) ([]byte, error) {
 					return nil, classifiedReason(Muse, "native_result", UsageLimit, message, "native_usage_limit")
 				}
 			}
-			return nil, classifiedReason(Muse, "native_result", NativeFailed, "Muse review did not complete; consult execution evidence", "terminal_error")
+			return nil, classifiedReason(Muse, "native_result", NativeFailed, "Muse stopped before finishing the review; check the saved provider output for this run", "terminal_error")
 		}
 		body = []byte(event.Payload.Text)
 	}

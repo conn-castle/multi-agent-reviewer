@@ -109,7 +109,7 @@ func TestLostCredentialLinkFailsEvenWhenOldCredentialStillExists(t *testing.T) {
 	if err == nil {
 		t.Fatal("lost shared credential link was reported as success")
 	}
-	if Classify(err) != LaunchFailed || !strings.Contains(err.Error(), "replaced the shared credential link") {
+	if Classify(err) != LaunchFailed || !strings.Contains(err.Error(), "could not confirm that this provider's updated sign-in was saved") {
 		t.Fatalf("err=%v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(auth, "auth.json")); statErr != nil {

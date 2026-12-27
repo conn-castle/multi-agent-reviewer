@@ -27,7 +27,7 @@ func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
 	p := providers[0]
 	records := captureStageLogs(t)
 	out, err := runStage(t, Review, store, ReviewRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Provider: p.Provider, ReviewerID: p.ReviewerID, ProviderAttemptID: p.ProviderAttemptID, ProductOutcome: "uncommitted", Fixture: true})
-	if err == nil || out.Status != "review_failed" || out.Classification != "artifact_transfer_failed" || out.Message != "completion manifest was not committed" {
+	if err == nil || out.Status != "review_failed" || out.Classification != "artifact_transfer_failed" || out.Message != "MAR could not save the result" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	key := artifacts.RunPrefix(fixtureRunID) + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
@@ -35,7 +35,7 @@ func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
 		t.Fatal("uncommitted fixture wrote a completion manifest")
 	}
 	record := onlyRecord(t, records(), "stage_failure")
-	if record["message"] != "completion manifest was not committed" || record["provider_attempt_id"] != p.ProviderAttemptID || record["reviewer_id"] != p.ReviewerID {
+	if record["message"] != "MAR could not save the result" || record["provider_attempt_id"] != p.ProviderAttemptID || record["reviewer_id"] != p.ReviewerID {
 		t.Fatalf("stage_failure=%v", record)
 	}
 }
@@ -76,7 +76,7 @@ func TestNormalizationCompletionAndSkipRecords(t *testing.T) {
 		}
 		record := onlyRecord(t, records(), "normalize_completion")
 		identity(record, providers[0])
-		if record["level"] != "WARN" || record["committed"] != true || record["status"] != string(manifests.NormalizationFailed) || record["phase"] == "" || !strings.Contains(record["diagnostic"].(string), "run manifest could not be verified") {
+		if record["level"] != "WARN" || record["committed"] != true || record["status"] != string(manifests.NormalizationFailed) || record["phase"] == "" || !strings.Contains(record["diagnostic"].(string), "MAR could not verify this run's saved record") {
 			t.Fatalf("record=%v", record)
 		}
 	})

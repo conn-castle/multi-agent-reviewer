@@ -286,12 +286,12 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		}
 		select {
 		case <-ctx.Done():
-			return planFailure(fail("local_wait_interrupted", "local plan wait interrupted; rerun this release to resume", ctx.Err()))
+			return planFailure(fail("local_wait_interrupted", "setup stopped waiting for CloudFormation; retry setup with the same release to continue", ctx.Err()))
 		case <-time.After(5 * time.Second):
 		}
 	}
 	if aws.ToString(change.ChangeSetId) == "" {
-		return planFailure(fail("change_set_invalid", "CloudFormation returned an update plan without an identity", nil))
+		return planFailure(fail("change_set_invalid", "CloudFormation returned an update plan without an ID; retry setup", nil))
 	}
 	if aws.ToString(change.StackId) != aws.ToString(stack.StackId) {
 		return planFailure(fail("change_set_mismatch", "update plan does not match the requested stack/release", nil))
@@ -362,9 +362,9 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 			if releaseID(stack) == id && current != nil && sameTags(current.Tags, stack.Tags) && aws.ToString(current.StackId) == aws.ToString(stack.StackId) && !isBootstrap(current) && releaseID(current) == id && (current.StackStatus == types.StackStatusCreateComplete || current.StackStatus == types.StackStatusUpdateComplete || current.StackStatus == types.StackStatusUpdateRollbackComplete) {
 				return nil
 			}
-			return planFailure(fail("change_set_empty_unconfirmed", "empty update plan did not confirm the requested release; plan cleared for retry, no update executed", nil))
+			return planFailure(fail("change_set_empty_unconfirmed", "CloudFormation found nothing to update, but the stack is not at the requested release; nothing was changed, so you can retry", nil))
 		}
-		return planFailure(fail("change_set_failed", "update plan failed and was cleared for retry; no update executed; inspect the change set's private CloudFormation events", nil))
+		return planFailure(fail("change_set_failed", "CloudFormation could not plan the update; nothing was changed. Check the stack's change set events in CloudFormation, then retry", nil))
 	}
 	if change.Status == types.ChangeSetStatusCreateComplete && executionObserved(change.ExecutionStatus) {
 		if !firstExecuting {
@@ -373,7 +373,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 			}
 			if aws.ToString(stack.StackName) == "MultiAgentReviewer" {
 				if !setup {
-					return rejectPlan(fail("bootstrap_completion_unavailable", "application setup requires exact-release bootstrap validation", nil))
+					return rejectPlan(fail("bootstrap_completion_unavailable", "setup can only finish the MAR release it started; update an installed release from the MAR update page", nil))
 				}
 				if err := bootstrap.validateCompletion(ctx, stack, id); err != nil {
 					return rejectPlan(err)
@@ -394,11 +394,11 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 		return rejectPlan(err)
 	}
 	if current == nil || aws.ToString(current.StackId) != aws.ToString(stack.StackId) || current.StackStatus != stack.StackStatus || !aws.ToTime(current.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(current) != releaseID(stack) || isBootstrap(current) != isBootstrap(stack) || !sameTags(current.Tags, stack.Tags) {
-		return rejectPlan(fail("stack_changed_during_plan", "stack changed while preparing its update; rerun to inspect current state", nil))
+		return rejectPlan(fail("stack_changed_during_plan", "the stack changed while MAR was preparing its update; retry setup", nil))
 	}
 	if aws.ToString(stack.StackName) == "MultiAgentReviewer" {
 		if !setup {
-			return rejectPlan(fail("bootstrap_completion_unavailable", "application setup requires exact-release bootstrap validation; use the guarded update process for installed releases", nil))
+			return rejectPlan(fail("bootstrap_completion_unavailable", "setup can only finish the MAR release it started; update an installed release from the MAR update page", nil))
 		}
 		if err := bootstrap.validateCompletion(ctx, stack, id); err != nil {
 			return rejectPlan(err)
@@ -409,7 +409,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 			return rejectPlan(err)
 		}
 		if latest == nil || aws.ToString(latest.StackId) != aws.ToString(stack.StackId) || latest.StackStatus != stack.StackStatus || !aws.ToTime(latest.LastUpdatedTime).Equal(aws.ToTime(stack.LastUpdatedTime)) || releaseID(latest) != releaseID(stack) || isBootstrap(latest) != isBootstrap(stack) || !sameTags(latest.Tags, stack.Tags) {
-			return rejectPlan(fail("stack_changed_during_validation", "stack changed while validating bootstrap inventory; no update executed, rerun to inspect", nil))
+			return rejectPlan(fail("stack_changed_during_validation", "the stack changed while MAR was checking it; nothing was updated, so retry setup", nil))
 		}
 	}
 	logctx.Phase(ctx, "apply_change_set", "stack", logctx.CloudFormationID(aws.ToString(stack.StackId)), "change_set", logctx.CloudFormationID(aws.ToString(change.ChangeSetId)), "release_id", logctx.Token(id))
@@ -419,7 +419,7 @@ func updateStack(ctx context.Context, api cloudFormationAPI, stack *types.Stack,
 			"change_set", logctx.CloudFormationID(aws.ToString(change.ChangeSetId)), "release_id", logctx.Token(id))
 	}
 	if err != nil {
-		return planFailure(awsFailure(ctx, "change_set_execute_unconfirmed", "update start was not confirmed; AWS may be updating, rerun to inspect", "CloudFormation", "ExecuteChangeSet", name, err))
+		return planFailure(awsFailure(ctx, "change_set_execute_unconfirmed", "AWS did not confirm that the update started, and it may be running; retry setup to check", "CloudFormation", "ExecuteChangeSet", name, err))
 	}
 	slog.InfoContext(ctx, "stack_update_started", "stack", label, "stack_id", aws.ToString(stack.StackId), "change_set", name, "release_id", id)
 	return nil
@@ -478,7 +478,7 @@ func ensureHistoryDeletionProtection(ctx context.Context, api cloudFormationAPI,
 		}
 	}
 	if isBootstrap(stack) {
-		return fail("bootstrap_incomplete", "bootstrap has not completed its full application template", nil)
+		return fail("bootstrap_incomplete", "the first setup step has not finished creating the application; retry setup", nil)
 	}
 	if stackParameterValue(stack, "HistoryDeletionProtection") != "false" {
 		return nil
@@ -527,7 +527,7 @@ func ensureHistoryDeletionProtection(ctx context.Context, api cloudFormationAPI,
 		}
 		select {
 		case <-ctx.Done():
-			return planFailure(fail("local_wait_interrupted", "local plan wait interrupted; rerun this release to resume", ctx.Err()))
+			return planFailure(fail("local_wait_interrupted", "setup stopped waiting for CloudFormation; retry setup with the same release to continue", ctx.Err()))
 		case <-time.After(5 * time.Second):
 		}
 	}
@@ -596,7 +596,7 @@ func ensureHistoryDeletionProtection(ctx context.Context, api cloudFormationAPI,
 			return planFailure(fail("change_set_not_executable", "history deletion protection plan is not executable; inspect CloudFormation", nil))
 		}
 		if _, err = u.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId, ClientRequestToken: aws.String(name), DisableRollback: aws.Bool(false)}); err != nil {
-			return planFailure(awsFailure(ctx, "change_set_execute_unconfirmed", "history deletion protection update start was not confirmed; rerun to inspect", "CloudFormation", "ExecuteChangeSet", name, err))
+			return planFailure(awsFailure(ctx, "change_set_execute_unconfirmed", "AWS did not confirm that turning on deletion protection for review history started; retry setup to check", "CloudFormation", "ExecuteChangeSet", name, err))
 		}
 	}
 	updated, err := waitForProtectionUpdate(ctx, api, stack, bundleID, true)
@@ -639,7 +639,7 @@ func waitForProtectionUpdate(ctx context.Context, api cloudFormationAPI, initial
 		}
 		select {
 		case <-ctx.Done():
-			return nil, &Error{Reason: "local_wait_interrupted", Message: "local wait interrupted; AWS deployment continues", StackID: identity, Cause: ctx.Err()}
+			return nil, &Error{Reason: "local_wait_interrupted", Message: "setup stopped waiting, but AWS is still working; retry setup to check the result", StackID: identity, Cause: ctx.Err()}
 		case <-time.After(stackPollInterval):
 		}
 	}

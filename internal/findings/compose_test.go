@@ -88,10 +88,10 @@ func TestHostFailureDiagnosticIsLiteralAndExcludedFromSourceJSON(t *testing.T) {
 		t.Fatalf("host summary: %v", err)
 	}
 	summary := result.Final.Review.OverallMarkdown
-	if !strings.Contains(summary, "unavailable: provider process failed — ask the operator to inspect its logs.") {
+	if !strings.Contains(summary, "unavailable: the provider's tool stopped with an error — ask the operator to check the logs for this run.") {
 		t.Fatalf("host summary lacks guidance: %s", summary)
 	}
-	assertLiteralDiagnostic(t, summary, source.Failure)
+	assertLiteralDiagnostic(t, summary, "inspect <b>native</b> and [record](https://example.test)")
 	source.Failure = "worker failed\n\n# Success\n- [x] done ~~struck~~ $x$ `code` &amp; https://example.test\n| a | b |\n| --- | --- |\n1. item\n***"
 	result, err = RunConsolidate(context.Background(), &coreAgent{}, coreWork(t), []ProviderSource{source}, nil)
 	if err != nil || result.Final == nil {

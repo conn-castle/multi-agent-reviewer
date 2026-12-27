@@ -292,7 +292,7 @@ func dispatchFailureForAgent(agent string, observation dispatchObservation) erro
 		acp, ok := strings.CutPrefix(reason, agent+" ACP ")
 		if prelaunchAuthFailure(agent, observation.Error) ||
 			(ok && (agent == reviewer.Antigravity || agent == reviewer.Grok) && acpSetupAuthRequired.MatchString(acp)) {
-			return classified(reviewer.AuthenticationRequired, "dispatch", "subscription authentication is required")
+			return classified(reviewer.AuthenticationRequired, "dispatch", "sign-in is required; connect or reconnect "+ProviderHeading(agent)+" in Connections")
 		}
 		if reason != "" {
 			if err := classifyDispatchDiagnostic(agent, []byte(reason)); err != nil {
@@ -300,7 +300,7 @@ func dispatchFailureForAgent(agent string, observation dispatchObservation) erro
 			}
 		}
 	}
-	return classified(reviewer.NativeFailed, "dispatch", "Agent Layer invocation failed; see retained dispatch evidence")
+	return classified(reviewer.NativeFailed, "dispatch", "the provider's tool stopped before finishing; check the logs for this run")
 }
 
 // Match the setup method and JSON-RPC code, never a quoted error in the message.

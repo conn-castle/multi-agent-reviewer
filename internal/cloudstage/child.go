@@ -21,6 +21,12 @@ const (
 	RuntimeRoot = "/work/runtime"
 )
 
+const (
+	workFolderFailure = "MAR could not create a work folder for this run; check the task's disk space and permissions"
+	workAccessFailure = "MAR could not give the provider's tool access to its work folder; check the task's disk space and permissions"
+	unsafeLinkFailure = "MAR stopped because its work folder contains a file link that is unreadable or points outside that folder; check the repository under review for such links"
+)
+
 // durableAuthMount is the shared, provider-specific credential store. Tests may retarget it.
 var durableAuthMount = AuthMount
 
@@ -45,7 +51,7 @@ func prepareNativeRuntime(root, tempDir string, uid, gid int) error {
 	// Fargate's empty volume hides the image's /tmp permissions. Restore the
 	// standard sticky, writable temporary directory before dropping privileges.
 	if err := os.Chmod(tempDir, 0o777|os.ModeSticky); err != nil {
-		return handoffFailure("task temporary directory permissions could not be prepared")
+		return handoffFailure("MAR could not prepare the task's temporary folder; check the task's permissions")
 	}
 	if err := handOffWritableDir(root, uid, gid); err != nil {
 		return err
@@ -72,26 +78,26 @@ func HandOffSearchPath(path, stop string) error {
 	path = filepath.Clean(path)
 	stop = filepath.Clean(stop)
 	if stop == "" || path == "" {
-		return handoffFailure("task-local path could not be handed off")
+		return handoffFailure(workAccessFailure)
 	}
 	rel, err := filepath.Rel(stop, path)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return handoffFailure("task-local path could not be handed off")
+		return handoffFailure(workAccessFailure)
 	}
 	for {
 		info, err := os.Lstat(path)
 		if err != nil {
-			return handoffFailure("task-local path could not be handed off")
+			return handoffFailure(workAccessFailure)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return handoffFailure("task-local path contains an unsafe symlink")
+			return handoffFailure(unsafeLinkFailure)
 		}
 		if info.IsDir() {
 			perm := info.Mode().Perm()
 			want := perm | 0o111
 			if want != perm {
 				if err := os.Chmod(path, want); err != nil {
-					return handoffFailure("task-local path could not be handed off")
+					return handoffFailure(workAccessFailure)
 				}
 			}
 		}
@@ -100,7 +106,7 @@ func HandOffSearchPath(path, stop string) error {
 		}
 		parent := filepath.Dir(path)
 		if parent == path {
-			return handoffFailure("task-local path could not be handed off")
+			return handoffFailure(workAccessFailure)
 		}
 		path = parent
 	}
@@ -113,7 +119,7 @@ func HandOffWritableDir(root string) error {
 
 func handOffWritableDir(root string, uid, gid int) error {
 	if err := os.MkdirAll(root, 0o700); err != nil {
-		return handoffFailure("task-local directory could not be created")
+		return handoffFailure(workFolderFailure)
 	}
 	return handOffTree(root, uid, gid, true)
 }
@@ -122,14 +128,14 @@ func handOffTree(root string, uid, gid int, writable bool) error {
 	root = filepath.Clean(root)
 	info, err := os.Lstat(root)
 	if err != nil {
-		return handoffFailure("task-local path could not be handed off")
+		return handoffFailure(workAccessFailure)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return handoffFailure("task-local path contains an unsafe symlink")
+		return handoffFailure(unsafeLinkFailure)
 	}
 	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return handoffFailure("task-local tree could not be traversed")
+			return handoffFailure(workAccessFailure)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			if err := requireInternalSymlink(root, path); err != nil {
@@ -137,7 +143,7 @@ func handOffTree(root string, uid, gid int, writable bool) error {
 			}
 			if writable {
 				if err := os.Lchown(path, uid, gid); err != nil {
-					return handoffFailure("task-local path could not be handed off")
+					return handoffFailure(workAccessFailure)
 				}
 			}
 			return nil
@@ -154,11 +160,11 @@ func handOffTree(root string, uid, gid int, writable bool) error {
 			mode = 0o555
 		}
 		if err := os.Chmod(path, mode); err != nil {
-			return handoffFailure("task-local path could not be handed off")
+			return handoffFailure(workAccessFailure)
 		}
 		if writable {
 			if err := os.Chown(path, uid, gid); err != nil {
-				return handoffFailure("task-local path could not be handed off")
+				return handoffFailure(workAccessFailure)
 			}
 		}
 		return nil
@@ -168,10 +174,10 @@ func handOffTree(root string, uid, gid int, writable bool) error {
 func requireInternalSymlink(root, link string) error {
 	target, err := os.Readlink(link)
 	if err != nil {
-		return handoffFailure("task-local path contains an unsafe symlink")
+		return handoffFailure(unsafeLinkFailure)
 	}
 	if target == "" {
-		return handoffFailure("task-local path contains an unsafe symlink")
+		return handoffFailure(unsafeLinkFailure)
 	}
 	resolved := target
 	if !filepath.IsAbs(target) {
@@ -184,7 +190,7 @@ func requireInternalSymlink(root, link string) error {
 	}
 	prefix := root + string(os.PathSeparator)
 	if !strings.HasPrefix(resolved, prefix) {
-		return handoffFailure("task-local path contains an unsafe symlink")
+		return handoffFailure(unsafeLinkFailure)
 	}
 	return nil
 }
@@ -197,7 +203,7 @@ func StageReviewerConfig(provider string) (reviewer.Config, error) {
 	if provider == reviewer.Claude {
 		token := os.Getenv("CLAUDE_CODE_OAUTH_TOKEN")
 		if token == "" {
-			return reviewer.Config{}, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "Claude setup token is absent")
+			return reviewer.Config{}, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "Claude is not connected; connect Claude in Connections")
 		}
 		cfg.ClaudeOAuthToken = token
 		cfg.AuthSource = filepath.Join(WorkRoot, "claude-config")
@@ -211,7 +217,7 @@ func StageReviewerConfig(provider string) (reviewer.Config, error) {
 	}
 	source, err := reviewer.ResolveCredentials(durableAuthMount)
 	if err != nil {
-		return reviewer.Config{}, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "provider credential generation could not be read")
+		return reviewer.Config{}, reviewerClass(provider, reviewer.AuthenticationRequired, "auth-source", "MAR could not read this provider's saved sign-in; reconnect it in Connections")
 	}
 	cfg.AuthSource = source
 	return cfg, nil
@@ -233,32 +239,32 @@ func releaseStageCredentials(ctx context.Context, provider string, cfg reviewer.
 	}
 	if err != nil {
 		slog.ErrorContext(ctx, "retired_credentials_release_failed", "provider", provider, "detail", reviewer.FailureMessage(err),
-			"action", "The next provider disconnect removes retired credentials; inspect the provider credential store if this repeats.")
+			"action", "No action is needed now: the next time this provider is disconnected, MAR removes the old sign-in. If this repeats, check the provider sign-in storage in AWS.")
 	}
 }
 
 func requireDurableAuthIsolated(mount string) error {
 	info, err := os.Lstat(mount)
 	if err != nil || !info.IsDir() {
-		return reviewerClass("", reviewer.AuthenticationRequired, "auth-source", "subscription auth source is absent")
+		return reviewerClass("", reviewer.AuthenticationRequired, "auth-source", "provider sign-in storage is not available; check the provider sign-in storage mount in AWS")
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return handoffFailure("task-local path contains an unsafe symlink")
+		return handoffFailure("provider sign-in storage is a file link, not the expected AWS storage mount; check the provider sign-in storage mount in AWS")
 	}
 	parent := filepath.Dir(filepath.Clean(mount))
 	parentInfo, err := os.Lstat(parent)
 	if err != nil || !parentInfo.IsDir() {
-		return handoffFailure("durable auth parent could not be verified")
+		return handoffFailure("MAR could not check the folder that holds provider sign-in storage; check the provider sign-in storage mount in AWS")
 	}
 	if parentInfo.Mode()&os.ModeSymlink != 0 {
-		return handoffFailure("task-local path contains an unsafe symlink")
+		return handoffFailure("the folder that holds provider sign-in storage is a file link; check the provider sign-in storage mount in AWS")
 	}
 	if parentInfo.Mode().Perm()&0o001 == 0 {
-		return handoffFailure("shared auth parent is not traversable by the native child")
+		return handoffFailure("the provider's tool cannot open the folder that holds provider sign-in storage; check that folder's permissions")
 	}
 	stat, ok := parentInfo.Sys().(*syscall.Stat_t)
 	if !ok || stat.Uid != 0 {
-		return handoffFailure("shared auth parent must be owned by the trusted host")
+		return handoffFailure("the folder that holds provider sign-in storage must be owned by root; check the worker image")
 	}
 	return nil
 }

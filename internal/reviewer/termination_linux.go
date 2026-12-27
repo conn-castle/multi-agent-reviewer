@@ -158,11 +158,11 @@ func terminateContainerNative(required bool) error {
 	// must have the same image root before any UID-wide signal is permitted.
 	initMarker, err := os.Stat("/proc/1/root/opt/mar/native-container")
 	if err != nil || !os.SameFile(marker, initMarker) {
-		return classified("", "termination", NativeFailed, "native container PID namespace could not be confirmed")
+		return classified("", "termination", NativeFailed, "MAR could not confirm that the provider's tool was isolated in its own container, so MAR could not safely stop it")
 	}
 	uid := uint32(NativeUID)
 	if err := terminateNative(0, &uid); err != nil {
-		return classified("", "termination", NativeFailed, "whole native lifetime could not be confirmed terminated")
+		return classified("", "termination", NativeFailed, "MAR could not confirm that every provider process had stopped")
 	}
 	return nil
 }

@@ -391,7 +391,7 @@ func TestLicenseConfirmedStateSurvivesCleanupFailure(t *testing.T) {
 	f.approved = true
 	f.parameters.failDelete = true
 	confirmed := f.request("GET", "/license", nil, cookie)
-	if confirmed.Code != 503 || !strings.Contains(confirmed.Body.String(), "<h2>Connected</h2>") || !strings.Contains(confirmed.Body.String(), "cleanup needs another refresh") {
+	if confirmed.Code != 503 || !strings.Contains(confirmed.Body.String(), "<h2>Connected</h2>") || !strings.Contains(confirmed.Body.String(), "refresh this page to finish") {
 		t.Fatal("confirmed connection facts disappeared after cleanup failure")
 	}
 	f.parameters.failDelete = false

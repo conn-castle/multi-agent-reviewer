@@ -182,20 +182,20 @@ func runSelection(manifest prepare.Manifest, provider string, expectedProvider .
 // RunSelection verifies and returns the reviewer's frozen selection.
 func RunSelection(manifest prepare.Manifest, provider string, expectedProvider ...string) (stage.Selection, error) {
 	if !slices.Contains(manifest.ReviewerIDs(), provider) {
-		return stage.Selection{}, failure.New("reviewer is not selected for this run")
+		return stage.Selection{}, failure.New("this reviewer was not selected for this run")
 	}
 	if manifest.Settings == nil {
 		if len(expectedProvider) > 0 && expectedProvider[0] != provider {
-			return stage.Selection{}, failure.New("reviewer provider does not match run settings")
+			return stage.Selection{}, failure.New("this reviewer's provider does not match the settings saved for this run")
 		}
 		return selectionFor(provider), nil
 	}
 	item, ok := manifest.Settings.Settings.FindInstance(provider)
 	if !ok || !item.Enabled {
-		return stage.Selection{}, failure.New("reviewer is disabled in run settings")
+		return stage.Selection{}, failure.New("this reviewer is turned off in the settings saved for this run")
 	}
 	if len(expectedProvider) > 0 && item.Provider != expectedProvider[0] {
-		return stage.Selection{}, failure.New("reviewer provider does not match run settings")
+		return stage.Selection{}, failure.New("this reviewer's provider does not match the settings saved for this run")
 	}
 	return item.Selection, nil
 }
@@ -206,10 +206,10 @@ func writeGHToken(token string) error {
 
 // errStageDeadline identifies expiry of the stage's own bound, as distinct
 // from orchestration stopping the task (signal cancellation).
-var errStageDeadline = errors.New("stage deadline exceeded")
+var errStageDeadline = errors.New("this step ran out of time")
 
 // ErrLocalExecutionCeiling names a local safety cap, never AWS's original hour.
-var ErrLocalExecutionCeiling = errors.New("local review execution ceiling exceeded")
+var ErrLocalExecutionCeiling = errors.New("the review reached its one-hour limit")
 
 func withStageTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
 	bounded, cancel := context.WithTimeoutCause(ctx, limit, errStageDeadline)
@@ -236,7 +236,7 @@ func logEndedDeadline(ctx context.Context, level slog.Level, attrs ...any) {
 func loadFindingsSchemas() (findings.OperationSchemas, error) {
 	schemas, err := findings.LoadOperationSchemas("/opt/mar/schemas")
 	if err != nil {
-		return findings.OperationSchemas{}, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "schema", "consolidated review schema is missing")
+		return findings.OperationSchemas{}, reviewerClass(reviewer.Codex, reviewer.LaunchFailed, "schema", "a required MAR schema file is missing; check the MAR worker image")
 	}
 	return schemas, nil
 }
@@ -244,6 +244,7 @@ func loadFindingsSchemas() (findings.OperationSchemas, error) {
 // ExecutionDeadlineFailure is the Lambda error retained by SFN history when
 // the original execution's hour is exhausted (including a redrive).
 const ExecutionDeadlineFailure = "ExecutionDeadline.timed_out"
+const ExecutionDeadlineMessage = "the review reached its one-hour limit; start a new review"
 
 // ExecutionClockSkewAllowance validates remote clocks; it grants no work time.
 const ExecutionClockSkewAllowance = 5 * time.Second
@@ -257,11 +258,11 @@ func ExecutionContext(ctx context.Context, value string) (context.Context, conte
 	}
 	deadline, err := time.Parse(time.RFC3339Nano, value)
 	if err != nil {
-		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline is invalid"}
+		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "the review's end time is invalid; check the logs for this run"}
 	}
 	// Forward skew is a validation allowance, never additional work time.
 	if deadline.After(time.Now().Add(time.Hour + ExecutionClockSkewAllowance)) {
-		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "original execution deadline exceeds one hour plus the five-second clock skew allowance; verify the execution timestamp and clock synchronization"}
+		return ctx, func() {}, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "execution_deadline", Message: "the review's end time is more than one hour away; check that the worker's clock is correct"}
 	}
 	// The timestamp comes from the orchestration clock. Keep the original
 	// absolute bound and a local one-hour ceiling; clock skew can only shorten
@@ -272,7 +273,7 @@ func ExecutionContext(ctx context.Context, value string) (context.Context, conte
 	cancel := func() { cancelExecution(); cancelLocal() }
 	if !time.Now().Before(deadline) {
 		cancel()
-		return ctx, func() {}, &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution_deadline", Message: "original review execution hour exhausted", Cause: context.DeadlineExceeded}
+		return ctx, func() {}, &reviewer.Error{Classification: reviewer.TimedOut, Phase: "execution_deadline", Message: ExecutionDeadlineMessage, Cause: context.DeadlineExceeded}
 	}
 	return bounded, cancel, nil
 }
@@ -281,7 +282,7 @@ func ExecutionContext(ctx context.Context, value string) (context.Context, conte
 // Lambda stage contexts without confusing it with an individual stage timeout.
 type executionDeadlineKey struct{}
 
-var ErrExecutionDeadline = errors.New("original review execution deadline exceeded")
+var ErrExecutionDeadline = errors.New("the review reached its one-hour limit")
 
 func WithExecutionDeadline(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
 	if prior, ok := ctx.Value(executionDeadlineKey{}).(time.Time); ok && prior.Before(deadline) {

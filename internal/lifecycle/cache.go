@@ -9,13 +9,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	stypes "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
+
+var errCacheUnconfigured = errors.New("the encrypted S3 bucket for update files is not configured")
 
 type RecoveryObjects interface {
 	PutObject(context.Context, *s3.PutObjectInput, ...func(*s3.Options)) (*s3.PutObjectOutput, error)
@@ -40,7 +45,7 @@ func (c Cache) Write(ctx context.Context, key string, value any) (string, error)
 	sum := sha256.Sum256(body)
 	hash := hex.EncodeToString(sum[:])
 	if c.Account == "" || c.Bucket == "" || c.KeyARN == "" {
-		return "", errors.New("independent encrypted lifecycle cache is not configured")
+		return "", errCacheUnconfigured
 	}
 	in := &s3.PutObjectInput{Bucket: aws.String(c.Bucket), ExpectedBucketOwner: aws.String(c.Account), Key: aws.String(key), Body: bytes.NewReader(body), IfNoneMatch: aws.String("*"), Metadata: map[string]string{"sha256": hash}, ContentType: aws.String("application/json")}
 	if c.useAES256() {
@@ -55,10 +60,13 @@ func (c Cache) Write(ctx context.Context, key string, value any) (string, error)
 		// were retained. Never overwrite independently recovered credentials.
 		got, read := c.Read(ctx, key, int64(len(body)))
 		if read != nil {
-			return "", fmt.Errorf("encrypted recovery write could not be confirmed: %w", errors.Join(e, read))
+			// Neither error's text is screened, so only the cause fields are logged.
+			e = &install.Error{Message: "could not confirm that the update file was saved to S3; try again, and check the MAR logs if this repeats", Cause: errors.Join(e, read)}
+			slog.ErrorContext(ctx, "lifecycle_cache_write_unconfirmed", logctx.CauseOf(e).Attr())
+			return "", e
 		}
 		if !bytes.Equal(got, body) {
-			return "", errors.New("recovery object already exists with different content")
+			return "", errors.New("an update file with the same name but different content already exists in S3")
 		}
 	}
 	return key, nil
@@ -68,7 +76,7 @@ func (c Cache) Write(ctx context.Context, key string, value any) (string, error)
 // versioned HTTPS URL CloudFormation reads it from.
 func (c Cache) PutTemplate(ctx context.Context, region, key string, raw []byte) (string, error) {
 	if c.Account == "" || c.Bucket == "" || c.KeyARN == "" {
-		return "", errors.New("independent encrypted lifecycle cache is not configured")
+		return "", errCacheUnconfigured
 	}
 	in := &s3.PutObjectInput{Bucket: aws.String(c.Bucket), ExpectedBucketOwner: aws.String(c.Account), Key: aws.String(key), Body: bytes.NewReader(raw), ContentType: aws.String("application/json")}
 	if c.useAES256() {
@@ -94,22 +102,28 @@ func (c Cache) Read(ctx context.Context, key string, limit int64) ([]byte, error
 
 func (c Cache) readVersion(ctx context.Context, key string, limit int64) ([]byte, string, error) {
 	if c.Account == "" || c.Bucket == "" || c.KeyARN == "" {
-		return nil, "", errors.New("independent encrypted lifecycle cache is not configured")
+		return nil, "", errCacheUnconfigured
 	}
 	out, e := c.API.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(c.Bucket), ExpectedBucketOwner: aws.String(c.Account), Key: aws.String(key)})
 	if e != nil {
 		return nil, "", e
 	}
 	if out == nil || out.Body == nil {
-		return nil, "", errors.New("recovery cache returned no object")
+		return nil, "", errors.New("S3 returned an empty update file")
 	}
 	defer out.Body.Close()
 	body, e := io.ReadAll(io.LimitReader(out.Body, limit+1))
 	if e != nil {
-		return nil, "", fmt.Errorf("recovery cache read failed: %w", e)
+		message := "could not read the update file from S3"
+		if errors.Is(e, io.ErrUnexpectedEOF) {
+			message += " because the download ended early"
+		}
+		e = &install.Error{Message: message + "; try again, and check the MAR logs if this repeats", Cause: e}
+		slog.ErrorContext(ctx, "lifecycle_cache_read_failed", logctx.CauseOf(e).Attr())
+		return nil, "", e
 	}
 	if int64(len(body)) > limit {
-		return nil, "", errors.New("recovery cache read exceeded its bound")
+		return nil, "", errors.New("the update file in S3 is larger than allowed")
 	}
 	sum := sha256.Sum256(body)
 	encryptionOK := out.ServerSideEncryption == stypes.ServerSideEncryptionAwsKms && aws.ToString(out.SSEKMSKeyId) == c.KeyARN
@@ -119,7 +133,7 @@ func (c Cache) readVersion(ctx context.Context, key string, limit int64) ([]byte
 			(out.ServerSideEncryption == stypes.ServerSideEncryptionAwsKms && isSameAccountKMSKeyARN(aws.ToString(out.SSEKMSKeyId), c.Account))
 	}
 	if !encryptionOK || out.Metadata["sha256"] != hex.EncodeToString(sum[:]) {
-		return nil, "", errors.New("recovery cache encryption/content proof is invalid")
+		return nil, "", errors.New("the update file in S3 is not encrypted as expected or its content changed")
 	}
 	return body, aws.ToString(out.VersionId), nil
 }

@@ -237,10 +237,10 @@ func (req PublishRequest) generation() (int64, error) {
 func readRunManifest(ctx context.Context, store artifacts.Store, bucket string, req publish.Request) (prepare.Manifest, error) {
 	loaded, err := stage.LoadRunManifest(ctx, store, bucket, req.RunID)
 	if err != nil {
-		return prepare.Manifest{}, failure.Wrap("run manifest could not be re-verified", err)
+		return prepare.Manifest{}, failure.Wrap("MAR could not verify this run's saved record", err)
 	}
 	if req.RunManifest.SizeBytes != loaded.Size || req.RunManifest.SHA256 != loaded.SHA256 {
-		return prepare.Manifest{}, failure.Wrap("run manifest could not be re-verified", artifacts.ErrIntegrity)
+		return prepare.Manifest{}, failure.Wrap("MAR could not verify this run's saved record", artifacts.ErrIntegrity)
 	}
 	return loaded.Manifest, nil
 }
@@ -272,10 +272,10 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Publis
 	runID := req.RunID
 	loaded, err := stage.LoadRunManifest(ctx, store, req.Bucket, runID)
 	if err != nil {
-		return publish.Request{}, failure.Wrap("run manifest could not be read", err)
+		return publish.Request{}, failure.Wrap("MAR could not read this run's saved record", err)
 	}
 	if len(req.Providers) < 1 {
-		return publish.Request{}, failure.New("provider completion manifest is missing")
+		return publish.Request{}, failure.New("a reviewer's saved result is missing")
 	}
 	out := publish.Request{
 		Bucket: req.Bucket,
@@ -294,11 +294,11 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Publis
 		if err != nil {
 			switch {
 			case errors.Is(err, stage.ErrMissing):
-				return publish.Request{}, failure.Wrap("provider completion manifest was not committed", err)
+				return publish.Request{}, failure.Wrap("a reviewer did not save its result", err)
 			case errors.Is(err, stage.ErrInvalidProviderCommit):
-				return publish.Request{}, failure.Wrap("provider completion manifest is invalid", err)
+				return publish.Request{}, failure.Wrap("a reviewer's saved result is damaged or does not match this run", err)
 			default:
-				return publish.Request{}, failure.Wrap("provider completion manifest could not be read", err)
+				return publish.Request{}, failure.Wrap("MAR could not read a reviewer's saved result", err)
 			}
 		}
 		provider := loaded.Manifest
@@ -317,14 +317,14 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Publis
 	}
 	if anySuccess {
 		if !artifacts.ValidID(req.ConsolidationAttemptID) {
-			return publish.Request{}, failure.New("consolidation completion manifest was not committed")
+			return publish.Request{}, failure.New("Consolidate did not save its result")
 		}
 		_, id, err := stage.LoadConsolidateManifest(ctx, store, req.Bucket, runID, req.ConsolidationAttemptID)
 		if errors.Is(err, stage.ErrMissing) {
-			return publish.Request{}, failure.Wrap("consolidation completion manifest was not committed", err)
+			return publish.Request{}, failure.Wrap("Consolidate did not save its result", err)
 		}
 		if err != nil {
-			return publish.Request{}, failure.Wrap("consolidation completion manifest could not be read", err)
+			return publish.Request{}, failure.Wrap("MAR could not read the saved Consolidate result", err)
 		}
 		out.ConsolidationAttempt = &id
 	}
@@ -342,10 +342,10 @@ func publicationPublisher(ctx context.Context, host Host, store artifacts.Store,
 	attemptID, _, _ = strings.Cut(attemptID, "/")
 	commit, ref, err := stage.LoadConsolidateManifest(ctx, store, bucket, req.RunID, attemptID)
 	if err != nil {
-		return nil, failure.Wrap("consolidation completion manifest is invalid", err)
+		return nil, failure.Wrap("the saved Consolidate result is damaged or does not match this run", err)
 	}
 	if ref != *req.ConsolidationAttempt {
-		return nil, failure.Wrap("consolidation completion manifest changed", artifacts.ErrIntegrity)
+		return nil, failure.Wrap("the saved Consolidate result changed after it was verified", artifacts.ErrIntegrity)
 	}
 	if commit.Manifest.Outcome != "success" {
 		return nil, nil
@@ -366,7 +366,7 @@ func publicationPublisher(ctx context.Context, host Host, store artifacts.Store,
 func publisherFailed(phase string, err error) (Outcome, error) {
 	out := Outcome{Status: StatusStageFailed, Classification: StatusStageFailed, Phase: phase}
 	if err == nil {
-		err = failure.New("Publish task failed")
+		err = failure.New("Publish failed; check the logs for this run")
 	}
 	return out, err
 }

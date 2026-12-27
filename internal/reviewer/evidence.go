@@ -519,7 +519,7 @@ func (c Config) CheckOutput(body []byte) error {
 	// example, "Bearer tokens"). Publication rejects actual known credentials
 	// and high-confidence forms, not every conservative diagnostic mask.
 	if publicationCredential(body, secrets) {
-		return &Error{Provider: "", Phase: "output", Classification: CredentialDetected, Message: "credential-bearing output withheld; safe execution evidence retained", DiscardedSHA256: sha256Hex(body)}
+		return &Error{Provider: "", Phase: "output", Classification: CredentialDetected, Message: "the provider's output appeared to contain a credential, so MAR withheld it", DiscardedSHA256: sha256Hex(body)}
 	}
 	return nil
 }

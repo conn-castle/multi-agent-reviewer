@@ -148,7 +148,7 @@ func TestDisconnectRefusesAnUnisolatedCredentialStore(t *testing.T) {
 	durableAuthMount = mount
 	t.Cleanup(func() { durableAuthMount = prev })
 	out, err := Authenticate(context.Background(), disconnectRequest(reviewer.Codex), Host{})
-	if err == nil || out.Status == StatusRecorded || !strings.Contains(reviewer.FailureMessage(err), "Credential removal could not be confirmed") {
+	if err == nil || out.Status == StatusRecorded || !strings.Contains(reviewer.FailureMessage(err), "could not confirm that the saved sign-in was removed") {
 		t.Fatalf("unisolated store: %+v %v", out, err)
 	}
 	if _, statErr := os.Stat(credential); statErr != nil || len(ssm.written) != 0 {

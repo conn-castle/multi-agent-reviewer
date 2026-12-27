@@ -49,7 +49,7 @@ func parseBlockSettings(r *http.Request, doc reviewsettings.Document, v *setting
 			provider := r.PostForm.Get(id + "_provider")
 			row := settingsRow{ID: id, Provider: provider, Name: providerNames[provider], Label: strings.TrimSpace(r.PostForm.Get(id + "_label")), Enabled: r.PostForm.Get(id+"_enabled") == "on", Model: submittedChoice(r, id+"_model"), Reasoning: submittedChoice(r, id+"_reasoning"), Repository: repository}
 			if !reviewsettings.Known(provider) || (originals[id] != "" && originals[id] != provider) {
-				row.Error = "Reviewer provider does not match its saved identity or is unknown."
+				row.Error = "The provider for this reviewer is unknown or does not match the saved reviewer."
 			}
 			if provider == "antigravity" {
 				row.Model = antigravityModelID(row.Model)

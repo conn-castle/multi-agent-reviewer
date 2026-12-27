@@ -43,13 +43,13 @@ type InspectedOutput struct {
 // discard and zero rejected bytes themselves.
 func InspectNativeBytes(provider string, body []byte) InspectedOutput {
 	if len(bytesTrimSpace(body)) == 0 {
-		return InspectedOutput{Classification: InvalidOutput, Message: "native output is empty"}
+		return InspectedOutput{Classification: InvalidOutput, Message: "the provider returned an empty review"}
 	}
 	if !utf8.Valid(body) {
-		return InspectedOutput{Classification: InvalidOutput, Message: "native output is not valid UTF-8"}
+		return InspectedOutput{Classification: InvalidOutput, Message: "the provider's review is not valid UTF-8 text"}
 	}
 	if len(body) > OutputLimitBytes {
-		return InspectedOutput{Classification: InvalidOutput, Message: "native output exceeds the size limit"}
+		return InspectedOutput{Classification: InvalidOutput, Message: "the provider's review is too large for MAR to process"}
 	}
 	if class, message, terminal := classifyProviderBody(provider, body); terminal {
 		return InspectedOutput{Classification: class, Message: message}
@@ -58,7 +58,7 @@ func InspectNativeBytes(provider string, body []byte) InspectedOutput {
 	if containsCredential(body) {
 		return InspectedOutput{
 			Classification:     CredentialDetected,
-			Message:            "native output contained a credential and was discarded",
+			Message:            "the provider's review appeared to contain a credential, so MAR discarded it",
 			Meta:               OutputMeta{SHA256: digest.SHA256},
 			CredentialDetected: true,
 		}
@@ -74,22 +74,25 @@ func sha256Hex(body []byte) string {
 // InspectNativeFile opens path without following links and validates one
 // bounded regular file. Callers must zero Body after use.
 func InspectNativeFile(provider, path string) (InspectedOutput, error) {
+	invalid := func(message string) (InspectedOutput, error) {
+		return InspectedOutput{Classification: InvalidOutput, Message: message}, classified(provider, "output", InvalidOutput, message)
+	}
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return InspectedOutput{Classification: InvalidOutput, Message: "native output is missing"}, classified(provider, "output", InvalidOutput, "native output is missing")
+			return invalid("the provider did not return a review")
 		}
-		return InspectedOutput{Classification: InvalidOutput, Message: "native output could not be read"}, classified(provider, "output", InvalidOutput, "native output could not be read")
+		return invalid("MAR could not read the provider's review")
 	}
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		_ = file.Close()
-		return InspectedOutput{Classification: InvalidOutput, Message: "native output is not a regular file"}, classified(provider, "output", InvalidOutput, "native output is not a regular file")
+		return invalid("the provider's review is not a regular file")
 	}
 	if info.Size() > OutputLimitBytes {
 		_ = file.Close()
 		_ = os.Remove(path)
-		return InspectedOutput{Classification: InvalidOutput, Message: "native output exceeds the size limit"}, classified(provider, "output", InvalidOutput, "native output exceeds the size limit")
+		return invalid("the provider's review is too large for MAR to process")
 	}
 	body := make([]byte, info.Size())
 	n, err := io.ReadFull(file, body)
@@ -97,7 +100,7 @@ func InspectNativeFile(provider, path string) (InspectedOutput, error) {
 	if err != nil || int64(n) != info.Size() {
 		zero(body)
 		_ = os.Remove(path)
-		return InspectedOutput{Classification: InvalidOutput, Message: "native output could not be read"}, classified(provider, "output", InvalidOutput, "native output could not be read")
+		return invalid("MAR could not read the provider's review")
 	}
 	inspected := InspectNativeBytes(provider, body)
 	if inspected.Classification != Success {
@@ -118,12 +121,13 @@ func writeAcceptedOutput(provider, path string, body []byte) (OutputMeta, error)
 		return OutputMeta{}, classified(provider, "output", inspected.Classification, inspected.Message)
 	}
 
+	const saveFailure = "MAR could not save the provider's review; check the task's disk space and permissions"
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if os.IsExist(err) {
-			return OutputMeta{}, classified(provider, "output", InvalidOutput, "output path already exists")
+			return OutputMeta{}, classified(provider, "output", InvalidOutput, "the output file already exists; choose a new path")
 		}
-		return OutputMeta{}, classified(provider, "output", LaunchFailed, "native output could not be created")
+		return OutputMeta{}, classified(provider, "output", LaunchFailed, saveFailure)
 	}
 	success := false
 	defer func() {
@@ -133,10 +137,10 @@ func writeAcceptedOutput(provider, path string, body []byte) (OutputMeta, error)
 		}
 	}()
 	if _, err := file.Write(body); err != nil {
-		return OutputMeta{}, classified(provider, "output", LaunchFailed, "native output could not be written")
+		return OutputMeta{}, classified(provider, "output", LaunchFailed, saveFailure)
 	}
 	if err := file.Close(); err != nil {
-		return OutputMeta{}, classified(provider, "output", LaunchFailed, "native output could not be closed")
+		return OutputMeta{}, classified(provider, "output", LaunchFailed, saveFailure)
 	}
 	success = true
 	return inspected.Meta, nil
@@ -144,10 +148,10 @@ func writeAcceptedOutput(provider, path string, body []byte) (OutputMeta, error)
 
 func classifyProviderBody(provider string, body []byte) (Classification, string, bool) {
 	if isAuthenticationBody(body) {
-		return AuthenticationRequired, "subscription authentication is required", true
+		return AuthenticationRequired, signInRequired, true
 	}
 	if provider == Claude && isClaudeUsageLimitBody(body) {
-		message := "native output is a subscription usage-limit notice"
+		message := "subscription usage limit was reached"
 		if reset := usageReset.Find(body); len(reset) > 0 {
 			message += "; vendor reports " + string(reset)
 		}

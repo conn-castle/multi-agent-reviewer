@@ -73,7 +73,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	}
 	source, err := reviewer.ResolveCredentials(durableAuthMount)
 	if err != nil {
-		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.AuthenticationRequired, "credential-store", "Provider credential storage could not be read", err)
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.AuthenticationRequired, "credential-store", "MAR could not read this provider's sign-in storage; check the provider sign-in storage mount in AWS", err)
 	}
 	home, auth, completeLogin, err := (reviewer.Config{
 		AuthSource: source, Runtime: RuntimeRoot, Credential: NativeCredential(),
@@ -174,15 +174,15 @@ func authFailure(provider string, err error) error {
 	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		return authClass(provider, reviewer.TimedOut, "auth", "authentication did not finish before its deadline", err)
+		return authClass(provider, reviewer.TimedOut, "auth", "sign-in was not completed in time; start the connection again", err)
 	case errors.Is(err, context.Canceled):
-		return authClass(provider, reviewer.Cancelled, "auth", "authentication was cancelled", err)
+		return authClass(provider, reviewer.Cancelled, "auth", "sign-in was cancelled", err)
 	case errors.Is(err, authhandoff.ErrInvalid):
-		return authClass(provider, reviewer.InvalidRequest, "auth-handoff", "authentication handoff is invalid", err)
+		return authClass(provider, reviewer.InvalidRequest, "auth-handoff", "the sign-in session is no longer valid; start the connection again", err)
 	}
 	message := failure.Message(err)
 	if message == "" {
-		message = "authentication failed"
+		message = "sign-in failed; start the connection again"
 	}
 	class, phase := reviewer.NativeFailed, "auth"
 	if _, ok := artifacts.ServiceDetails(err); ok {
@@ -261,7 +261,7 @@ func runDeviceAuth(ctx context.Context, provider, path string, args, env []strin
 		return ctx.Err()
 	}
 	if err != nil {
-		return nativeAuthExit(provider, "native authentication failed", err)
+		return nativeAuthExit(provider, "the provider's sign-in did not complete; start the connection again", err)
 	}
 	return nil
 }

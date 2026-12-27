@@ -448,22 +448,26 @@ func TestConsolidationBlocksPublicationWithoutVerifiedNormalization(t *testing.T
 		class  reviewer.Classification
 		detail string
 	}{
-		{"missing manifest", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {}, ClassificationArtifactTransfer, "no committed Normalize result"},
+		{"missing manifest", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {}, ClassificationArtifactTransfer, "Normalize did not save a result"},
 		{"failed normalization", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			if r := normalize(t, store, ids[1], agent{fail: &reviewer.Error{Classification: reviewer.TimedOut, Phase: "wait", Message: "normalization deadline exceeded"}}); r.Status != manifests.NormalizationFailed || !NormalizationCommitted(r) {
 				t.Fatalf("failed Normalize was not durably recorded: %+v", r)
 			}
-		}, reviewer.TimedOut, "Normalize result failed (timed_out)"},
+		}, reviewer.TimedOut, "Normalize failed (ran out of time before finishing)"},
+		{"unreadable result", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
+			path := normalize(t, store, ids[1], reviewAgent).ManifestPath
+			store.canRead = func(key string) bool { return !strings.HasSuffix(key, path) }
+		}, ClassificationArtifactTransfer, "MAR could not read the Normalize result from S3"},
 		{"corrupt manifest", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
 			store.objects[store.key(r.ManifestPath)] = []byte("{not json")
-		}, ClassificationArtifactTransfer, "failed verification"},
+		}, ClassificationArtifactTransfer, "could not be verified"},
 		{"corrupt normalization document", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
 			doc := storedNormalizeResult(t, store, r.ManifestPath)
 			doc.Findings = []byte(`{"version":"tampered"}`)
 			store.objects[store.key(r.ManifestPath)] = testevidence.Gzip(t, doc)
-		}, ClassificationArtifactTransfer, "failed verification"},
+		}, ClassificationArtifactTransfer, "could not be verified"},
 		{"manifest linked to another source", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
 			doc := storedNormalizeResult(t, store, r.ManifestPath)
@@ -473,7 +477,7 @@ func TestConsolidationBlocksPublicationWithoutVerifiedNormalization(t *testing.T
 				t.Fatal(err)
 			}
 			store.objects[store.key(r.ManifestPath)] = raw
-		}, ClassificationArtifactTransfer, "not linked to the run, provider attempt and source"},
+		}, ClassificationArtifactTransfer, "does not match this run and review"},
 		{"manifest from another model", func(t *testing.T, store *memStore, ids []ProviderAttemptIdentity) {
 			r := normalize(t, store, ids[1], reviewAgent)
 			doc := storedNormalizeResult(t, store, r.ManifestPath)
@@ -483,7 +487,7 @@ func TestConsolidationBlocksPublicationWithoutVerifiedNormalization(t *testing.T
 				doc.Capture.Calls[i].Metadata.Model = "other-model"
 			}
 			store.objects[store.key(r.ManifestPath)] = testevidence.Gzip(t, doc)
-		}, ClassificationArtifactTransfer, "model differs"},
+		}, ClassificationArtifactTransfer, "did not use the model in this run's settings"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newMemStore()
@@ -499,6 +503,13 @@ func TestConsolidationBlocksPublicationWithoutVerifiedNormalization(t *testing.T
 			}
 			if !strings.Contains(m.Failure, "reviewer claude") || !strings.Contains(m.Failure, tc.detail) {
 				t.Fatalf("failure does not explain the missing Normalize: %q", m.Failure)
+			}
+			advice := "resolve the Normalize failure first"
+			if tc.class == ClassificationArtifactTransfer {
+				advice = "check S3 access"
+			}
+			if agent, text := ConsolidateOutcome(m); agent != "" || !strings.Contains(text, advice) {
+				t.Fatalf("wrong guidance: %s: %s", agent, text)
 			}
 			if storedConsolidateResult(t, store).Output != nil {
 				t.Fatal("a review was published despite a missing Normalize")
@@ -527,7 +538,7 @@ func TestConsolidationNamesEveryFailedNormalization(t *testing.T) {
 		t.Fatalf("outcome=%s class=%s", m.Outcome, m.Classification)
 	}
 	for _, n := range natives {
-		if !strings.Contains(m.Failure, "reviewer "+n.provider+" Normalize result failed (usage_limit)") {
+		if !strings.Contains(m.Failure, "reviewer "+n.provider+": Normalize failed (subscription usage limit reached)") {
 			t.Fatalf("aggregate failure omits %s: %q", n.provider, m.Failure)
 		}
 	}
@@ -608,8 +619,11 @@ func TestNormalizationLaunchFailureRetainsOrchestrationEvidence(t *testing.T) {
 	}
 	result := group(t, store, ids, reviewAgent)
 	m := loadConsolidation(t, store, result)
-	if m.Outcome != "failed" || m.Classification != string(reviewer.LaunchFailed) {
-		t.Fatalf("launch failure did not block publication: %s/%s", m.Outcome, m.Classification)
+	if m.Outcome != "failed" || m.Classification != string(reviewer.LaunchFailed) || !strings.Contains(m.Failure, "Normalize failed (stopped without saving a result)") {
+		t.Fatalf("launch failure did not block publication: %s/%s %s", m.Outcome, m.Classification, m.Failure)
+	}
+	if agent, text := ConsolidateOutcome(m); agent != "" || !strings.Contains(text, "resolve the Normalize failure first") {
+		t.Fatalf("blocked Consolidate attributed to %q: %s", agent, text)
 	}
 
 	// Unsafe causes are withheld explicitly rather than retained or dropped silently.
@@ -939,10 +953,10 @@ func TestNormalizationNamesMissingProviderInputs(t *testing.T) {
 		remove     func(*memStore, ProviderAttemptIdentity) string
 		deny       bool
 	}{
-		{name: "provider manifest", want: "provider completion manifest is missing", remove: func(s *memStore, id ProviderAttemptIdentity) string {
+		{name: "provider manifest", want: "a reviewer's saved result is missing", remove: func(s *memStore, id ProviderAttemptIdentity) string {
 			return s.key(manifests.ReviewResultPath(id.Provider, id.Provider, id.AttemptID))
 		}},
-		{name: "denied native source", want: "provider completion or native source could not be verified", deny: true, remove: func(s *memStore, id ProviderAttemptIdentity) string {
+		{name: "denied native source", want: "MAR could not verify this reviewer's saved review", deny: true, remove: func(s *memStore, id ProviderAttemptIdentity) string {
 			return s.key(manifests.ReviewResultPath(id.Provider, id.Provider, id.AttemptID))
 		}},
 	} {
@@ -1304,6 +1318,9 @@ func TestConsolidateWithholdsCredentialFoundWhenRecheckingSource(t *testing.T) {
 			if discarded == nil || discarded.SHA256 != hash || discarded.Reason != string(reviewer.CredentialDetected) ||
 				commit.Output != nil || consolidated.Review != nil {
 				t.Fatalf("consolidation did not commit withholding: %+v", commit.Manifest)
+			}
+			if agent, text := ConsolidateOutcome(commit.Manifest); agent != "" || !strings.Contains(text, "check for an exposed secret") {
+				t.Fatalf("credential advice lost: %q: %s", agent, text)
 			}
 			assertCredentialNotRetained(t, logs, store, key)
 		})

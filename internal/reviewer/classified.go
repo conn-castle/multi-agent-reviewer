@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -78,7 +79,7 @@ func FailureMessage(err error) string {
 	if message != "" && len(message) <= 2048 && SafeDiagnostic([]byte(message)) && !ContainsCredential([]byte(message)) {
 		return message
 	}
-	return "execution failed; inspect correlated stage diagnostics"
+	return "an unexpected error occurred; check the MAR logs for details"
 }
 
 // SecondaryFailures returns the classified failures in err after the primary
@@ -144,7 +145,7 @@ func WithSecondary(primary, secondary error) error {
 	}
 	var typed *Error
 	if !errors.As(primary, &typed) {
-		primary = &Error{Classification: Classify(primary), Phase: "execution", Message: "primary execution failed", Cause: primary}
+		primary = &Error{Classification: Classify(primary), Phase: "execution", Message: "the run failed; check the MAR logs for details", Cause: primary}
 	}
 	return &secondaryError{primary: primary, secondary: secondary}
 }
@@ -305,7 +306,7 @@ func classifyRunError(provider, phase string, err error) error {
 		}
 		return err
 	}
-	class, message, reason := NativeFailed, "native process failed", "native_process_failed"
+	class, message, reason := NativeFailed, "the provider's tool failed", "native_process_failed"
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		class, message, reason = TimedOut, "review deadline exceeded", "review_deadline_exceeded"
@@ -313,6 +314,16 @@ func classifyRunError(provider, phase string, err error) error {
 		class, message, reason = Cancelled, "review cancelled", "review_cancelled"
 	}
 	return classifiedReason(provider, phase, class, message, reason)
+}
+
+// failureLabel is the "provider phase: classification: " prefix that Error adds
+// to each failure in a saved summary.
+var failureLabel = regexp.MustCompile(`(^|; )[a-z][a-z0-9_-]* [a-z][a-z0-9_-]*: (?:invalid_request|authentication_required|launch_failed|native_failed|usage_limit|invalid_output|credential_detected|timed_out|cancelled|artifact_transfer_failed): `)
+
+// DiagnosticText is a saved failure summary without its machine-readable
+// labels, for display to people. Logs and manifests keep the labels.
+func DiagnosticText(failure string) string {
+	return failureLabel.ReplaceAllString(failure, "$1")
 }
 
 // OutcomeText is MAR's common user-facing explanation of a recorded outcome.
@@ -328,29 +339,29 @@ func OutcomeText(class string) string {
 	case "not_started":
 		return "did not run"
 	case "authentication_required":
-		return "login required — ask the operator to reconnect this provider account"
+		return "sign-in required — ask the operator to reconnect this provider in MAR Connections"
 	case "usage_limit":
 		return "subscription usage limit reached — reconnect another account in MAR management, wait for the provider allowance to reset, or update the subscription; this review will not retry automatically"
 	case "timed_out":
-		return "timed out — ask the operator to inspect the execution"
+		return "ran out of time before finishing — ask the operator to check the logs for this run"
 	case "cancelled":
 		return "cancelled"
 	case "missing_outcome":
-		return "failed to record a completion outcome — ask the operator to inspect the worker and artifact uploads"
+		return "stopped without saving a result — ask the operator to check the logs for this run"
 	case "invalid_manifest":
-		return "invalid completion record — ask the operator to inspect the retained manifest"
+		return "the saved result is damaged or does not match this run — ask the operator to check this run's saved files"
 	case "launch_failed":
-		return "could not start — ask the operator to inspect the worker setup"
+		return "could not finish because of a MAR setup problem — ask the operator to check the details and logs for this run"
 	case "artifact_transfer_failed":
-		return "artifact transfer failed — ask the operator to inspect S3 access and uploads"
+		return "MAR could not save or read this run's files in S3 — ask the operator to check S3 access and the logs for this run"
 	case "credential_detected":
-		return "output rejected by credential protection — ask the operator to investigate"
+		return "output was withheld because it appeared to contain a credential — ask the operator to check for an exposed secret"
 	case "invalid_output":
-		return "provider returned unusable output — ask the operator to inspect the retained diagnostics"
+		return "the provider returned a result MAR could not use — ask the operator to check the logs for this run"
 	case "native_failed":
-		return "provider process failed — ask the operator to inspect its logs"
+		return nativeExitMessage + " — ask the operator to check the logs for this run"
 	default:
-		return "failed — ask the operator to inspect the execution logs"
+		return "failed — ask the operator to check the logs for this run"
 	}
 }
 

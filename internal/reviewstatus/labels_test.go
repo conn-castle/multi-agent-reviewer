@@ -108,8 +108,8 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 			first, second = escape.Replace(first), escape.Replace(second)
 			for _, want := range []string{
 				"**" + first + ":** finished successfully", "**" + second + ":** finished successfully",
-				"**" + first + " Normalize:** finished successfully", "**" + second + " Normalize:** subscription usage limit",
-				"**" + second + " diagnostics:** incomplete capture",
+				"**" + first + " Normalize:** finished successfully", "**" + second + " Normalize (Codex):** subscription usage limit",
+				"**" + second + " logs:** some logs from this run were not saved",
 			} {
 				if !strings.Contains(check.Output.Summary, want) {
 					t.Fatalf("missing %q in GitHub Check:\n%s", want, check.Output.Summary)

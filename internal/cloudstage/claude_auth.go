@@ -35,7 +35,7 @@ func authenticateClaude(ctx context.Context, req AuthRequest) (Outcome, error) {
 	}
 	cfg, err := awsbody.LoadConfig(ctx)
 	if err != nil {
-		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(reviewer.Claude, reviewer.LaunchFailed, "aws-config", "Claude authentication AWS configuration is unavailable", err)
+		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(reviewer.Claude, reviewer.LaunchFailed, "aws-config", "MAR could not load its AWS settings for Claude sign-in; check the sign-in task's AWS role and region", err)
 	}
 	api := ssm.NewFromConfig(maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE")))
 	h, err := authhandoff.New(api, authhandoff.Binding{Provider: req.Provider, AttemptID: req.AttemptID, HandoffID: req.HandoffID, CheckpointParameter: req.CheckpointParameter, ResponseParameter: req.ResponseParameter, ResultParameter: req.ResultParameter})
@@ -58,7 +58,7 @@ func storeClaudeToken(ctx context.Context, api authhandoff.SSMClient, h *authhan
 	logctx.Phase(ctx, "commit_credentials")
 	_, err := api.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(claudeSetupParameter), Value: aws.String(token), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(true)})
 	if err != nil {
-		return authClass(reviewer.Claude, reviewer.ArtifactTransfer, "credential-store", "Claude credentials could not be stored; reconnect to retry",
+		return authClass(reviewer.Claude, reviewer.ArtifactTransfer, "credential-store", "MAR could not save the Claude sign-in; reconnect to try again",
 			artifacts.ServiceFailure(ctx, "SSM", "PutParameter", "claude-setup-token", err))
 	}
 	h.Progress(ctx, "credentials_saved")
@@ -89,7 +89,7 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 	}
 	terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 4096})
 	if err != nil {
-		return authClass(reviewer.Claude, reviewer.LaunchFailed, "auth", "Claude sign-in could not start", err)
+		return authClass(reviewer.Claude, reviewer.LaunchFailed, "auth", "Claude sign-in could not start; check the MAR worker image", err)
 	}
 	defer terminal.Close()
 	h.Progress(ctx, "native_started")
@@ -136,7 +136,7 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 					case <-waited:
 						waited = nil
 					case <-time.After(5 * time.Second):
-						return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "Claude sign-in process could not be stopped")
+						return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "the Claude sign-in process did not stop; reconnect to try again")
 					}
 				}
 				return save(ctx, token)
@@ -149,7 +149,7 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 			if !submitted {
 				return reviewerClass(reviewer.Claude, reviewer.AuthenticationRequired, "auth", "Claude sign-in ended before a code was submitted; reconnect to retry")
 			}
-			return reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude sign-in returned no complete setup-token success screen")
+			return reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude did not confirm the sign-in; reconnect to try again")
 		}
 		select {
 		case <-ctx.Done():
@@ -162,13 +162,13 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 		case item := <-reads:
 			if item.err != nil {
 				if !errors.Is(item.err, io.EOF) && !errors.Is(item.err, syscall.EIO) {
-					return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "Claude sign-in output could not be read")
+					return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "MAR could not read the Claude sign-in screen; reconnect to try again")
 				}
 				reads = nil
 				continue
 			}
 			if len(output)+len(item.body) > 1<<20 {
-				return reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude sign-in output exceeded its limit")
+				return reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "the Claude sign-in screen returned too much output; reconnect to try again")
 			}
 			output = append(output, item.body...)
 			compact := strings.Join(strings.Fields(stripANSI(output)), "")
@@ -198,12 +198,12 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 				return response.err
 			}
 			if !published || !ValidAuthorizationResponse(response.value) {
-				return reviewerClass(reviewer.Claude, reviewer.InvalidRequest, "auth", "Claude authorization code is invalid")
+				return reviewerClass(reviewer.Claude, reviewer.InvalidRequest, "auth", "the Claude sign-in code is not valid; reconnect and paste the full code, including the # suffix")
 			}
 			// Ink treats long unframed input as a paste, including trailing Enter.
 			// Bracketed paste separates the code from the submit key.
 			if _, err := io.WriteString(terminal, "\x1b[200~"+response.value+"\x1b[201~\r"); err != nil {
-				return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "Claude authorization code could not be submitted")
+				return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "MAR could not send the sign-in code to Claude; reconnect to try again")
 			}
 			submitted = true
 			h.Progress(ctx, "response_written_to_native")
@@ -231,11 +231,11 @@ func claudeAuthResult(output []byte) (string, error) {
 	}
 	tokens := claudeTokenPattern.FindAllString(frame[:end], -1)
 	if len(tokens) == 0 {
-		return "", reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude success screen contained no setup token")
+		return "", reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude reported success but did not return a sign-in token; reconnect to try again")
 	}
 	for _, other := range tokens {
 		if other != tokens[0] {
-			return "", reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude sign-in returned conflicting tokens")
+			return "", reviewerClass(reviewer.Claude, reviewer.InvalidOutput, "auth", "Claude returned more than one sign-in token; reconnect to try again")
 		}
 	}
 	return tokens[0], nil

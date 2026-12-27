@@ -28,7 +28,7 @@ const fixtureDiff = "diff --git a/README b/README\nindex 1111111..2222222 100644
 func fixtureReview(ctx context.Context, req ReviewRequest, host Host, store artifacts.Store, started time.Time) (Outcome, error) {
 	if req.ProductOutcome == "uncommitted" {
 		out := Outcome{Status: StatusStageFailed, Provider: req.Provider, Classification: string(stage.ClassificationArtifactTransfer)}
-		return out, failure.New("completion manifest was not committed")
+		return out, failure.New("MAR could not save the result")
 	}
 	logctx.Phase(ctx, "hydrate_snapshot")
 	phase := telemetry.StartStage(ctx, "download_run_manifest")

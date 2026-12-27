@@ -299,7 +299,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 			defer cancel()
 			result, err := reconciler.HandleRaw(ctx, raw)
 			if invocationExecutionTimeout(ctx, err) {
-				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
+				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: cloudstage.ExecutionDeadlineMessage}
 			}
 			if err == nil {
 				return result, nil
@@ -396,7 +396,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 			},
 			EvaluateLicense: func(ctx context.Context, req cloudstage.LicenseCheckRequest) (cloudstage.LicenseCheckResult, error) {
 				if licConn == nil {
-					return cloudstage.LicenseCheckResult{}, failure.New("pre-agent licensing connection is not configured")
+					return cloudstage.LicenseCheckResult{}, failure.New("the MAR account connection for license checks is not configured")
 				}
 				decision, err := licConn.EvaluateReview(ctx, management.ReviewAdmissionRequest{
 					AuthorID:        req.AuthorID,
@@ -452,7 +452,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 				return cloudstage.AdmissionResult{}, messages.InvokeResponse_Error{Type: "AdmissionFailed.invalid_request", Message: "admission mode is invalid"}
 			}
 			if invocationExecutionTimeout(ctx, err) {
-				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
+				return result, messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: cloudstage.ExecutionDeadlineMessage}
 			}
 			if err == nil {
 				return result, nil
@@ -564,7 +564,7 @@ func statusReader(objects objectClient, bucket string) func(context.Context, str
 			return nil, artifacts.ServiceFailure(ctx, "S3", "ReadObject", key, err)
 		}
 		if int64(len(raw)) > limit {
-			return nil, failure.New(fmt.Sprintf("reporting artifact %s exceeds the status read limit", key))
+			return nil, failure.New(fmt.Sprintf("the saved file %s is too large to read for the GitHub status", key))
 		}
 		return raw, nil
 	}
@@ -622,18 +622,18 @@ func invocationExecutionTimeout(ctx context.Context, err error) bool {
 
 func invocationError(ctx context.Context, err error) error {
 	if invocationExecutionTimeout(ctx, err) {
-		return messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: "original review execution hour exhausted"}
+		return messages.InvokeResponse_Error{Type: cloudstage.ExecutionDeadlineFailure, Message: cloudstage.ExecutionDeadlineMessage}
 	}
 	return lambdaError(err)
 }
 
 func reportContextFailure(ctx context.Context, err error) error {
-	class, phase, message := reviewer.TimedOut, "report", "GitHub reporting deadline exceeded"
+	class, phase, message := reviewer.TimedOut, "report", "MAR ran out of time while updating GitHub"
 	if invocationExecutionTimeout(ctx, err) {
-		phase, message = "execution_deadline", "original review execution hour exhausted"
+		phase, message = "execution_deadline", cloudstage.ExecutionDeadlineMessage
 	}
 	if !errors.Is(err, context.DeadlineExceeded) && errors.Is(err, context.Canceled) {
-		class, message = reviewer.Cancelled, "GitHub reporting cancelled"
+		class, message = reviewer.Cancelled, "updating GitHub was cancelled"
 	}
 	return &reviewer.Error{Classification: class, Phase: phase, Message: message, Cause: reviewstatus.PrimaryFailure(err)}
 }
@@ -656,7 +656,7 @@ func stageContext(ctx context.Context, started string, budget time.Duration, exe
 		entered, err := time.Parse(time.RFC3339Nano, started)
 		if err != nil {
 			cancelExecution()
-			return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.invalid_request", Message: "Lambda stage start timestamp is invalid"}
+			return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.invalid_request", Message: "this step's start time is invalid"}
 		}
 		// A remote clock ahead of this invocation cannot grant extra time.
 		// Retries still retain an earlier captured stage deadline.
@@ -669,9 +669,9 @@ func stageContext(ctx context.Context, started string, budget time.Duration, exe
 	if bounded.Err() != nil {
 		cancel()
 		if errors.Is(bounded.Err(), context.Canceled) {
-			return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.cancelled", Message: "Lambda stage invocation cancelled"}
+			return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.cancelled", Message: "this step was cancelled"}
 		}
-		return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.timed_out", Message: "original Lambda stage budget exhausted"}
+		return ctx, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.timed_out", Message: "this step ran out of time"}
 	}
 	return bounded, cancel, nil
 }
@@ -695,13 +695,13 @@ func rawStageContext(ctx context.Context, raw json.RawMessage, budget time.Durat
 	if json.Unmarshal(raw, &fields) == nil {
 		if value, ok := fields["execution_deadline"]; ok {
 			if json.Unmarshal(value, &executionDeadline) != nil || executionDeadline == "" {
-				return ctx, raw, func() {}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "original execution deadline is invalid"}
+				return ctx, raw, func() {}, messages.InvokeResponse_Error{Type: "ReportFailed.invalid_request", Message: "the review's end time is invalid"}
 			}
 			delete(fields, "execution_deadline")
 		}
 		if value, ok := fields["stage_started_at"]; ok {
 			if json.Unmarshal(value, &started) != nil || started == "" {
-				return ctx, raw, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.invalid_request", Message: "Lambda stage start timestamp is invalid"}
+				return ctx, raw, func() {}, messages.InvokeResponse_Error{Type: "StageBudget.invalid_request", Message: "this step's start time is invalid"}
 			}
 			delete(fields, "stage_started_at")
 		}

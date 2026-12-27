@@ -225,7 +225,7 @@ func TestCompletedReviewCountsMatchDetailAndKeepPublishedSummary(t *testing.T) {
 	if code != 200 || len(page.Reviews) != 6 {
 		t.Fatalf("list: %d %+v", code, page)
 	}
-	if !strings.Contains(page.Message, "2 published reviews have no verified consolidation evidence") {
+	if !strings.Contains(page.Message, "2 published reviews have no verified record of how findings were combined") {
 		t.Fatalf("unavailable counts were not explained: %q", page.Message)
 	}
 	want := map[string]*int{grouped.Run.RunID: aws.Int(2), clean.Run.RunID: aws.Int(0), fallback.Run.RunID: nil, unpublished.Run.RunID: nil, general.Run.RunID: aws.Int(2), unattributedGeneral.Run.RunID: nil}
@@ -257,7 +257,7 @@ func TestCompletedReviewCountsMatchDetailAndKeepPublishedSummary(t *testing.T) {
 		}
 		// Without consolidation evidence the verified summary and inline cards
 		// remain, but no total is claimed.
-		if row.ID == fallback.Run.RunID && (len(value.Findings) != 4 || !strings.Contains(value.Message, "total finding count are unavailable")) {
+		if row.ID == fallback.Run.RunID && (len(value.Findings) != 4 || !strings.Contains(value.Message, "cannot show the total count")) {
 			t.Fatalf("fallback detail: %+v %q", value.Findings, value.Message)
 		}
 		if row.ID == unattributedGeneral.Run.RunID && (len(value.Findings) != 1 || value.Findings[0].Body != generalOnlyReview.OverallMarkdown || !strings.Contains(value.Message, "may appear only in the review summary")) {
@@ -671,7 +671,7 @@ func TestActiveReviewConsolidateProgress(t *testing.T) {
 	path := manifests.ConsolidateResultPath(attempt)
 	publishedRun{store: store}.put(t, run, path, result)
 	code, got := detail(run)
-	if code != 200 || got.Message != "Consolidate failed. native_failed" {
+	if code != 200 || got.Message != "Consolidate (Codex): the provider's tool stopped with an error — ask the operator to check the logs for this run." {
 		t.Errorf("detail status=%d message=%q", code, got.Message)
 	}
 	prefix := artifacts.RunPrefix(run) + "/"

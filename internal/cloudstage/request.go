@@ -144,7 +144,7 @@ type Outcome struct {
 // withFailureDetail retains only the adapter's secret-safe diagnosis, never
 // native streams or arbitrary underlying error strings. A MAR-authored failure
 // (internal/failure) keeps its fixed message; deadline and cancellation have
-// fixed messages; other errors are reported as "stage failed" and identified
+// fixed messages; other errors are reported with one generic message and identified
 // in stage_failure by their error types. A phase
 // the stage already recorded is kept unless a classified error names its own.
 func withFailureDetail(out Outcome, err error) Outcome {
@@ -185,14 +185,14 @@ func withFailureDetail(out Outcome, err error) Outcome {
 		return out
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		out.Message = "stage deadline exceeded"
+		out.Message = "this step ran out of time"
 		return out
 	}
 	if errors.Is(err, context.Canceled) {
 		out.Message = "task cancelled"
 		return out
 	}
-	out.Message = "stage failed"
+	out.Message = "this step failed; check the MAR logs for details"
 	return out
 }
 

@@ -36,7 +36,7 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 		return physical, nil, e
 	}
 	if st.Binding.AppStack != event.StackID {
-		return physical, nil, errors.New("schema custom resource is outside the bound application stack")
+		return physical, nil, errors.New("the database setup request came from a different CloudFormation stack")
 	}
 	if e = schemaWindow(st); e != nil {
 		return physical, nil, e
@@ -44,7 +44,7 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 	prop := func(key string) string { v, _ := event.ResourceProperties[key].(string); return v }
 	var task SQLTask
 	if json.Unmarshal([]byte(prop("SQLTask")), &task) != nil || task.Definition == "" {
-		return physical, nil, errors.New("schema task binding is invalid")
+		return physical, nil, errors.New("the database setup task is not configured correctly")
 	}
 	key := "provision/" + fingerprint(event.StackID+event.RequestID)
 	var pending provisionTask
@@ -76,7 +76,7 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 			return physical, nil, start
 		}
 		if out == nil || len(out.Failures) > 0 || len(out.Tasks) != 1 {
-			return physical, nil, errors.New("schema helper launch did not return one native task")
+			return physical, nil, errors.New("AWS did not confirm that exactly one database setup task started; check the tasks in ECS")
 		}
 		old := pending
 		pending.ARN = aws.ToString(out.Tasks[0].TaskArn)
@@ -87,11 +87,11 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 		return physical, nil, e
 	}
 	if pending.Rejection != "" {
-		return physical, nil, errors.New("schema helper launch was rejected (" + pending.Rejection + "); inspect the retained launch input before retrying")
+		return physical, nil, errors.New("AWS rejected the database setup task (" + pending.Rejection + "); check the task definition and permissions in ECS before retrying")
 	}
 	if pending.Terminated {
 		if !pending.Succeeded {
-			return physical, nil, errors.New("previous schema helper terminated unsuccessfully; inspect its saved native task diagnostics")
+			return physical, nil, errors.New("the previous database setup task failed; check its logs in AWS")
 		}
 		if _, e = a.Cache.Read(ctx, pending.Receipt, 16<<20); e != nil {
 			return physical, nil, e
@@ -130,11 +130,11 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 					return physical, nil, e
 				}
 				if fingerprint(saved) != fingerprint(pending) {
-					return physical, nil, errors.New("schema native receipt changed during terminal confirmation")
+					return physical, nil, errors.New("the saved record of the database setup task changed while MAR was checking it; retry")
 				}
 			}
 			if !pending.Succeeded {
-				return physical, nil, fmt.Errorf("schema helper failed; inspect task %s", pending.ARN)
+				return physical, nil, fmt.Errorf("the database setup task failed; check the logs for task %s", pending.ARN)
 			}
 			if _, e = a.Cache.Read(bound, pending.Receipt, 16<<20); e != nil {
 				return physical, nil, e
@@ -143,7 +143,7 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 		}
 		select {
 		case <-bound.Done():
-			return physical, nil, errors.New("schema helper is still unconfirmed; preserve its native task and maintenance state")
+			return physical, nil, errors.New("MAR has not confirmed that the database setup task finished; leave the task running and retry later")
 		case <-time.After(5 * time.Second):
 		}
 	}

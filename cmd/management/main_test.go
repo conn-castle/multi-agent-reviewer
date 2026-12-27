@@ -30,7 +30,7 @@ func TestStartupConfigurationFailuresHaveStableReasons(t *testing.T) {
 	for _, tc := range []struct {
 		name, unset, reason, detail string
 	}{
-		{"auth table", "MAR_AUTH_TABLE", "auth_table_unset", "management auth table is not configured"},
+		{"auth table", "MAR_AUTH_TABLE", "auth_table_unset", "the management sign-in table is not configured"},
 		{"codex machine", "MAR_CODEX_AUTH_MACHINE", "codex_machine_unset", "Codex connection workflow is not configured"},
 		{"lifecycle table", "MAR_LIFECYCLE_TABLE", "lifecycle_table_unset", "MAR_LIFECYCLE_TABLE is required when the review workflow is configured"},
 	} {

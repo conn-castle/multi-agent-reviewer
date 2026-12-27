@@ -431,7 +431,7 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	}
 	if checkpointErr != nil {
 		s.add("Reviewed-commit checkpoint", "failed")
-		s.WriteString("  The reviewed commit could not be safely recorded. The operator should inspect the reporting error for this run.\n")
+		s.WriteString("  MAR could not save which commit was reviewed. Ask the operator to check the logs for this run.\n")
 	}
 	if finished {
 		conclude(&check, s, execution, history, failed, normSuccess)
@@ -474,7 +474,7 @@ func (r Reporter) reportCheck(ctx context.Context, arn string, execution *sfn.De
 	if r.ManagementURL != "" {
 		s.writeReconnectLinks(r.ManagementURL)
 	}
-	s.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
+	s.WriteString(checkFooter)
 	check.Output.Summary = s.String()
 	*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
 	return r.publishCheck(ctx, req, check, knownCheckID, generation, runRaw != nil, previousExecutionARN, result)
@@ -702,7 +702,7 @@ func (s *checkSummary) writeHeader(req cloudstage.PrepareRequest, run prepare.Ma
 		fmt.Fprintf(s, "Workflow admitted: %s. This clock includes preparation and task startup. Each admitted run finishes against its own reviewed commit, even after updates or merge.\n\n", startedAt)
 	}
 	if head == "" {
-		s.WriteString("Preparation failed before a review snapshot was recorded. This Check is attached to the PR's current head; it does not indicate that this commit was reviewed.\n\n")
+		s.WriteString("The review failed before MAR recorded which commit to review. This Check is shown on the PR's latest commit, but that commit was not reviewed.\n\n")
 		return
 	}
 	fmt.Fprintf(s, "Review snapshot: `%s`\n\n", head)
@@ -720,7 +720,7 @@ func (s *checkSummary) writeReconnectLinks(managementURL string) {
 	for _, provider := range reviewsettings.Providers {
 		if s.blocked[provider] {
 			name := findings.ProviderHeading(provider)
-			fmt.Fprintf(s, "\n[Reconnect or switch %s account](%s/connections/%s). Management shows identity from last sign-in, not live quota. You may instead wait for the provider reset.\n", name, strings.TrimSuffix(managementURL, "/"), provider)
+			fmt.Fprintf(s, "\n[Reconnect or switch %s account](%s/connections/%s). That page shows the account from the last sign-in, not how much usage is left. If the usage limit was reached, you can instead wait for it to reset.\n", name, strings.TrimSuffix(managementURL, "/"), provider)
 		}
 	}
 }
@@ -755,7 +755,7 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 				if err != nil {
 					returned = true
 					evidenceErr = joinFailures(evidenceErr, &reviewer.Error{Classification: reviewer.InvalidOutput, Phase: "report",
-						Message: "reviewer " + provider.ReviewerKey() + " completion does not match the run: " + failure.Message(err), Cause: err})
+						Message: "reviewer " + provider.ReviewerKey() + " result does not match this run: " + failure.Message(err), Cause: err})
 				}
 			}
 			if err != nil || m.RunID != req.RunID || m.Provider != provider.Provider || m.ProviderAttemptID != provider.ProviderAttemptID || m.ReviewerKey() != provider.ReviewerKey() {
@@ -785,7 +785,7 @@ func (r Reporter) reviewerOutcomes(ctx context.Context, s *checkSummary, req clo
 			fmt.Fprintf(s, "  Diagnostic: %s\n", findings.LiteralMarkdown(detail))
 		}
 		if incomplete != "" {
-			fmt.Fprintf(s, "- **%s diagnostics:** incomplete capture; inspect the private %s for this attempt.\n", label, incomplete)
+			fmt.Fprintf(s, "- **%s logs:** some logs from this run were not saved; the operator can check the private %s for this attempt.\n", label, incomplete)
 		}
 		if nativeSuccess {
 			missing := missingOutcome(states[provider.ReviewerKey()+normalizeSuffix], finished)
@@ -810,12 +810,9 @@ func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req
 			class = "missing_outcome" // A successful native review always requires Normalize.
 		}
 	}
-	text := reviewer.OutcomeText(class)
-	if m := state.manifest; m != nil && m.RecordedBy == "orchestration" && class == string(reviewer.LaunchFailed) {
-		// The workflow records every non-timeout task end without a
-		// completion record as launch_failed, including a task that
-		// started and then crashed, so the Check does not claim which.
-		text = "ended without a completion record"
+	heading, text := "Normalize", reviewer.OutcomeText(class)
+	if m := state.manifest; m != nil && m.Outcome == "failed" {
+		heading, text = findings.StageHeading(heading, m.Agent), stage.NormalizeOutcomeText(*m)
 	}
 	if class == "usage_limit" || class == "authentication_required" {
 		s.block(stage.NormalizeSelection(loadedRun.Manifest).Agent)
@@ -823,16 +820,16 @@ func (r Reporter) normalizationOutcome(ctx context.Context, s *checkSummary, req
 	if class == "invalid_manifest" {
 		s.lostEvidence(ctx, req.RunID, "extraction", provider.ReviewerKey(), class)
 	}
-	s.addText(label+" Normalize", class, text)
+	s.addText(label+" "+heading, class, text)
 	if m := state.manifest; m != nil {
 		if m.Failure != "" {
 			fmt.Fprintf(s, "  Diagnostic: %s\n", findings.LiteralMarkdown(m.Failure))
 		}
 		if m.RecordedBy == "orchestration" {
-			s.WriteString("  Recorded by the workflow after the Normalize task ended without a completion record; inspect the retained launch evidence.\n")
+			s.WriteString("  The Normalize task stopped before it could report what went wrong. Ask the operator to check the logs for this run.\n")
 		}
 		if incomplete := incompleteCapture(m.ExecutionEvidence); incomplete != "" {
-			fmt.Fprintf(s, "- **%s Normalize diagnostics:** incomplete capture; inspect the private %s for this attempt.\n", label, incomplete)
+			fmt.Fprintf(s, "- **%s Normalize logs:** some logs from this run were not saved; the operator can check the private %s for this attempt.\n", label, incomplete)
 		}
 	}
 	return evidenceErr
@@ -875,10 +872,11 @@ func (r Reporter) consolidationOutcome(ctx context.Context, s *checkSummary, req
 	}
 	m := *norm
 	normSuccess = m.Outcome == "success"
-	if m.Classification == "usage_limit" || m.Classification == "authentication_required" {
-		s.block(m.Agent)
+	agent, text := stage.ConsolidateOutcome(m)
+	if agent != "" && (m.Classification == "usage_limit" || m.Classification == "authentication_required") {
+		s.block(agent)
 	}
-	s.add("Consolidate", m.Classification)
+	s.addText(findings.StageHeading("Consolidate", agent), m.Classification, text)
 	if m.Failure != "" {
 		fmt.Fprintf(s, "  Diagnostic: %s\n", findings.LiteralMarkdown(m.Failure))
 	}
@@ -916,7 +914,7 @@ func conclude(check *Check, s *checkSummary, execution *sfn.DescribeExecutionOut
 	}
 	if execution.Status == types.ExecutionStatusTimedOut || originalExecutionTimedOut(history, aws.ToString(execution.Error), execution.StartDate) {
 		check.Conclusion = "timed_out"
-		s.WriteString("\nThe workflow timed out. Ask the operator to inspect the execution.\n")
+		s.WriteString("\nThe workflow timed out. Ask the operator to check the logs for this run.\n")
 	}
 	if execution.Status == types.ExecutionStatusAborted {
 		check.Conclusion = "cancelled"
@@ -951,7 +949,7 @@ func (r Reporter) ensureTerminalCheck(ctx context.Context, req cloudstage.Prepar
 	if r.ManagementURL != "" {
 		summary.writeReconnectLinks(r.ManagementURL)
 	}
-	summary.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
+	summary.WriteString(checkFooter)
 	provisional := check
 	provisional.Actions = nil
 	provisional.Output.Summary = summary.String()
@@ -970,7 +968,7 @@ type resumeCopy struct {
 // offerResume offers Resume review when eligible and returns any eligibility failure.
 func (r Reporter) offerResume(ctx context.Context, s *checkSummary, check *Check, req cloudstage.PrepareRequest, arn string) error {
 	return r.offerResumeWithCopy(ctx, s, check, req, arn, resumeCopy{
-		description:  "Retry after restoring provider capacity",
+		description:  "Retry once provider usage is available",
 		instructions: resumeInstructions,
 	})
 }
@@ -985,7 +983,7 @@ func (r Reporter) offerResumeWithCopy(ctx context.Context, s *checkSummary, chec
 	if err != nil {
 		evidenceErr = evidenceFailure("recovery eligibility could not be established", err)
 		slog.WarnContext(ctx, "review_resume_unavailable", "run_id", req.RunID, "execution_arn", arn, "detail", reviewer.FailureMessage(err), "error_type", fmt.Sprintf("%T", err))
-		fmt.Fprintf(s, "\nResume unavailable: %s\n", reviewer.FailureMessage(err))
+		fmt.Fprintf(s, "\nResume unavailable: %s\n", findings.LiteralMarkdown(reviewer.FailureMessage(err)))
 		if !eligible {
 			check.PreserveActions = true
 		}
@@ -1062,11 +1060,14 @@ func (r Reporter) reportLicenseBlocked(ctx context.Context, arn string, executio
 			instructions: licenseResumeInstructions,
 		}))
 	}
-	s.WriteString("\nThis Check reports execution health, not whether the code should merge. Repository rules control mergeability. For failures, give the run ID above to the operator; retained history and AWS logs contain the diagnostic evidence.\n")
+	s.WriteString(checkFooter)
 	check.Output.Summary = s.String()
 	*result = Result{RunID: req.RunID, Status: check.Status, Conclusion: check.Conclusion}
 	return joinFailures(r.publishCheck(ctx, req, check, knownCheckID, generation, runRaw != nil, previousExecutionARN, result), evidenceErr)
 }
+
+// checkFooter ends every review Check summary.
+const checkFooter = "\nThis Check shows whether the review ran, not whether the code should merge. Repository rules control merging. If something failed, give the run ID above to the operator, who can find the details in MAR's saved history and AWS logs.\n"
 
 func writeLicenseBlockSummary(s *checkSummary, block cloudstage.LicenseBlock, managementURL string) {
 	workspaceURL := strings.TrimSuffix(managementURL, "/")
@@ -1082,11 +1083,11 @@ func writeLicenseBlockSummary(s *checkSummary, block cloudstage.LicenseBlock, ma
 	case "disconnected":
 		switch block.ErrorCode {
 		case "installation_scope_required":
-			s.WriteString("**Licensing reconnection required:** This installation's connection lacks the required installation scope.\n")
+			s.WriteString("**Licensing reconnection required:** This installation's connection to its MAR account is out of date and must be renewed.\n")
 		case "invalid_installation_key", "invalid_credentials":
-			s.WriteString("**Licensing reconnection required:** This installation's MAR account credential is no longer valid.\n")
+			s.WriteString("**Licensing reconnection required:** This installation's connection to its MAR account is no longer valid.\n")
 		case "different_account":
-			s.WriteString("**Licensing reconnection required:** This installation's connection resolved to another MAR account.\n")
+			s.WriteString("**Licensing reconnection required:** This installation is connected to a different MAR account than before.\n")
 		default:
 			s.WriteString("**Installation disconnected:** This installation was disconnected from its MAR account.\n")
 		}
@@ -1133,10 +1134,10 @@ func writeLicenseBlockSummary(s *checkSummary, block cloudstage.LicenseBlock, ma
 		}
 		fmt.Fprintf(s, "\n[Assign a seat in your MAR account](%s), then choose **Resume review**.\n", accountURL)
 	case "author_unavailable":
-		s.WriteString("**PR author unavailable:** GitHub did not provide a valid PR author identity to evaluate licensing.\n")
+		s.WriteString("**PR author unavailable:** GitHub did not say who opened this pull request, so MAR could not check their license.\n")
 		fmt.Fprintf(s, "\nCheck the pull request and [MAR account](%s), then choose **Resume review**.\n", accountURL)
 	default:
-		s.WriteString("**Licensing service unavailable:** MAR could not confirm licensing status and no connected cache is available.\n")
+		s.WriteString("**Licensing service unavailable:** MAR could not check the license for this installation.\n")
 		if workspaceURL != "" {
 			fmt.Fprintf(s, "\nCheck [your MAR workspace](%s/license) and [MAR account](%s), then choose **Resume review**.\n", workspaceURL, accountURL)
 		} else {
@@ -1195,7 +1196,7 @@ func (r Reporter) publishCheck(ctx context.Context, req cloudstage.PrepareReques
 			return err
 		}
 		if current != check.Head {
-			check.Output.Summary = "**The PR head has changed. This recovery reviews the original pinned commit, not the current head.**\n\n" + check.Output.Summary
+			check.Output.Summary = "**The PR has new commits. This recovery reviews the original commit, not the latest one.**\n\n" + check.Output.Summary
 		}
 	}
 	current, checkErr := github.Upsert(ctx, req.Repository, check, knownCheckID)

@@ -401,7 +401,7 @@ func TestGetVerifiedRejectsCorruptAndMissing(t *testing.T) {
 	var buf bytes.Buffer
 	err := store.GetVerified(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/publish/0-0/result.json", &buf, int64(len(body)), hexSum)
 	// The mismatch is a MAR-authored failure that callers can match, so
-	// stages report it instead of an opaque "stage failed".
+	// stages report it instead of the generic step-failed message.
 	if !errors.Is(err, ErrIntegrity) || failure.Message(err) != "S3 object runs/abcdefghijklmnop/publish/0-0/result.json failed checksum or size verification" || err.Error() != failure.Message(err) {
 		t.Fatalf("corrupt err=%v", err)
 	}

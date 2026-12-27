@@ -383,7 +383,7 @@ func TestAbortedSignInWaitsForCleanupWithOrWithoutSavedCredentials(t *testing.T)
 				if before.State != "Connected" || before.Disconnect || !strings.Contains(before.Message, "your saved connection is intact") {
 					t.Fatalf("saved connection lost or removable while cleanup can still run: %+v", before)
 				}
-			} else if before.State != "Connection expired" || !before.Refresh || !strings.Contains(before.Message, "Allowing the native task time to stop") {
+			} else if before.State != "Connection expired" || !before.Refresh || !strings.Contains(before.Message, "waiting for the previous login to stop") {
 				t.Fatalf("unsaved connection lacks a cooldown explanation: %+v", before)
 			}
 			after, err := f.h.Connections.status(ctx, r, stopped.Add(17*time.Minute))

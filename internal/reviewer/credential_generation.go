@@ -65,7 +65,7 @@ func CurrentCredentials(ctx context.Context, root, pinned string, publish func()
 			return err
 		}
 		if current != pinned {
-			return classified("", "auth-source", AuthenticationRequired, "provider connection changed; reconnect using the current approval attempt")
+			return classified("", "auth-source", AuthenticationRequired, "this provider was disconnected while sign-in was in progress, so the new sign-in was not saved; connect it again in Connections")
 		}
 		return publish()
 	})

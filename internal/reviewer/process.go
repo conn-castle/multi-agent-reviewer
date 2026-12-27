@@ -129,6 +129,8 @@ var commonAllow = []string{
 
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+const nativeExitMessage = "the provider's tool stopped with an error"
+
 func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned ProcessResult, returnedErr error) {
 	capture := spec.capture
 	if capture == nil {
@@ -148,7 +150,7 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		return ProcessResult{}, classified("", "process", LaunchFailed, "nil context")
 	}
 	if spec.Path == "" || !filepath.IsAbs(spec.Path) {
-		return ProcessResult{}, classified("", "process", LaunchFailed, "command path must be absolute")
+		return ProcessResult{}, classified("", "process", LaunchFailed, "the provider's command must be an absolute path")
 	}
 	limit := spec.Limit
 	if limit <= 0 {
@@ -156,7 +158,7 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	}
 	env, err := childEnv(spec)
 	if err != nil {
-		return ProcessResult{}, classified("", "process", LaunchFailed, "process environment is invalid")
+		return ProcessResult{}, classified("", "process", LaunchFailed, "MAR could not prepare the environment for the provider's tool")
 	}
 
 	if capture != nil && spec.codexSessions != "" {
@@ -176,7 +178,7 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 
 	stdin, err := stdinReader(spec.Stdin)
 	if err != nil {
-		return ProcessResult{}, classified("", "process", LaunchFailed, "stdin could not be opened")
+		return ProcessResult{}, classified("", "process", LaunchFailed, "MAR could not send input to the provider's tool")
 	}
 	defer stdin.Close()
 
@@ -226,13 +228,13 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	// cmd.Wait, which discards exec.ErrWaitDelay when the process exits nonzero.
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		return ProcessResult{}, classified("", "process", LaunchFailed, "output pipe could not be opened")
+		return ProcessResult{}, classified("", "process", LaunchFailed, "MAR could not capture output from the provider's tool")
 	}
 	defer stdoutR.Close()
 	defer stdoutW.Close()
 	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
-		return ProcessResult{}, classified("", "process", LaunchFailed, "output pipe could not be opened")
+		return ProcessResult{}, classified("", "process", LaunchFailed, "MAR could not capture output from the provider's tool")
 	}
 	defer stderrR.Close()
 	defer stderrW.Close()
@@ -261,7 +263,7 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	startedAt := time.Now()
 	if err := cmd.Start(); err != nil {
 		diagnostics.event("launch_failed", map[string]any{"error_type": fmt.Sprintf("%T", err), "errno": int(signalErrno(err)), "cancelled": ctx.Err() != nil})
-		return ProcessResult{}, classified("", "process", LaunchFailed, "native process could not start")
+		return ProcessResult{}, classified("", "process", LaunchFailed, "the provider's tool could not start; check that it is installed and executable in the MAR worker image")
 	}
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
@@ -317,7 +319,7 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 			terminate = n.terminate
 		}
 		if err := terminate(cmd.Process.Pid, nil); err != nil {
-			terminationErr = classified("", "termination", NativeFailed, "native process group termination could not be verified")
+			terminationErr = classified("", "termination", NativeFailed, "MAR could not confirm that the provider's tool had stopped")
 		} else if spec.verifyWholeNativeLifetime && !spec.ManagedSession {
 			// Whole-UID proof covers only a child launched as NativeUID in the
 			// hosted native container; a local run cannot prove that an escaped
@@ -352,12 +354,12 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	if stalled {
 		result.stalled = true
 		// The stall error carries the stopped process's exit code or signal.
-		failure := processResultError(Antigravity, "print", NativeFailed, "native renderer stalled: no stdout progress with sustained CPU use; diagnostic stacks requested and process stopped", result).(*Error)
+		failure := processResultError(Antigravity, "print", NativeFailed, "Antigravity kept using CPU without producing output, so MAR stopped it; check the saved provider output for this run", result).(*Error)
 		failure.Reason = "renderer_stall"
 		return result, failure
 	}
 	if stdout.overflow || stderr.overflow {
-		return result, classified("", "process", InvalidOutput, "native transport output exceeded the parsing limit; consult execution evidence")
+		return result, classified("", "process", InvalidOutput, "the provider's output was too large for MAR to read; check the saved provider output for this run")
 	}
 	if waitErr == nil {
 		return result, nil
@@ -367,11 +369,11 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	}
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {
-		failure := classifiedReason("", "process", NativeFailed, "native process exited nonzero", "native_exit_nonzero").(*Error)
+		failure := classifiedReason("", "process", NativeFailed, nativeExitMessage, "native_exit_nonzero").(*Error)
 		failure.Cause = waitErr
 		return result, failure
 	}
-	return result, &Error{Classification: NativeFailed, Phase: "process", Message: "native process wait failed", Cause: waitErr}
+	return result, &Error{Classification: NativeFailed, Phase: "process", Message: "MAR lost track of the provider's tool before it finished", Cause: waitErr}
 }
 
 func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics, terminate func(int) error) {

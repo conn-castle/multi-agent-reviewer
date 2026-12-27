@@ -37,14 +37,14 @@ func Consolidate(ctx context.Context, raw []byte, host Host) (outcome Outcome, r
 	storePhase(err)
 	if err != nil {
 		ctx = logctx.With(ctx, "operation", "open_store", slog.Attr{Key: "dependency_cause", Value: logctx.CauseOf(err).Attr().Value})
-		return uncommittedConsolidate(req.Agent, reviewer.LaunchFailed, "S3 store could not be opened")
+		return uncommittedConsolidate(req.Agent, reviewer.LaunchFailed, storeFailureMessage)
 	}
 	logctx.Phase(ctx, "hydrate_consolidate_input")
 	hydratePhase := telemetry.StartStage(ctx, "hydrate_input")
 	err = req.hydrate(ctx, store)
 	hydratePhase(err)
 	if err != nil {
-		return uncommittedConsolidate(req.Agent, reviewer.InvalidRequest, "stored consolidation input could not be verified: "+safeDetail(err))
+		return uncommittedConsolidate(req.Agent, reviewer.InvalidRequest, "MAR could not read the saved input for Consolidate: "+safeDetail(err))
 	}
 	ctx = withRecoveryGeneration(ctx, req.Recovery, fromStoredInput)
 	var cancel context.CancelFunc
@@ -53,7 +53,7 @@ func Consolidate(ctx context.Context, raw []byte, host Host) (outcome Outcome, r
 	path := manifests.ConsolidateResultPath(req.ConsolidationAttemptID)
 	prefix, err := artifacts.RunKey(req.RunID, reviewer.StepCapturePath(path))
 	if err != nil {
-		return uncommittedConsolidate(req.Agent, reviewer.InvalidRequest, "invalid Consolidate identity")
+		return uncommittedConsolidate(req.Agent, reviewer.InvalidRequest, "the Consolidate request has an invalid run or attempt ID")
 	}
 	telemetry.RecordTaskMetadata(ctx)
 	capture, err := findingsStepCapture(ctx, path)
@@ -113,7 +113,7 @@ func Consolidate(ctx context.Context, raw []byte, host Host) (outcome Outcome, r
 			}
 			return out, errors.Join(reviewerClass(agent, reviewer.Classification(out.Classification), "launch", stageDiagnostic(result.Err)), result.Err)
 		}
-		return out, reviewerClass(agent, stage.ClassificationArtifactTransfer, "manifest", "Consolidate result could not be uploaded")
+		return out, reviewerClass(agent, stage.ClassificationArtifactTransfer, "manifest", "MAR could not save the Consolidate result to S3; check S3 access")
 	}
 	out := Outcome{Status: StatusRecorded, Classification: result.Manifest.Classification}
 	return withFailureDetail(out, result.Err), nil
@@ -138,7 +138,7 @@ func logConsolidationCompletion(ctx context.Context, req ConsolidateRequest, res
 	}
 	detail := withFailureDetail(Outcome{}, result.Err)
 	if result.Skipped {
-		detail.Message = "no native reviewer completed successfully"
+		detail.Message = "no reviewer finished successfully"
 	}
 	slog.ErrorContext(ctx, "consolidate_completion", "run_id", req.RunID, "normalization_attempt_id", req.ConsolidationAttemptID,
 		"committed", committed, "outcome", outcome, "classification", classification, "phase", detail.Phase, "diagnostic", detail.Message,
@@ -161,7 +161,7 @@ func stageDiagnostic(err error) string {
 		return message
 	}
 	for _, diagnosis := range []string{
-		"provider completion manifest is missing",
+		"a reviewer's saved result is missing",
 		"provider completion manifest is corrupt",
 		"provider launch evidence could not be verified",
 		"provider launch evidence linkage is invalid",
@@ -174,7 +174,7 @@ func stageDiagnostic(err error) string {
 	if errors.As(err, &classified) && classified.Message != "" {
 		return classified.Message
 	}
-	return "Consolidate result could not be committed"
+	return "MAR could not save the Consolidate result"
 }
 
 // stageFindingsAgent returns the model boundary for one normalization or consolidation
@@ -185,13 +185,13 @@ func stageFindingsAgent(fixture bool, name string, evidence reviewer.EvidenceCon
 	if fixture {
 		root, err := os.MkdirTemp("", "mar-fixture-")
 		if err != nil {
-			return nil, "", nil, reviewerClass(evidence.Provider, reviewer.LaunchFailed, "output", "private "+name+" directory could not be created")
+			return nil, "", nil, reviewerClass(evidence.Provider, reviewer.LaunchFailed, "output", workFolderFailure)
 		}
 		return fixtureFindingsAgent{evidence: evidence}, filepath.Join(root, name), func() { _ = os.RemoveAll(root) }, nil
 	}
 	dir := filepath.Join(taskWorkRoot, name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, "", nil, reviewerClass(evidence.Provider, reviewer.LaunchFailed, "output", "private "+name+" directory could not be created")
+		return nil, "", nil, reviewerClass(evidence.Provider, reviewer.LaunchFailed, "output", workFolderFailure)
 	}
 	n := &hostedFindingsAgent{evidence: evidence}
 	// The stage runs this after consolidation or normalization has terminated its
@@ -213,7 +213,7 @@ type hostedFindingsAgent struct {
 func (h *hostedFindingsAgent) Run(ctx context.Context, req findings.Request) error {
 	agent := req.Agent
 	if scheduled := os.Getenv("MAR_STAGE_AGENT"); scheduled != "" && scheduled != agent {
-		return reviewerClass(agent, reviewer.InvalidRequest, "selection", "stage runtime agent differs from frozen run settings")
+		return reviewerClass(agent, reviewer.InvalidRequest, "selection", "this step was started for a provider that does not match the settings saved for this run")
 	}
 	if h.cfg == nil {
 		if err := PrepareNativeRuntime(); err != nil {
@@ -230,7 +230,7 @@ func (h *hostedFindingsAgent) Run(ctx context.Context, req findings.Request) err
 		h.cfg = &cfg
 	}
 	if h.evidence.Provider != agent {
-		return reviewerClass(agent, reviewer.InvalidRequest, "runtime", "stage changed its selected agent within one invocation")
+		return reviewerClass(agent, reviewer.InvalidRequest, "runtime", "this step tried to switch providers partway through")
 	}
 	inputDir := filepath.Dir(req.InputPath)
 	schemaDir := filepath.Dir(req.SchemaPath)
@@ -287,7 +287,7 @@ func findingsStepCapture(ctx context.Context, path string) (*reviewer.StepCaptur
 		var err error
 		id.Local, err = artifacts.NewID()
 		if err != nil {
-			return nil, reviewerClass("", reviewer.LaunchFailed, "evidence", "capture invocation identity could not be created")
+			return nil, reviewerClass("", reviewer.LaunchFailed, "evidence", "MAR could not start saving logs for this run")
 		}
 	}
 	return &reviewer.StepCapture{Identity: id, Path: path}, nil

@@ -186,7 +186,7 @@ func TestRunConsolidationOmitsDiagnosticsThatWouldOverflowReview(t *testing.T) {
 	const source = "General concern.\n"
 	long := ProviderSource{Provider: reviewer.Muse, Model: "muse-spark", Classification: "native_failed",
 		Failure: "worker diagnostic: " + strings.Repeat("[", 2048-len("worker diagnostic: "))}
-	short := ProviderSource{Provider: reviewer.Grok, Model: "grok", Classification: "timed_out", Failure: "grok exec: timed_out: review exceeded its time limit"}
+	short := ProviderSource{Provider: reviewer.Grok, Model: "grok", Classification: "timed_out", Failure: "grok exec: timed_out: the provider did not finish within the time allowed"}
 	available := ProviderSource{Provider: reviewer.Codex, Model: "gpt-5", Attempt: "c1", Classification: "success", Body: []byte(source)}
 	render := func(t *testing.T, comment int, unavailable ...ProviderSource) string {
 		t.Helper()

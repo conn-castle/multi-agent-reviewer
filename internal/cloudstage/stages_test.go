@@ -70,7 +70,7 @@ func TestExecutionDeadlineRejectsInvalidMetadata(t *testing.T) {
 				t.Fatal("rejected metadata returned an active execution bound")
 			}
 			if tc.name == "beyond skew" || tc.name == "year 3000" {
-				if message := reviewer.FailureMessage(err); !strings.Contains(message, "five-second clock skew allowance") || !strings.Contains(message, "verify") {
+				if message := reviewer.FailureMessage(err); !strings.Contains(message, "more than one hour away") || !strings.Contains(message, "check that the worker's clock") {
 					t.Fatalf("validation failure is not actionable: %s", message)
 				}
 			}
@@ -128,10 +128,10 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 		}
 		return "", want
 	}})
-	if !called || !errors.Is(err, want) || out.Status != "prepare_failed" || out.Stage != "prepare" || out.Phase != "acquire_github_credentials" || out.Message != "stage failed" {
+	if !called || !errors.Is(err, want) || out.Status != "prepare_failed" || out.Stage != "prepare" || out.Phase != "acquire_github_credentials" || out.Message != "this step failed; check the MAR logs for details" {
 		t.Fatalf("outcome=%+v err=%v called=%v", out, err, called)
 	}
-	if record := onlyRecord(t, records(), "stage_failure"); record["phase"] != "acquire_github_credentials" || record["message"] != "stage failed" {
+	if record := onlyRecord(t, records(), "stage_failure"); record["phase"] != "acquire_github_credentials" || record["message"] != "this step failed; check the MAR logs for details" {
 		t.Fatalf("failure detail=%v", record)
 	}
 	if len(store.objects) != 1 {
@@ -243,7 +243,7 @@ func TestCreatePrepareWorkDirIsOwnerOnlyAndPreservesCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = createPrepareWorkDir(blocked)
-	if err == nil || !strings.Contains(err.Error(), "run directory could not be created") {
+	if err == nil || !strings.Contains(err.Error(), "MAR could not create a work folder for this run; check the task's disk space and permissions") {
 		t.Fatalf("err=%v", err)
 	}
 	var pathErr *os.PathError
@@ -263,7 +263,7 @@ func TestCreatePrepareWorkDirRejectsExistingDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = createPrepareWorkDir(root)
-	if err == nil || !errors.Is(err, os.ErrExist) || !strings.Contains(err.Error(), "run directory could not be created") {
+	if err == nil || !errors.Is(err, os.ErrExist) || !strings.Contains(err.Error(), "MAR could not create a work folder for this run; check the task's disk space and permissions") {
 		t.Fatalf("err=%v", err)
 	}
 	after, err := os.Stat(existing)
@@ -336,13 +336,13 @@ func TestConsolidatePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testi
 		store artifacts.Store
 		want  string
 	}{
-		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", stageServiceError{code: "NoSuchKey", status: 404})}, want: "provider completion manifest is missing"},
+		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", stageServiceError{code: "NoSuchKey", status: 404})}, want: "a reviewer's saved result is missing"},
 		{name: "denied", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", stageServiceError{code: "AccessDenied", status: 403})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
 		{name: "corrupt", store: func() artifacts.Store {
 			s := &memStore{objects: map[string][]byte{}}
 			put(s, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", []byte("not-json"))
 			return s
-		}(), want: "provider completion manifest could not be verified"},
+		}(), want: "MAR could not verify the reviewers' saved results"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := Consolidate(context.Background(), raw, Host{Store: tc.store, Schemas: repoSchemas})

@@ -123,5 +123,5 @@ func readTurnHistory(path string) ([]TurnRecord, error) {
 }
 
 func correctionExhausted(_ string, _ error) error {
-	return &reviewer.Error{Provider: "normalizer", Classification: reviewer.InvalidOutput, Phase: "correction", Reason: "correction_exhausted", Message: "same-session correction exhausted; inspect correlated dispatch evidence"}
+	return &reviewer.Error{Provider: "normalizer", Classification: reviewer.InvalidOutput, Phase: "correction", Reason: "correction_exhausted", Message: "the provider's result was still not usable after MAR asked for corrections; check the logs for this run"}
 }

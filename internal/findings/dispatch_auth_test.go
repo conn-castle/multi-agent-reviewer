@@ -91,7 +91,7 @@ func TestGrokDispatchRejectsNewConfigurationBeforeContinuing(t *testing.T) {
 			req.Agent = reviewer.Grok
 			err := NewDispatch(cfg).Run(context.Background(), req)
 			if reviewer.Classify(err) != reviewer.LaunchFailed ||
-				!strings.Contains(err.Error(), "configuration changed before continuation") {
+				!strings.Contains(err.Error(), "Grok's settings changed during the run") {
 				t.Fatalf("expected configuration change failure, got %v", err)
 			}
 		})

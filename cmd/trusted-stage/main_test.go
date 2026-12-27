@@ -480,10 +480,10 @@ func TestPreparationCleanupRetainsPrimaryInvocationFailure(t *testing.T) {
 			if kind == "capacity" {
 				want = "PrepareCapacity"
 			}
-			if !errors.As(err, &response) || response.Type != want || !strings.Contains(response.Message, "workspace cleanup failed") {
+			if !errors.As(err, &response) || response.Type != want || !strings.Contains(response.Message, "could not delete the temporary preparation folder") {
 				t.Fatalf("cleanup replaced primary protocol/cause: %v", err)
 			}
-			if kind == "stop" && strings.HasPrefix(response.Message, "preparation workspace cleanup failed") {
+			if kind == "stop" && strings.HasPrefix(response.Message, "MAR could not delete the temporary preparation folder") {
 				t.Fatalf("primary stop operation lost: %v", err)
 			}
 		})

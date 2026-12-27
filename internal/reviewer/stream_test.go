@@ -38,10 +38,10 @@ func TestClaudeStreamRetainsOriginalTerminalSemantics(t *testing.T) {
 }
 
 func TestClaudeStreamDistinguishesEmptyFromMissingTerminal(t *testing.T) {
-	if _, err := extractClaudeStream(nil); err == nil || !strings.Contains(err.Error(), "native output is empty") {
+	if _, err := extractClaudeStream(nil); err == nil || !strings.Contains(err.Error(), "Claude returned no output") {
 		t.Fatalf("empty stream err=%v", err)
 	}
-	if _, err := extractClaudeStream([]byte("{\"type\":\"assistant\",\"message\":{}}\n")); err == nil || !strings.Contains(err.Error(), "native terminal event missing") || !strings.Contains(err.Error(), "execution evidence") {
+	if _, err := extractClaudeStream([]byte("{\"type\":\"assistant\",\"message\":{}}\n")); err == nil || !strings.Contains(err.Error(), "stopped before returning a final result") {
 		t.Fatalf("missing terminal err=%v", err)
 	}
 }

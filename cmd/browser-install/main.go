@@ -19,7 +19,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 26*time.Minute)
 		defer cancel()
 		if err := nativebuild.RunNativeEngineering(ctx, os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "native preparation failed:", err)
+			fmt.Fprintln(os.Stderr, "preparing the review tools failed:", err)
 			os.Exit(1)
 		}
 		return

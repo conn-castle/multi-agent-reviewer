@@ -88,7 +88,7 @@ func TestValidateStandaloneManifestRejectsAdversarialIdentity(t *testing.T) {
 	}
 	for i, tc := range cases {
 		// Each rejection names its specific check, so a stage reports it
-		// instead of the generic "stage failed".
+		// instead of the generic step-failed message.
 		if err := ValidateStandaloneManifest(tc.m); err == nil || failure.Message(err) != tc.want || err.Error() != tc.want {
 			t.Fatalf("case %d: err=%v want %q", i, err, tc.want)
 		}
@@ -262,7 +262,7 @@ func TestPrepareFailsOnSubmoduleAndLFS(t *testing.T) {
 		}
 		_, err = prepareAt(t, origin, base, head)
 		// The stage outcome and stage_failure report MAR's specific reason,
-		// not the generic "stage failed".
+		// not the generic step-failed message.
 		if err == nil || reviewer.FailureMessage(err) != "git submodules are not supported" {
 			t.Fatalf("err=%v", err)
 		}

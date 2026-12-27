@@ -263,7 +263,7 @@ func TestCloudStageDeadlineReserveChild(t *testing.T) {
 	assertReserveFileBefore(t, resultFile, callbackAt)
 	// Every stage kind records the reserve timeout at its agent boundary; the
 	// native timeout keeps its existing result.
-	if reserved := outcome.Phase == "native_work" && outcome.Message == "native work deadline exceeded"; reserved != (reason == "deadline_reserve") {
+	if reserved := outcome.Phase == "native_work" && outcome.Message == "the provider did not finish within the time allowed"; reserved != (reason == "deadline_reserve") {
 		t.Fatalf("%s outcome: %+v", scenario, outcome)
 	}
 	if scenario == "late" {

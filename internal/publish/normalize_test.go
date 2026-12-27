@@ -371,9 +371,11 @@ func TestPublishRequiresHostRenderedAvailabilityWithoutAppending(t *testing.T) {
 		class                  reviewer.Classification
 		ok                     bool
 	}{
-		{"current present", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: could not start — ask the operator to inspect the worker setup."), "", reviewer.LaunchFailed, true},
+		{"current present", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: could not finish because of a MAR setup problem — ask the operator to check the details and logs for this run."), "", reviewer.LaunchFailed, true},
+		{"earlier wording accepted for rollout", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: could not start — ask the operator to inspect the worker setup."), "", reviewer.LaunchFailed, true},
+		{"earlier catch-all wording accepted for rollout", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: failed — ask the operator to inspect the execution logs."), "", reviewer.InvalidRequest, true},
 		{"proven startup failure present", strings.ReplaceAll(lead, line, startupSentence), startupFailure, reviewer.NativeFailed, true},
-		{"proven startup failure with legacy OutcomeText accepted for rollout", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: provider process failed — ask the operator to inspect its logs."), startupFailure, reviewer.NativeFailed, true},
+		{"proven startup failure with earlier general wording accepted for rollout", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: provider process failed — ask the operator to inspect its logs."), startupFailure, reviewer.NativeFailed, true},
 		{"proven startup failure with wrong classification sentence rejected", strings.ReplaceAll(lead, line, "Antigravity · gemini unavailable: could not start — ask the operator to inspect the worker setup."), startupFailure, reviewer.NativeFailed, false},
 		{"generic native_failed with startup sentence rejected", strings.ReplaceAll(lead, line, startupSentence), "antigravity print: native_failed: native process exited nonzero (exit code 1)", reviewer.NativeFailed, false},
 		{"omitted", "1 of 2 reviewers completed. 1 finding consolidated into 1 comment (0 inline, 1 general).", "", reviewer.LaunchFailed, false},
@@ -517,14 +519,14 @@ func TestEarlyFailedReviewerIsNamedByConfiguredSelection(t *testing.T) {
 	}{
 		{"configured provider row", "", func(s *reviewsettings.Settings) {
 			s.Instances[providerIndex(reviewer.Antigravity)].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: configured}
-		}, "Antigravity · gemini-3.8-pro-high · high reasoning unavailable: could not start — ask the operator to inspect the worker setup.", configured.Model, configured.Reasoning},
+		}, "Antigravity · gemini-3.8-pro-high · high reasoning unavailable: could not finish because of a MAR setup problem — ask the operator to check the details and logs for this run.", configured.Model, configured.Reasoning},
 		{"configured labeled instance", "agy-fast", func(s *reviewsettings.Settings) {
 			s.Instances = []reviewsettings.Instance{
 				{ID: reviewer.Codex, Label: reviewer.Codex, Provider: reviewer.Codex, Reviewer: codex},
 				{ID: "agy-fast", Label: "Fast", Provider: reviewer.Antigravity, Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: configured}},
 			}
-		}, "Antigravity · gemini-3.8-pro-high · Fast · high reasoning unavailable: could not start — ask the operator to inspect the worker setup.", configured.Model, configured.Reasoning},
-		{"no configured selection", "", nil, "Antigravity · " + manifests.UnresolvedSelection + " unavailable: could not start — ask the operator to inspect the worker setup.", manifests.UnresolvedSelection, manifests.UnresolvedSelection},
+		}, "Antigravity · gemini-3.8-pro-high · Fast · high reasoning unavailable: could not finish because of a MAR setup problem — ask the operator to check the details and logs for this run.", configured.Model, configured.Reasoning},
+		{"no configured selection", "", nil, "Antigravity · " + manifests.UnresolvedSelection + " unavailable: could not finish because of a MAR setup problem — ask the operator to check the details and logs for this run.", manifests.UnresolvedSelection, manifests.UnresolvedSelection},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)

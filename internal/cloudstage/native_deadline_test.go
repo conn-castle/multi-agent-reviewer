@@ -41,7 +41,7 @@ func endedWork(records []map[string]any) []any {
 // timeout outcome with the reserve's stop reason and starts no agent. Its
 // stage context is live, so no stage deadline is logged as ending work.
 func TestStagesInsideReserveRecordOneNativeDeadlineOutcome(t *testing.T) {
-	want := Outcome{Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "native work deadline exceeded"}
+	want := Outcome{Status: StatusRecorded, Classification: "timed_out", Phase: "native_work", Message: "the provider did not finish within the time allowed"}
 	passed := func() context.Context { return WithNativeDeadline(context.Background(), time.Now().Add(-time.Second)) }
 	for _, kind := range []struct {
 		name       string
