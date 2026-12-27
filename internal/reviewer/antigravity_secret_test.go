@@ -69,8 +69,12 @@ set -eu
 test "$(id -u)" = '%d'
 test "$(id -g)" = '%d'
 test "$JETSKI_APP_DATA_DIR" -ef "$HOME/.gemini/antigravity-cli"
-test "$(cat "$JETSKI_APP_DATA_DIR/antigravity-oauth-token")" = 'synthetic-token'
-printf 'refreshed-synthetic-token' > "$JETSKI_APP_DATA_DIR/antigravity-oauth-token"
+token="$JETSKI_APP_DATA_DIR/antigravity-oauth-token"
+test ! -L "$token"
+test "$(cat "$token")" = 'synthetic-token'
+umask 077
+printf 'refreshed-synthetic-token' > "$token.new"
+mv "$token.new" "$token"
 printf '%%s' '%s'
 `, uid, gid, recoveryStream(recoveryConversation, "SUCCESS", "Native child read and refreshed the selected profile.\n", ""))
 			binary := filepath.Join(root, "agy-fixture")
@@ -94,10 +98,6 @@ printf '%%s' '%s'
 			body, err := os.ReadFile(token)
 			if err != nil || string(body) != "refreshed-synthetic-token" {
 				t.Fatalf("native refresh did not persist in selected profile: %v", err)
-			}
-			link := filepath.Join(runtime, "auth", rel)
-			if target, err := os.Readlink(link); err != nil || target != token {
-				t.Fatalf("selected token is not shared: target=%q err=%v", target, err)
 			}
 			other := filepath.Join(dest, "antigravity-cli")
 			if profile == "nested" {

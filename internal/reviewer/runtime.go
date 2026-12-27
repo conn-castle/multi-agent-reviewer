@@ -13,16 +13,16 @@ import (
 var authFailureDiagnostic = regexp.MustCompile(`(?i)\b(?:authentication required|not logged in|not authenticated|not signed in|login required|sign in|sign-in|unauthenticated|please log in|please login|logged out)\b`)
 
 type projectedRuntime struct {
-	Root  string
-	Home  string
-	Auth  string
-	Work  string
-	links []string
+	Root        string
+	Home        string
+	Auth        string
+	Work        string
+	credentials []projectedCredential
 }
 
-// InvocationRuntime creates a private native home linked to shared
-// credentials. The returned function checks credential storage after execution;
-// it never copies credentials back from a private snapshot.
+// InvocationRuntime creates a private native home holding the shared
+// credentials. The returned function runs after execution: it saves a refresh
+// written only to that home, never an unchanged copy, and checks storage.
 func (c Config) InvocationRuntime(provider string) (home, auth, work string, checkAuth func() error, err error) {
 	inv, err := openInvocation(provider, c)
 	if err != nil {
@@ -55,7 +55,7 @@ func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work str
 		// Agent Layer passes --gemini_dir=<work>/.agy. Native agy reads
 		// credentials from its antigravity-cli child even when the app-data
 		// environment names another directory. Move the existing projection,
-		// including its shared credential links and post-run checks, there.
+		// including its credentials and post-run checks, there.
 		destination := filepath.Join(inv.Work, ".agy")
 		if antigravityProfileRel(inv.Auth) == "" {
 			if err := os.Mkdir(destination, credentialDirMode); err != nil {
@@ -74,33 +74,24 @@ func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work str
 	return inv.Home, inv.Auth, inv.Work, inv.checkAuth, nil
 }
 
-// LoginRuntime prepares native login and returns its completion function. Codex
-// starts without existing credentials because device login deletes/revokes them.
-// Antigravity also needs a private candidate because it replaces files atomically.
-// Only successful login publishes credentials; review-time storage is unchanged.
+// LoginRuntime prepares a private login candidate. Only successful login
+// publishes it. Callers fence publication with CurrentCredentials.
 func (c Config) LoginRuntime(provider string) (home, auth string, complete func(error) error, err error) {
 	runtime, durable, err := projectCredentialRuntime(provider, c, true)
 	if err != nil {
 		return "", "", nil, err
 	}
-	inv := invocationRuntime{projectedRuntime: runtime, provider: provider, durable: durable}
-	// A native login writes only its private candidate. Only a successful
-	// login is published, so a failed or cancelled one cannot clear or replace
-	// the saved account. Callers fence publication with CurrentCredentials.
-	if provider == Codex || provider == Antigravity || provider == Muse || provider == Grok {
-		return inv.Home, inv.Auth, func(runErr error) error {
-			if runErr != nil {
-				return runErr
+	return runtime.Home, runtime.Auth, func(runErr error) error {
+		if runErr != nil {
+			return runErr
+		}
+		if provider == Muse {
+			if err := requireMuseSubscription(runtime.Auth); err != nil {
+				return err
 			}
-			if provider == Muse {
-				if err := requireMuseSubscription(inv.Auth); err != nil {
-					return err
-				}
-			}
-			return projectCredentials(provider, inv.Auth, durable, true, c.Credential)
-		}, nil
-	}
-	return inv.Home, inv.Auth, inv.finish, nil
+		}
+		return projectCredentials(provider, runtime.Auth, durable, true, c.Credential)
+	}, nil
 }
 
 func gitSafeEnv(checkout string) []EnvAssignment {

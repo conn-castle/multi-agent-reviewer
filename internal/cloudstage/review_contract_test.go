@@ -177,7 +177,7 @@ func TestHostedReviewEarlyFailureRecordsNoGuessedSelection(t *testing.T) {
 }
 
 // credentialLossRunner stands in for a native CLI that exits nonzero after
-// replacing its projected shared-credential link with a private file.
+// removing its credential link or copy.
 type credentialLossRunner struct{ provider string }
 
 func (r credentialLossRunner) Run(_ context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
@@ -195,14 +195,11 @@ func (r credentialLossRunner) Run(_ context.Context, spec reviewer.ProcessSpec) 
 		if err := os.Remove(link); err != nil {
 			return reviewer.ProcessResult{}, err
 		}
-		if err := os.WriteFile(link, []byte("private copy"), 0o600); err != nil {
-			return reviewer.ProcessResult{}, err
-		}
 	}
 	return reviewer.ProcessResult{ExitCode: 2}, nil
 }
 
-// A successful native process that replaced its shared credential link fails
+// A successful native process that broke its shared credential link fails
 // the attempt at auth-source. The attempt is committed, but authentication
 // storage needs a person, so review_completion is an Error.
 func TestReviewCompletionPrimaryCredentialFailureIsAnError(t *testing.T) {

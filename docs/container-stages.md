@@ -63,18 +63,25 @@ Hosted Codex, Antigravity, Grok, and Muse review/auth tasks mount provider
 credentials from EFS at `/var/lib/mar/auth`. Normalization and consolidation use the same
 mount when their selected agent is one of these providers. Hosted Claude review,
 normalization, and consolidation tasks receive the subscription setup token from SSM
-through `CLAUDE_CODE_OAUTH_TOKEN` and do not mount EFS. Auth uses provider-specific
-private candidate or shared
-credential layouts and publishes credentials after native login succeeds. The root-owned parent permits traversal by the native child.
-`CODEX_HOME`, `GROK_HOME`, and `JETSKI_APP_DATA_DIR` remain private: credential
-links (or Grok's separate `GROK_AUTH_PATH`) point at shared files without sharing
-sessions, caches, or memories. For Grok Normalize and Consolidate, MAR keeps
+through `CLAUDE_CODE_OAUTH_TOKEN` and do not mount EFS.
+MAR publishes credentials only after native login succeeds. The root-owned parent permits traversal by the native child.
+`CODEX_HOME`, `GROK_HOME`, and `JETSKI_APP_DATA_DIR` stay private to each invocation.
+Codex and Muse write through credential links. Grok uses a separate
+`GROK_AUTH_PATH`. For Grok Normalize and Consolidate, MAR keeps
 the Grok home beside the generated Git workspace and seeds its trust file for
 that workspace alone. MAR checks the generated project and Grok home
 configuration before each continuation and fails if it changed. Grok Review
 runs with a fresh home and leaves the PR checkout untrusted.
-Review-time credential refresh updates the shared store. There is no exit-time copy-back. Native failures, invalid or
-missing credentials, and detached credential links are explicit failures.
+
+Antigravity refreshes by atomic rename, so it and file-backed Claude receive
+private copies. MAR saves changes under the store lock only if the shared file
+still matches the original copy. If another refresh or sign-in already changed
+that file, MAR keeps it and logs `credential_refresh_superseded`. A copy that
+lost its refresh token fails the task and is not saved. A disconnect
+cannot be undone by a late save. Normalize and Consolidate can save even when
+MAR could not confirm that the native process stopped.
+Missing, invalid, or redirected credentials and replaced Codex or Muse links
+fail the task. The pinned native login tests check for writes through links.
 Shared storage is not a guarantee against native refresh races.
 
 Local container builds and `reviewer review` / `reviewer normalize` invocations can
@@ -85,9 +92,8 @@ file. Hosted Claude uses a subscription setup token supplied through
 `CLAUDE_CODE_OAUTH_TOKEN`. Local Claude can use the same setup-token contract
 through `MAR_CLAUDE_SETUP_TOKEN_FILE`: a private regular file mounted read-only,
 loaded before native execution and excluded from command arguments and evidence.
-Native qualification requires this path. The native `.credentials.json`
-credential-file path uses a fail-closed replacement check;
-it does not qualify hosted authentication and can fail on native atomic writes.
+Native qualification requires this path. Local `.credentials.json` refreshes
+do not qualify hosted authentication.
 `cloud-stage auth` handles provider sign-in and `disconnect` for all five
 providers: it runs browser-driven native login (or PTY `claude setup-token` +
 browser OAuth handoff for Claude) in a fresh home and persists only credentials

@@ -142,7 +142,7 @@ The capture drain is bounded to 45 seconds. If storage fails, capture marks
 the incomplete stream and records its gap and discarded bytes. Files that were
 already committed remain available. The ECS completion wrapper gives native
 work an earlier deadline so shutdown, capture drain and result commit have
-time within the original execution deadline. The completion reserve is 211
+time within the original execution deadline. The completion reserve is 221
 seconds.
 
 ## The index

@@ -153,7 +153,7 @@ if not gemini or not skip_perms:
 if os.environ.get("JETSKI_APP_DATA_DIR") != gemini + "/antigravity-cli":
     sys.exit(53)
 token_path = os.path.join(gemini, "antigravity-cli", "antigravity-oauth-token")
-if not os.path.islink(token_path):
+if os.path.islink(token_path):  # agy must not write the shared file directly
     sys.exit(54)
 with open(token_path, "r", encoding="utf-8") as fh:
     if "synthetic-native-token" not in fh.read():
@@ -167,6 +167,10 @@ with open(os.path.join(fixture, "mode")) as f:
 with open(os.path.join(fixture, "launches"), "a") as f:
     f.write("x")
     count = f.tell()
+if count == 1:
+    with open(token_path + ".tmp", "w") as f:
+        f.write('{"token":"synthetic-native-token-refreshed"}')
+    os.replace(token_path + ".tmp", token_path)
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -310,12 +314,15 @@ for raw in sys.stdin:
 						t.Fatal(err)
 					}
 				}
-				writeFile(t, auth, "antigravity-oauth-token", `{"token":"synthetic-native-token"}`)
+				token := writeFile(t, auth, "antigravity-oauth-token", `{"token":"synthetic-native-token"}`)
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
 				if err := NewDispatch(cfg).Run(ctx, req); reviewer.Classify(err) != tc.want {
 					logFixtureDispatchFailures(t, cfg.Runtime)
 					t.Fatalf("want %s, got %v", tc.want, err)
+				}
+				if readRepoFile(t, token) != `{"token":"synthetic-native-token-refreshed"}` {
+					t.Fatal("first launch's atomic refresh was lost")
 				}
 				turns := readTurns(t, req.OutputPath)
 				if len(turns) != tc.launches || len(readRepoFile(t, launches)) != tc.launches {

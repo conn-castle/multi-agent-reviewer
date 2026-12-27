@@ -18,17 +18,18 @@ import (
 // Capture's drain timer gets 45 seconds and its index 45 (evidence.go). Then
 // come 4 seconds plus a 20 ms poll for the container UID sweep, 30 for result
 // uploads, 15 for the callback and one for the exit margin
-// (termination_linux.go, stage/common.go, ecscompletion/root.go). Round
-// 210.04 seconds up.
+// (termination_linux.go, stage/common.go, ecscompletion/root.go). Saving a
+// refreshed credential can wait 10 for the store lock (authstate.go). Round
+// 220.04 seconds up.
 //
-// The full worst-case sum of existing bounds rounds up to 411 seconds.
+// The full worst-case sum of existing bounds rounds up to 421 seconds.
 // The reserve excludes launch recovery, the deferred second close, and
 // credential release. Diagnostic follower joins, detached
 // dispatch copies to EOF, and the drain's wait for its uploader after the
 // drain timer cancels it have no deadline of their own and are expected to
 // take well under a second on local disk. The existing hard exit ends any
 // shutdown overrun.
-const CompletionReserve = 211 * time.Second
+const CompletionReserve = 221 * time.Second
 
 // ReserveStopReason names the native-work cutoff where its bound is created.
 const ReserveStopReason = "deadline_reserve"

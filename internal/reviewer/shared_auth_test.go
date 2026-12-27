@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -115,6 +116,121 @@ func TestLostCredentialLinkFailsEvenWhenOldCredentialStillExists(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(auth, "auth.json")); statErr != nil {
 		t.Fatal(statErr)
 	}
+}
+
+func requireAuthSuccess(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeCredentialRefresh(t *testing.T) {
+	for _, provider := range []string{Codex, Claude, Antigravity} {
+		t.Run(provider, func(t *testing.T) {
+			root := t.TempDir()
+			requireAuthSuccess(t, DisconnectCredentials(t.Context(), provider, root))
+			pinned, err := ResolveCredentials(root)
+			requireAuthSuccess(t, err)
+			rel := CredentialRelPaths(provider)[0]
+			shared := filepath.Join(pinned, rel)
+			writeLoginTestFile(t, shared, "seed")
+			cfg := Config{AuthSource: pinned, Runtime: t.TempDir()}
+			_, auth, _, check, err := cfg.IsolatedInvocationRuntime(provider)
+			requireAuthSuccess(t, err)
+			token := filepath.Join(auth, rel)
+			refresh := func(value string, want Classification, stored string) {
+				t.Helper()
+				requireAuthSuccess(t, atomicReplaceFile(token, []byte(value), 0600, nil))
+				if err := check(); Classify(err) != want {
+					t.Fatalf("got %v, want %s", err, want)
+				}
+				assertLoginTestFile(t, shared, stored)
+			}
+			if provider == Codex {
+				writeLoginTestFile(t, shared, "peer")
+				refresh("detached", LaunchFailed, "peer")
+				return
+			}
+			refresh("", LaunchFailed, "seed")
+			refresh(strings.Repeat("x", maxCredentialBytes+1), LaunchFailed, "seed")
+			refresh("mine", Success, "mine")
+			refresh("again", Success, "again")
+			writeLoginTestFile(t, shared, "peer")
+			refresh("again", Success, "peer") // unchanged rewrite
+			refresh("late", Success, "peer")
+
+			_, login, complete, err := (Config{AuthSource: pinned, Runtime: t.TempDir()}).LoginRuntime(provider)
+			requireAuthSuccess(t, err)
+			writeLoginTestFile(t, filepath.Join(login, rel), "new account")
+			requireAuthSuccess(t, CurrentCredentials(t.Context(), root, pinned, func() error { return complete(nil) }))
+			refresh("previous account", Success, "new account")
+			requireAuthSuccess(t, DisconnectCredentials(t.Context(), provider, root))
+			writeLoginTestFile(t, token, "disconnected")
+			if err := check(); Classify(err) != AuthenticationRequired || HasRequiredCredentials(provider, pinned) {
+				t.Fatalf("refresh after disconnect: %v", err)
+			}
+		})
+	}
+}
+
+// Two reviews start with the same token and one review's refresh is accepted.
+// The other review finishes first, holding what its CLI left behind.
+func TestSignedOutCopyCannotReplaceSharedCredential(t *testing.T) {
+	const claude, agy = `{"claudeAiOauth":{"accessToken":"%[1]s","refreshToken":"%[1]s"}}`, `{"token":{"access_token":"%[1]s","refresh_token":"%[1]s"}}`
+	for _, tc := range []struct{ provider, format, left string }{
+		{Claude, claude, fmt.Sprintf(claude, "")}, // Claude 2.1.358 after invalid_grant
+		{Claude, claude, `{}`},
+		{Antigravity, agy, `{"token":{"access_token":"cut`},
+		{Claude, claude, fmt.Sprintf(agy, "other")},
+		{Antigravity, agy, fmt.Sprintf(claude, "other")},
+	} {
+		t.Run(tc.provider+tc.left, func(t *testing.T) {
+			durable, rel := t.TempDir(), CredentialRelPaths(tc.provider)[0]
+			shared, renewed := filepath.Join(durable, rel), fmt.Sprintf(tc.format, "new")
+			writeLoginTestFile(t, shared, fmt.Sprintf(tc.format, "old"))
+			start := func(leave string) func() error {
+				_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).InvocationRuntime(tc.provider)
+				requireAuthSuccess(t, err)
+				requireAuthSuccess(t, atomicReplaceFile(filepath.Join(auth, rel), []byte(leave), 0600, nil))
+				return check
+			}
+			accepted, rejected := start(renewed), start(tc.left)
+			if err := rejected(); Classify(err) != LaunchFailed || !errors.Is(err, errCredentialSignedOut) {
+				t.Fatalf("signed-out copy: %v", err)
+			}
+			requireAuthSuccess(t, accepted())
+			assertLoginTestFile(t, shared, renewed)
+		})
+	}
+}
+
+func TestAntigravityEmptyProfileAndRedirects(t *testing.T) {
+	cfg := Config{AuthSource: t.TempDir(), Runtime: t.TempDir()}
+	shared := filepath.Join(cfg.AuthSource, antigravityOAuthTokenName)
+	writeLoginTestFile(t, shared, "seed")
+	requireAuthSuccess(t, os.Mkdir(filepath.Join(cfg.AuthSource, "antigravity-cli"), 0700))
+	_, auth, _, check, err := cfg.IsolatedInvocationRuntime(Antigravity)
+	requireAuthSuccess(t, err)
+	verify := func(want Classification) {
+		t.Helper()
+		if err := check(); Classify(err) != want {
+			t.Fatalf("got %v, want %s", err, want)
+		}
+		assertLoginTestFile(t, shared, "seed")
+	}
+	verify(Success)
+	nested := filepath.Join(auth, "antigravity-cli", antigravityOAuthTokenName)
+	writeLoginTestFile(t, nested, "mine")
+	verify(AuthenticationRequired)
+	requireAuthSuccess(t, os.Remove(nested))
+	token := filepath.Join(auth, antigravityOAuthTokenName)
+	requireAuthSuccess(t, os.Remove(token))
+	requireAuthSuccess(t, os.Symlink(shared, token))
+	verify(LaunchFailed)
+	requireAuthSuccess(t, os.RemoveAll(auth))
+	requireAuthSuccess(t, os.Symlink(cfg.AuthSource, auth))
+	verify(LaunchFailed)
 }
 
 func TestHostedClaudeEnvironmentAuthDoesNotLinkOrValidateCredentialFiles(t *testing.T) {

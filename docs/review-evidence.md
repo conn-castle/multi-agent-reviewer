@@ -919,7 +919,7 @@ is retried, the line's write starts before that retry, after the first cancel.
   Other stop sites and invocations without the counter omit the field. Output
   can still be retained after the stop request.
 
-Hosted review, normalization, and consolidation cut off native work 211 seconds before
+Hosted review, normalization, and consolidation cut off native work 221 seconds before
 the first of the execution deadline, the ECS completion deadline and the local
 execution ceiling, or at the native timeout if it comes first. The cutoff stops
 native processes through the native timeout's path, with the stop reason
@@ -1079,14 +1079,14 @@ work began:
   independent EOF confirmation on both stdout and stderr without
   overflow or pipe-drain wait delay (including on nonzero exits), clean
   non-signal exit without stall or secondary failure, active context, no
-  recognized authentication, usage-limit, or sandbox failure, intact shared
-  credential links, intact checkout (`clean`), and sufficient remaining original
+  recognized authentication, usage-limit, or sandbox failure, usable shared
+  credentials with any refresh saved, intact checkout (`clean`), and sufficient remaining original
   deadline. Only fresh starts and fresh retries (`conversation == ""`) can
   receive the attempt-level startup classification; a same-session continuation
   after prior work never does.
 
 The retry waits one second, projects a fresh private home/app-data directory
-linked to the same shared credential store, writes its own diagnostic log
+with credentials from the same shared store, writes its own diagnostic log
 (`native-debug-retry.log`), preserves both invocations in the evidence index,
 and is mutually exclusive with stream continuation (at most two native
 invocations total). This preserves MAR's recovery guarantees—no duplicate paid
@@ -1135,7 +1135,7 @@ attempt must have no provider session. A correction must resume the confirmed
 session from the preceding turn.
 
 MAR declines retries for incomplete evidence, truncated provider stderr,
-changed tool state, broken credential links, or authentication, quota or
+changed tool state, unusable credentials, or authentication, quota or
 sandbox failures. This includes pre-launch login checks, ACP authentication
 failures and ACP setup error `-32000`. Both attempts remain in the call log
 and execution evidence. An exhausted transient failure stays `native_failed`

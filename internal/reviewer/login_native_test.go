@@ -78,7 +78,13 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 				case "/oauth/token":
 					claims := `{"email":"synthetic@example.invalid","https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-account","chatgpt_plan_type":"plus","chatgpt_user_id":"synthetic-user"}}`
 					jwt := "eyJhbGciOiJub25lIn0." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".synthetic"
-					_ = json.NewEncoder(w).Encode(map[string]string{"id_token": jwt, "access_token": "synthetic-access", "refresh_token": "synthetic-refresh"})
+					// An expired access token forces the next native command to refresh.
+					access := "eyJhbGciOiJub25lIn0." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":1577836800}`)) + ".synthetic"
+					refresh := "synthetic-refresh"
+					if requests.Load() > 3 {
+						access, refresh = "synthetic-access", "rotated-refresh"
+					}
+					_ = json.NewEncoder(w).Encode(map[string]string{"id_token": jwt, "access_token": access, "refresh_token": refresh})
 				default:
 					t.Errorf("unexpected native auth endpoint: %s", r.URL.Path)
 					http.Error(w, "unexpected endpoint", http.StatusNotFound)
@@ -123,6 +129,22 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 			status.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
 			if err := status.Run(); err != nil {
 				t.Fatalf("independent native process could not read saved auth: %v", err)
+			}
+			// Force a native refresh and check the shared file while Codex is running.
+			saved := filepath.Join(shared, "auth.json")
+			refresh := exec.CommandContext(ctx, binary, "exec", "--skip-git-repo-check", "-c", `cli_auth_credentials_store="file"`, "synthetic")
+			refresh.Env = append(status.Env, "CODEX_REFRESH_TOKEN_URL_OVERRIDE="+issuer.URL+"/oauth/token")
+			refresh.Dir, refresh.SysProcAttr = nextHome, status.SysProcAttr
+			requireAuthSuccess(t, refresh.Start())
+			var body []byte
+			for ctx.Err() == nil && !strings.Contains(string(body), "rotated-refresh") {
+				time.Sleep(50 * time.Millisecond)
+				body, _ = os.ReadFile(saved)
+			}
+			_ = refresh.Process.Kill() // The offline model request cannot finish.
+			_ = refresh.Wait()
+			if ctx.Err() != nil {
+				t.Fatalf("native refresh did not reach the shared credential after %d requests", requests.Load())
 			}
 			if err := check(); err != nil {
 				t.Fatal(err)

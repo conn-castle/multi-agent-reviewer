@@ -1,14 +1,18 @@
 package reviewer
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -17,6 +21,10 @@ const (
 	atomicReplacePattern = ".auth-*.tmp"
 	maxCredentialBytes   = 1 << 20
 	claudeCredentialsRel = ".credentials.json"
+	// credentialSaveTimeout bounds the wait for the store lock, which is held
+	// only while another task replaces or removes credential files.
+	// CompletionReserve includes it.
+	credentialSaveTimeout = 10 * time.Second
 )
 
 const (
@@ -24,6 +32,7 @@ const (
 	signInRequired       = "sign-in is required; connect or reconnect this provider in Connections"
 	signInReadFailure    = "MAR could not read this provider's saved sign-in; check the provider sign-in storage in AWS"
 	signInSaveFailure    = "MAR could not save this provider's sign-in; check the provider sign-in storage in AWS, then reconnect it in Connections"
+	signInUpdateFailure  = "MAR could not confirm that this provider's updated sign-in was saved for later reviews; reconnect this provider in Connections"
 	signInSetupFailure   = "MAR could not prepare this provider's sign-in for the run; check the task's disk space and permissions"
 )
 
@@ -34,6 +43,7 @@ var (
 	errCredentialEmpty      = errors.New("credential file is empty")
 	errCredentialTooLarge   = errors.New("credential file exceeds size limit")
 	errCredentialPath       = errors.New("credential path is invalid")
+	errCredentialSignedOut  = errors.New("credential file has lost its refresh token")
 )
 
 // CredentialRelPaths is the exact durable credential set for a provider.
@@ -53,10 +63,23 @@ func CredentialRelPaths(provider string) []string {
 	}
 }
 
+// The pinned Codex and Muse CLIs write through links, making rotated tokens
+// available immediately. A CLI that refreshes by rename needs a private copy.
+func writesThroughLink(provider string) bool {
+	return provider == Codex || provider == Muse
+}
+
+type projectedCredential struct {
+	rel    string
+	digest string // Last copied or saved content. Empty for links and absent files.
+}
+
 type invocationRuntime struct {
 	projectedRuntime
 	provider        string
 	durable         string
+	credential      *syscall.Credential
+	correlation     []any
 	environmentAuth bool
 }
 
@@ -65,9 +88,17 @@ func openInvocation(provider string, cfg Config) (invocationRuntime, error) {
 	if err != nil {
 		return invocationRuntime{}, err
 	}
-	return invocationRuntime{projectedRuntime: runtime, provider: provider, durable: durable, environmentAuth: provider == Claude && cfg.ClaudeOAuthToken != ""}, nil
+	inv := invocationRuntime{
+		projectedRuntime: runtime, provider: provider, durable: durable,
+		credential: cfg.Credential, environmentAuth: provider == Claude && cfg.ClaudeOAuthToken != "",
+	}
+	if cfg.Evidence != nil {
+		inv.correlation = cfg.Evidence.correlation()
+	}
+	return inv, nil
 }
 
+// checkAuth saves private refreshes and checks the store before retry or exit.
 func (inv invocationRuntime) checkAuth() error {
 	if inv.environmentAuth {
 		return nil
@@ -75,35 +106,100 @@ func (inv invocationRuntime) checkAuth() error {
 	if inv.durable == "" || inv.Auth == "" {
 		return classified(inv.provider, "auth-source", LaunchFailed, "MAR could not find the storage for this provider's sign-in; check the task's storage mount in AWS")
 	}
-	// Native writers update the shared store directly. Never copy an invocation's
-	// snapshot back: an unchanged invocation could undo another one's refresh.
-	rels := inv.links
-	checkDurableDir := false
-	if rels == nil {
-		rels = CredentialRelPaths(inv.provider)
-		checkDurableDir = true
-	}
-	for _, rel := range rels {
-		if inv.provider == Grok {
+	for i := range inv.credentials {
+		given := &inv.credentials[i]
+		if writesThroughLink(inv.provider) {
+			// The shared file may have changed since this CLI last read it, so a
+			// file that replaced the link cannot be ordered against it.
+			target, err := os.Readlink(filepath.Join(inv.Auth, given.rel))
+			if err != nil || target != filepath.Join(inv.durable, given.rel) {
+				return classified(inv.provider, "auth-source", LaunchFailed, signInUpdateFailure)
+			}
 			continue
 		}
-		if checkDurableDir && strings.ContainsRune(rel, os.PathSeparator) && !isDir(filepath.Dir(filepath.Join(inv.durable, rel))) {
-			continue
-		}
-		link := filepath.Join(inv.Auth, rel)
-		target, err := os.Readlink(link)
-		if err != nil || target != filepath.Join(inv.durable, rel) {
-			return classified(inv.provider, "auth-source", LaunchFailed, "MAR could not confirm that this provider's updated sign-in was saved for later reviews; reconnect this provider in Connections")
+		if err := inv.saveRefreshedCredential(given); err != nil {
+			return err
 		}
 	}
-	_, err := CredentialDigest(inv.provider, inv.durable)
+	digest, err := CredentialDigest(inv.provider, inv.durable)
 	if err != nil {
 		return err
 	}
-	if !HasRequiredCredentials(inv.provider, inv.durable) {
-		return classified(inv.provider, "auth-source", AuthenticationRequired, "this provider's saved sign-in is missing or empty; reconnect it in Connections")
+	if digest == "" {
+		return sharedCredentialsMissing(inv.provider)
 	}
 	return nil
+}
+
+func sharedCredentialsMissing(provider string) error {
+	return classified(provider, "auth-source", AuthenticationRequired, "this provider's saved sign-in is missing or empty; reconnect it in Connections")
+}
+
+// Save only over the version this invocation received. File times cannot
+// order refreshes across containers, so the first save or new sign-in wins.
+func (inv invocationRuntime) saveRefreshedCredential(given *projectedCredential) error {
+	// The native CLI controls every directory below the invocation root.
+	var refreshed []byte
+	private, err := filepath.Rel(inv.Root, filepath.Join(inv.Auth, given.rel))
+	if err == nil {
+		refreshed, err = readConfinedCredential(inv.Root, private)
+	}
+	if given.digest == "" && errors.Is(err, errCredentialMissing) {
+		return nil // None was given and none was written.
+	}
+	if err != nil {
+		// credentialMessage describes the saved sign-in, which is unchanged here.
+		return &Error{Provider: inv.provider, Phase: "auth-source", Classification: LaunchFailed, Message: signInUpdateFailure, Cause: err}
+	}
+	defer zero(refreshed)
+	digest := credentialDigest(refreshed)
+	if digest == given.digest {
+		return nil
+	}
+	// A cancelled review must still save its refresh, so this wait has its own bound.
+	ctx, cancel := context.WithTimeout(context.Background(), credentialSaveTimeout)
+	defer cancel()
+	err = credentialStoreLock(ctx, credentialStoreRoot(inv.durable), func() error {
+		shared, err := readConfinedCredential(inv.durable, given.rel)
+		if err != nil {
+			return err
+		}
+		defer zero(shared)
+		switch credentialDigest(shared) {
+		case given.digest:
+			// Claude blanks its tokens when a refresh is rejected, for example
+			// because another review already used the same refresh token.
+			if hasRefreshToken(inv.provider, shared) && !hasRefreshToken(inv.provider, refreshed) {
+				return errCredentialSignedOut
+			}
+			if err := writeConfinedFile(inv.durable, given.rel, refreshed, inv.credential); err != nil {
+				return err
+			}
+		case digest: // Another invocation saved the same refresh.
+		default:
+			slog.Info("credential_refresh_superseded", append([]any{"provider", inv.provider}, inv.correlation...)...)
+			return nil
+		}
+		given.digest = digest
+		return nil
+	})
+	if errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) {
+		return sharedCredentialsMissing(inv.provider)
+	}
+	if err != nil {
+		return &Error{Provider: inv.provider, Phase: "auth-source", Classification: LaunchFailed, Message: credentialMessage(err, signInSaveFailure), Cause: err}
+	}
+	return nil
+}
+
+// hasRefreshToken checks the field that provider's own CLI refreshes with.
+func hasRefreshToken(provider string, body []byte) bool {
+	object, field := "token", "refresh_token" // Antigravity
+	if provider == Claude {
+		object, field = "claudeAiOauth", "refreshToken"
+	}
+	var saved, tokens map[string]json.RawMessage
+	return json.Unmarshal(body, &saved) == nil && json.Unmarshal(saved[object], &tokens) == nil && jsonRawString(tokens[field]) != ""
 }
 
 func (inv invocationRuntime) finish(runErr error) error {
@@ -151,7 +247,6 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 		_ = os.RemoveAll(filepath.Join(root, "home-retry"))
 		_ = os.RemoveAll(filepath.Join(root, "auth-retry"))
 	}
-	require := !login && !(provider == Claude && cfg.ClaudeOAuthToken != "")
 	if provider == Antigravity && !login {
 		if err := installAntigravitySecret(durable, cfg.Credential); err != nil {
 			return projectedRuntime{}, "", &Error{Provider: provider, Phase: "auth-source", Classification: LaunchFailed, Message: credentialMessage(err, "MAR could not prepare Antigravity's saved sign-in; check the provider sign-in storage in AWS"), Cause: err}
@@ -160,31 +255,31 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	// Codex device login deletes auth.json before acquiring a new credential.
 	// Do not give any native login a shared link or an existing credential to
 	// revoke. Only successful login completion publishes its new credential.
-	var links []string
-	if !(provider == Claude && cfg.ClaudeOAuthToken != "") && !((provider == Codex || provider == Antigravity || provider == Muse || provider == Grok) && login) {
-		links, err = linkCredentials(provider, durable, auth, require, cfg.Credential)
+	var given []projectedCredential
+	if !login && !(provider == Claude && cfg.ClaudeOAuthToken != "") {
+		given, err = shareCredentials(provider, durable, auth, cfg.Credential)
 		if err != nil {
 			return projectedRuntime{}, "", err
 		}
 	}
-	return projectedRuntime{Root: root, Home: home, Auth: auth, Work: work, links: links}, durable, nil
+	return projectedRuntime{Root: root, Home: home, Auth: auth, Work: work, credentials: given}, durable, nil
 }
 
-// linkCredentials keeps the native home private while authentication files are
-// shared. Directory mounts, rather than bind mounts of individual files, allow
-// providers with an explicit auth path to replace credentials atomically.
-func linkCredentials(provider, durable, auth string, require bool, cred *syscall.Credential) ([]string, error) {
-	if require && !HasRequiredCredentials(provider, durable) {
+// shareCredentials projects only credential files into the private native home.
+func shareCredentials(provider, durable, auth string, cred *syscall.Credential) ([]projectedCredential, error) {
+	if !HasRequiredCredentials(provider, durable) {
 		return nil, classified(provider, "auth-source", AuthenticationRequired, signInRequired)
 	}
-	links := []string{}
+	var given []projectedCredential
 	for _, rel := range CredentialRelPaths(provider) {
-		if _, err := confinedCredentialPath(durable, rel); err != nil && !errors.Is(err, errCredentialMissing) {
+		shared, err := readConfinedCredential(durable, rel)
+		if err != nil && !errors.Is(err, errCredentialMissing) {
 			return nil, classified(provider, "auth-source", LaunchFailed, credentialMessage(err, signInReadFailure))
 		}
+		defer zero(shared)
 		if provider == Grok {
-			continue
-		} // GROK_AUTH_PATH points directly into the shared directory.
+			continue // GROK_AUTH_PATH points directly into the shared directory.
+		}
 		// Antigravity may use a nested home. Do not create a second native
 		// profile merely because the adapter understands both credential paths.
 		if strings.ContainsRune(rel, os.PathSeparator) && !isDir(filepath.Dir(filepath.Join(durable, rel))) {
@@ -196,12 +291,20 @@ func linkCredentials(provider, durable, auth string, require bool, cred *syscall
 		if err := applyCredential(filepath.Dir(filepath.Join(auth, rel)), cred); err != nil {
 			return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
 		}
-		if err := os.Symlink(filepath.Join(durable, rel), filepath.Join(auth, rel)); err != nil {
-			return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
+		credential := projectedCredential{rel: rel}
+		if writesThroughLink(provider) {
+			if err := os.Symlink(filepath.Join(durable, rel), filepath.Join(auth, rel)); err != nil {
+				return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
+			}
+		} else if shared != nil {
+			if err := writeConfinedFile(auth, rel, shared, cred); err != nil {
+				return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
+			}
+			credential.digest = credentialDigest(shared)
 		}
-		links = append(links, rel)
+		given = append(given, credential)
 	}
-	return links, nil
+	return given, nil
 }
 
 func resetPrivateDir(path string, cred *syscall.Credential) error {
@@ -290,11 +393,15 @@ func CredentialDigest(provider, root string) (string, error) {
 		if err != nil {
 			return "", classified(provider, "auth", LaunchFailed, credentialMessage(err, signInReadFailure))
 		}
-		sum := sha256.Sum256(body)
+		digest := credentialDigest(body)
 		zero(body)
-		return fmt.Sprintf("%x", sum), nil
+		return digest, nil
 	}
 	return "", nil
+}
+
+func credentialDigest(body []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(body))
 }
 
 func projectCredentialFile(provider, src, dst, rel string, cred *syscall.Credential) (bool, error) {
@@ -329,6 +436,8 @@ func credentialMessage(err error, fallback string) string {
 		return "this provider's saved sign-in is larger than MAR accepts; reconnect it in Connections"
 	case errors.Is(err, errCredentialPath):
 		return "this provider's saved sign-in location is invalid; check the provider sign-in storage in AWS"
+	case errors.Is(err, errCredentialSignedOut):
+		return signInUpdateFailure
 	default:
 		return fallback
 	}
@@ -400,26 +509,25 @@ func readConfinedCredential(root, rel string) ([]byte, error) {
 	if _, err := confinedCredentialPath(root, rel); err != nil {
 		return nil, err
 	}
-	// Anchor resolution so a child swapping an intermediate directory cannot
-	// redirect the privileged reader outside the task-local credential tree.
-	parent, err := os.OpenRoot(filepath.Dir(root))
+	// Refuse a symlink at every component from root down, so a child swapping a
+	// directory after the check above cannot redirect the privileged reader.
+	root = filepath.Clean(root)
+	parts := strings.Split(rel, "/")
+	// A Docker file mount may live directly under /, which has no parent entry.
+	if root != string(os.PathSeparator) {
+		parts = append([]string{filepath.Base(root)}, parts...)
+	}
+	f, err := os.Open(filepath.Dir(root))
 	if err != nil {
 		return nil, err
 	}
-	defer parent.Close()
-	dir := parent
-	// A Docker file mount may live directly under /. OpenRoot requires a
-	// relative name, so opening "/" a second time would reject a valid mount.
-	if filepath.Clean(root) != string(os.PathSeparator) {
-		dir, err = parent.OpenRoot(filepath.Base(root))
+	for i, part := range parts {
+		next, err := openDiagnosticAt(f, part, i < len(parts)-1)
+		f.Close()
 		if err != nil {
 			return nil, err
 		}
-		defer dir.Close()
-	}
-	f, err := dir.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
+		f = next
 	}
 	return readCredentialFile(f)
 }

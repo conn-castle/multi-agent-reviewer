@@ -329,8 +329,9 @@ Stronger per-run authority is an existing code gap, not a current security claim
 Only required provider credentials are shared across reviews, never native
 sessions, memory, history, or caches. Claude's subscription token is in SSM;
 other native credentials use private provider EFS access points. Native tools
-own refresh; shared credential files do not prove concurrent remote refresh is
-race-free.
+own refresh. MAR saves [private credential changes](container-stages.md) only
+while the shared file matches the original copy. Shared credential files do not
+prove concurrent remote refresh is race-free.
 Dashboard disconnect removes the active credential set immediately; it does not
 wait for reviews to finish or revoke the provider's remote session. Hosted EFS
 invocations pin a real credential generation so older native refreshes cannot
@@ -338,8 +339,8 @@ replace a reconnected account. Native logins write a private candidate that is
 published to the pinned generation only on success, so a failed or stale login
 cannot clear or replace the saved account. Disconnect therefore remains
 available after a failed or expired sign-in once its native task has stopped.
-Login publication and removal coordinate through a short file lock; a durable
-connection-operation receipt confirms removal. Each disconnect also removes
+Login publication, private refreshes, and removal share a short file lock.
+A durable connection-operation receipt confirms removal. Each disconnect also removes
 supported credential files from every retired generation, and a hosted task
 releases its retired generation once its native processes have exited; until
 then a still-running native process may write a refreshed token there.

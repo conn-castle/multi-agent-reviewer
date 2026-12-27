@@ -478,7 +478,7 @@ func TestConsolidationDeadlineLogBudget(t *testing.T) {
 			}
 		}
 	}
-	if want := 4*time.Minute + 31*time.Second; lifetime != want {
+	if want := 4*time.Minute + 41*time.Second; lifetime != want {
 		t.Fatalf("modeled Consolidate lifetime = %s, want %s for one minute of native work plus the reserve", lifetime, want)
 	}
 	for _, overrun := range []bool{false, true} {

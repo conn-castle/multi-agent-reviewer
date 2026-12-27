@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -32,61 +31,14 @@ func seedAntigravityAuth(t *testing.T, durable string, rels []string) {
 	}
 }
 
-// antigravityAuthRunner stands in for agy. It can replace its projected
-// credential links with regular files (the unsafe native writer behavior)
-// and exit nonzero.
-type antigravityAuthRunner struct {
-	replace  bool
-	exitCode int
-}
-
-func (r antigravityAuthRunner) Run(_ context.Context, spec ProcessSpec) (ProcessResult, error) {
-	auth := filepath.Join(envValue(spec, "HOME"), ".gemini")
-	if r.replace {
-		for _, rel := range CredentialRelPaths(Antigravity) {
-			link := filepath.Join(auth, rel)
-			if _, err := os.Lstat(link); err != nil {
-				continue
-			}
-			if err := os.Remove(link); err != nil {
-				return ProcessResult{}, err
-			}
-			if err := os.WriteFile(link, []byte(`{"token":"private-copy"}`), 0o600); err != nil {
-				return ProcessResult{}, err
-			}
-		}
-	}
-	return ProcessResult{Stdout: []byte(recoveryStream(recoveryConversation, "SUCCESS", "native review\n", "")), ExitCode: r.exitCode}, nil
-}
-
-func TestAntigravityReplacedCredentialLinkFailsReview(t *testing.T) {
-	for layout, rels := range antigravityLayouts {
-		t.Run(layout, func(t *testing.T) {
-			req, root := testRequest(t)
-			durable := filepath.Join(root, "auth")
-			seedAntigravityAuth(t, durable, rels)
-			adapter := testAdapter(t, Antigravity, Config{Binary: "/bin/true", AuthSource: durable, Runtime: filepath.Join(root, "runtime"), Runner: antigravityAuthRunner{replace: true}})
-			err := adapter.Review(context.Background(), req)
-			if Classify(err) != LaunchFailed || !strings.Contains(err.Error(), "could not confirm that this provider's updated sign-in was saved") {
-				t.Fatalf("err=%v", err)
-			}
-			for _, rel := range rels {
-				body, readErr := os.ReadFile(filepath.Join(durable, rel))
-				if readErr != nil || string(body) != `{"token":"seed-synthetic"}` {
-					t.Fatalf("durable %s changed: %q %v", rel, body, readErr)
-				}
-			}
-		})
-	}
-}
-
-// A native failure and a lost credential link are both reported: the native
+// A native failure and a redirected credential are both reported: the native
 // failure stays primary and the credential failure is a secondary failure.
 func TestAntigravityJoinsNativeAndCredentialFailures(t *testing.T) {
 	req, root := testRequest(t)
-	durable := filepath.Join(root, "auth")
-	seedAntigravityAuth(t, durable, antigravityLayouts["flat"])
-	adapter := testAdapter(t, Antigravity, Config{Binary: "/bin/true", AuthSource: durable, Runtime: filepath.Join(root, "runtime"), Runner: antigravityAuthRunner{replace: true, exitCode: 2}})
+	bin := filepath.Join(root, "agy")
+	script := "#!/bin/sh\nln -sf /etc/passwd \"$JETSKI_APP_DATA_DIR/antigravity-oauth-token\" && exit 2\n"
+	requireAuthSuccess(t, os.WriteFile(bin, []byte(script), 0700))
+	adapter := testAdapter(t, Antigravity, Config{Binary: bin, AuthSource: filepath.Join(root, "auth"), Runtime: filepath.Join(root, "runtime")})
 	err := adapter.Review(context.Background(), req)
 	var primary *Error
 	if !errors.As(err, &primary) || primary.Classification != NativeFailed || primary.Reason != "native_exit_nonzero" || primary.ExitCode == nil || *primary.ExitCode != 2 {
@@ -102,42 +54,32 @@ func TestAntigravityJoinsNativeAndCredentialFailures(t *testing.T) {
 	}
 }
 
-// antigravityRefreshRunner lets one review refresh the shared token through
-// its projected link while a concurrent review observes the refresh, and
-// proves neither inherits the other's private session state.
 type antigravityRefreshRunner struct {
-	ready   *sync.WaitGroup
-	rotated chan struct{}
-	writer  bool
+	ready chan struct{}
+	value string
 }
 
 func (r antigravityRefreshRunner) Run(ctx context.Context, spec ProcessSpec) (ProcessResult, error) {
-	home := envValue(spec, "HOME")
-	token := filepath.Join(envValue(spec, "JETSKI_APP_DATA_DIR"), antigravityOAuthTokenName)
+	home := envValue(spec, "JETSKI_APP_DATA_DIR")
+	token := filepath.Join(home, antigravityOAuthTokenName)
 	if _, err := os.Stat(filepath.Join(home, "prior-session")); !os.IsNotExist(err) {
 		return ProcessResult{}, fmt.Errorf("private state was inherited")
 	}
 	if err := os.WriteFile(filepath.Join(home, "prior-session"), []byte("this review only"), 0o600); err != nil {
 		return ProcessResult{}, err
 	}
-	r.ready.Done()
-	r.ready.Wait()
-	if r.writer {
-		// The native writer updates the shared store through the link.
-		if err := os.WriteFile(token, []byte(`{"token":"renewed-synthetic"}`), 0o600); err != nil {
-			return ProcessResult{}, err
-		}
-		close(r.rotated)
-	} else {
-		select {
-		case <-r.rotated:
-		case <-ctx.Done():
-			return ProcessResult{}, ctx.Err()
-		}
-		body, err := os.ReadFile(token)
-		if err != nil || string(body) != `{"token":"renewed-synthetic"}` {
-			return ProcessResult{}, fmt.Errorf("peer could not see shared refresh")
-		}
+	if body, err := os.ReadFile(token); err != nil || string(body) != `{"token":"seed-synthetic"}` {
+		return ProcessResult{}, fmt.Errorf("review started with the wrong token: %v", err)
+	}
+	if err := atomicReplaceFile(token, []byte(r.value), 0o600, nil); err != nil {
+		return ProcessResult{}, err
+	}
+	// Rendezvous after both renames so the reviews race to save.
+	select {
+	case r.ready <- struct{}{}:
+	case <-r.ready:
+	case <-ctx.Done():
+		return ProcessResult{}, ctx.Err()
 	}
 	return ProcessResult{Stdout: []byte(recoveryStream(recoveryConversation, "SUCCESS", "native review\n", ""))}, nil
 }
@@ -145,40 +87,43 @@ func (r antigravityRefreshRunner) Run(ctx context.Context, spec ProcessSpec) (Pr
 func TestConcurrentAntigravityReviewsShareCredentialsButNotSessionState(t *testing.T) {
 	for layout, rels := range antigravityLayouts {
 		t.Run(layout, func(t *testing.T) {
-			root := t.TempDir()
-			durable := filepath.Join(root, "auth")
+			durable := t.TempDir()
 			seedAntigravityAuth(t, durable, rels)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			var ready sync.WaitGroup
-			ready.Add(2)
-			rotated := make(chan struct{})
+			ready := make(chan struct{})
 			results := make(chan error, 2)
 			for i := 0; i < 2; i++ {
 				req, _ := testRequest(t)
-				adapter := AntigravityReviewer{Config: Config{Binary: "/bin/true", AuthSource: durable, Runtime: filepath.Join(root, fmt.Sprint(i)), Runner: antigravityRefreshRunner{&ready, rotated, i == 0}}}
+				runner := antigravityRefreshRunner{ready, fmt.Sprint(i)}
+				adapter := AntigravityReviewer{Config: Config{Binary: "/bin/true", AuthSource: durable, Runtime: t.TempDir(), Runner: runner}}
 				go func() { results <- adapter.Review(ctx, req) }()
 			}
+			// Both completions and the next review must see the same winner.
+			written := rels[len(rels)-1]
+			var first string
 			for i := 0; i < 2; i++ {
-				select {
-				case err := <-results:
-					if err != nil {
-						t.Fatal(err)
-					}
-				case <-ctx.Done():
-					t.Fatal(ctx.Err())
+				requireAuthSuccess(t, <-results)
+				body, err := os.ReadFile(filepath.Join(durable, written))
+				requireAuthSuccess(t, err)
+				if i == 0 {
+					first = string(body)
+				}
+				if (first != "0" && first != "1") || string(body) != first {
+					t.Fatalf("saved %q, then %q", first, body)
 				}
 			}
-			// The refresh landed in the token the native process reads: the
-			// nested token when that layout exists, else the flat one.
-			written := rels[len(rels)-1]
-			body, err := os.ReadFile(filepath.Join(durable, written))
-			if err != nil || string(body) != `{"token":"renewed-synthetic"}` {
-				t.Fatalf("stale writeback of %s: %q %v", written, body, err)
-			}
+			runtime := filepath.Join(t.TempDir(), "link") // A symlinked runtime directory is allowed.
+			requireAuthSuccess(t, os.Symlink(t.TempDir(), runtime))
+			_, auth, _, check, err := (Config{AuthSource: durable, Runtime: runtime}).InvocationRuntime(Antigravity)
+			requireAuthSuccess(t, err)
+			assertLoginTestFile(t, filepath.Join(auth, written), first)
+			writeLoginTestFile(t, filepath.Join(auth, written), "next")
+			requireAuthSuccess(t, check())
+			assertLoginTestFile(t, filepath.Join(durable, written), "next")
 			var names []string
 			_ = filepath.WalkDir(durable, func(path string, d os.DirEntry, err error) error {
-				if err == nil && !d.IsDir() {
+				if err == nil && !d.IsDir() && d.Name() != ".mar-lock" {
 					rel, _ := filepath.Rel(durable, path)
 					names = append(names, rel)
 				}

@@ -46,7 +46,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 	if err != nil {
 		return err
 	}
-	// Remove retry home/auth directories after inv.finish checks their links.
+	// Remove retry home/auth directories after inv.finish saves any refresh.
 	defer func() {
 		_ = os.RemoveAll(filepath.Join(inv.Root, "home-retry"))
 		_ = os.RemoveAll(filepath.Join(inv.Root, "auth-retry"))
@@ -103,8 +103,8 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		return inv.finish(r.publishAntigravity(req, first))
 	}
 	if first.startupFailed {
-		// Confirm shared credentials remained intact after invocation 1 before
-		// starting another process.
+		// Save any refresh from invocation 1 and confirm shared credentials are
+		// usable before starting another process.
 		if authErr := inv.checkAuth(); authErr != nil {
 			return CombineRunAuthCheck(first.err, authErr)
 		}
@@ -434,14 +434,14 @@ func verifyAntigravityStartupCheckout(ctx context.Context, req ReviewRequest) er
 
 func projectAntigravityRetryHome(inv invocationRuntime, cred *syscall.Credential) (projectedRuntime, string, error) {
 	retry := inv.projectedRuntime
-	retry.Home, retry.Auth, retry.links = filepath.Join(inv.Root, "home-retry"), filepath.Join(inv.Root, "auth-retry"), nil
+	retry.Home, retry.Auth, retry.credentials = filepath.Join(inv.Root, "home-retry"), filepath.Join(inv.Root, "auth-retry"), nil
 	for _, dir := range []string{retry.Home, retry.Auth} {
 		if err := resetPrivateDir(dir, cred); err != nil {
 			return projectedRuntime{}, "", classified(Antigravity, "runtime", LaunchFailed, "MAR could not create a private work folder for the retry; check the task's disk space and permissions")
 		}
 	}
 	var err error
-	retry.links, err = linkCredentials(Antigravity, inv.durable, retry.Auth, true, cred)
+	retry.credentials, err = shareCredentials(Antigravity, inv.durable, retry.Auth, cred)
 	if err != nil {
 		return projectedRuntime{}, "", err
 	}

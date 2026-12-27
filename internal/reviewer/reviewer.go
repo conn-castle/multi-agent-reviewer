@@ -204,5 +204,10 @@ func (c Config) resolvedRuntime(provider string) (string, error) {
 			Message:        privateFolderFailure,
 		}
 	}
+	// Credential reads refuse a symlink at the runtime root.
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", classified(provider, "runtime", LaunchFailed, privateFolderFailure)
+	}
 	return root, nil
 }

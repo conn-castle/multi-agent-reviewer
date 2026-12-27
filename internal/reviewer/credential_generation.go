@@ -13,7 +13,10 @@ import (
 	"time"
 )
 
-const credentialGenerationFile = ".mar-current"
+const (
+	credentialGenerationFile = ".mar-current"
+	credentialGenerationsDir = ".mar-generations"
+)
 
 // ResolveCredentials pins an invocation to one credential generation. A store
 // without a generation marker uses its root directory until its first disconnect.
@@ -45,7 +48,7 @@ func ResolveCredentials(root string) (string, error) {
 	if !validGenerationID(id) {
 		return "", errCredentialPath
 	}
-	dir := filepath.Join(root, ".mar-generations", id)
+	dir := filepath.Join(root, credentialGenerationsDir, id)
 	if err := requireRealDir(filepath.Dir(dir)); err != nil {
 		return "", err
 	}
@@ -93,7 +96,7 @@ func DisconnectCredentials(ctx context.Context, provider, root string) error {
 			return err
 		}
 		id := hex.EncodeToString(token[:])
-		parent := filepath.Join(root, ".mar-generations")
+		parent := filepath.Join(root, credentialGenerationsDir)
 		if err := os.MkdirAll(parent, credentialDirMode); err != nil {
 			return err
 		}
@@ -138,7 +141,7 @@ func ReleaseRetiredCredentials(ctx context.Context, provider, root, pinned strin
 			return nil
 		}
 		if pinned != root {
-			parent := filepath.Join(root, ".mar-generations")
+			parent := filepath.Join(root, credentialGenerationsDir)
 			if filepath.Dir(pinned) != parent || !validGenerationID(filepath.Base(pinned)) {
 				return errCredentialPath
 			}
@@ -185,6 +188,17 @@ func removeCredentialFiles(provider, dir string) error {
 		}
 	}
 	return nil
+}
+
+// credentialStoreRoot returns the store holding a directory that
+// ResolveCredentials returned. Every task sharing that store locks this root.
+func credentialStoreRoot(pinned string) string {
+	pinned = filepath.Clean(pinned)
+	parent := filepath.Dir(pinned)
+	if filepath.Base(parent) == credentialGenerationsDir && validGenerationID(filepath.Base(pinned)) {
+		return filepath.Dir(parent)
+	}
+	return pinned
 }
 
 func credentialStoreLock(ctx context.Context, root string, work func() error) error {

@@ -378,8 +378,12 @@ func TestUnprivilegedChildCanReadAndReplaceProjectedCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(filepath.Join(durable, "auth.json"))
-	if err != nil || !strings.Contains(string(body), "child") {
+	if err != nil || string(body) != `{"tokens":{"access_token":"child"}}` {
 		t.Fatalf("persisted=%q err=%v", body, err)
+	}
+	info, err := os.Stat(filepath.Join(durable, "auth.json"))
+	if err != nil || info.Mode().Perm() != 0o600 || info.Sys().(*syscall.Stat_t).Uid != cred.Uid {
+		t.Fatalf("shared credential handoff: %v %v", info, err)
 	}
 }
 
