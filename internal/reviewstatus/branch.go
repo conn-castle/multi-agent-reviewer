@@ -53,11 +53,40 @@ type ConsolidationRetryProbe struct {
 	SkipGitHub  bool            `json:"skip_github"`
 }
 
-func (r Reporter) consolidationRetry(ctx context.Context, req cloudstage.PrepareRequest, probe ConsolidationRetryProbe, result *Result) error {
+// prestartRequest returns the stage request of a task that failed before it
+// started, or false when the failure does not prove that.
+func (probe ConsolidationRetryProbe) prestartRequest(stage string) (raw []byte, prestart bool, err error) {
 	if probe.TaskFailure == nil {
-		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "consolidation retry probe requires a task failure"}
+		return nil, false, &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: stage + " retry probe requires a task failure"}
 	}
-	raw, retry := launchreconcile.PrestartPullRequest(probe.TaskFailure.Error, probe.TaskFailure.Cause, launchreconcile.PullTaskIdentity{ClusterARN: probe.Task.ClusterARN, TaskDefinitionARN: probe.Task.TaskDefinitionARN, Image: probe.Task.Image})
+	raw, prestart = launchreconcile.PrestartPullRequest(probe.TaskFailure.Error, probe.TaskFailure.Cause, launchreconcile.PullTaskIdentity{ClusterARN: probe.Task.ClusterARN, TaskDefinitionARN: probe.Task.TaskDefinitionARN, Image: probe.Task.Image})
+	return raw, prestart, nil
+}
+
+// PreparationRetryProbe uses the same frozen task identity as normalization.
+type PreparationRetryProbe = ConsolidationRetryProbe
+
+func (r Reporter) preparationRetry(ctx context.Context, req cloudstage.PrepareRequest, probe PreparationRetryProbe, result *Result) error {
+	raw, retry, err := probe.prestartRequest("preparation")
+	if err != nil {
+		return err
+	}
+	if retry {
+		request, err := cloudstage.DecodePrepare(raw)
+		retry = err == nil && request.RunID == req.RunID && request.Bucket == req.Bucket && request.Repository == req.Repository && request.PullNumber == req.PullNumber && request.ConsolidationAttemptID == req.ConsolidationAttemptID && request.Recovery == nil && aggregateInputMatches(req, request.StoredInputPath, request.StoredInput, request.Providers, true)
+	}
+	if retry {
+		slog.DebugContext(ctx, "preparation_prestart_launch_retry", "run_id", req.RunID, "task_arn", causeTaskARN(probe.TaskFailure.Cause))
+	}
+	*result = Result{RunID: req.RunID, PreparationRetry: &retry}
+	return nil
+}
+
+func (r Reporter) consolidationRetry(ctx context.Context, req cloudstage.PrepareRequest, probe ConsolidationRetryProbe, result *Result) error {
+	raw, retry, err := probe.prestartRequest("consolidation")
+	if err != nil {
+		return err
+	}
 	if retry {
 		request, err := cloudstage.DecodeConsolidate(raw)
 		retry = err == nil && request.RunID == req.RunID && request.Bucket == req.Bucket && request.Repository == req.Repository && request.PullNumber == req.PullNumber && request.ConsolidationAttemptID == req.ConsolidationAttemptID && request.Fixture == probe.Fixture && request.SkipGitHub == probe.SkipGitHub && request.Recovery == nil
@@ -74,10 +103,10 @@ func (r Reporter) consolidationRetry(ctx context.Context, req cloudstage.Prepare
 type PublicationRetryProbe = ConsolidationRetryProbe
 
 func (r Reporter) publicationRetry(ctx context.Context, req cloudstage.PrepareRequest, probe PublicationRetryProbe, result *Result) error {
-	if probe.TaskFailure == nil {
-		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "publication retry probe requires a task failure"}
+	raw, retry, err := probe.prestartRequest("publication")
+	if err != nil {
+		return err
 	}
-	raw, retry := launchreconcile.PrestartPullRequest(probe.TaskFailure.Error, probe.TaskFailure.Cause, launchreconcile.PullTaskIdentity{ClusterARN: probe.Task.ClusterARN, TaskDefinitionARN: probe.Task.TaskDefinitionARN, Image: probe.Task.Image})
 	if retry {
 		request, err := cloudstage.DecodePublish(raw)
 		retry = err == nil && request.RunID == req.RunID && request.Bucket == req.Bucket && request.Repository == req.Repository && request.PullNumber == req.PullNumber && request.ConsolidationAttemptID == req.ConsolidationAttemptID && request.Fixture == probe.Fixture && request.SkipGitHub == probe.SkipGitHub && request.Recovery == nil && aggregateInputMatches(req, request.StoredInputPath, request.StoredInput, request.Providers, probe.Fixture)

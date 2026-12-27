@@ -12,8 +12,10 @@ import { parseArgs } from "node:util";
 import { bootstrapTemplate } from "./browser-bootstrap.mjs";
 
 // The single list of release image targets; release.yml and the package
-// publisher read it from here. checkImageParameters ties it to the stack.
-export const targets = ["trusted", "codex", "claude", "antigravity", "grok", "muse", "webhook", "review-status", "management"];
+// publisher read it from here. checkArtifactParameters ties it to the stack.
+export const targets = ["trusted", "codex", "claude", "antigravity", "grok", "muse"];
+// The Lambda packages the worker carries (LambdaPackages in internal/install).
+export const lambdaPackages = ["management", "webhook", "review-status", "review-recorder"];
 const usage = "Usage: node scripts/package-release.mjs --version vX.Y.Z --images images.json --out <new-directory>";
 export const validPublicAlias = alias => typeof alias === "string" && alias.length >= 2 && alias.length <= 50 && alias === alias.trim() && /^[a-z][a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(alias);
 const imageReference = /^public\.ecr\.aws\/([^/]+)\/mar\/([a-z-]+)@sha256:[a-f0-9]{64}$/;
@@ -31,10 +33,10 @@ function run(reason, detail, command, args, options) {
   }
 }
 
-// Mirrors imageParameter in infrastructure/lib/release.ts and the installer's
-// CloudFormation parameter names: review-status -> ReviewStatusDigest.
-function imageParameter(target) {
-  return target.split("-").map(part => part[0].toUpperCase() + part.slice(1)).join("") + "Digest";
+// Mirrors releaseParameter in infrastructure/lib/release.ts and the installer's
+// CloudFormation parameter names: review-status -> ReviewStatusCode.
+function artifactParameter(name, kind) {
+  return name.split("-").map(part => part[0].toUpperCase() + part.slice(1)).join("") + kind;
 }
 
 function parseOptions(args) {
@@ -70,15 +72,15 @@ export function parseImages(text) {
   return images;
 }
 
-// The installer supplies one digest parameter per release target. A stack
-// target without a release image would otherwise fail only at install time.
-export function checkImageParameters(template) {
-  const actual = Object.keys(template?.Parameters ?? {}).filter(name => name.endsWith("Digest"));
-  const expected = targets.map(imageParameter);
+// The installer supplies one parameter per release image and Lambda package. A
+// stack artifact outside the release would otherwise fail only at install time.
+export function checkArtifactParameters(template) {
+  const actual = Object.keys(template?.Parameters ?? {}).filter(name => /(?:Digest|Code)$/.test(name));
+  const expected = [...targets.map(name => artifactParameter(name, "Digest")), ...lambdaPackages.map(name => artifactParameter(name, "Code"))];
   const missing = expected.filter(name => !actual.includes(name));
   const extra = actual.filter(name => !expected.includes(name));
   if (missing.length || extra.length) {
-    throw failure("template_parameters_mismatch", `Application template image parameters differ from release targets: missing=[${missing}] extra=[${extra}]`);
+    throw failure("template_parameters_mismatch", `Application template artifact parameters differ from the release: missing=[${missing}] extra=[${extra}]`);
   }
 }
 
@@ -113,9 +115,10 @@ function main(args) {
   if (fs.existsSync(out)) throw failure("output_exists", `Release output ${out} already exists; choose a new directory`);
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.mkdirSync(out); // Require an unused output directory.
-  // Build ONCE, compute against actual published pins with that exact binary,
+  // The worker embeds the Lambda packages, so build those first. Build it ONCE, compute against actual published pins with that exact binary,
   // and retain it for packaging without another Go compilation.
   const worker = values.worker ? path.resolve(values.worker) : path.join(out,"worker");
+  if (!values.worker) run("lambda_packages_failed","Lambda package build failed","go",["run","./cmd/package-lambdas"],{cwd:root,stdio:"inherit",env:childEnv.build,timeout:240000});
   if (!values.worker) run("worker_build_failed","Installation worker build failed","go",["build","-trimpath","-buildvcs=false","-ldflags=-s -w -buildid=","-o",worker,"./cmd/browser-install"],{cwd:root,stdio:"inherit",env:{...childEnv.build,CGO_ENABLED:"0",GOOS:"linux",GOARCH:"amd64"},timeout:240000});
   const nativeFile=path.join(out,"native-pins.json");
   run("native_preparation_failed","Could not compute prepared runtime pins",worker,["internal-native","pins","--images",path.resolve(values.images),"--out",nativeFile],{cwd:root,stdio:"inherit",env:childEnv.pins,timeout:28*60*1000});
@@ -128,11 +131,11 @@ function main(args) {
     cwd: path.join(root, "infrastructure"), stdio: "inherit", env: childEnv.build,
   });
   const bundle = {
-    version: values.version, images, native_worker_sha256:native.worker_sha256, native_tools:native.native_tools, native_recipe:native.native_recipe, prepared_images:native.prepared_images,
+    version: values.version, images, native_worker_sha256:native.worker_sha256, native_tools:native.native_tools, native_recipe:native.native_recipe, prepared_images:native.prepared_images, lambda_code:native.lambda_code,
     assets_template: JSON.parse(fs.readFileSync(path.join(assembly, "MarAssets.template.json"), "utf8")),
     application_template: JSON.parse(fs.readFileSync(path.join(assembly, "MultiAgentReviewer.template.json"), "utf8")),
   };
-  checkImageParameters(bundle.application_template);
+  checkArtifactParameters(bundle.application_template);
   bundle.bootstrap_template = bootstrapTemplate(bundle.application_template);
   bundle.lifecycle_template = JSON.parse(fs.readFileSync(path.join(assembly,"MultiAgentReviewerLifecycle.template.json"),"utf8"));
   // Updates only install releases whose history schema equals the installed one.

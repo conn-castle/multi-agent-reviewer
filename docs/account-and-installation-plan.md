@@ -60,7 +60,7 @@ its experimental distribution is deployed, while fresh installation remains
 unqualified.
 There is no license admission gate today.
 
-Recent merges also provide Lambda preparation with bounded Fargate fallback,
+Recent merges also provide Fargate preparation with bounded pre-start retries,
 early ECS completion, independent Normalize and Consolidate agent settings,
 automatic provider model catalogs and bounded diagnostic-write recovery. Reuse
 their current runtime, lifecycle and evidence paths rather than recreating them
@@ -394,11 +394,11 @@ rejection or replaying completed work. Dashboard permission uses the clicking
 sender; licensing uses the frozen PR author, never that sender.
 
 Management currently owns the license SSM access. Shared trusted ECS stages,
-including fallback preparation, and provider tasks explicitly deny reads of
+including preparation, and provider tasks explicitly deny reads of
 `/multi-agent-reviewer/license/*` and recursive Parameter Store reads. Give the
 trusted licensing-control path only the required access; preserve those denies
-for agent/task roles instead of widening shared policies. Admission/Lambda
-preparation and the current dashboard review-authorizer are not already license
+for agent/task roles instead of widening shared policies. Admission, preparation
+and the current dashboard review-authorizer are not already license
 checks. Keep keys and the licensing ledger outside agent input and artifacts.
 
 For first trial activation, wait until a genuine prepared review has changes,

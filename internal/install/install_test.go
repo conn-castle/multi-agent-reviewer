@@ -34,8 +34,8 @@ import (
 )
 
 // releaseParameters are the application-template parameter names declared in
-// infrastructure/lib/release.ts (imageParameter for each image target).
-var releaseParameters = []string{"ReleaseID", "ArtifactsBucket", "ImageRepositoryName", "TrustedDigest", "CodexDigest", "ClaudeDigest", "AntigravityDigest", "GrokDigest", "MuseDigest", "WebhookDigest", "ReviewStatusDigest", "ManagementDigest", "GitHubAppId", "GitHubInstallationId"}
+// infrastructure/lib/release.ts (releaseParameter for each image and Lambda package).
+var releaseParameters = []string{"ReleaseID", "ArtifactsBucket", "ImageRepositoryName", "TrustedDigest", "CodexDigest", "ClaudeDigest", "AntigravityDigest", "GrokDigest", "MuseDigest", "ManagementCode", "WebhookCode", "ReviewStatusCode", "ReviewRecorderCode", "GitHubAppId", "GitHubInstallationId"}
 
 func applicationTemplate(parameters []string) json.RawMessage {
 	declared := map[string]any{}
@@ -50,8 +50,11 @@ func applicationTemplate(parameters []string) json.RawMessage {
 	return raw
 }
 
+// testArchives stand in for the Lambda packages the release worker carries.
+var testArchives = LambdaArchives{"management": []byte("management zip"), "webhook": []byte("webhook zip"), "review-status": []byte("status zip"), "review-recorder": []byte("recorder zip")}
+
 func testBundle() Bundle {
-	b := Bundle{Schema: strings.Repeat("a", 64), NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: EmbeddedNativeRecipe(), NativeRecipe: EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))}
+	b := Bundle{LambdaCode: map[string]CodeIdentity{}, Schema: strings.Repeat("a", 64), NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: EmbeddedNativeRecipe(), NativeRecipe: EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v0.1.0-test", Images: map[string]string{}, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: applicationTemplate(append(slices.Clone(releaseParameters), "CatalogURL"))}
 	b.BootstrapTemplate = b.ApplicationTemplate
 	b.LifecycleTemplate = applicationTemplate([]string{"CatalogURL"})
 	for _, target := range Targets {
@@ -60,24 +63,33 @@ func testBundle() Bundle {
 	for _, target := range NativeTargets {
 		b.PreparedImages[target] = "sha256:" + strings.Repeat("a", 64)
 	}
+	for name, raw := range testArchives {
+		b.LambdaCode[name] = IdentifyCode(raw)
+	}
 	return b
 }
 
-// Alpha.54 decodes and re-marshals the incoming bundle before checking its ID
-// during an update. Keep its field order and JSON tags in this test.
-func TestBundleIDMatchesAlpha54Update(t *testing.T) {
-	type alpha54Bundle struct {
-		NativeWorkerSHA     string            `json:"native_worker_sha256,omitempty"`
-		NativeTools         NativeRecipe      `json:"native_tools,omitzero"`
-		NativeRecipe        string            `json:"native_recipe,omitempty"`
-		PreparedImages      map[string]string `json:"prepared_images,omitempty"`
-		Version             string            `json:"version"`
-		Images              map[string]string `json:"images"`
-		AssetsTemplate      json.RawMessage   `json:"assets_template"`
-		ApplicationTemplate json.RawMessage   `json:"application_template"`
-		BootstrapTemplate   json.RawMessage   `json:"bootstrap_template,omitempty"`
-		LifecycleTemplate   json.RawMessage   `json:"lifecycle_template,omitempty"`
-		Schema              string            `json:"schema,omitempty"`
+// An installed release decodes and re-marshals the incoming bundle before
+// checking its ID during an update. Keep the field order and JSON tags of the
+// first release with Lambda packages in this test; installations of earlier
+// releases need the operator migration instead.
+func TestBundleIDMatchesFirstZipRelease(t *testing.T) {
+	type firstZipBundle struct {
+		NativeWorkerSHA string            `json:"native_worker_sha256"`
+		NativeTools     NativeRecipe      `json:"native_tools"`
+		NativeRecipe    string            `json:"native_recipe"`
+		PreparedImages  map[string]string `json:"prepared_images"`
+		Version         string            `json:"version"`
+		Images          map[string]string `json:"images"`
+		LambdaCode      map[string]struct {
+			SHA256 string `json:"sha256"`
+			Bytes  int64  `json:"bytes"`
+		} `json:"lambda_code"`
+		AssetsTemplate      json.RawMessage `json:"assets_template"`
+		ApplicationTemplate json.RawMessage `json:"application_template"`
+		BootstrapTemplate   json.RawMessage `json:"bootstrap_template"`
+		LifecycleTemplate   json.RawMessage `json:"lifecycle_template"`
+		Schema              string          `json:"schema"`
 	}
 	b := testBundle()
 	raw, err := json.Marshal(b)
@@ -87,23 +99,30 @@ func TestBundleIDMatchesAlpha54Update(t *testing.T) {
 	if _, err := DecodeBundle(raw); err != nil {
 		t.Fatalf("invalid release fixture: %v", err)
 	}
-	var previous alpha54Bundle
+	var previous firstZipBundle
 	if err := json.Unmarshal(raw, &previous); err != nil {
-		t.Fatalf("alpha.54 cannot decode bundle: %v", err)
+		t.Fatalf("the first ZIP release cannot decode the bundle: %v", err)
 	}
 	raw, err = json.Marshal(previous)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, want := fmt.Sprintf("%x", sha256.Sum256(raw)), b.ID(); got != want {
-		t.Fatalf("alpha.54 computes bundle ID %s, current release computes %s", got, want)
+		t.Fatalf("the first ZIP release computes bundle ID %s, current release computes %s", got, want)
 	}
 }
 
 func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 	cases := map[string]func(*Bundle){
-		"missing image": func(b *Bundle) { delete(b.Images, "grok") },
-		"extra image":   func(b *Bundle) { b.Images["other"] = b.Images["grok"] },
+		"missing image":          func(b *Bundle) { delete(b.Images, "grok") },
+		"missing Lambda package": func(b *Bundle) { delete(b.LambdaCode, "webhook") },
+		"unknown Lambda package": func(b *Bundle) { b.LambdaCode["other"] = b.LambdaCode["webhook"] },
+		"Lambda package digest":  func(b *Bundle) { b.LambdaCode["webhook"] = CodeIdentity{SHA256: "abc", Bytes: 1} },
+		"Lambda package size":    func(b *Bundle) { b.LambdaCode["webhook"] = CodeIdentity{SHA256: strings.Repeat("a", 64)} },
+		"undeclared Lambda package parameter": func(b *Bundle) {
+			b.ApplicationTemplate = applicationTemplate(slices.DeleteFunc(append(slices.Clone(releaseParameters), "CatalogURL"), func(name string) bool { return name == "WebhookCode" }))
+		},
+		"extra image": func(b *Bundle) { b.Images["other"] = b.Images["grok"] },
 		"tag and digest": func(b *Bundle) {
 			b.Images["grok"] = "public.ecr.aws/example/mar/grok:v1@sha256:" + strings.Repeat("a", 64)
 		},
@@ -124,10 +143,10 @@ func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 		"invalid bootstrap":           func(b *Bundle) { b.BootstrapTemplate = json.RawMessage(`{}`) },
 		"unversioned":                 func(b *Bundle) { b.Version = "latest" },
 		"undeclared digest parameter": func(b *Bundle) {
-			b.ApplicationTemplate = applicationTemplate(slices.DeleteFunc(append(slices.Clone(releaseParameters), "CatalogURL"), func(name string) bool { return name == "ReviewStatusDigest" }))
+			b.ApplicationTemplate = applicationTemplate(slices.DeleteFunc(append(slices.Clone(releaseParameters), "CatalogURL"), func(name string) bool { return name == "GrokDigest" }))
 		},
 		"undeclared bootstrap digest parameter": func(b *Bundle) {
-			b.BootstrapTemplate = applicationTemplate(slices.DeleteFunc(append(slices.Clone(releaseParameters), "CatalogURL"), func(name string) bool { return name == "ReviewStatusDigest" }))
+			b.BootstrapTemplate = applicationTemplate(slices.DeleteFunc(append(slices.Clone(releaseParameters), "CatalogURL"), func(name string) bool { return name == "GrokDigest" }))
 		},
 	}
 	for label, change := range cases {
@@ -351,7 +370,7 @@ func TestAWSPreflightStopsWrongAccountAndLowQuotaBeforeWrites(t *testing.T) {
 			}
 			b := testBundle()
 			b.BootstrapTemplate = b.ApplicationTemplate
-			err := BrowserPhase(context.Background(), b, Options{Account: account, Region: "us-east-1"}, true)
+			err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: account, Region: "us-east-1"}, true)
 			want := tc.want
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("expected %q: %v", want, err)
@@ -379,7 +398,7 @@ func TestInstallSubmitsExactlyTheReleaseTemplateParameters(t *testing.T) {
 		t.Fatal(err)
 	}
 	submitted := map[string]string{}
-	for _, p := range append(append(storage, ImageParameters(b)...), releaseParameter(b.ID())) {
+	for _, p := range append(append(storage, ReleaseParameters(b)...), releaseParameter(b.ID())) {
 		submitted[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
 	}
 	for _, name := range releaseParameters {
@@ -390,8 +409,8 @@ func TestInstallSubmitsExactlyTheReleaseTemplateParameters(t *testing.T) {
 	if len(submitted) != len(releaseParameters)-2 {
 		t.Fatalf("install submits parameters the release template does not declare: %v", submitted)
 	}
-	if submitted["ReviewStatusDigest"] != "sha256:"+strings.Repeat("a", 64) {
-		t.Fatalf("digest parameter value: %q", submitted["ReviewStatusDigest"])
+	if submitted["GrokDigest"] != "sha256:"+strings.Repeat("a", 64) || submitted["ReviewStatusCode"] != b.LambdaCode["review-status"].SHA256 {
+		t.Fatalf("artifact parameter values: %q %q", submitted["GrokDigest"], submitted["ReviewStatusCode"])
 	}
 	if !slices.Equal(slices.Sorted(slices.Values(applicationParameterKeys())), slices.Sorted(slices.Values(releaseParameters))) {
 		t.Fatalf("release validation keys differ from the template contract: %v", applicationParameterKeys())
@@ -413,6 +432,7 @@ type fakeAWS struct {
 	putStatus               int
 	// Recorded template upload and application stack submission.
 	putPath, putOwner             string
+	lambdaCode                    []string
 	applicationRelease            string
 	applicationTemplateURL        string
 	applicationParameters         map[string]string
@@ -427,6 +447,14 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.calls["GetAccountSettings"]++
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"AccountLimit":{"ConcurrentExecutions":1000,"UnreservedConcurrentExecutions":900}}`)
+		return
+	}
+	if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/bucket/lambda-code/") {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Header.Get("If-None-Match") != "*" || r.Header.Get("X-Amz-Expected-Bucket-Owner") != "123456789012" {
+			f.t.Errorf("Lambda package write is not a conditional write to the owned bucket: %v %v", r.Header, err)
+		}
+		f.lambdaCode = append(f.lambdaCode, r.URL.Path+" "+string(body))
 		return
 	}
 	if r.Method == http.MethodPut {
@@ -726,7 +754,7 @@ func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
 			logs := captureLogs(t)
 			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: test.outputs, ecrToken: test.token}
 			useAWS(t, cloud)
-			err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true)
+			err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, true)
 			var typed *Error
 			if !errors.As(err, &typed) || typed.Reason != test.reason {
 				t.Fatalf("want reason %s, got %v", test.reason, err)
@@ -781,7 +809,7 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 			cloud.lifecycleCatalogDefault = "https://multiagentreviewer.com/api/releases"
 			useAWS(t, cloud)
 			originalID := b.ID()
-			opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: tc.catalogURL, LogLevel: tc.logLevel}
+			opts := Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: tc.catalogURL, LogLevel: tc.logLevel}
 			if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
 				t.Fatalf("install: %v", err)
 			}
@@ -830,13 +858,22 @@ func TestInstallUploadsTemplateAndSubmitsApplicationStack(t *testing.T) {
 				t.Fatal("installation mutated original public inputs or Bundle ID")
 			}
 			for _, target := range NativeTargets {
-				if cloud.applicationParameters[digestParameter(target)] != b.PreparedImages[target] {
+				if cloud.applicationParameters[artifactParameter(target, "Digest")] != b.PreparedImages[target] {
 					t.Fatalf("%s deployed its public base instead of prepared runtime", target)
 				}
 			}
-			management, _ := name.NewDigest(b.Images["management"])
-			if cloud.applicationParameters["ManagementDigest"] != management.DigestStr() {
-				t.Fatal("management base digest was rewritten")
+			var staged []string
+			for name, raw := range testArchives {
+				staged = append(staged, "/bucket/lambda-code/"+b.LambdaCode[name].SHA256+"/"+name+".zip "+string(raw))
+			}
+			slices.Sort(staged)
+			slices.Sort(cloud.lambdaCode)
+			if !slices.Equal(cloud.lambdaCode, staged) {
+				t.Fatalf("staged Lambda packages %v, want %v", cloud.lambdaCode, staged)
+			}
+			management := b.LambdaCode["management"].SHA256
+			if cloud.applicationParameters["ManagementCode"] != management || cloud.lifecycleParameters["ControllerDigest"] != "sha256:"+management || cloud.lifecycleParameters["ArtifactsBucket"] != "bucket" {
+				t.Fatalf("Lambda package parameters: %v %v", cloud.applicationParameters, cloud.lifecycleParameters)
 			}
 			ref, _ := name.NewDigest(b.Images["trusted"])
 			if cloud.applicationParameters["TrustedDigest"] != ref.DigestStr() {
@@ -886,7 +923,7 @@ func TestBrowserPhaseFullCreateRequiresLifecycle(t *testing.T) {
 	seedPrivateProviders(t, &b)
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password")), lifecycleCatalogDefault: "https://multiagentreviewer.com/api/releases"}
 	useAWS(t, cloud)
-	opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
+	opts := Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
 	if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
 		t.Fatal(err)
 	}
@@ -928,7 +965,7 @@ func TestBrowserPhaseConcurrentLifecycleRetainsCatalog(t *testing.T) {
 				}
 				cloud.ServeHTTP(w, r)
 			}))
-			if err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: option}, true); err != nil {
+			if err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: option}, true); err != nil {
 				t.Fatalf("concurrent lifecycle join: %v", err)
 			}
 			if !interleaved || cloud.applicationParameters["CatalogURL"] != concurrentCatalog {
@@ -972,7 +1009,7 @@ func TestBrowserPhaseRetryRetainsLifecycleCatalogBeforeApplicationCreation(t *te
 					}
 					cloud.ServeHTTP(w, r)
 				}))
-				opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: initialCatalog}
+				opts := Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", CatalogURL: initialCatalog}
 				err := BrowserPhase(context.Background(), b, opts, true)
 				var typed *Error
 				if !errors.As(err, &typed) || typed.Reason != "template_upload_failed" || !interrupted || cloud.applicationRelease != "" || cloud.lifecycleRelease != b.ID() || cloud.lifecycleParameters["CatalogURL"] != initialCatalog {
@@ -1011,7 +1048,7 @@ func TestInstallTemplateUploadFailureStopsBeforeApplicationStack(t *testing.T) {
 	seedPrivateProviders(t, &b)
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password")), putStatus: http.StatusForbidden, lifecycleCatalogDefault: "https://multiagentreviewer.com/api/releases"}
 	useAWS(t, cloud)
-	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}, true)
+	err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}, true)
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Reason != "template_upload_failed" || !strings.Contains(err.Error(), "AccessDenied") || strings.Contains(err.Error(), "raw s3 service text") {
 		t.Fatalf("upload failure: %v", err)
@@ -1033,7 +1070,7 @@ func TestInstallDestinationRegistryDenialNamesTargetAndRegistryCall(t *testing.T
 	}))
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 	useAWS(t, cloud)
-	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true)
+	err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, true)
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Reason != "native_tool_preparation_failed" {
 		t.Fatalf("destination denial: %v", err)
@@ -1078,7 +1115,7 @@ func TestBrowserSetupRefusesDifferentInstallationBeforeAssetOrImageWrites(t *tes
 			}))
 			b := testBundle()
 			b.BootstrapTemplate = b.ApplicationTemplate
-			err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, bootstrap)
+			err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, bootstrap)
 			var typed *Error
 			if !errors.As(err, &typed) || typed.Reason != reason {
 				t.Fatalf("unsupported inventory was not refused first: %v", err)
@@ -1129,7 +1166,7 @@ func seedPrivateProviders(t *testing.T, b *Bundle) {
 func TestCompletionWithoutAssetStorageRefusesBeforeCreatingResources(t *testing.T) {
 	cloud := &fakeAWS{t: t, calls: map[string]int{}}
 	useAWS(t, cloud)
-	err := BrowserPhase(context.Background(), testBundle(), Options{Account: "123456789012", Region: "us-east-1"}, false)
+	err := BrowserPhase(context.Background(), testBundle(), Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, false)
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Reason != "image_cache_missing" {
 		t.Fatalf("missing assets refusal: %v", err)
@@ -1150,7 +1187,7 @@ func TestCachedCompletionDeploysPreparedPrivatePinsWithExternalRegistryDisabled(
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, target := range []string{"trusted", "webhook", "review-status", "management"} {
+			for _, target := range []string{"trusted"} {
 				tag, _ := name.NewTag(ecrHost + "/images:" + b.Version + "-" + target)
 				if err = remote.Write(tag, base, remote.WithTransport(registryTransport)); err != nil {
 					t.Fatal(err)
@@ -1311,7 +1348,7 @@ func TestCachedCompletionDeploysPreparedPrivatePinsWithExternalRegistryDisabled(
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 13*time.Minute)
 			defer cancel()
-			err = BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, false)
+			err = BrowserPhase(ctx, b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, false)
 			if strings.HasPrefix(scenario, "mismatch") {
 				var native *Error
 				if !errors.As(err, &native) || native.Reason != "change_set_mismatch" {
@@ -1327,14 +1364,14 @@ func TestCachedCompletionDeploysPreparedPrivatePinsWithExternalRegistryDisabled(
 				if wantDeletes == 0 {
 					return
 				}
-				err = BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, false)
+				err = BrowserPhase(ctx, b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, false)
 			}
 			if strings.HasPrefix(scenario, "uncertain") {
 				var native *Error
 				if !errors.As(err, &native) || native.Reason != "change_set_execute_unconfirmed" {
 					t.Fatalf("expected uncertain start: %v", err)
 				}
-				err = BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, false)
+				err = BrowserPhase(ctx, b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, false)
 				if scenario != "uncertain progress" && scenario != "uncertain available progress" && scenario != "uncertain available complete" {
 					if !errors.As(err, &native) || native.Reason != func() string {
 						if scenario == "uncertain available unsafe" {
@@ -1364,22 +1401,21 @@ func TestCachedCompletionDeploysPreparedPrivatePinsWithExternalRegistryDisabled(
 			if cloud.calls["ExecuteChangeSet"] != wantExecutions || cloud.calls["CreateStack"] != 0 || cloud.applicationRelease != before {
 				t.Fatalf("same-release bootstrap was not completed through its native plan: %+v", cloud.calls)
 			}
-			if err = BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, false); err != nil || cloud.calls["ExecuteChangeSet"] != wantExecutions {
+			if err = BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, false); err != nil || cloud.calls["ExecuteChangeSet"] != wantExecutions {
 				t.Fatalf("completed same-release setup repeated mutation: %v", err)
 			}
-			if err = BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true); err == nil || cloud.calls["ExecuteChangeSet"] != wantExecutions {
+			if err = BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, true); err == nil || cloud.calls["ExecuteChangeSet"] != wantExecutions {
 				t.Fatal("full installation was downgraded to bootstrap")
 			}
 			if cloud.calls["PublicAuthorization"] != 0 || before != b.ID() {
 				t.Fatal("cached completion used public authorization or rewrote bundle")
 			}
 			for _, p := range NativeTargets {
-				if cloud.applicationParameters[digestParameter(p)] != b.PreparedImages[p] {
+				if cloud.applicationParameters[artifactParameter(p, "Digest")] != b.PreparedImages[p] {
 					t.Fatalf("cached %s runtime digest mismatch", p)
 				}
 			}
-			ref, _ := name.NewDigest(b.Images["management"])
-			if cloud.applicationParameters["ManagementDigest"] != ref.DigestStr() {
+			if cloud.applicationParameters["ManagementCode"] != b.LambdaCode["management"].SHA256 {
 				t.Fatal("cached completion rewrote management")
 			}
 		})
@@ -1434,7 +1470,7 @@ func TestBrowserPhaseHistoryDeletionProtectionConvergence(t *testing.T) {
 		cloud.ServeHTTP(w, r)
 	}))
 
-	opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
+	opts := Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
 	if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
@@ -1506,7 +1542,7 @@ func TestBrowserPhasePassesLegacyRecoveryKeyFalseOnFreshInstall(t *testing.T) {
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 	cloud.lifecycleCatalogDefault = "https://multiagentreviewer.com/api/releases"
 	useAWS(t, cloud)
-	opts := Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
+	opts := Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache"}
 	if err := BrowserPhase(context.Background(), b, opts, true); err != nil {
 		t.Fatalf("install: %v", err)
 	}

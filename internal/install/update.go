@@ -160,7 +160,7 @@ func safeSetupChanges(changes []types.Change, bootstrapCompletion bool) error {
 				}
 			}
 		}
-		if kind == "AWS::Lambda::Url" && r.Action == types.ChangeActionModify && !stableFunctionURL(r, changes) {
+		if kind == "AWS::Lambda::Url" && r.Action == types.ChangeActionModify && !StableFunctionURL(r, changes) {
 			return fail("change_set_unsafe", fmt.Sprintf("update could change the Function URL configuration/identity (%s); a separately reviewed migration is required", name), nil)
 		}
 		if kind == "AWS::SecretsManager::RotationSchedule" || (kind == "AWS::SecretsManager::SecretTargetAttachment" && !(bootstrapCompletion && r.Action == types.ChangeActionAdd)) {
@@ -212,10 +212,11 @@ func preservesSecretValue(r *types.ResourceChange) bool {
 	return true
 }
 
+// StableFunctionURL reports a planned URL change that keeps its address.
 // CloudFormation marks a URL conditional when the referenced function's tags
 // or code change. A non-replaced Lambda function retains its unqualified ARN.
 // Resolve only that exact dependency; reject all other URL property changes.
-func stableFunctionURL(url *types.ResourceChange, changes []types.Change) bool {
+func StableFunctionURL(url *types.ResourceChange, changes []types.Change) bool {
 	if (url.Replacement != types.ReplacementFalse && url.Replacement != types.ReplacementConditional) || len(url.Details) == 0 {
 		return false
 	}

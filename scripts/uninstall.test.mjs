@@ -19,6 +19,7 @@ function baseHarness({ ssm = [], lockedBucket = false, setupOnly = false, stackR
       { LogicalResourceId: "InstallWorkflow", ResourceType: "AWS::StepFunctions::StateMachine", PhysicalResourceId: "arn:aws:states:us-east-1:111122223333:stateMachine:MultiAgentReviewerInstaller" },
     ],
     MultiAgentReviewer: [
+      { LogicalResourceId: "HistorySubnets", ResourceType: "AWS::RDS::DBSubnetGroup", PhysicalResourceId: "mar-history-subnets" },
       { LogicalResourceId: "History", ResourceType: "AWS::RDS::DBCluster", PhysicalResourceId: "mar-history-cluster" },
       { LogicalResourceId: "Vpc", ResourceType: "AWS::EC2::VPC", PhysicalResourceId: "vpc-123" },
       { LogicalResourceId: "AuthFs", ResourceType: "AWS::EFS::FileSystem", PhysicalResourceId: "fs-123" },
@@ -39,6 +40,7 @@ function baseHarness({ ssm = [], lockedBucket = false, setupOnly = false, stackR
       { LogicalResourceId: "ApplyBuildLogs", ResourceType: "AWS::Logs::LogGroup", PhysicalResourceId: "MultiAgentReviewerLifecycle-ApplyBuildLogs" },
     ],
     MarAssets: [
+      { LogicalResourceId: "BucketNotificationsHandlerABC", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "mar-notifications" },
       { LogicalResourceId: "Artifacts", ResourceType: "AWS::S3::Bucket", PhysicalResourceId: "mar-artifacts-bucket" },
       { LogicalResourceId: "ReviewFilesBackupVault", ResourceType: "AWS::Backup::BackupVault", PhysicalResourceId: "mar-assets-vault" },
       { LogicalResourceId: "Images", ResourceType: "AWS::ECR::Repository", PhysicalResourceId: "mar-images" },
@@ -132,6 +134,12 @@ function baseHarness({ ssm = [], lockedBucket = false, setupOnly = false, stackR
     if (cmd === "rds delete-db-cluster") {
       clusterDeleted = true;
       return {};
+    }
+    if (cmd === "lambda list-functions") {
+      return { Functions: ["Lifecycle-Replaced", "Lifecycle-Other", "-Webhook"].map((n) => ({ FunctionName: `MultiAgentReviewer${n}`, FunctionArn: `arn:${n}` })) };
+    }
+    if (cmd === "lambda list-tags") {
+      return { Tags: { "aws:cloudformation:stack-name": args[3] === "arn:Lifecycle-Replaced" ? "MultiAgentReviewerLifecycle" : "Other" } };
     }
     if (cmd === "ec2 describe-network-interfaces") return { NetworkInterfaces: [] };
     if (cmd === "efs describe-mount-targets") return { MountTargets: [] };
@@ -279,8 +287,12 @@ test("full --execute requires Aurora snapshot choice when DB cluster exists and 
   assert.ok(iSetup < iNoProtect);
   assert.ok(iNoProtect < iDelInst);
   assert.ok(iDelInst < iDelCluster);
-  assert.ok(iDelCluster < (iApp >= 0 ? iApp : iAppExact));
+  const iSubnets = idx("rds delete-db-subnet-group --db-subnet-group-name mar-history-subnets");
+  assert.ok(iDelCluster < iSubnets && iSubnets < (iApp >= 0 ? iApp : iAppExact));
+  assert.ok(iAssets < idx("logs delete-log-group --log-group-name /aws/lambda/mar-notifications"));
   assert.ok(iAppExact < iLifecycle);
+  assert.ok(iLifecycle < idx("lambda delete-function --function-name MultiAgentReviewerLifecycle-Replaced"));
+  assert.equal(idx("lambda delete-function --function-name MultiAgentReviewerLifecycle-Other"), -1);
   assert.ok(iLifecycle < iKms);
   assert.ok(iLifecycle < iAssets);
   assert.ok(iAssets < iEcr);
@@ -311,10 +323,27 @@ test("full --execute fails loudly when COMPLIANCE Object Lock blocks S3 emptying
   );
 });
 
+test("vault deletion waits for recovery points but surfaces other invalid requests", async () => {
+  const base = baseHarness();
+  const attempts = [];
+  const aws = (args) => {
+    if (args[1] === "delete-backup-vault") {
+      attempts.push(args[3]);
+      if (attempts.length === 1) throw makeError("Backup vault cannot be deleted because it contains recovery points.", "InvalidRequestException");
+      if (attempts.length === 3) throw makeError("invalid vault configuration", "InvalidRequestException");
+    }
+    return base.aws(args);
+  };
+  await assert.rejects(uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+    aws, sleep: async () => {}, log: () => {},
+  }), /invalid vault configuration/);
+  assert.deepEqual(attempts, ["mar-auth-vault", "mar-auth-vault", "mar-preupdate-vault"]);
+});
+
 test("full --execute skips mutations and polls to completion when Aurora cluster and DB instance are already deleting", async () => {
   const base = baseHarness({ ssm: [] });
   let clusterPolls = 0;
-  let instancePolls = 0;
+  let elapsed = 0;
   const calls = [];
   const aws = (args) => {
     calls.push(args);
@@ -334,8 +363,7 @@ test("full --execute skips mutations and polls to completion when Aurora cluster
       };
     }
     if (cmd === "rds describe-db-instances") {
-      instancePolls++;
-      if (instancePolls >= 3) {
+      if (elapsed >= 11 * 60_000) {
         throw makeError("DBInstance mar-history-writer not found", "DBInstanceNotFoundFault");
       }
       return {
@@ -353,11 +381,11 @@ test("full --execute skips mutations and polls to completion when Aurora cluster
 
   await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
     aws,
-    sleep: async () => {},
+    sleep: async ms => { elapsed += ms; },
     log: () => {},
   });
 
-  assert.ok(instancePolls >= 3);
+  assert.ok(elapsed >= 11 * 60_000);
   assert.ok(clusterPolls >= 3);
   assert.ok(calls.some((a) => a.join(" ") === "cloudformation delete-stack --stack-name MultiAgentReviewer"));
 });

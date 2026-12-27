@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -141,7 +144,7 @@ func TestDirectCopyLayerTransferBoundaryAndResume(t *testing.T) {
 	blob, _ := io.ReadAll(compressed)
 	compressed.Close()
 	if gets != int64(len(blob)) || uploads != int64(len(blob)) {
-		t.Fatalf("fresh nine-target shared layer copied repeatedly: GET=%d upload=%d want=%d", gets, uploads, len(blob))
+		t.Fatalf("fresh shared layer copied repeatedly: GET=%d upload=%d want=%d", gets, uploads, len(blob))
 	}
 	gets, uploads = 0, 0
 	for _, target := range Targets {
@@ -272,5 +275,77 @@ func TestSourceManifestDigestMismatchStopsBeforeLayers(t *testing.T) {
 	var failure *Error
 	if !errors.As(err, &failure) || (failure.Reason != "image_platform" && failure.Reason != "image_read_failed") || requests == 0 {
 		t.Fatalf("manifest digest mismatch accepted or unclassified: %v requests=%d", err, requests)
+	}
+}
+
+// codeBucket is an artifacts bucket that honors If-None-Match. With lost set
+// it stores an object but loses the response; with down set it stores nothing.
+type codeBucket struct {
+	objects    map[string]string // S3 checksum by key
+	bytes      map[string]int64
+	lost, down bool
+	writes     int
+}
+
+func (b *codeBucket) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	key := aws.ToString(in.Key)
+	if _, exists := b.objects[key]; b.down || exists && aws.ToString(in.IfNoneMatch) == "*" {
+		return nil, errors.New("refused")
+	}
+	body, _ := io.ReadAll(in.Body)
+	b.objects[key], b.bytes[key] = aws.ToString(in.ChecksumSHA256), int64(len(body))
+	b.writes++
+	if b.lost {
+		return nil, errors.New("connection reset")
+	}
+	return &s3.PutObjectOutput{}, nil
+}
+func (b *codeBucket) HeadObject(_ context.Context, in *s3.HeadObjectInput, _ ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	key := aws.ToString(in.Key)
+	if _, exists := b.objects[key]; !exists {
+		return nil, errors.New("not found")
+	}
+	return &s3.HeadObjectOutput{ChecksumSHA256: aws.String(b.objects[key]), ContentLength: aws.Int64(b.bytes[key])}, nil
+}
+
+func TestLambdaCodeIsStagedOnceAndOnlyWhenItMatchesTheRelease(t *testing.T) {
+	archives, release := LambdaArchives{}, Bundle{LambdaCode: map[string]CodeIdentity{}}
+	for _, name := range LambdaPackages {
+		archives[name] = []byte("code of " + name)
+		release.LambdaCode[name] = IdentifyCode(archives[name])
+	}
+	webhook := "lambda-code/" + release.LambdaCode["webhook"].SHA256 + "/webhook.zip"
+	other := maps.Clone(archives)
+	other["webhook"] = []byte("another build")
+	for _, c := range []struct {
+		name     string
+		bucket   codeBucket
+		archives LambdaArchives
+		existing map[string]string
+		reason   string
+		writes   int
+	}{
+		{name: "new release", archives: archives, writes: 4},
+		{name: "write response lost", bucket: codeBucket{lost: true}, archives: archives, writes: 4},
+		{name: "another build", archives: other, reason: "lambda_code_mismatch"},
+		{name: "stored object differs", archives: archives, existing: map[string]string{webhook: "other"}, reason: "lambda_code_conflict", writes: 1},
+		{name: "bucket unavailable", bucket: codeBucket{down: true}, archives: archives, reason: "lambda_code_upload_failed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := c.bucket
+			b.objects, b.bytes = map[string]string{}, map[string]int64{}
+			maps.Copy(b.objects, c.existing)
+			err := StageLambdaCode(t.Context(), &b, "bucket", "111122223333", release, c.archives)
+			var typed *Error
+			if errors.As(err, &typed); (err == nil) != (c.reason == "") || err != nil && typed.Reason != c.reason || b.writes != c.writes {
+				t.Fatalf("staging: %v, %d writes", err, b.writes)
+			}
+			if err != nil {
+				return
+			}
+			if err = StageLambdaCode(t.Context(), &b, "bucket", "111122223333", release, c.archives); err != nil || b.writes != c.writes {
+				t.Fatalf("staging again: %v, %d writes", err, b.writes)
+			}
+		})
 	}
 }

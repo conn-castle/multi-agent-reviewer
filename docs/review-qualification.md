@@ -363,9 +363,9 @@ and storage prices, using a conservative 90-day storage allowance. Run the
 offline composition with `go test -v ./internal/logbudget`. It reports the
 measured application bytes and allocations for each workload. Its budget gate fails only
 when a healthy review's application allocations, with one reviewer or four,
-exceed the 136,000-byte application target, which leaves at least 33 KB of
+exceed the 139,000-byte application target, which leaves at least 30 KB of
 the ceiling for platform records and workload variance. The slow, retrying,
-failing and preparation-fallback workloads are reported, not enforced. The
+failing workloads are reported, not enforced. The
 figures include stage outcome stdout, final task resource
 summaries, and a 26-byte reserve per event. The separate platform stress
 estimate adds an offline reserve of 1,500 bytes per Lambda invocation for AWS
@@ -374,9 +374,8 @@ level `WARN` a successful invocation writes no AWS system line. Offline stage an
 tests cover selected workloads and fake external services. They lack live
 orchestration, provider and publication
 traffic, exact delivery counts, platform logs and log-driver behavior. The
-default tests use fixture preparation in the Lambda wrapper and measure the
-live preparation stage through its snapshot upload and capacity-failure
-paths. They use a fake native CLI for review and retained fixture artifacts
+default tests measure the live preparation stage through its snapshot upload.
+They use a fake native CLI for review and retained fixture artifacts
 for normalization and consolidation. Publication measures the complete stage
 for a classified database failure and for a successful publication and
 history write using test services. The normal and full-hour ticker tests
@@ -396,7 +395,7 @@ of those windows, including other reviews and operator polling.
 | Case            | Workload and completion evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Normal          | Send a signed delivery, ignored deliveries and a redelivery with the original delivery ID. Verify one admitted run, four committed native results and normalization results, a passed join, successful consolidation and terminal publication or equivalent canary evidence.                                                                                                                                                                                                                                                                                                          |
-| Slow, full hour | Use a controlled fixture that delays work at real stage boundaries. Use one clock with roughly 10 minutes for admission and preparation, four parallel 28-minute reviewers, four parallel 17-minute normalization results and consolidation to minute 60. Include orchestration in those windows. Observe the original execution timeout, task stop evidence, whether consolidation wrote its own outcome before it was stopped, and whether publication ran. Record actual timing and any capacity fallback. A short run cannot establish the one-hour total. |
+| Slow, full hour | Use a controlled fixture that delays work at real stage boundaries. Use one clock with roughly 10 minutes for admission and preparation, four parallel 28-minute reviewers, four parallel 17-minute normalization results and consolidation to minute 60. Include orchestration in those windows. Observe the original execution timeout, task stop evidence, whether consolidation wrote its own outcome before it was stopped, and whether publication ran. Record actual timing and any preparation relaunch. A short run cannot establish the one-hour total. |
 | Retrying        | Inject a transient first reviewer launch failure and normalization image-pull failure in the fixture, retry dependency calls and redeliver a status operation. Verify a subsequent launch starts, a sibling succeeds and the final result arrives. Count each attempt and verify the redelivery reuses its retained result.                                                                                                                                                                                                                                               |
 | Failing         | In an owned development task induce a reviewer memory kill and a terminal normalization, consolidation, storage or reporting failure. Verify the ECS reason, sibling outcomes, retained artifacts and the actual terminal join/publication result. Include repeated STOPPED delivery if exercised.                                                                                                                                                                                                                                                                             |
 

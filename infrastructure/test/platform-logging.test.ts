@@ -1,9 +1,10 @@
 import * as cdk from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
-import * as ecr from "aws-cdk-lib/aws-ecr";
+import * as s3 from "aws-cdk-lib/aws-s3";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
+import { GoFunction } from "../lib/lambda-code";
 import { applyPlatformLogging } from "../lib/platform-logging";
 
 // A state machine added to either stack later gets the shared setting, and one
@@ -40,7 +41,7 @@ test("a state machine that declares its own logging fails synthesis", () => {
   );
 });
 
-test("a function that is not an image fails synthesis", () => {
+test("a function on a language runtime fails synthesis", () => {
   const stack = new cdk.Stack(new cdk.App(), "Probe");
   applyPlatformLogging(stack, "INFO");
   new lambda.Function(stack, "Managed", {
@@ -49,25 +50,21 @@ test("a function that is not an image fails synthesis", () => {
     code: lambda.Code.fromInline("def handler(event, context): pass"),
   });
   expect(() => Template.fromStack(stack)).toThrow(
-    "Probe/Managed/Resource is not an image function",
+    "Probe/Managed/Resource is not a ZIP function on provided.al2023",
   );
 });
 
 test("each function has system WARN and keeps its log group", () => {
   const stack = new cdk.Stack(new cdk.App(), "Probe");
   applyPlatformLogging(stack, "INFO");
-  const repository = ecr.Repository.fromRepositoryName(
-    stack,
-    "Images",
-    "mar-images",
-  );
+  const bucket = s3.Bucket.fromBucketName(stack, "Artifacts", "mar-artifacts");
   const checks = ["ReviewRecorder", "OtherFunction"].map((id) => {
     const logGroup = new logs.LogGroup(stack, `${id}Logs`);
     const groupId = stack.getLogicalId(
       logGroup.node.defaultChild as logs.CfnLogGroup,
     );
-    const fn = new lambda.DockerImageFunction(stack, id, {
-      code: lambda.DockerImageCode.fromEcr(repository),
+    const fn = new GoFunction(stack, id, {
+      code: lambda.Code.fromBucket(bucket, "lambda-code/code.zip"),
       logGroup,
     });
     const logicalId = stack.getLogicalId(

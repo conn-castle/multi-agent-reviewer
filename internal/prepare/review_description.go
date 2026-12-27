@@ -7,8 +7,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 )
 
-// DescriptionCapture is installed only on live Lambda invocations. It keeps
-// the screened observation until the snapshot and preparation result commit.
+// DescriptionCapture keeps the screened observation until the snapshot and
+// preparation result commit.
 type DescriptionCapture struct {
 	observed  *reviewrecord.Description
 	Committed *reviewrecord.Description

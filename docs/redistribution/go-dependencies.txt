@@ -267,6 +267,7 @@ Applies to:
 - github.com/aws/aws-sdk-go-v2/service/ecr v1.64.0 — LICENSE.txt
 - github.com/aws/aws-sdk-go-v2/service/ecrpublic v1.47.7 — LICENSE.txt
 - github.com/aws/aws-sdk-go-v2/service/ecs v1.96.0 — LICENSE.txt
+- github.com/aws/aws-sdk-go-v2/service/iam v1.64.6 — LICENSE.txt
 - github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.23 — LICENSE.txt
 - github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.1 — LICENSE.txt
 - github.com/aws/aws-sdk-go-v2/service/internal/endpoint-discovery v1.13.2 — LICENSE.txt

@@ -92,9 +92,8 @@ Consumers receive immutable image IDs in `MAR_TRUSTED_IMAGE` (trusted),
 `MAR_CODEX_REVIEW_NATIVE_BINARY`/`MAR_MUSE_BINARY` when those targets are built.
 The final Dockerfile targets in `docker/Dockerfile` are `runtime-base` (shared
 by `codex`, `claude`, `antigravity`, `grok`, and `muse`), `trusted`,
-`management`, `webhook`, and `review-status`; `qualify-images.mjs` maps
-`management`, `webhook`, and `review-status` to `MAR_MANAGEMENT_IMAGE`,
-`MAR_WEBHOOK_IMAGE`, and `MAR_REVIEW_STATUS_IMAGE`. `MAR_QUALIFICATION_IMAGES_REPORT`
+and no others; Lambda functions are packaged as ZIPs (see
+[Lambda packages](#lambda-packages)). `MAR_QUALIFICATION_IMAGES_REPORT`
 locates the ownership report. Consumers must use these inputs rather than
 rebuild under fixed names.
 
@@ -235,7 +234,7 @@ qualification. With reused qualification it rechecks the live RDS CA bundle
 before authenticating to AWS, including on retries of the publishing job.
 It receives `id-token: write`; it runs no npm installs, Playwright or
 qualification commands. Its dependency-free publisher builds and publishes the
-nine digest-pinned ECR Public images using vendor AWS OIDC. The `package` job
+six digest-pinned ECR Public images using vendor AWS OIDC. The `package` job
 declares `environment: release-package-reader`,
 `permissions: { contents: write, id-token: write }`, and authenticates via
 `aws-actions/configure-aws-credentials` assuming `${{ vars.MAR_ECR_PUBLIC_READER_ROLE }}`
@@ -272,11 +271,12 @@ No historical private package is republished or deleted by this change.
 Never include native authentication in the image build context.
 
 For packaging an already-published set of images, `scripts/package-release.mjs`
-takes a version, an `images.json` mapping of the nine targets to canonical ECR Public digest
+takes a version, an `images.json` mapping of the six targets to canonical ECR Public digest
 references, and a new output directory. It names every missing, extra, or invalid
 `images.json` target, refuses an existing output directory, and fails if the
-synthesized application template's `*Digest` parameters differ from the nine
-release targets (tests: `scripts/package-release.test.mjs`). Packaging requires
+synthesized application template's `*Digest` and `*Code` parameters differ from
+the six image targets and four Lambda packages (tests:
+`scripts/package-release.test.mjs`). Packaging requires
 Go and Node/npm dependencies, but no AWS access. It never uploads artifacts.
 The internal browser worker requires checksum-pinned release metadata; placeholder
 images and unqualified compatibility evidence must never be offered as a release.
@@ -286,6 +286,20 @@ the workflow identifiers, a MAR-authored `detail`, and `reason` `usage`,
 `template_parameters_mismatch`, `cdk_synth_failed`, or `unexpected_error` (named by `error_type`); build tools
 keep their own output. The `targets` list in `scripts/package-release.mjs` is
 the only release target list.
+
+### Lambda packages
+
+`go run ./cmd/package-lambdas` builds `management.zip`, `webhook.zip`,
+`review-status.zip` and `review-recorder.zip` into
+`internal/lambdacode/archives/` and prints each size and SHA-256. Each holds a
+static linux/amd64 `bootstrap` built with the `lambda.norpc` tag, and the
+third-party notices under `third-party/`. The same source and Go toolchain
+always produce the same bytes. The folder's ZIPs are ignored by Git and
+embedded into the release worker (`cmd/browser-install`), so build them before
+building that worker; without them it compiles but refuses to install or update.
+`scripts/package-release.mjs` does both and records the package hashes in
+`release.json`. The worker must stay within 128 MiB, which the publisher and
+the updater enforce.
 
 ## Historical observations
 

@@ -1,6 +1,7 @@
 # Third-party notices
 
-Every MAR image includes this directory at `/usr/share/doc/mar/third-party`.
+Every MAR image includes this directory at `/usr/share/doc/mar/third-party`,
+and every Lambda ZIP package under `third-party/`.
 `go-dependencies.txt` contains the license and notice texts for linked Go
 modules and the Go standard library. `gh-LICENSE.txt` and
 `agent-layer-LICENSE.txt` retain the ordinary upstream CLI license texts.

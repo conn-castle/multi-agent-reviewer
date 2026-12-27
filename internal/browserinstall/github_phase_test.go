@@ -57,6 +57,8 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 	for _, target := range install.NativeTargets {
 		bundle.PreparedImages[target] = "sha256:" + strings.Repeat("a", 64)
 	}
+	lambdaCode, archives := lambdaFixture(parameters)
+	bundle.LambdaCode = lambdaCode
 	template, _ := json.Marshal(map[string]any{"Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}})
 	bundle.AssetsTemplate, bundle.ApplicationTemplate, bundle.BootstrapTemplate = template, template, template
 	bundle.LifecycleTemplate = template
@@ -257,7 +259,7 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 	if appApproval {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		err := Run(ctx, Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "github", CacheBucket: "control-cache"})
+		err := Run(ctx, Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "github", CacheBucket: "control-cache"})
 		mu.Lock()
 		defer mu.Unlock()
 		var progress githubonboarding.BrowserProgress
@@ -283,7 +285,7 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 			values["/multi-agent-reviewer/setup/complete"] = `"` + release + `"`
 			mu.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			e = Run(ctx, Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "complete", CacheBucket: "control-cache"})
+			e = Run(ctx, Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "complete", CacheBucket: "control-cache"})
 			cancel()
 			want := "bootstrap_endpoint_changed"
 			if nextPhase == "join-ready-drift" {
@@ -365,7 +367,7 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 		}
 		mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := Run(ctx, Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "github", CacheBucket: "control-cache"})
+		err := Run(ctx, Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "github", CacheBucket: "control-cache"})
 		cancel()
 		if nextPhase == "drift" {
 			if err == nil {
@@ -384,7 +386,7 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 			}
 			if nextPhase == "history" || nextPhase == "held" {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				readyErr := Run(ctx, Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "complete", CacheBucket: "control-cache"})
+				readyErr := Run(ctx, Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "complete", CacheBucket: "control-cache"})
 				cancel()
 				if readyErr == nil || !strings.Contains(readyErr.Error(), "private initial account-link authorization is unavailable") {
 					t.Fatalf("completed retry failed before account-link gate: %v", readyErr)

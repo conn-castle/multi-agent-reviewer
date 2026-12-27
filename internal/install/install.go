@@ -105,6 +105,8 @@ type Options struct {
 	LifecycleTemplateBucket string
 	Region, Account         string
 	NativeProgress          func(string) error
+	// LambdaArchives are the Lambda packages the running worker carries.
+	LambdaArchives LambdaArchives
 	// ApplicationBaseline is the retained lifecycle identity from GitHub setup.
 	// It supplies permanent bindings when an in-progress stack omits outputs.
 	ApplicationBaseline *StackIdentity
@@ -293,6 +295,10 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if assets["RepositoryUri"] != expectedURI {
 		return fail("ecr_destination_mismatch", "asset repository does not belong to expected destination account/region", nil)
 	}
+	store := s3.NewFromConfig(cfg)
+	if err = StageLambdaCode(ctx, store, assets["Bucket"], opts.Account, b, opts.LambdaArchives); err != nil {
+		return err
+	}
 	if opts.NativeProgress != nil {
 		if err = opts.NativeProgress("Preparing review tools"); err != nil {
 			return err
@@ -366,11 +372,11 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return fail("lifecycle_exists", "the MultiAgentReviewerLifecycle stack belongs to another MAR release; keep it and retry the original setup", nil)
 		}
 		if bootstrap {
-			templateURL, e := retainInitialTemplate(ctx, s3.NewFromConfig(cfg), opts.LifecycleTemplateBucket, opts.Account, opts.Region, bundleID, b.LifecycleTemplate)
+			templateURL, e := retainInitialTemplate(ctx, store, opts.LifecycleTemplateBucket, opts.Account, opts.Region, bundleID, b.LifecycleTemplate)
 			if e != nil {
 				return e
 			}
-			parameters := []cfntypes.Parameter{{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])}, {ParameterKey: aws.String("ControllerDigest"), ParameterValue: aws.String(strings.Split(b.Images["management"], "@")[1])}}
+			parameters := []cfntypes.Parameter{{ParameterKey: aws.String("ImageRepositoryName"), ParameterValue: aws.String(assets["RepositoryName"])}, {ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String(assets["Bucket"])}, {ParameterKey: aws.String("ControllerDigest"), ParameterValue: aws.String(b.ControllerDigest())}}
 			if opts.CatalogURL != "" {
 				parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("CatalogURL"), ParameterValue: aws.String(opts.CatalogURL)})
 			}
@@ -418,7 +424,6 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if bootstrap {
 		key = "releases/" + bundleID + "/bootstrap.json"
 	}
-	store := s3.NewFromConfig(cfg)
 	sum := sha256.Sum256(template)
 	_, err = store.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:              aws.String(assets["Bucket"]),
@@ -432,7 +437,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	if err != nil {
 		return awsFailure(ctx, "template_upload_failed", "upload deployment template", "S3", "PutObject", key, err)
 	}
-	parameters := append(storageParameters, ImageParameters(b)...)
+	parameters := append(storageParameters, ReleaseParameters(b)...)
 	if existing == nil && catalogURL != "" {
 		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String("CatalogURL"), ParameterValue: aws.String(catalogURL)})
 	}

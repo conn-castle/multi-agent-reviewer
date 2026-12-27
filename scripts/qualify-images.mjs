@@ -10,7 +10,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 
 const root=resolve(import.meta.dirname,'..');
 const variables={codex:'MAR_NORMALIZATION_IMAGE',grok:'MAR_GROK_IMAGE',antigravity:'MAR_ANTIGRAVITY_IMAGE',muse:'MAR_MUSE_IMAGE',
-  trusted:'MAR_TRUSTED_IMAGE',claude:'MAR_CLAUDE_IMAGE',management:'MAR_MANAGEMENT_IMAGE',webhook:'MAR_WEBHOOK_IMAGE','review-status':'MAR_REVIEW_STATUS_IMAGE'};
+  trusted:'MAR_TRUSTED_IMAGE',claude:'MAR_CLAUDE_IMAGE'};
 const args=process.argv.slice(2);
 let targets=['trusted','codex','claude','grok','antigravity','muse'];
 if(args[0]==='--targets') { args.shift(); targets=(args.shift() ?? '').split(','); }

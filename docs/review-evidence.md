@@ -372,8 +372,8 @@ Consolidate's protected warning list can be empty; reasons stay private while
 warning identities are visible. Advisory fidelity warnings do not block otherwise
 valid publication.
 
-Prepare retains phase measurements, screened request timings, and ECS fallback
-startup metadata in `runs/<run_id>/prepare/result.json.gz`. The same result
+Prepare retains phase measurements, screened request timings, and ECS startup
+metadata in `runs/<run_id>/prepare/result.json.gz`. The same result
 contains the original manifest and unified diff bytes. The manifest comes before
 the measurements and diff so readers such as the dashboard can stop after it.
 The manifest pins the diff and `snapshots/<run_id>/<sha256>.tar.gz` by size and
@@ -904,11 +904,9 @@ is retried, the line's write starts before that retry, after the first cancel.
   `native_timeout`, `deadline_reserve`, `stage_deadline`, `execution_deadline`,
   `local_execution_ceiling`, `completion_deadline`, or `task_canceled`. A
   catalog refresh reports
-  `job_expired` for its job's expiry, and preparation reports
-  `runtime_deadline` when the function runtime's bound ends it before the
-  stage limit. Sign-in stops report `sign_in_ended`, update cleanup reports
-  `workflow_ended`, Antigravity's first stall signal reports `renderer_stall`,
-  and the preparation guard reports `liveness_lost`. The ECS completion
+  `job_expired` for its job's expiry. Sign-in stops report `sign_in_ended`, update cleanup reports
+  `workflow_ended`, and Antigravity's first stall signal reports
+  `renderer_stall`. The ECS completion
   wrapper reports `completion_deadline` for its hard exit, with `target`
   `own_process`.
 - `target` is `native_process`, `own_process`, or `task`. An ECS stop request
@@ -1167,9 +1165,10 @@ valid body wins.
   carries screened join results, including callback failures and branch
   attribution. The state name identifies the verdict. Raw history payloads and
   event causes are omitted.
-- The first saved generation-zero end record that saw a verified Lambda
-  Prepare result carries `review_description`. The screened
-  `review-description.v1` observation is bound to the manifest bytes stored in the Prepare result and captures the pull request's title, author, head and base refs and
+- The first saved generation-zero end record that found the description Prepare
+  stored carries `review_description`. The screened `review-description.v1`
+  observation, `runs/<run-id>/prepare/description.json`, is bound to the
+  manifest bytes stored in the Prepare result and captures the pull request's title, author, head and base refs and
   repositories as GitHub reported them to Prepare. A later redrive can
   recover the observation when no earlier cut saved it. Readers collapse
   repeated identical observations across retained files.
@@ -1181,13 +1180,11 @@ execution when available.
 A fact a record cannot state is named in its `unavailable` member with a
 reason.
 
-No review description is produced by the ECS capacity fallback, for synthetic
-fixtures, when preparation failed, stopped or was skipped, when a Prepare
-retry replays an already committed preparation, when the preparation response
-is missing, truncated or invalid. Resume generations use the original run's
-description. The preparation response that carries the description stays in Step Functions
-execution history for 90 days, where principals with
-`states:GetExecutionHistory` can read it.
+No review description is produced for synthetic fixtures, when preparation
+failed, stopped or was skipped before it stored one, or when the stored
+description is invalid. Resume generations use the original run's description.
+Executions of releases whose preparation ran in Lambda carry it in the
+preparation response in Step Functions execution history instead.
 
 The recorder bounds what it reads and writes, for example 25,000 history
 events for an execution and 32 MiB for an end record. An execution or record
@@ -1255,14 +1252,13 @@ immutable writes handle.
 
 ### Recorder cost
 
-A typical four-reviewer review with Lambda preparation produces ten ECS stop
-reports and one execution end. At 512 MiB and estimated runtimes of 0.25
+A typical four-reviewer review produces eleven ECS stop reports and one execution end. At 512 MiB and estimated runtimes of 0.25
 seconds per stop and 2.5 seconds per end, the US East estimate per 10,000
-reviews is about **$1.45** for Lambda, S3 PUTs, SQS requests and DynamoDB
+reviews is about **$1.55** for Lambda, S3 PUTs, SQS requests and DynamoDB
 maintenance activity. Successful deliveries add no CloudWatch log volume.
 The estimate assumes small SQS messages and no redelivery, idle polls or
-free-tier credits. S3 object retention is additional. Preparation fallback,
-additional launches and retries increase request and compute costs. Failure
+free-tier credits. S3 object retention is additional. Additional
+launches and retries increase request and compute costs. Failure
 logs incur ingestion and 30-day storage charges.
 [Lambda pricing](https://aws.amazon.com/lambda/pricing/) ·
 [S3 pricing](https://aws.amazon.com/s3/pricing/) ·

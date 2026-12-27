@@ -3,6 +3,7 @@ package recorder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -86,6 +87,28 @@ func (h *ExecutionHistory) reviewDescription(machine uint8, run string, latestRe
 		return candidate.value, redrive, false
 	}
 	return nil, 0, malformed
+}
+
+// storedDescription reads the facts a preparation task observed. Absence is
+// ordinary: preparation may not have run or finished, or GitHub reported none.
+func (r *recorder) storedDescription(ctx context.Context, run string) (*reviewrecord.Description, bool, outcome) {
+	key := artifacts.RunPrefix(run) + "/" + artifacts.PrepareDescriptionPath
+	found, err := r.store.ExactObjectExists(ctx, r.bucket, key)
+	if err != nil {
+		return nil, false, readFailure("probe_review_description", err)
+	}
+	if !found {
+		return nil, false, outcome{}
+	}
+	body, err := r.readExact(ctx, key, reviewrecord.MaxDescriptionBytes)
+	if errors.Is(err, artifacts.ErrSizeLimit) {
+		return nil, true, outcome{}
+	}
+	if err != nil {
+		return nil, false, readFailure("read_review_description", err)
+	}
+	value, err := reviewrecord.DecodeDescription(body)
+	return value, err != nil, outcome{}
 }
 
 // Read earlier cuts that could have saved this observation. A cut written

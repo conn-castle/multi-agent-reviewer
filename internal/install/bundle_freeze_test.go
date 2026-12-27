@@ -27,6 +27,7 @@ func TestBundleAndNativeRecipeStructsAreFrozen(t *testing.T) {
 		"assets_template",
 		"bootstrap_template",
 		"images",
+		"lambda_code",
 		"lifecycle_template",
 		"native_recipe",
 		"native_tools",

@@ -154,6 +154,42 @@ func TestPublicationRetryProbeBindsFrozenRequestBeforePublication(t *testing.T) 
 	}
 }
 
+// Preparation retries only for the execution's own original request. Every
+// proof of a task that never started is shared with the probes above.
+func TestPreparationRetryProbeBindsOriginalRequest(t *testing.T) {
+	for name, change := range map[string]func(*cloudstage.PrepareRequest){
+		"":                   func(*cloudstage.PrepareRequest) {},
+		"wrong run":          func(r *cloudstage.PrepareRequest) { r.RunID = "otherrun00000001" },
+		"wrong pull request": func(r *cloudstage.PrepareRequest) { r.PullNumber = 8 },
+		"wrong roster":       func(r *cloudstage.PrepareRequest) { r.Providers = r.Providers[:1] },
+		"recovery":           func(r *cloudstage.PrepareRequest) { r.Recovery = &cloudstage.RecoveryReference{Generation: 1} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			raw, _ := json.Marshal(h.input)
+			h.execution.description.Input = aws.String(string(raw))
+			request := h.input
+			change(&request)
+			raw, _ = json.Marshal(request)
+			task := StageRetryProbe{ClusterARN: "cluster", TaskDefinitionARN: "prepare:1", Image: "image"}
+			cause, _ := json.Marshal(map[string]any{
+				"TaskArn": taskARN, "ClusterArn": task.ClusterARN, "TaskDefinitionArn": task.TaskDefinitionARN, "LastStatus": "STOPPED",
+				"StopCode": "TaskFailedToStart", "StoppedReason": "CannotPullContainerError: PRIVATE_DIAGNOSTIC", "CreatedAt": 1789184801158, "StoppedAt": 1789184811158,
+				"Containers": []any{map[string]any{"Name": "host", "Image": task.Image, "LastStatus": "STOPPED"}},
+				"Overrides":  map[string]any{"ContainerOverrides": []any{map[string]any{"Name": "host", "Environment": []any{map[string]any{"Name": "MAR_CLOUD_REQUEST", "Value": string(raw)}}}}},
+			})
+			logs := captureLogs(t)
+			result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Preparation: &PreparationRetryProbe{Task: task, TaskFailure: &TaskFailure{Error: "States.TaskFailed", Cause: string(cause)}}})
+			if err != nil || result.PreparationRetry == nil || *result.PreparationRetry != (name == "") {
+				t.Fatalf("preparation verdict=%+v error=%v", result, err)
+			}
+			if h.requests != 0 || strings.Contains(logs.String(), "PRIVATE_DIAGNOSTIC") {
+				t.Fatal("probe contacted GitHub or exposed private cause")
+			}
+		})
+	}
+}
+
 func TestPublicationGuardedRecoveryProgress(t *testing.T) {
 	for _, state := range []string{"FinalizeRetryWait1", "FinalizeRetry2", "FinalizeRetryWait2", "FinalizeRetry3", "FinalizeRetryProbe1", "FinalizeRetryProbe2"} {
 		t.Run(state, func(t *testing.T) {
@@ -193,6 +229,9 @@ func TestPublicationProbeRejectsMissingFailureAndMixedModes(t *testing.T) {
 	for _, event := range []Event{
 		{Publish: &PublicationRetryProbe{}},
 		{Publish: &PublicationRetryProbe{}, Consolidation: &ConsolidationRetryProbe{}},
+		{Preparation: &PreparationRetryProbe{}},
+		{Preparation: &PreparationRetryProbe{}, Publish: &PublicationRetryProbe{}},
+		{Preparation: &PreparationRetryProbe{}, WorkflowFailure: &WorkflowFailure{}},
 		{Publish: &PublicationRetryProbe{}, Failed: true},
 		{Publish: &PublicationRetryProbe{}, Normalization: &NormalizationReport{}},
 		{Publish: &PublicationRetryProbe{}, CheckAction: &CheckActionRequest{}},

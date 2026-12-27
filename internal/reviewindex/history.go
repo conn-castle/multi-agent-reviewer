@@ -39,7 +39,7 @@ type launch struct {
 var (
 	executionARNPattern = regexp.MustCompile(`^arn:[a-z0-9-]+:states:[a-z0-9-]+:[0-9]{12}:execution:[A-Za-z0-9_-]{1,80}:[A-Za-z0-9_-]{1,80}$`)
 	providerState       = regexp.MustCompile(`^(Codex|Claude|Antigravity|Grok|Muse)(LaunchFixture)?Review([123])$`)
-	stageState          = regexp.MustCompile(`^(?:((?:Extract|Normalize))Agent(Claude|Antigravity|Grok|Muse))?(Extract|Normalize|Finalize)(?:Retry([23]))?$`)
+	stageState          = regexp.MustCompile(`^(?:((?:Extract|Normalize))Agent(Claude|Antigravity|Grok|Muse))?(Prepare|Extract|Normalize|Finalize)(?:Retry([23]))?$`)
 )
 
 func machineState(state string) (string, string) {
@@ -64,7 +64,7 @@ func stateSlot(e recorder.ExecutionHistoryEvent, x *execution) (slot, string, cl
 		if machine != "FixtureMachine" {
 			return slot{"admission.json", 0}, "admission", cloudstage.ProviderWork{}
 		}
-	case "Prepare", "PrepareCapacityFallback":
+	case "PrepareCapacityFallback": // retained by executions of earlier releases
 		return slot{"prepare", 0}, "prepare", cloudstage.ProviderWork{}
 	}
 	var kind, provider string
@@ -77,6 +77,8 @@ func stateSlot(e recorder.ExecutionHistoryEvent, x *execution) (slot, string, cl
 	} else if match := stageState.FindStringSubmatch(state); match != nil && (match[1] == "" || match[1] == match[3]) {
 		// Deployed state names retain the original names to identify launches.
 		switch match[3] {
+		case "Prepare":
+			kind = "prepare"
 		case "Extract":
 			kind = "normalize"
 		case "Normalize":
@@ -88,8 +90,8 @@ func stateSlot(e recorder.ExecutionHistoryEvent, x *execution) (slot, string, cl
 			ordinal = int(match[4][0] - '1')
 		}
 	}
-	if kind == "publish" {
-		return slot{"publish", ordinal}, kind, cloudstage.ProviderWork{}
+	if kind == "prepare" || kind == "publish" {
+		return slot{kind, ordinal}, kind, cloudstage.ProviderWork{}
 	}
 	if kind == "" || x.input == nil {
 		return slot{}, kind, cloudstage.ProviderWork{}

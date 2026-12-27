@@ -254,7 +254,7 @@ func TestSchemaLaunchRejectionIsRetainedWithoutLookingForANeverStartedTask(t *te
 	}))
 	defer server.Close()
 	a := &AWS{Store: store, ECS: ecs.NewFromConfig(syntheticConfig(server.URL))}
-	event := cfn.Event{RequestType: cfn.RequestCreate, StackID: before.Binding.AppStack, RequestID: "schema-rejected", ResourceProperties: map[string]interface{}{"SQLTask": string(mustJSON(SQLTask{Cluster: "cluster", Definition: "schema:1", Subnets: []string{"subnet"}, SecurityGroups: []string{"sg"}})), "ManagementImage": "synthetic-pin"}}
+	event := cfn.Event{RequestType: cfn.RequestCreate, StackID: before.Binding.AppStack, RequestID: "schema-rejected", ResourceProperties: map[string]interface{}{"SQLTask": string(mustJSON(SQLTask{Cluster: "cluster", Definition: "schema:1", Subnets: []string{"subnet"}, SecurityGroups: []string{"sg"}})), "ManagementCode": "synthetic-pin"}}
 	if _, _, e := a.SchemaProvision(ctx, event); e == nil {
 		t.Fatal("rejected schema launch reported success")
 	}

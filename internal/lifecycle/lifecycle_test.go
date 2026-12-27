@@ -40,8 +40,13 @@ func fixtureBundle() install.Bundle {
 		}
 		params[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
+	code := map[string]install.CodeIdentity{}
+	for name, parameter := range map[string]string{"management": "ManagementCode", "webhook": "WebhookCode", "review-status": "ReviewStatusCode", "review-recorder": "ReviewRecorderCode"} {
+		code[name] = install.IdentifyCode([]byte(name))
+		params[parameter] = map[string]string{"Type": "String"}
+	}
 	app := mustJSON(map[string]any{"Parameters": params, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Resources": map[string]any{"Function": map[string]string{"Type": "AWS::Lambda::Function"}}})
-	b := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: app, BootstrapTemplate: app}
+	b := install.Bundle{NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, LambdaCode: code, AssetsTemplate: json.RawMessage(`{"Parameters":{"ReleaseID":{"Type":"String","AllowedPattern":"[a-f0-9]{64}"}},"Outputs":{"ReleaseID":{"Value":{"Ref":"ReleaseID"}}},"Resources":{"Bucket":{"Type":"AWS::S3::Bucket"}}}`), ApplicationTemplate: app, BootstrapTemplate: app}
 	for _, p := range install.NativeTargets {
 		b.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
 	}
@@ -52,7 +57,7 @@ func fixtureBundle() install.Bundle {
 
 func fixtureCandidate() Candidate {
 	b := fixtureBundle()
-	return Candidate{Version: b.Version, BundleID: b.ID(), Schema: b.Schema, Images: b.Images, Release: ObjectRef{URL: "https://releases.test/release.json", SHA256: strings.Repeat("e", 64), Bytes: 100}, Worker: ObjectRef{URL: "https://releases.test/worker", SHA256: b.NativeWorkerSHA, Bytes: 100}}
+	return Candidate{Version: b.Version, BundleID: b.ID(), Schema: b.Schema, ControllerDigest: b.ControllerDigest(), Release: ObjectRef{URL: "https://releases.test/release.json", SHA256: strings.Repeat("e", 64), Bytes: 100}, Worker: ObjectRef{URL: "https://releases.test/worker", SHA256: b.NativeWorkerSHA, Bytes: 100}}
 }
 
 func TestSummaryCountsMalformedWaitingRowsWithoutBreakingReplayValidation(t *testing.T) {

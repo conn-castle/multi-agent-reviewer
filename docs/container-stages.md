@@ -184,16 +184,13 @@ failing phase.
 Prepare, Review, Normalize, and Consolidate retain timing events and any ECS
 task metadata in their results. Review, Normalize, and Consolidate each have
 a 30-minute deadline. Preparation retains its 12-minute work deadline. Hosted
-preparation invokes the
-existing trusted image through `/opt/mar/trusted-stage` in a non-VPC Lambda
-with 10 GiB scratch. Each invocation owns its GitHub token, Git/gh environment
-and temporary workspace; a completed immutable snapshot is verified on replay
-without cloning again. Only proven local storage exhaustion before any snapshot
-upload selects the existing larger-scratch Fargate preparation task. Partial or
+preparation runs `cloud-stage prepare` in the `trusted` image on Fargate. Each
+task owns its GitHub token, Git/gh environment and workspace; a completed
+immutable snapshot is verified on replay without cloning again. Partial or
 ambiguous uploads, permission errors and application failures fail explicitly.
-Lambda invocation retries and every capacity-fallback attempt share the original
-900-second preparation envelope, capped by the original execution's one-hour
-limit. Publication retains its 2-minute deadline and Fargate path.
+Only a task proven to have failed before its host started is launched again.
+Every launch shares the original 900-second preparation envelope, capped by the
+original execution's one-hour limit. Publication retains its 2-minute deadline and Fargate path.
 
 Hosted review tasks carry their owning Step Functions execution ARN in the ECS
 task group. Their `RUNNING` events refresh the existing serialized PR Check
@@ -221,13 +218,10 @@ Management starts native auth tasks via `cloud-stage auth` (including Claude PTY
 setup-token capture). Native task auth has a 15-minute deadline. Live input must
 not contain fixture `product_outcome` values.
 
-Preparation Lambda observes its owning execution and generation during work and
-checks again before immutable writes. On cancellation it joins the Git command
-groups and its status poller before returning. AWS execution status is eventually
-consistent; an ECS inventory alone does not prove immediate Lambda
-quiescence. Browser updates pause admission and drain active work without
-force-stopping it. ECS capacity-fallback preparation runs `cloud-stage prepare`
-in the `trusted` image.
+Preparation requires the run's admission record before it starts work. When the
+execution is stopped, Step Functions asks ECS to stop its task, and the host
+joins the Git command groups before it exits. Browser updates pause admission and drain
+active work without force-stopping it.
 
 Hosted Publish runs `cloud-stage finalize` in the existing trusted ECS task.
 It verifies exact S3 artifacts, holds the PostgreSQL publication lock, checks
@@ -243,9 +237,9 @@ under the run prefix. The workflow supplies the Step Functions redrive count,
 and the stored Resume input reference supplies the generation. A second task
 for the same key verifies the first result after a conditional create conflict.
 
-Preparation's Lambda invocation carries `execution_deadline` derived from the
-original Execution.StartTime plus one hour and uses the shared `ExecutionContext`
-validation. Captured stage
+The preparation task receives `MAR_EXECUTION_DEADLINE`, derived from the
+original Execution.StartTime plus one hour, and `MAR_PREPARATION_DEADLINE`, 895
+seconds after the stage was first entered. Captured stage
 and physical runtime reserves retain their actual deadline causes; a dependency
 failure remains primary if diagnostic cleanup later crosses the hour cutoff.
 

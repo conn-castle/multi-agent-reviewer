@@ -17,7 +17,6 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
@@ -290,7 +289,7 @@ func TestResumeAtGitHubSummaryLimitClearsActionAndConsumesDelivery(t *testing.T)
 	}
 }
 
-func TestSnapshotExpiryDuringOfferAndStageReplay(t *testing.T) {
+func TestSnapshotExpiryDuringOfferAndStageInput(t *testing.T) {
 	f := newFixture(t)
 	key := f.snapshotKey(t)
 	delete(f.s.objects, key)
@@ -298,11 +297,6 @@ func TestSnapshotExpiryDuringOfferAndStageReplay(t *testing.T) {
 	f.controller.Store = store
 	if ok, err := f.controller.Offer(t.Context(), f.request, originalARN); ok || !errors.Is(err, stage.ErrSnapshotUnavailable) || err.Error() != snapshotNotice {
 		t.Fatalf("offer: %t %v", ok, err)
-	}
-	projected := f.request
-	projected.Providers = nil // Prepare receives the stored-input reference.
-	if ok, err := cloudstage.ReplayPreparation(t.Context(), encoded(projected), cloudstage.Host{Store: store}); ok || !errors.Is(err, stage.ErrSnapshotUnavailable) || err.Error() != snapshotNotice {
-		t.Fatalf("Prepare replay: %t %v", ok, err)
 	}
 	if _, err := stage.ConsumeRun(t.Context(), store, bucket, filepath.Join(t.TempDir(), "input"), runID); !errors.Is(err, stage.ErrSnapshotUnavailable) || err.Error() != snapshotNotice {
 		t.Fatalf("checkout consumption: %v", err)

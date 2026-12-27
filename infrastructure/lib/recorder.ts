@@ -1,5 +1,4 @@
 import * as cdk from "aws-cdk-lib";
-import * as ecr from "aws-cdk-lib/aws-ecr";
 import * as events from "aws-cdk-lib/aws-events";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as lambda from "aws-cdk-lib/aws-lambda";
@@ -7,11 +6,12 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as sqs from "aws-cdk-lib/aws-sqs";
+import { GoFunction } from "./lambda-code";
+import { PREPARE_DESCRIPTION } from "./tasks";
 
 interface RecorderProps {
   bucket: s3.IBucket;
-  repository: ecr.IRepository;
-  digest: string;
+  code: lambda.Code;
   clusterArn: string;
   groupPrefixes: string[];
   machines: sfn.StateMachine[];
@@ -69,13 +69,21 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
           }),
           new iam.PolicyStatement({
             actions: ["s3:GetObject"],
-            resources: evidence,
+            resources: [
+              ...evidence,
+              props.bucket.arnForObjects(PREPARE_DESCRIPTION),
+            ],
           }),
           new iam.PolicyStatement({
             actions: ["s3:ListBucket"],
             resources: [props.bucket.bucketArn],
             conditions: {
-              StringLike: { "s3:prefix": "runs/*/execution-end/0-*.json" },
+              StringLike: {
+                "s3:prefix": [
+                  "runs/*/execution-end/0-*.json",
+                  PREPARE_DESCRIPTION,
+                ],
+              },
             },
           }),
           new iam.PolicyStatement({
@@ -157,13 +165,9 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
       nilKmsKeyArn,
     ),
   );
-  const recorder = new lambda.DockerImageFunction(scope, "ReviewRecorder", {
+  const recorder = new GoFunction(scope, "ReviewRecorder", {
     role,
-    code: lambda.DockerImageCode.fromEcr(props.repository, {
-      tagOrDigest: props.digest,
-      entrypoint: ["/var/runtime/review-recorder"],
-    }),
-    architecture: lambda.Architecture.X86_64,
+    code: props.code,
     memorySize: 512,
     timeout: cdk.Duration.seconds(120),
     logGroup,
@@ -179,12 +183,9 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
       }),
     },
   });
-  const recorderFn = recorder.node.defaultChild as lambda.CfnFunction;
-  recorderFn.addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(props.digest),
+  (recorder.node.defaultChild as lambda.CfnFunction).addResourceDependency(
+    recorderKeyCfnPolicy,
   );
-  recorderFn.addResourceDependency(recorderKeyCfnPolicy);
   new lambda.CfnEventSourceMapping(scope, "ReviewRecorderQueueMapping", {
     functionName: recorder.functionName,
     eventSourceArn: queue.queueArn,

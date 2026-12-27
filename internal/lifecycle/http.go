@@ -177,7 +177,7 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 		_ = json.NewEncoder(w).Encode(status)
 		return
 	}
-	idle := st.Operation == nil || st.Operation.Terminal()
+	idle := st.Operation == nil || st.Operation.Terminal() && !st.Operation.needsOperator()
 	var target Candidate
 	var unavailable error
 	if idle {
@@ -269,8 +269,17 @@ func (h HTTP) Serve(w http.ResponseWriter, r *http.Request, a Actor) {
 			p.Description = "Reviews stay paused because the Resume step did not finish."
 			p.Next = "Resolve the reported problem, then run the checks again. Reviews reopen when the checks pass and Resume finishes."
 		}
+		if o.operatorOwned() {
+			p.Button, p.Command = "", ""
+			p.Next = "Resolve the reported problem, then run the migrate-lambdas-to-zip command again where it was started. Reviews reopen when it finishes."
+		}
 		p.Steps = branding.LabeledSteps(StepLabels, current, current)
 		p.Steps[current].State = "Needs attention"
+	case o.needsOperator():
+		p.Heading = "Finish moving to ZIP functions."
+		p.Blocker = o.Failure
+		p.Next = "Run the migrate-lambdas-to-zip command again where it was started to finish the move and cleanup."
+		p.Steps = branding.LabeledSteps(StepLabels, current, current)
 	default:
 		p.Heading = "Review your update."
 		p.Description = "MAR prepares the new version, pauses reviews, backs up, updates, checks and resumes reviews."
@@ -311,7 +320,7 @@ func stepOf(o *Operation) string {
 var consoleRegion = regexp.MustCompile(`^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$`)
 
 func executionConsoleURL(region, execution string) string {
-	if !consoleRegion.MatchString(region) || execution == "" {
+	if !consoleRegion.MatchString(region) || !strings.HasPrefix(execution, "arn:") {
 		return ""
 	}
 	return (&url.URL{Scheme: "https", Host: region + ".console.aws.amazon.com", Path: "/states/home", RawQuery: url.Values{"region": {region}}.Encode(), Fragment: "/executions/details/" + execution}).String()

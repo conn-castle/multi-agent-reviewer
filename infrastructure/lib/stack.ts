@@ -2,9 +2,14 @@ import * as cdk from "aws-cdk-lib";
 import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
 import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as iam from "aws-cdk-lib/aws-iam";
-import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
+import {
+  GoFunction,
+  LAMBDA_PACKAGES,
+  type LambdaPackage,
+  lambdaCode,
+} from "./lambda-code";
 import { createManagement, wireManagementOutputs } from "./management";
 import { createNetwork } from "./network";
 import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
@@ -40,6 +45,8 @@ export interface ReviewerStackProps extends cdk.StackProps {
   artifactBucketName: string;
   imageRepositoryName: string;
   imageDigests: Record<ImageTarget, string>;
+  // SHA-256 of each Lambda package staged in the artifacts bucket.
+  lambdaCodeSHA256: Record<LambdaPackage, string>;
   // Recovery qualification, opt-in for development: when set (owner/name), a
   // resume-canary workflow serves only that repository. It is absent unless a
   // synthesis sets the resumeCanaryRepository context; release packaging sets
@@ -55,9 +62,6 @@ export const IMAGE_TARGETS = [
   "antigravity",
   "grok",
   "muse",
-  "webhook",
-  "review-status",
-  "management",
 ] as const;
 export type ImageTarget = (typeof IMAGE_TARGETS)[number];
 
@@ -136,6 +140,16 @@ export class ReviewerStack extends cdk.Stack {
       protectHistory,
     });
 
+    for (const name of LAMBDA_PACKAGES) {
+      const sha256 = props.lambdaCodeSHA256[name];
+      if (
+        !cdk.Token.isUnresolved(sha256) &&
+        !/^[a-f0-9]{64}$/.test(sha256 ?? "")
+      )
+        throw new Error(`invalid Lambda package SHA-256 for ${name}`);
+    }
+    const code = lambdaCode(bucket, props.lambdaCodeSHA256);
+
     const tasks = createTasks(this, {
       vpc,
       prepareSg,
@@ -175,6 +189,7 @@ export class ReviewerStack extends cdk.Stack {
       publishTask: tasks.publishTask,
       imageRepositoryName: props.imageRepositoryName,
       imageDigests: props.imageDigests,
+      lambdaCode: code,
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
       githubPrivateKeyParameterName: props.githubPrivateKeyParameterName,
@@ -202,6 +217,8 @@ export class ReviewerStack extends cdk.Stack {
       reviewMachine: workflow.reviewMachine,
       reportedMachines: workflow.reportedMachines,
       imageDigests: props.imageDigests,
+      lambdaCode: code,
+      managementCodeSHA256: props.lambdaCodeSHA256.management,
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
       githubPrivateKeyParameterName: props.githubPrivateKeyParameterName,
@@ -219,8 +236,7 @@ export class ReviewerStack extends cdk.Stack {
       {
         cluster: tasks.cluster,
         bucket,
-        repository,
-        reviewStatusDigest: props.imageDigests["review-status"],
+        recorderCode: code["review-recorder"],
         stoppedObserver: workflow.stoppedObserver,
         historyReader: mgmt.historyReader,
         prepareTask: tasks.prepareTask,
@@ -262,7 +278,6 @@ export class ReviewerStack extends cdk.Stack {
       admission: workflow.admission,
       reporting: workflow.reporting,
       reconciliation: workflow.reconciliation,
-      prepareLambda: workflow.prepareLambda,
       recorder,
       reviewMachine: workflow.reviewMachine,
       canaryMachine: workflow.canaryMachine,
@@ -284,7 +299,7 @@ export class ReviewerStack extends cdk.Stack {
     const dynamoKeyTargets: Construct[] = [];
     for (const child of this.node.findAll()) {
       if (
-        child instanceof lambda.DockerImageFunction &&
+        child instanceof GoFunction &&
         child !== mgmt.authorizer &&
         child !== recorder
       ) {

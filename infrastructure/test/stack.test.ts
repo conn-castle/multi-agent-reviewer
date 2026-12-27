@@ -7,7 +7,12 @@ import {
   IMAGE_TARGETS,
   ImageTarget,
 } from "../lib/stack";
-import { imageParameter, releaseStacks } from "../lib/release";
+import {
+  LAMBDA_PACKAGES,
+  LambdaPackage,
+  lambdaCodeKey,
+} from "../lib/lambda-code";
+import { releaseParameter, releaseStacks } from "../lib/release";
 import jsonata from "jsonata";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -28,6 +33,9 @@ const releaseImages = {
   imageDigests: Object.fromEntries(
     IMAGE_TARGETS.map((target) => [target, `sha256:${"a".repeat(64)}`]),
   ) as Record<ImageTarget, string>,
+  lambdaCodeSHA256: Object.fromEntries(
+    LAMBDA_PACKAGES.map((name) => [name, "b".repeat(64)]),
+  ) as Record<LambdaPackage, string>,
 };
 const completionTestImages = {
   ...releaseImages,
@@ -178,9 +186,10 @@ test("release parameters match required installer inputs and the optional catalo
     "AntigravityDigest",
     "GrokDigest",
     "MuseDigest",
-    "WebhookDigest",
-    "ReviewStatusDigest",
-    "ManagementDigest",
+    "ManagementCode",
+    "WebhookCode",
+    "ReviewStatusCode",
+    "ReviewRecorderCode",
     "GitHubAppId",
     "GitHubInstallationId",
   ].sort();
@@ -281,35 +290,10 @@ test("release templates need no development account or local Docker assets", () 
       expect(resource.UpdateReplacePolicy).toBe("Retain");
     }
   }
+  // No function pulls an image, so Lambda has no access to the repository.
   assets.hasResourceProperties("AWS::ECR::Repository", {
     ImageTagMutability: "IMMUTABLE",
-    RepositoryPolicyText: {
-      Statement: [
-        Match.objectLike({
-          Effect: "Allow",
-          Principal: { Service: "lambda.amazonaws.com" },
-          Action: ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
-          Condition: {
-            ArnLike: {
-              "aws:SourceArn": {
-                "Fn::Join": [
-                  "",
-                  [
-                    "arn:",
-                    { Ref: "AWS::Partition" },
-                    ":lambda:",
-                    { Ref: "AWS::Region" },
-                    ":",
-                    { Ref: "AWS::AccountId" },
-                    ":function:*",
-                  ],
-                ],
-              },
-            },
-          },
-        }),
-      ],
-    },
+    RepositoryPolicyText: Match.absent(),
   });
 });
 
@@ -373,7 +357,7 @@ test("release HostedOutputs serializes GitHub IDs as CloudFormation references",
   expect(serialized).not.toContain("${Token[");
 });
 
-test("release ECS and Lambda images pull by parameterized digest, never by tag", () => {
+test("release task images and Lambda packages are pinned by parameter, never by tag", () => {
   const { reviewer } = releaseStacks(shippedApp());
   const template = Template.fromStack(reviewer);
   const seen = new Set<string>();
@@ -382,7 +366,9 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
     expect(separator).toBe("");
     expect(parts.slice(-3, -1)).toEqual([{ Ref: "ImageRepositoryName" }, "@"]);
     const parameter = (parts.at(-1) as { Ref: string }).Ref;
-    expect(IMAGE_TARGETS.map(imageParameter)).toContain(parameter);
+    expect(IMAGE_TARGETS.map((t) => releaseParameter(t, "Digest"))).toContain(
+      parameter,
+    );
     seen.add(parameter);
   };
   for (const [, task] of Object.entries(
@@ -419,9 +405,39 @@ test("release ECS and Lambda images pull by parameterized digest, never by tag",
   const functions = Object.values(
     template.findResources("AWS::Lambda::Function"),
   );
-  expect(functions).toHaveLength(13);
-  for (const fn of functions) assertDigest(fn.Properties.Code.ImageUri);
-  expect([...seen].sort()).toEqual(IMAGE_TARGETS.map(imageParameter).sort());
+  expect(functions).toHaveLength(12);
+  const packages = new Set<string>();
+  for (const { Properties: fn } of functions) {
+    expect(fn).toMatchObject({
+      PackageType: "Zip",
+      Runtime: "provided.al2023",
+      Handler: "bootstrap",
+      Architectures: ["x86_64"],
+      Code: {
+        S3Bucket: { Ref: "ArtifactsBucket" },
+        S3ObjectStorageMode: "COPY",
+      },
+    });
+    expect(fn.VpcConfig).toBeUndefined();
+    const name = LAMBDA_PACKAGES.find((name) =>
+      JSON.stringify(fn.Code.S3Key).includes(`/${name}.zip`),
+    )!;
+    expect(fn.Code.S3Key).toEqual({
+      "Fn::Join": [
+        "",
+        [
+          "lambda-code/",
+          { Ref: releaseParameter(name, "Code") },
+          `/${name}.zip`,
+        ],
+      ],
+    });
+    packages.add(name);
+  }
+  expect([...packages].sort()).toEqual([...LAMBDA_PACKAGES].sort());
+  expect([...seen].sort()).toEqual(
+    IMAGE_TARGETS.map((t) => releaseParameter(t, "Digest")).sort(),
+  );
 });
 
 function flatten(value: unknown): string {
@@ -496,7 +512,7 @@ function completionBindings(
         return `${taskPrefix}${resources[name].Properties.Family}:${revision}`;
       }
       const image = IMAGE_TARGETS.findIndex(
-        (target) => imageParameter(target) === name,
+        (target) => releaseParameter(target, "Digest") === name,
       );
       if (image !== -1) {
         return `sha256:${image.toString(16).repeat(64)}`;
@@ -711,11 +727,11 @@ test("synthesizes without NAT, ECS service, or load balancer", () => {
 
 test("webhook scales to zero and durably accepts requests for replay", () => {
   const template = synth();
-  template.resourceCountIs("AWS::Lambda::Function", 13);
+  template.resourceCountIs("AWS::Lambda::Function", 12);
   template.resourceCountIs("AWS::Lambda::Url", 2);
   template.hasResourceProperties("AWS::Lambda::Url", { AuthType: "NONE" });
   template.hasResourceProperties("AWS::Lambda::Function", {
-    PackageType: "Image",
+    PackageType: "Zip",
     MemorySize: 128,
     Timeout: 8,
     Environment: {
@@ -1090,9 +1106,9 @@ test("management reads history only as a provisioned read-only role, never with 
   for (const forbidden of [master, attachment])
     expect(managementPolicy).not.toContain(`"${forbidden}"`);
   expect(JSON.stringify(managementEnv)).not.toContain(attachment);
-  // The private provisioner: same management image, no URL, exact grants.
-  expect(resources[provisioner].Properties.Code.ImageUri).toEqual(
-    resources[management].Properties.Code.ImageUri,
+  // The private provisioner: same management package, no URL, exact grants.
+  expect(resources[provisioner].Properties.Code).toEqual(
+    resources[management].Properties.Code,
   );
   expect(resources[provisioner].Properties.Timeout).toBe(600);
   for (const url of Object.values(resources).filter(
@@ -1135,10 +1151,10 @@ test("management reads history only as a provisioned read-only role, never with 
   });
   expect(custom.Properties.ServiceTimeout).toBe("900");
   // Re-provisioning is triggered by property changes only: the management
-  // image digest, reader secret ARN and provisioning version.
+  // package, reader secret ARN and provisioning version.
   expect(Object.keys(custom.Properties).sort()).toEqual([
     "Cluster",
-    "ManagementImage",
+    "ManagementCode",
     "ReaderSecret",
     "SQLTask",
     "ServiceTimeout",
@@ -1146,10 +1162,8 @@ test("management reads history only as a provisioned read-only role, never with 
     "Version",
   ]);
   expect(custom.Properties.ReaderSecret).toEqual({ Ref: reader });
-  expect(JSON.stringify(custom.Properties.ManagementImage)).toEqual(
-    JSON.stringify(
-      resources[management].Properties.Code.ImageUri["Fn::Join"][1].at(-1),
-    ),
+  expect(JSON.stringify(resources[management].Properties.Code.S3Key)).toContain(
+    JSON.stringify(custom.Properties.ManagementCode),
   );
   const historyKeyPolicy = idOf(
     (r) =>
@@ -1239,9 +1253,12 @@ test("admission skips finish before Fargate and accepted work carries a verified
     if (choice.Condition.includes('"accepted"')) {
       expect(next.Type).toBe("Pass");
       const preparation = states[next.Next];
-      expect(preparation.Resource).toBe("arn:aws:states:::lambda:invoke");
-      expect(preparation.Arguments.Payload.request).toContain(
-        '"admission": $exists($states.input.admission)',
+      expect(preparation.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
+      expect(JSON.stringify(preparation.Arguments.Overrides)).toContain(
+        JSON.stringify('"admission": $exists($states.input.admission)').slice(
+          1,
+          -1,
+        ),
       );
       const preAgentBudget = states[preparation.Next];
       expect(preAgentBudget.Type).toBe("Pass");
@@ -1287,13 +1304,6 @@ test("admission skips finish before Fargate and accepted work carries a verified
   expect(reportEvent(report).workflow_failure).toBe(
     "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
   );
-  const prepare = states[states[decision.Choices[0].Next].Next];
-  const failedPreparation = prepare.Catch.find((c: any) =>
-    c.ErrorEquals.includes("States.ALL"),
-  );
-  expect(failedPreparation.Output).toContain('"stage": "prepare"');
-  expect(failedPreparation.Output).toContain("$states.errorOutput.Error");
-  expect(failedPreparation.Next).toBe(admission.Catch[0].Next);
   expect(states[report.Next]).toMatchObject({
     Type: "Fail",
     Error: "prepare_failed",
@@ -1505,11 +1515,7 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         expect(state.Output).toContain('"reconciliation"');
         continue;
       }
-      if (
-        name.endsWith("Admission") ||
-        name.endsWith("Prepare") ||
-        name.endsWith("PreAgentLicense")
-      )
+      if (name.endsWith("Admission") || name.endsWith("PreAgentLicense"))
         continue;
       if (name.endsWith("ReportExtraction")) {
         expect(state.Output).toContain('"extraction_status"');
@@ -1527,14 +1533,18 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
         continue;
       }
       if (
-        /ExtractRetryProbe|NormalizeRetryProbe|FinalizeRetryProbe/.test(name)
+        /PrepareRetryProbe|ExtractRetryProbe|NormalizeRetryProbe|FinalizeRetryProbe/.test(
+          name,
+        )
       ) {
         expect(state.Output).toContain(
-          name.includes("Extract")
-            ? '"extraction_retry"'
-            : name.includes("Normalize")
-              ? '"normalization_retry"'
-              : '"finalization_retry"',
+          name.includes("PrepareRetry")
+            ? '"preparation_retry"'
+            : name.includes("Extract")
+              ? '"extraction_retry"'
+              : name.includes("Normalize")
+                ? '"normalization_retry"'
+                : '"finalization_retry"',
         );
         expect(state.Catch).toEqual([
           expect.objectContaining({
@@ -1659,10 +1669,10 @@ test("extraction reports use independent capacity without Check authority", () =
       const uses = parts.flatMap((part: unknown, index: number) =>
         JSON.stringify(part).includes(extractionId) ? [index] : [],
       );
-      expect(uses).toHaveLength(name.startsWith("ReviewMachine") ? 23 : 7);
+      expect(uses).toHaveLength(name.startsWith("ReviewMachine") ? 25 : 9);
       for (const index of uses) {
         expect(parts[index - 1]).toMatch(
-          /ReportExtraction|ExtractRetryProbe|NormalizeRetryProbe|FinalizeRetryProbe/,
+          /ReportExtraction|PrepareRetryProbe|ExtractRetryProbe|NormalizeRetryProbe|FinalizeRetryProbe/,
         );
       }
     }
@@ -1895,6 +1905,7 @@ type TaskOutcome = { result: unknown } | { error: Failure };
 interface BranchCall {
   state: string;
   kind:
+    | "prepare"
     | "review"
     | "extract"
     | "normalize"
@@ -1979,6 +1990,7 @@ function kindOf(state: any, args: any): BranchCall["kind"] {
     if (target.includes('"LaunchReconciliation')) return "reconciler";
   }
   if (state.Resource === "arn:aws:states:::ecs:runTask.sync") {
+    if (target.includes('"PrepareTask')) return "prepare";
     if (/"(Fixture)?ExtractTask/.test(target)) return "extract";
     if (/"(Fixture)?NormalizeTask/.test(target)) return "normalize";
     if (/"(Fixture)?FinalizeTask/.test(target)) return "finalize";
@@ -3739,13 +3751,6 @@ test("all hosted reviews share a one-hour ceiling and independent parallel stage
           expect(payload.stage_started_at).toBe(entered);
           expect(payload.execution_deadline).toBe("2026-10-11T12:00:00.000Z");
           expect(payload.execution_started_at).toBeUndefined();
-          if (name.endsWith("Prepare")) {
-            const decoded = reportContract(["trusted"], payload) as any;
-            expect(Date.parse(decoded.stage_started_at)).toBe(
-              Date.parse(entered),
-            );
-            expect({ ...decoded, stage_started_at: entered }).toEqual(payload);
-          }
           expect(payload.retries_remaining).toBeUndefined();
         }
       }
@@ -3829,8 +3834,8 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
     "github",
   ])
     expect(policies.toLowerCase()).not.toContain(forbidden.toLowerCase());
-  expect(JSON.stringify(fn.Properties.Code.ImageUri)).toContain(
-    `@sha256:${"a".repeat(64)}`,
+  expect(fn.Properties.Code.S3Key).toBe(
+    lambdaCodeKey("review-status", "b".repeat(64)),
   );
   expect(id).toContain("LaunchReconciliation");
 
@@ -4230,6 +4235,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
   const extractionOwn = ["runs/*/normalize/*/*/result.json.gz"].sort();
   const prepareCommit = ["runs/*/prepare/result.json.gz"];
   const prepareWrites = [
+    "runs/*/prepare/description.json",
     "runs/*/prepare/result.json.gz",
     "snapshots/*/*.tar.gz",
   ];
@@ -4465,13 +4471,9 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
       ],
       probes: [...publishProbes],
     },
-    PrepareLambda: {
-      reads: [...prepared, "stored_input", "admission", "deployment"],
-      probes: prepared,
-    },
     PrepareTask: {
       reads: [...prepared, "stored_input", "admission", "deployment"],
-      probes: prepared,
+      probes: [...prepared, "prepare_description"],
     },
     ExtractTask: {
       reads: [...prepareCommit, ...native, ...normalizeCommits],
@@ -4809,13 +4811,12 @@ test("log groups keep their documented retention", () => {
     [/^ModelCatalogResult/, "Retain"],
     [/^HistoryReaderProvisioner/, "Retain"],
     [/^ReviewAdmission/, "Retain"],
-    [/^PrepareLambda/, "Retain"],
     [/^LaunchReconciliation/, "Retain"],
     [/^ECSCompletion|^ECSStoppedEvidence/, "Retain"],
     [/Task|^LifecycleSQL/, "Delete"],
   ];
   const groups = Object.entries(template.findResources("AWS::Logs::LogGroup"));
-  expect(groups).toHaveLength(tasks.length + 13);
+  expect(groups).toHaveLength(tasks.length + 12);
   for (const [id, resource] of groups) {
     const rule = removalPolicies.find(([pattern]) => pattern.test(id));
     expect({
@@ -4842,7 +4843,7 @@ test.each([false, true])(
   (canary) => {
     const template = canary ? synthCanary() : synth();
     const groups = template.findResources("AWS::Logs::LogGroup");
-    expect(Object.keys(groups)).toHaveLength(canary ? 44 : 41);
+    expect(Object.keys(groups)).toHaveLength(canary ? 43 : 40);
     const logGroup = (construct: string) => {
       const matches = Object.keys(groups).filter((id) =>
         new RegExp(`^${construct}Logs[A-F0-9]{8}$`).test(id),
@@ -4886,11 +4887,8 @@ test.each([false, true])(
       }
     }
     const functions = template.findResources("AWS::Lambda::Function");
-    expect(Object.keys(functions)).toHaveLength(13);
+    expect(Object.keys(functions)).toHaveLength(12);
     for (const [id, fn] of Object.entries(functions)) {
-      // The application stack runs Go images.
-      expect(fn.Properties.PackageType).toBe("Image");
-      expect(fn.Properties.Runtime).toBeUndefined();
       const construct = id.replace(/[A-F0-9]{8}$/, "");
       expect(fn.Properties.LoggingConfig).toEqual({
         LogFormat: "JSON",
@@ -5297,7 +5295,7 @@ function releaseParameterValue(name: string): string {
       GitHubInstallationId: "156094796",
       ...Object.fromEntries(
         IMAGE_TARGETS.map((target) => [
-          imageParameter(target),
+          releaseParameter(target, "Digest"),
           `sha256:${"a".repeat(64)}`,
         ]),
       ),
@@ -5373,7 +5371,6 @@ test("deployed snapshot decodes and validates through deployment.Decode", () => 
   });
   expect(Object.keys(decoded.functions).sort()).toEqual([
     "admission",
-    "prepare",
     "reconciliation",
     "recorder",
     "reporting",
@@ -5542,6 +5539,7 @@ test("Map item selector and ECS tasks preserve branch input with exact JSONata",
         for (const caught of catches) {
           if (
             caught.Output?.includes("launch_failure") ||
+            caught.Output?.includes("preparation_failure") ||
             caught.Output?.includes("extraction_failure") ||
             caught.Output?.includes("normalization_failure") ||
             caught.Output?.includes("finalization_failure") ||
@@ -6211,13 +6209,7 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
             { input: malicious, context },
             variables,
           )) as any;
-          if (name.endsWith("Prepare")) {
-            expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
-            expect(payload.execution_started_at).toBeUndefined();
-            expect(payload.redrive_count).toBe(1);
-          } else {
-            expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
-          }
+          expect(payload.execution_deadline).toBe("2026-10-11T11:00:00.000Z");
           expect(payload.stage_started_at).toBe(redrive);
           expect(
             task.Catch.some((c: any) => c.ErrorEquals.includes("States.ALL")),
@@ -6298,292 +6290,129 @@ test("expired branches retain local catches and do not run extraction or abort s
   }
 });
 
-test("preparation Lambda and capacity fallback share original identity and budget in every topology", async () => {
-  const machines = Object.values(boundMachines(synthCanary()));
-  const started = "2026-10-11T12:00:00.000Z";
-  const executionStart = "2026-10-11T11:15:00.000Z";
-  for (const machine of machines) {
-    const states = machine.States;
-    const [name, task] = Object.entries<any>(states).find(([name]) =>
-      name.endsWith("Prepare"),
-    )!;
-    const budget = states[`${name}Budget`];
-    expect(budget.Next).toBe(name);
-    const variable = Object.keys(budget.Assign)[0];
-    const capture = await evaluateField(budget.Assign[variable], {
-      context: { State: { EnteredTime: started } },
-    });
-    expect(capture).toBe(started);
-    expect(task.Resource).toBe("arn:aws:states:::lambda:invoke");
-    expect(task.Retry).toEqual([lambdaCapacityRetry, lambdaInvocationRetry]);
-    const capacity = task.Catch.find((c: any) =>
-      c.ErrorEquals.includes("PrepareCapacity"),
-    );
-    expect(capacity).toBeDefined();
-    const fallback = states[capacity.Next];
-    expect(fallback.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
-    const env = fallback.Arguments.Overrides.ContainerOverrides[0].Environment;
-    expect(env.find((e: any) => e.Name === "MAR_CLOUD_REQUEST").Value).toBe(
-      task.Arguments.Payload.request,
-    );
-    expect(
-      fallback.Retry.every(
-        (r: any) => !r.ErrorEquals.includes("States.TaskFailed"),
-      ),
-    ).toBe(true);
-    const calc = async (expression: string, elapsed: number) => {
-      const parsed = jsonata(expression.slice(2, -2));
-      parsed.registerFunction(
-        "millis",
-        () => Date.parse(started) + elapsed * 1000,
-      );
-      return parsed.evaluate(
-        {},
-        {
-          [variable]: capture,
-          states: { context: { Execution: { StartTime: executionStart } } },
-        },
-      );
-    };
-    expect(await calc(task.TimeoutSeconds, 0)).toBe(900);
-    expect(await calc(task.TimeoutSeconds, 3)).toBe(897);
-    expect(await calc(fallback.TimeoutSeconds, 60)).toBe(840);
-    // The fallback host's immutable commit bound is five seconds before the
-    // same original physical envelope; fallback does not create a new stage.
-    expect(
-      await calc(
-        env.find((e: any) => e.Name === "MAR_PREPARATION_DEADLINE").Value,
-        60,
-      ),
-    ).toBe("2026-10-11T12:14:55.000Z");
-    const runCap = jsonata(task.TimeoutSeconds.slice(2, -2));
-    runCap.registerFunction("millis", () => Date.parse(started));
-    expect(
-      await runCap.evaluate(
-        {},
-        {
-          [variable]: capture,
-          states: {
-            context: { Execution: { StartTime: "2026-10-11T11:02:00.000Z" } },
-          },
-        },
-      ),
-    ).toBe(120);
-    expect(task.Arguments.Payload.execution_deadline).toBe(
-      "{% $fromMillis($toMillis($states.context.Execution.StartTime) + 3600000) %}",
-    );
-    expect(task.Arguments.Payload.stage_started_at).toBe(`{% $${variable} %}`);
-  }
-});
-
-test("every Prepare discards the Lambda response before the report and Map", async () => {
-  const machines = Object.values(boundMachines(synthCanary()));
-  expect(machines).toHaveLength(2);
-  const payload = {
-    run_id: "abcdefghijklmnop",
-    stage: "prepare",
-    status: "recorded",
-    classification: "success",
-  };
-  // The Go runtime HTML-escapes each of these characters as six bytes.
-  const maximum = {
-    ...payload,
-    review_description: {
-      schema_version: "review-description.v1",
-      source: "github_preparation",
-      observed_at: "2026-11-22T12:00:00Z",
-      run_manifest: {
-        path: "run-manifest.json",
-        size_bytes: 700,
-        sha256: "a".repeat(64),
-      },
-      title: "<".repeat(1024),
-      author_id: 2 ** 53,
-      author_login: "&".repeat(100),
-      head_ref: ">".repeat(1024),
-      base_ref: ">".repeat(1024),
-      head_repository: "<".repeat(250),
-      base_repository: "<".repeat(250),
-      unavailable: {},
-    },
-  };
+test("Prepare retries only a proven pre-start launch within one stage budget and names its failure", async () => {
   const provider = {
     provider: "codex",
-    provider_attempt_id: "pppppppppppppppp",
+    reviewer_id: "codex",
+    provider_attempt_id: "a000000000000001",
   };
-  const input = {
-    run_id: payload.run_id,
-    repository: "acme/widget",
-    bucket: "review-artifacts",
+  const execution = {
+    run_id: "r000000000000001",
+    bucket: "mar-artifacts",
+    repository: "acme/canary",
     pull_number: 7,
-    normalization_attempt_id: "nnnnnnnnnnnnnnnn",
+    normalization_attempt_id: "n000000000000001",
     providers: [provider],
-    padding: "x".repeat(255 * 1024),
   };
-  const encoded = JSON.stringify(input);
-  expect(Buffer.byteLength(encoded)).toBeLessThan(256 * 1024);
-  const context = {
-    Execution: { Id: EXECUTION, StartTime: "2026-11-22T12:00:00Z" },
-    Task: { Token: "token" },
-    Map: { Item: { Value: provider } },
-  };
-  const compare = (left: unknown, right: unknown) =>
-    expect(JSON.stringify(left)).toBe(JSON.stringify(right));
-  for (const { States: states } of machines) {
+  for (const definition of Object.values(boundMachines(synthCanary()))) {
+    const states = definition.States as Record<string, any>;
     const name = Object.keys(states).find((key) =>
       key.endsWith("MachinePrepare"),
     )!;
     const prepare = states[name];
-    expect(prepare).toBeDefined();
-    for (const field of [
-      "Assign",
-      "ResultSelector",
-      "ResultPath",
-      "OutputPath",
-    ])
-      expect(prepare[field]).toBeUndefined();
-
-    const env = (Payload: unknown) => ({ Payload, StatusCode: 200 });
-    const bareInput = await evaluateField(prepare.Output, {
-      context,
-      input,
-      result: env(payload),
-    });
-    const enrichedInput = await evaluateField(prepare.Output, {
-      context,
-      input,
-      result: env(maximum),
-    });
-    compare(bareInput, input);
-    compare(enrichedInput, input);
-    const capacity = prepare.Catch.find((c: any) =>
-      c.ErrorEquals.includes("PrepareCapacity"),
-    );
-    compare(
-      await evaluateField(capacity.Output, {
-        context,
-        input,
-        errorOutput: { Error: "PrepareCapacity" },
-      }),
-      input,
-    );
-    const fallback = states[capacity.Next];
-    compare(
-      await evaluateField(fallback.Output, {
-        context,
-        input,
-        result: { Tasks: [{ TaskArn: "fixture" }] },
-      }),
-      input,
-    );
-    expect(fallback.Next).toBe(prepare.Next);
-
-    const next = states[prepare.Next];
-    let map = next;
-    let bareMapInput = bareInput;
-    let enrichedMapInput = enrichedInput;
-    if (next.Type === "Pass") {
-      expect(prepare.Next).toBe(
-        name.replace(/Prepare$/, "PreAgentLicenseBudget"),
+    for (const [scenario, launches] of [
+      ["success", 1],
+      ["recovers", 2],
+      ["exhausts", 3],
+      ["started", 1],
+      ["probe unavailable", 1],
+    ] as const) {
+      const { result, calls } = await runStateGraph(
+        {
+          StartAt: `${name}Budget`,
+          States: { ...states, [prepare.Next]: { Type: "Succeed" } },
+        },
+        { Execution: { Id: EXECUTION }, State: { RetryCount: 0 } },
+        execution,
+        (call) => {
+          if (call.kind === "prepare") {
+            if (
+              scenario === "success" ||
+              (scenario === "recovers" && call.index === 1)
+            )
+              return { result: { Tasks: [{ TaskArn: "fixture" }] } };
+            const { image } =
+              states[`${name}RetryProbe1`].Arguments.Payload.preparation.task;
+            return {
+              error: {
+                Error: "States.TaskFailed",
+                Cause: JSON.stringify({
+                  TaskArn:
+                    "arn:aws:ecs:us-east-1:333344445555:task/review/0123456789abcdef0123456789abcdef",
+                  ClusterArn: call.args.Cluster,
+                  TaskDefinitionArn: call.args.TaskDefinition,
+                  CreatedAt: 1789184759913,
+                  StoppedAt: 1789184824142,
+                  StopCode: "TaskFailedToStart",
+                  StoppedReason: "CannotPullContainerError: unavailable",
+                  ...(scenario === "started"
+                    ? { StartedAt: 1789184801158 }
+                    : {}),
+                  Containers: [
+                    { Name: "host", Image: image, LastStatus: "STOPPED" },
+                  ],
+                  Overrides: call.args.Overrides,
+                }),
+              },
+            };
+          }
+          expect(call.kind).toBe("reporting");
+          if (!call.args.Payload.preparation) return { result: {} };
+          if (scenario === "probe unavailable")
+            return { error: { Error: "Lambda.ServiceException" } };
+          const verdict = reportContract(["preparation"], {
+            event: call.args.Payload,
+            execution,
+          }) as any;
+          return { result: { Payload: verdict.result } };
+        },
       );
-      const preAgent = states[next.Next];
-      expect(preAgent.Resource).toBe("arn:aws:states:::lambda:invoke");
-      const preAgentChoice = states[preAgent.Next];
-      const recoveryChoice = states[preAgentChoice.Choices[0].Next];
-      const report = states[recoveryChoice.Default];
-      expect(report.Resource).toBe(
-        "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
-      );
-      bareMapInput = await evaluateField(preAgent.Output, {
-        context,
-        input: bareInput,
-        result: env({ decision: "allowed" }),
-      });
-      enrichedMapInput = await evaluateField(preAgent.Output, {
-        context,
-        input: enrichedInput,
-        result: env({ decision: "allowed" }),
-      });
-      bareMapInput = await evaluateField(report.Output, {
-        context,
-        input: bareMapInput,
-      });
-      enrichedMapInput = await evaluateField(report.Output, {
-        context,
-        input: enrichedMapInput,
-      });
-      // Strip license_decision for input equality comparison after verifying it was added.
-      const bareRecord = bareMapInput as Record<string, unknown>;
-      const enrichedRecord = enrichedMapInput as Record<string, unknown>;
-      expect(bareRecord.license_decision).toBe("allowed");
-      expect(enrichedRecord.license_decision).toBe("allowed");
-      delete bareRecord.license_decision;
-      delete enrichedRecord.license_decision;
-      map = states[report.Next];
-    } else if (next.Type === "Task") {
-      expect(prepare.Next).toBe(name.replace(/Prepare$/, "ReportPrepared"));
-      compare(
-        await evaluateField(next.Arguments, { context, input: bareInput }),
-        await evaluateField(next.Arguments, { context, input: enrichedInput }),
-      );
-      bareMapInput = await evaluateField(next.Output, {
-        context,
-        input: bareInput,
-      });
-      enrichedMapInput = await evaluateField(next.Output, {
-        context,
-        input: enrichedInput,
-      });
-      map = states[next.Next];
-    }
-    expect(map.Type).toBe("Map");
-    compare(bareMapInput, input);
-    compare(enrichedMapInput, input);
-    for (const field of ["Items", "ItemSelector"]) {
-      expect(map[field]).toBeDefined();
-      compare(
-        await evaluateField(map[field], { context, input: bareMapInput }),
-        await evaluateField(map[field], { context, input: enrichedMapInput }),
-      );
+      const launched = calls.filter((call) => call.kind === "prepare");
+      expect(launched).toHaveLength(launches);
+      for (const { args, state } of launched) {
+        expect(cloudRequest(args)).toMatchObject(execution);
+        const env = args.Overrides.ContainerOverrides[0].Environment;
+        // The task ends its own work five seconds before Step Functions would,
+        // counted from the first launch.
+        expect(
+          env.find((e: any) => e.Name === "MAR_PREPARATION_DEADLINE").Value,
+        ).toBe("2026-10-11T12:14:55.000Z");
+        const timeout = jsonata(states[state].TimeoutSeconds.slice(2, -2));
+        timeout.registerFunction("millis", () =>
+          Date.parse("2026-10-11T12:01:00.000Z"),
+        );
+        // A redrive late in, or after, the original hour gets no more than it.
+        for (const [StartTime, seconds] of [
+          ["2026-10-11T12:00:00.000Z", 840],
+          ["2026-10-11T11:05:00.500Z", 241],
+          ["2026-10-11T10:00:00.000Z", 1],
+        ])
+          expect(
+            await timeout.evaluate(
+              {},
+              {
+                [`${name}StartedAt`]: "2026-10-11T12:00:00.000Z",
+                states: { context: { Execution: { StartTime } } },
+              },
+            ),
+          ).toBe(seconds);
+      }
+      const report = calls.find((call) => call.args.Payload?.failed)?.args
+        .Payload;
+      if (scenario === "success" || scenario === "recovers") {
+        expect(report).toBeUndefined();
+        expect(result).toEqual(execution); // the Map sees the original input
+      } else {
+        expect(report.workflow_failure).toEqual({
+          stage: "prepare",
+          error: "States.TaskFailed",
+        });
+        expect(JSON.stringify(report)).not.toContain("CannotPullContainer");
+        expect(result.error).toBe("prepare_failed");
+      }
     }
   }
-});
-
-test("preparation Lambda reuses trusted digest with no VPC, database or provider authority", () => {
-  const template = synth();
-  const functions = template.findResources("AWS::Lambda::Function");
-  const preparations = Object.entries(functions).filter(([id]) =>
-    /^PrepareLambda/.test(id),
-  );
-  expect(preparations).toHaveLength(1);
-  for (const [, resource] of preparations) {
-    const p = resource.Properties;
-    expect(p.VpcConfig).toBeUndefined();
-    expect(p.MemorySize).toBe(2048);
-    expect(p.Timeout).toBe(895);
-    expect(p.EphemeralStorage.Size).toBe(10240);
-    expect(p.ImageConfig.EntryPoint).toEqual(["/opt/mar/trusted-stage"]);
-    expect(JSON.stringify(p.Code.ImageUri)).toContain(
-      releaseImages.imageDigests.trusted,
-    );
-    const roleId = p.Role["Fn::GetAtt"][0];
-    const policies = Object.values(
-      template.findResources("AWS::IAM::Policy"),
-    ).filter((policy: any) =>
-      policy.Properties.Roles.some((r: any) => r.Ref === roleId),
-    );
-    expect(policies.length).toBeGreaterThan(0);
-    const text = JSON.stringify(policies);
-    expect(text).toContain("states:DescribeExecution");
-    expect(text).not.toMatch(
-      /states:(?:SendTask|StartExecution|StopExecution)|secretsmanager:|elasticfilesystem:/,
-    );
-    expect(p.Environment.Variables.MAR_DATABASE_SECRET_ARN).toBeUndefined();
-    expect(
-      p.Environment.Variables.MAR_GITHUB_PRIVATE_KEY_PARAMETER,
-    ).toBeDefined();
-  }
-});
+}, 60000);
 
 test("finalization retains the trusted ECS sync path and IPv4 network", () => {
   const template = synthCanary();
@@ -7528,11 +7357,7 @@ test("short Lambda retries consume their original stage and hour budgets", async
   ];
   for (const scope of scopes)
     for (const [name, task] of Object.entries(scope) as Array<[string, any]>) {
-      if (
-        task.Resource !== "arn:aws:states:::lambda:invoke" ||
-        name.endsWith("Prepare")
-      )
-        continue;
+      if (task.Resource !== "arn:aws:states:::lambda:invoke") continue;
       const expr = jsonata(task.TimeoutSeconds.slice(2, -2));
       expr.registerFunction("millis", () => now);
       const variable = `${name}StartedAt`;
@@ -7763,7 +7588,7 @@ test("functionUrlConcurrencyCap optionally caps Webhook and Management without s
   }
 });
 
-test("ReviewAdmission gets least-privilege licensing IAM while ReviewStatus, Webhook, PrepareLambda, and ECS tasks stay isolated", () => {
+test("ReviewAdmission gets least-privilege licensing IAM while ReviewStatus, Webhook and ECS tasks stay isolated", () => {
   const template = synth();
   const functions = template.findResources("AWS::Lambda::Function");
   const authTable = Object.keys(
@@ -7799,7 +7624,7 @@ test("ReviewAdmission gets least-privilege licensing IAM while ReviewStatus, Web
   ]);
   expect(JSON.stringify(licenseDynamo[0].Resource)).toContain(authTable);
 
-  for (const prefix of ["ReviewStatus", "Webhook", "PrepareLambda"]) {
+  for (const prefix of ["ReviewStatus", "Webhook"]) {
     const [, fn] = Object.entries(functions).find(([id]) =>
       id.startsWith(prefix),
     )!;

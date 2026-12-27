@@ -2,7 +2,7 @@ import * as cdk from "aws-cdk-lib";
 import * as backup from "aws-cdk-lib/aws-backup";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as ecr from "aws-cdk-lib/aws-ecr";
-import * as iam from "aws-cdk-lib/aws-iam";
+import { LAMBDA_PACKAGES, type LambdaPackage } from "./lambda-code";
 import { LifecycleStack } from "./lifecycle";
 import { reviewBackupVaultName } from "./review-backup";
 import { IMAGE_TARGETS, ImageTarget, ReviewerStack } from "./stack";
@@ -93,33 +93,11 @@ export function releaseStacks(app: cdk.App): {
     imageTagMutability: ecr.TagMutability.IMMUTABLE,
     imageScanOnPush: true,
     removalPolicy: cdk.RemovalPolicy.RETAIN,
-    lifecycleRules: [
-      {
-        rulePriority: 1,
-        tagStatus: ecr.TagStatus.TAGGED,
-        tagPrefixList: ["v"],
-        maxImageCount: 27,
-      },
-      {
-        rulePriority: 2,
-        tagStatus: ecr.TagStatus.UNTAGGED,
-        maxImageCount: 1,
-      },
-    ],
+    // Tagged release images never expire. An image that several releases share
+    // keeps its first push time, so no count or age limit can tell it is still
+    // deployed or needed for a rollback.
+    lifecycleRules: [{ tagStatus: ecr.TagStatus.UNTAGGED, maxImageCount: 1 }],
   });
-  // The application imports this repository and cannot modify its policy.
-  // Declare Lambda pull access here instead of relying on automatic policy edits.
-  repository.addToResourcePolicy(
-    new iam.PolicyStatement({
-      principals: [new iam.ServicePrincipal("lambda.amazonaws.com")],
-      actions: ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
-      conditions: {
-        ArnLike: {
-          "aws:SourceArn": `arn:${assets.partition}:lambda:${assets.region}:${assets.account}:function:*`,
-        },
-      },
-    }),
-  );
   new cdk.CfnOutput(assets, "Bucket", { value: bucket.bucketName });
   new cdk.CfnOutput(assets, "RepositoryName", {
     value: repository.repositoryName,
@@ -144,8 +122,17 @@ export function releaseStacks(app: cdk.App): {
     artifactBucketName: text("ArtifactsBucket"),
     imageRepositoryName: text("ImageRepositoryName"),
     imageDigests: Object.fromEntries(
-      IMAGE_TARGETS.map((target) => [target, text(imageParameter(target))]),
+      IMAGE_TARGETS.map((target) => [
+        target,
+        text(releaseParameter(target, "Digest")),
+      ]),
     ) as Record<ImageTarget, string>,
+    lambdaCodeSHA256: Object.fromEntries(
+      LAMBDA_PACKAGES.map((name) => [
+        name,
+        text(releaseParameter(name, "Code")),
+      ]),
+    ) as Record<LambdaPackage, string>,
     githubAppId: number("GitHubAppId"),
     githubInstallationId: number("GitHubInstallationId"),
     githubPrivateKeyParameterName:
@@ -167,22 +154,27 @@ export function releaseStacks(app: cdk.App): {
       value: release.valueAsString,
     }).overrideLogicalId("ReleaseID");
   }
-  // Installer updates resubmit every previously deployed parameter name.
-  // Removing a CfnParameter below makes CloudFormation reject the change set.
+  // The installer resubmits every deployed parameter name, but only for the
+  // release already installed. Updates send the target template's parameters.
   for (const name of ["ArtifactsBucket", "ImageRepositoryName"]) {
     strings.set(
       name,
       new cdk.CfnParameter(reviewer, name, { type: "String", minLength: 1 }),
     );
   }
-  for (const target of IMAGE_TARGETS) {
-    const name = imageParameter(target);
+  for (const [name, allowedPattern] of [
+    ...IMAGE_TARGETS.map((target) => [
+      releaseParameter(target, "Digest"),
+      "sha256:[a-f0-9]{64}",
+    ]),
+    ...LAMBDA_PACKAGES.map((name) => [
+      releaseParameter(name, "Code"),
+      "[a-f0-9]{64}",
+    ]),
+  ]) {
     strings.set(
       name,
-      new cdk.CfnParameter(reviewer, name, {
-        type: "String",
-        allowedPattern: "sha256:[a-f0-9]{64}",
-      }),
+      new cdk.CfnParameter(reviewer, name, { type: "String", allowedPattern }),
     );
   }
   for (const name of ["GitHubAppId", "GitHubInstallationId"]) {
@@ -199,11 +191,16 @@ export function releaseStacks(app: cdk.App): {
   return { assets, reviewer };
 }
 
-export function imageParameter(target: ImageTarget): string {
+// The application parameter that pins an image (Digest) or a Lambda package
+// (Code); ReleaseParameters in internal/install/bundle.go supplies the values.
+export function releaseParameter(
+  target: ImageTarget | LambdaPackage,
+  kind: "Digest" | "Code",
+): string {
   return (
     target
       .split("-")
       .map((part) => part[0].toUpperCase() + part.slice(1))
-      .join("") + "Digest"
+      .join("") + kind
   );
 }

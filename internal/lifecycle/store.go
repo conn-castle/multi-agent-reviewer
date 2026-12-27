@@ -82,6 +82,7 @@ type Operation struct {
 	MigrationToken string               `json:"migration_token,omitempty"`
 	MigrationTask  string               `json:"migration_task,omitempty"`
 	Migrated       bool                 `json:"migrated,omitempty"`
+	ZipCleanupDone bool                 `json:"zip_cleanup_done,omitempty"`
 	Checked        bool                 `json:"checked,omitempty"`
 	Failure        string               `json:"failure,omitempty"`
 }

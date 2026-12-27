@@ -25,6 +25,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacode"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -37,11 +38,12 @@ import (
 )
 
 type NativePins struct {
-	WorkerSHA      string               `json:"worker_sha256"`
-	NativeTools    install.NativeRecipe `json:"native_tools"`
-	NativeRecipe   string               `json:"native_recipe"`
-	PreparedImages map[string]string    `json:"prepared_images"`
-	Images         map[string]string    `json:"images"`
+	WorkerSHA      string                          `json:"worker_sha256"`
+	NativeTools    install.NativeRecipe            `json:"native_tools"`
+	NativeRecipe   string                          `json:"native_recipe"`
+	PreparedImages map[string]string               `json:"prepared_images"`
+	Images         map[string]string               `json:"images"`
+	LambdaCode     map[string]install.CodeIdentity `json:"lambda_code"`
 }
 
 type ImageIdentity struct {
@@ -194,7 +196,7 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 		}
 		var bases map[string]string
 		if json.Unmarshal(raw, &bases) != nil || len(bases) != len(install.Targets) {
-			return errors.New("expected nine published base pins")
+			return fmt.Errorf("expected %d published base pins", len(install.Targets))
 		}
 		workerPath, err := os.Executable()
 		if err != nil {
@@ -211,7 +213,7 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 			return err
 		}
 		recipe := install.EmbeddedNativeRecipe()
-		pins := NativePins{WorkerSHA: hex.EncodeToString(hash.Sum(nil)), NativeTools: recipe, NativeRecipe: recipe.ID(), Images: bases, PreparedImages: map[string]string{}}
+		pins := NativePins{WorkerSHA: hex.EncodeToString(hash.Sum(nil)), NativeTools: recipe, NativeRecipe: recipe.ID(), Images: bases, PreparedImages: map[string]string{}, LambdaCode: map[string]install.CodeIdentity{}}
 		alias := ""
 		for _, p := range install.Targets {
 			a, ok := publicImageAlias(bases[p], p)
@@ -252,6 +254,12 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 				return err
 			}
 			pins.PreparedImages[p] = d.String()
+		}
+		for name, raw := range lambdacode.Archives() {
+			pins.LambdaCode[name] = install.IdentifyCode(raw)
+		}
+		if len(pins.LambdaCode) != len(install.LambdaPackages) {
+			return errors.New("this worker was built without the Lambda packages; run cmd/package-lambdas before building it")
 		}
 		result = pins
 	case "prepare-local":

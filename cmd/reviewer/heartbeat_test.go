@@ -401,7 +401,7 @@ func TestReviewClockLogBudget(t *testing.T) {
 			// keep the whole command stream observable.
 			for _, task := range workload.Tasks {
 				stage := map[logbudget.Unit]string{
-					logbudget.Review: "review", logbudget.Normalize: "extract",
+					logbudget.PrepareTask: "prepare", logbudget.Review: "review", logbudget.Normalize: "extract",
 					logbudget.Consolidate: "normalize", logbudget.ConsolidateFailed: "normalize", logbudget.PublishStage: "finalize",
 				}[task.Stage]
 				if stage == "" {
@@ -440,7 +440,7 @@ func TestReviewClockLogBudget(t *testing.T) {
 func measureStageClock(t *testing.T, stage string, duration time.Duration, deadline bool) {
 	t.Helper()
 	// The part each stage's longest step marks in production heartbeats.
-	part := map[string]string{"review": "native_review", "extract": "normalize_source", "normalize": "consolidate_findings", "finalize": "finalize"}[stage]
+	part := map[string]string{"prepare": "commit_snapshot", "review": "native_review", "extract": "normalize_source", "normalize": "consolidate_findings", "finalize": "finalize"}[stage]
 	var logs bytes.Buffer
 	ready, finished := make(chan struct{}), make(chan struct{})
 	ticks, lineWritten, _ := heartbeatStage(t, stage, func(ctx context.Context, _ []byte, _ cloudstage.Host) (cloudstage.Outcome, error) {

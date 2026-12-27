@@ -579,7 +579,7 @@ test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares
   expect(appPolicyIds.size).toBe(4);
   for (const [prefix, resourceType, policyPrefix] of [
     [
-      "HistoryReader",
+      "HistoryAccess",
       "Custom::HistoryReader",
       "HistoryReaderLifecycleKeyPolicy",
     ],

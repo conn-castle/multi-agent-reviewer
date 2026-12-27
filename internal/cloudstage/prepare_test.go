@@ -15,14 +15,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -30,6 +33,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -165,10 +170,14 @@ type recordedAdmissionStore struct {
 	*admissionStore
 	writes     []string
 	failResult error
+	onWrite    func()
 }
 
 func (s *recordedAdmissionStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
 	s.writes = append(s.writes, key)
+	if s.onWrite != nil {
+		s.onWrite()
+	}
 	if s.failResult != nil && strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
 		return s.failResult
 	}
@@ -198,16 +207,14 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 		return stubSnapshot(ctx, req, deps)
 	}
 	ctx, progress := stageprogress.With(t.Context(), false)
-	checked := false
-	out, err := Prepare(ctx, raw, Host{Store: store, Mint: mintedToken, Prepare: snapshot, CheckAlive: func(context.Context) error {
-		checked = true
-		if part := progress.Part.Load(); part == nil || *part != "commit_snapshot" {
-			t.Errorf("pre-upload liveness check heartbeat part = %v", part)
+	store.onWrite = func() {
+		if part := progress.Part.Load(); len(store.writes) == 2 && (part == nil || *part != "commit_snapshot") {
+			t.Errorf("snapshot upload heartbeat part = %v", part)
 		}
-		return nil
-	}})
-	if !checked || progress.Part.Load() != nil {
-		t.Fatal("pre-upload heartbeat did not bracket the upload")
+	}
+	out, err := Prepare(ctx, raw, Host{Store: store, Mint: mintedToken, Prepare: snapshot})
+	if progress.Part.Load() != nil {
+		t.Fatal("upload heartbeat outlived the upload")
 	}
 	if err != nil || out.Status != StatusRecorded || out.Classification != "success" || out.Stage != "prepare" || out.DiagnosticsIncomplete {
 		t.Fatalf("outcome=%+v err=%v", out, err)
@@ -515,6 +522,236 @@ func TestPreparationRetainsReviewRangeWithoutSummary(t *testing.T) {
 				if line["msg"] == "preparation_completion" || strings.Contains(fmt.Sprint(line), "PRIVATE_SCOPE_REASON") {
 					t.Fatalf("stored preparation facts leaked: %v", line)
 				}
+			}
+		})
+	}
+}
+
+func TestPrepareReplaysCommittedRunWithSettings(t *testing.T) {
+	usePrepareWorkRoot(t)
+	memory := &memStore{objects: map[string][]byte{}}
+	store := &probingStore{memStore: memory}
+	document := reviewsettings.Empty()
+	snapshot, err := document.Resolve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Settings.Instances = snapshot.Settings.ReviewerInstances()
+	req := PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", ConsolidationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, Settings: &snapshot}
+	handoff := AdmissionHandoff{Schema: AdmissionSchema, InputSHA256: admissionInputHash(req), RepositoryID: 1, Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
+	raw := putAdmission(t, req, handoff, memory.objects, nil)
+	prepareHost := Host{Store: store, Mint: mintedToken, Prepare: func(ctx context.Context, r prepare.Request, deps prepare.Deps) (prepare.Result, error) {
+		p, err := stubSnapshot(ctx, r, deps)
+		if err != nil {
+			return p, err
+		}
+		p.Manifest.Settings = r.Settings
+		p.ManifestBytes, err = json.Marshal(p.Manifest)
+		if err != nil {
+			return p, err
+		}
+		p.ManifestSize, p.ManifestSHA256 = artifacts.HashBytes(p.ManifestBytes)
+		return p, nil
+	}}
+	if _, err := Prepare(context.Background(), raw, prepareHost); err != nil {
+		t.Fatal(err)
+	}
+	// A committed preparation replays without credentials or new work.
+	replay := Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) {
+		t.Error("replay requested GitHub credentials")
+		return "", errors.New("unexpected credentials")
+	}}
+	if out, err := Prepare(context.Background(), raw, replay); err != nil || out.Classification != "success" {
+		t.Fatalf("settings round trip: %+v %v", out, err)
+	}
+}
+
+func TestPreparationBudgetDoesNotImpersonateOriginalHour(t *testing.T) {
+	for _, kind := range []string{"hour_expired", "stage_expired", "hour_active", "stage_active"} {
+		t.Run(kind, func(t *testing.T) {
+			store := &memStore{objects: map[string][]byte{}}
+			raw := storeAdmission(t, store.objects, nil)
+			end, hour, stageEnd := time.Now().Add(-time.Second), time.Now().Add(time.Hour), time.Now().Add(time.Hour)
+			if strings.HasSuffix(kind, "active") {
+				end = time.Now().Add(30 * time.Millisecond)
+			}
+			if strings.HasPrefix(kind, "hour") {
+				hour = end
+			} else {
+				stageEnd = end
+			}
+			t.Setenv("MAR_PREPARATION_DEADLINE", stageEnd.Format(time.RFC3339Nano))
+			ctx, cancel := WithExecutionDeadline(context.Background(), hour)
+			defer cancel()
+			host := Host{Store: store, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) { <-ctx.Done(); return "", ctx.Err() }}
+			out, err := Prepare(ctx, raw, host)
+			if err == nil {
+				t.Fatal("expired preparation succeeded")
+			}
+			if strings.HasPrefix(kind, "hour") && (out.Classification != "timed_out" || out.Phase != "execution_deadline") {
+				t.Fatalf("hour cause lost: %+v %v", out, err)
+			}
+			if strings.HasPrefix(kind, "stage") && out.Phase == "execution_deadline" {
+				t.Fatalf("stage impersonated hour: %+v %v", out, err)
+			}
+		})
+	}
+}
+
+func TestPrepareCommandRetainsCancellationAndHourCause(t *testing.T) {
+	for _, kind := range []string{"cancel", "stage", "hour"} {
+		t.Run(kind, func(t *testing.T) {
+			usePrepareWorkRoot(t)
+			store := &memStore{objects: map[string][]byte{}}
+			raw := storeAdmission(t, store.objects, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var timerCancel context.CancelFunc
+			host := Host{
+				Store: store,
+				Mint:  mintedToken,
+				Prepare: func(ctx context.Context, _ prepare.Request, _ prepare.Deps) (prepare.Result, error) {
+					cmd := exec.CommandContext(ctx, "sleep", "60")
+					cmd.Env = []string{}
+					if err := cmd.Start(); err != nil {
+						return prepare.Result{}, err
+					}
+					if kind == "cancel" {
+						cancel()
+					}
+					return prepare.Result{}, cmd.Wait() // plain exec.ExitError, no githubcli wrapper
+				},
+			}
+			if kind != "cancel" {
+				cause := errStageDeadline
+				if kind == "hour" {
+					cause = ErrExecutionDeadline
+				}
+				ctx, timerCancel = context.WithTimeoutCause(ctx, 30*time.Millisecond, cause)
+				defer timerCancel()
+			}
+			out, err := Prepare(ctx, raw, host)
+			want := context.DeadlineExceeded
+			if kind == "cancel" {
+				want = context.Canceled
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("killed command lost context errno: %+v %v", out, err)
+			}
+			if kind == "hour" && (!errors.Is(err, ErrExecutionDeadline) || out.Phase != "execution_deadline" || out.Classification != "timed_out") {
+				t.Fatalf("killed command lost actual hour cause: %+v %v", out, err)
+			}
+		})
+	}
+}
+
+func TestPreparePermissionBeforeCleanupCannotBecomeHourTimeout(t *testing.T) {
+	usePrepareWorkRoot(t)
+	store := &memStore{objects: map[string][]byte{}}
+	raw := storeAdmission(t, store.objects, nil)
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, ErrExecutionDeadline)
+	defer cancel()
+	permission := &os.PathError{Op: "open", Path: "prepare config", Err: syscall.EACCES}
+	live := false
+	out, err := Prepare(ctx, raw, Host{
+		Store: store,
+		Mint:  mintedToken,
+		Prepare: func(ctx context.Context, _ prepare.Request, _ prepare.Deps) (prepare.Result, error) {
+			live = ctx.Err() == nil
+			<-ctx.Done() // cleanup outlives the earlier permission error
+			return prepare.Result{}, permission
+		},
+	})
+	if !live || !errors.Is(err, syscall.EACCES) || errors.Is(err, ErrExecutionDeadline) || out.Classification == "timed_out" || out.Phase != "prepare_snapshot" {
+		t.Fatalf("independent prepare permission cause lost: live=%t out=%+v err=%v", live, out, err)
+	}
+}
+
+// The facts GitHub reported during preparation are stored beside the result
+// they are bound to. They are optional: losing them never fails a review.
+func TestPrepareRecordsPullRequestFacts(t *testing.T) {
+	repo := t.TempDir()
+	run := diagnosticGitRunner(t)("")
+	git := func(args ...string) string {
+		out, err := run(t.Context(), "git", args, githubcli.RunOpts{Dir: repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init")
+	for _, content := range []string{"base", "head"} {
+		if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "file.txt")
+		git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-m", content)
+	}
+	base, head := git("rev-parse", "HEAD^"), git("rev-parse", "HEAD")
+	git("update-ref", "refs/pull/3/head", head)
+	credential := "ghp_" + strings.Repeat("A", 36)
+	for _, tc := range []struct {
+		name  string
+		facts map[string]any
+		fail  bool
+		saved bool
+	}{
+		{name: "reported", facts: map[string]any{"title": credential, "user": map[string]any{"id": 7, "login": "octocat"}}, saved: true},
+		{name: "none reported"},
+		{name: "write failed", facts: map[string]any{"title": "Change"}, fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usePrepareWorkRoot(t)
+			records := captureStageLogs(t)
+			store := &admissionStore{memStore: memStore{objects: map[string][]byte{}}}
+			req := admissionRequest()
+			raw := putAdmission(t, req, AdmissionHandoff{Schema: AdmissionSchema, InputSHA256: admissionInputHash(req), RepositoryID: 42,
+				Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: head, Base: base}}, store.objects, nil)
+			key := artifacts.RunPrefix(req.RunID) + "/" + artifacts.PrepareDescriptionPath
+			if tc.fail {
+				store.objects[key] = []byte("another observation")
+			}
+			pull := map[string]any{"head": map[string]any{"sha": head}, "base": map[string]any{"sha": base}}
+			maps.Copy(pull, tc.facts)
+			github := func(ctx context.Context, name string, args []string, opts githubcli.RunOpts) ([]byte, error) {
+				if name == "git" {
+					return run(ctx, name, args, opts)
+				}
+				body := any(pull)
+				if args[len(args)-1] == "repos/acme/widget" {
+					body = map[string]any{"id": 42, "full_name": "acme/widget"}
+				}
+				encoded, err := json.Marshal(body)
+				return append([]byte("HTTP/2.0 200 OK\r\nX-GitHub-Request-Id: test\r\n\r\n"), encoded...), err
+			}
+			out, err := Prepare(t.Context(), raw, Host{Store: store, Mint: mintedToken, Prepare: func(ctx context.Context, r prepare.Request, deps prepare.Deps) (prepare.Result, error) {
+				deps.Run, deps.RemoteURL = github, func(string, string) string { return repo }
+				return prepare.Prepare(ctx, r, deps)
+			}})
+			if err != nil || out.Status != StatusRecorded {
+				t.Fatalf("outcome=%+v err=%v", out, err)
+			}
+			if tc.fail {
+				if onlyRecord(t, records(), "review_description_not_recorded")["level"] != "WARN" {
+					t.Fatal("lost description was not reported")
+				}
+				return
+			}
+			body, stored := store.objects[key]
+			if stored != tc.saved {
+				t.Fatalf("description stored=%t: %s", stored, body)
+			}
+			if !stored {
+				return
+			}
+			d, err := reviewrecord.DecodeDescription(body)
+			if err != nil || d.AuthorLogin == nil || *d.AuthorLogin != "octocat" || d.Unavailable["title"] != "withheld" || bytes.Contains(body, []byte(credential)) {
+				t.Fatalf("description=%s err=%v", body, err)
+			}
+			loaded, _, err := stage.DecodePrepareResult(store.objects[artifacts.RunPrefix(req.RunID)+"/"+artifacts.PrepareResultPath], req.RunID)
+			size, sum := artifacts.HashBytes(loaded.Raw)
+			if err != nil || d.RunManifest != (manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: size, SHA256: sum}) {
+				t.Fatalf("description names manifest %+v, stored %d %s (%v)", d.RunManifest, size, sum, err)
 			}
 		})
 	}

@@ -9,7 +9,10 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -87,12 +90,13 @@ type fakeCloud struct {
 	backupCalls []*backup.StartBackupJobInput
 	calls       []string
 	unhealthy   string
-	unreadable  error  // DescribeStacks fails with it
-	busy        int    // the next busy deletes fail with InvalidChangeSetStatus
-	describeErr error  // DescribeChangeSet fails with it
-	onBackup    func() // runs after each StartBackupJob
-	lag         string // this stack's next execution is accepted but still reads AVAILABLE
-	stall       bool   // DescribeChangeSet answers only when its context ends
+	unreadable  error              // DescribeStacks fails with it
+	busy        int                // the next busy deletes fail with InvalidChangeSetStatus
+	describeErr error              // DescribeChangeSet fails with it
+	onBackup    func()             // runs after each StartBackupJob
+	onUpdated   func(stack string) // runs after a stack update completes
+	lag         string             // this stack's next execution is accepted but still reads AVAILABLE
+	stall       bool               // DescribeChangeSet answers only when its context ends
 }
 
 const fakeAssetsDeploymentRole = "arn:aws:iam::111122223333:role/MultiAgentReviewer-AssetsDeploymentRole12345678-fixture"
@@ -100,7 +104,7 @@ const fakeAssetsDeploymentRole = "arn:aws:iam::111122223333:role/MultiAgentRevie
 func newFakeCloud(installed string) *fakeCloud {
 	f := &fakeCloud{stacks: map[string]*ct.Stack{}, changeSets: map[string]*changeSet{}, planned: map[string][]ct.Change{}, jobs: map[string]bt.BackupJobState{}}
 	for _, name := range []string{"MarAssets", "MultiAgentReviewer", LifecycleStack} {
-		f.stacks[name] = &ct.Stack{StackName: aws.String(name), StackId: aws.String("arn:aws:cloudformation:us-east-1:111122223333:stack/" + name + "/id"), StackStatus: ct.StackStatusUpdateComplete, CreationTime: aws.Time(time.Unix(1, 0)), Parameters: []ct.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(installed)}, {ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}}, Outputs: []ct.Output{{OutputKey: aws.String("RepositoryUri"), OutputValue: aws.String("111122223333.dkr.ecr.us-east-1.amazonaws.com/mar")}, {OutputKey: aws.String("LifecycleSchemaReceipt"), OutputValue: aws.String("initialization/old.json")}}}
+		f.stacks[name] = &ct.Stack{StackName: aws.String(name), StackId: aws.String("arn:aws:cloudformation:us-east-1:111122223333:stack/" + name + "/id"), StackStatus: ct.StackStatusUpdateComplete, CreationTime: aws.Time(time.Unix(1, 0)), Parameters: []ct.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(installed)}, {ParameterKey: aws.String("ArtifactsBucket"), ParameterValue: aws.String("bucket")}}, Outputs: []ct.Output{{OutputKey: aws.String("RepositoryUri"), OutputValue: aws.String("111122223333.dkr.ecr.us-east-1.amazonaws.com/mar")}, {OutputKey: aws.String("Bucket"), OutputValue: aws.String("assets-bucket")}, {OutputKey: aws.String("LifecycleSchemaReceipt"), OutputValue: aws.String("initialization/old.json")}}}
 	}
 	app := f.stacks["MultiAgentReviewer"]
 	app.Outputs = append(app.Outputs, ct.Output{OutputKey: aws.String("AssetsDeploymentRoleArn"), OutputValue: aws.String(fakeAssetsDeploymentRole)})
@@ -223,6 +227,9 @@ func (f *fakeCloud) ExecuteChangeSet(_ context.Context, in *cloudformation.Execu
 	cs.execution = ct.ExecutionStatusExecuteComplete
 	s.StackStatus = ct.StackStatusUpdateComplete
 	s.Parameters[0].ParameterValue = aws.String(cs.release)
+	if f.onUpdated != nil {
+		f.onUpdated(cs.stack)
+	}
 	return &cloudformation.ExecuteChangeSetOutput{}, nil
 }
 
@@ -595,7 +602,7 @@ func TestUpdateRunsSixStepsInOrderAndUpdatesEveryStackIncludingItsOwn(t *testing
 	for _, v := range out.Build {
 		build[v.Name] = v.Value
 	}
-	if build["MAR_RELEASE_SHA256"] != h.target.Release.SHA256 || build["MAR_WORKER_SHA256"] != h.target.Worker.SHA256 || build["MAR_REPOSITORY"] != "111122223333.dkr.ecr.us-east-1.amazonaws.com/mar" {
+	if build["MAR_ARTIFACTS_BUCKET"] != "assets-bucket" || build["MAR_EXPECTED_ACCOUNT"] != "111122223333" || build["MAR_RELEASE_SHA256"] != h.target.Release.SHA256 || build["MAR_WORKER_SHA256"] != h.target.Worker.SHA256 || build["MAR_REPOSITORY"] != "111122223333.dkr.ecr.us-east-1.amazonaws.com/mar" {
 		t.Fatalf("image preparation is not pinned to the accepted release: %+v", build)
 	}
 	// Prepare plans every stack update, which changes nothing, while reviews
@@ -670,13 +677,13 @@ func TestUpdateRunsSixStepsInOrderAndUpdatesEveryStackIncludingItsOwn(t *testing
 				digest = aws.ToString(p.ParameterValue)
 			}
 		}
-		if digest != h.target.ManagementDigest() || !strings.HasSuffix(cs.template, "/lifecycle.json") || cs.release != h.target.BundleID {
+		if digest != h.target.ControllerDigest || !strings.HasSuffix(cs.template, "/lifecycle.json") || cs.release != h.target.BundleID {
 			t.Fatalf("lifecycle stack was not updated to the target: %+v", cs)
 		}
 	}
 	h.through(t, "check", "resume")
 	st = h.state()
-	if !st.AdmissionOpen || !st.WritersOpen || st.Operation.Phase != "complete" || st.Binding.Installed != h.target.BundleID || st.Binding.Version != h.target.Version || st.Binding.ControllerDigest != h.target.ManagementDigest() {
+	if !st.AdmissionOpen || !st.WritersOpen || st.Operation.Phase != "complete" || st.Binding.Installed != h.target.BundleID || st.Binding.Version != h.target.Version || st.Binding.ControllerDigest != h.target.ControllerDigest {
 		t.Fatalf("resume did not reopen reviews and record the release: %+v", st)
 	}
 	for _, s := range h.cloud.stacks {
@@ -686,7 +693,7 @@ func TestUpdateRunsSixStepsInOrderAndUpdatesEveryStackIncludingItsOwn(t *testing
 	}
 }
 
-func TestUpdateRefusesToRemoveOrReplaceDataStores(t *testing.T) {
+func TestUpdateRefusesToRemoveOrReplaceDataStoresAndEndpoints(t *testing.T) {
 	cases := []struct {
 		stack       string
 		kind        string
@@ -701,6 +708,9 @@ func TestUpdateRefusesToRemoveOrReplaceDataStores(t *testing.T) {
 		{"MarAssets", "AWS::Backup::BackupVault", ct.ChangeActionRemove, ""},
 		{"MarAssets", "AWS::Backup::BackupVault", ct.ChangeActionModify, ct.ReplacementTrue},
 		{"MarAssets", "AWS::Backup::BackupVault", ct.ChangeActionModify, ct.ReplacementConditional},
+		{"MultiAgentReviewer", "AWS::Lambda::Url", ct.ChangeActionModify, ct.ReplacementTrue},
+		{"MultiAgentReviewer", "AWS::Lambda::Url", ct.ChangeActionModify, ct.ReplacementConditional},
+		{LifecycleStack, "AWS::Lambda::Url", ct.ChangeActionRemove, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.kind+"/"+string(c.action)+string(c.replacement), func(t *testing.T) {
@@ -712,7 +722,7 @@ func TestUpdateRefusesToRemoveOrReplaceDataStores(t *testing.T) {
 			// reviews pause or any backup starts.
 			_, e := h.step("pause")
 			if e == nil || !strings.HasPrefix(e.Error(), "Update failed: update refused") || !strings.Contains(e.Error(), c.kind) {
-				t.Fatalf("data-store change accepted: %v", e)
+				t.Fatalf("change accepted: %v", e)
 			}
 			if !h.state().AdmissionOpen || len(h.cloud.backupCalls) != 0 {
 				t.Fatal("reviews paused or backups started despite the refusal")
@@ -742,6 +752,18 @@ func TestUpdateRefusesToRemoveOrReplaceDataStores(t *testing.T) {
 	}
 	if e := DataStoreChanges("MultiAgentReviewer", safe); e != nil {
 		t.Fatal(e)
+	}
+	// An ordinary update changes the code behind a Function URL, not its address.
+	function := &ct.ResourceChange{Action: ct.ChangeActionModify, Replacement: ct.ReplacementFalse, ResourceType: aws.String("AWS::Lambda::Function"), LogicalResourceId: aws.String("Webhook"), PhysicalResourceId: aws.String("webhook")}
+	url := &ct.ResourceChange{Action: ct.ChangeActionModify, Replacement: ct.ReplacementConditional, ResourceType: aws.String("AWS::Lambda::Url"), LogicalResourceId: aws.String("WebhookUrl"), Details: []ct.ResourceChangeDetail{{
+		CausingEntity: aws.String("Webhook.Arn"), ChangeSource: ct.ChangeSourceResourceAttribute, Evaluation: ct.EvaluationTypeDynamic,
+		Target: &ct.ResourceTargetDefinition{Attribute: ct.ResourceAttributeProperties, Name: aws.String("TargetFunctionArn"), RequiresRecreation: ct.RequiresRecreationAlways}}}}
+	if e := EndpointChanges("MultiAgentReviewer", []ct.Change{{ResourceChange: function}, {ResourceChange: url}}); e != nil {
+		t.Fatal(e)
+	}
+	function.Replacement = ct.ReplacementTrue
+	if e := EndpointChanges("MultiAgentReviewer", []ct.Change{{ResourceChange: function}, {ResourceChange: url}}); e == nil {
+		t.Fatal("replacing the function behind an endpoint was accepted")
 	}
 }
 
@@ -2226,5 +2248,318 @@ func TestChangeParametersPreservesLegacyRecoveryKey(t *testing.T) {
 	got, err = changeParameters(template, []ct.Parameter{{ParameterKey: aws.String("LegacyRecoveryKey"), ParameterValue: aws.String("false")}}, nil, "")
 	if err != nil || len(got) != 1 || aws.ToString(got[0].ParameterKey) != "LegacyRecoveryKey" || !aws.ToBool(got[0].UsePreviousValue) {
 		t.Fatalf("expected LegacyRecoveryKey UsePreviousValue=true, got %+v %v", got, err)
+	}
+}
+
+// zipMigration is the operator's move on the harness: updating a stack gives
+// its Function URLs new hosts.
+func (h *harness) zipMigration() (ZipMigration, *[]string) {
+	log := &[]string{}
+	address := func(stack string, names ...string) {
+		s := h.cloud.find(stack)
+		for _, name := range names {
+			s.Outputs = slices.DeleteFunc(s.Outputs, func(o ct.Output) bool { return aws.ToString(o.OutputKey) == name })
+			s.Outputs = append(s.Outputs, ct.Output{OutputKey: aws.String(name), OutputValue: aws.String("https://zip-" + strings.ToLower(name) + ".test/")})
+		}
+	}
+	h.cloud.onUpdated = func(stack string) {
+		switch stack {
+		case LifecycleStack:
+			address(stack, "LifecycleUrl")
+		case "MultiAgentReviewer":
+			address(stack, "ManagementUrl", "WebhookUrl")
+		}
+	}
+	for _, stack := range []string{LifecycleStack, "MultiAgentReviewer"} {
+		h.cloud.planned[stack] = []ct.Change{{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionModify, Replacement: ct.ReplacementTrue, ResourceType: aws.String("AWS::Lambda::Url"), LogicalResourceId: aws.String("Url")}}}
+	}
+	h.cloud.onBackup = h.cloud.complete
+	h.updater.NewAddresses, h.updater.Signals = true, nil
+	record := func(entry string) func(context.Context) error {
+		return func(context.Context) error { *log = append(*log, entry); return nil }
+	}
+	return ZipMigration{Updater: h.updater,
+		Is:      func(c Candidate) bool { return c.BundleID == h.target.BundleID },
+		Done:    func(context.Context) (bool, error) { return h.state().Binding.Installed == h.target.BundleID, nil },
+		Target:  func(context.Context, State) (Candidate, error) { return h.target, nil },
+		Prepare: func(ctx context.Context, _ State, _ Candidate) error { return record("prepare")(ctx) },
+		Grant:   record("grant"), Revoke: record("revoke"), Cleanup: record("cleanup"),
+		Replay: func(context.Context) (string, error) { return "replay", nil },
+		Moved:  func(ctx context.Context, b Binding) error { return record("moved " + b.Origin)(ctx) },
+		Sleep:  func(_ context.Context, d time.Duration) error { h.clock = h.clock.Add(d); return nil },
+		Report: func(message string) {
+			if strings.Contains(message, "https://") {
+				*log = append(*log, message)
+			}
+		},
+	}, log
+}
+
+func withInstalledAddresses(h *harness) {
+	for stack, names := range map[string]map[string]string{LifecycleStack: {"LifecycleUrl": h.state().Binding.Origin}, "MultiAgentReviewer": {"ManagementUrl": h.state().Binding.ManagementOrigin, "WebhookUrl": h.state().Binding.WebhookOrigin}} {
+		for name, value := range names {
+			h.cloud.find(stack).Outputs = append(h.cloud.find(stack).Outputs, ct.Output{OutputKey: aws.String(name), OutputValue: aws.String(value + "/")})
+		}
+	}
+	h.store.state.Binding.ReplayFunction = "replay"
+}
+
+func (h *harness) stackCalls() string {
+	return strings.Join(slices.DeleteFunc(slices.Clone(h.cloud.calls), func(c string) bool {
+		return !strings.HasPrefix(c, "plan ") && !strings.HasPrefix(c, "execute ")
+	}), ", ")
+}
+
+func TestZipMigrationFinishesAndRecordsAddressesAfterEachInterruption(t *testing.T) {
+	const all = "plan MultiAgentReviewerLifecycle, execute MultiAgentReviewerLifecycle, plan MultiAgentReviewer, execute MultiAgentReviewer, plan MarAssets, execute MarAssets"
+	for _, c := range []struct {
+		name      string
+		interrupt func(*harness, *ZipMigration)
+		repair    func(*harness, *ZipMigration)
+		// after the interruption
+		open       bool
+		phase      string
+		management string
+	}{
+		{name: "uninterrupted"},
+		{"application rolls back", func(h *harness, _ *ZipMigration) {
+			h.cloud.rollback, h.cloud.rolledBack = "MultiAgentReviewer", ct.StackStatusUpdateRollbackComplete
+		}, func(h *harness, _ *ZipMigration) { h.cloud.rollback = "" }, true, "failed", "https://dashboard.test"},
+		{"assets roll back", func(h *harness, _ *ZipMigration) {
+			h.cloud.rollback, h.cloud.rolledBack = "MarAssets", ct.StackStatusUpdateRollbackComplete
+		}, func(h *harness, _ *ZipMigration) { h.cloud.rollback = "" }, true, "failed", "https://zip-managementurl.test"},
+		{"new addresses not saved", func(_ *harness, m *ZipMigration) {
+			moved := m.Moved
+			m.Moved = func(ctx context.Context, b Binding) error {
+				if b.ManagementOrigin != "https://dashboard.test" {
+					return errors.New("SSM unavailable")
+				}
+				return moved(ctx, b)
+			}
+		}, func(h *harness, m *ZipMigration) {
+			fresh, _ := h.zipMigration()
+			m.Moved = fresh.Moved
+		}, false, "running", "https://dashboard.test"},
+		{"new webhook unhealthy", func(h *harness, _ *ZipMigration) { h.cloud.unhealthy = "https://zip-webhookurl.test" },
+			func(h *harness, _ *ZipMigration) { h.cloud.unhealthy = "" }, false, "checks_failed", "https://zip-managementurl.test"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			withInstalledAddresses(h)
+			m, log := h.zipMigration()
+			if c.interrupt != nil {
+				c.interrupt(h, &m)
+				if e := m.Run(context.Background()); e == nil {
+					t.Fatal("interruption reported success")
+				}
+				if st := h.state(); st.AdmissionOpen != c.open || st.Operation.Phase != c.phase || st.Binding.ManagementOrigin != c.management || st.Binding.Origin != "https://zip-lifecycleurl.test" || st.Binding.Installed == h.target.BundleID || slices.Contains(*log, "cleanup") {
+					t.Fatalf("after the interruption: open=%v %+v %+v %v", st.AdmissionOpen, st.Operation, st.Binding, *log)
+				}
+				// A stack that is still changing reads packages with it.
+				if revoked := slices.Contains(*log, "revoke"); revoked != (c.phase != "running") {
+					t.Fatalf("temporary permission after %s: %v", c.phase, *log)
+				}
+				if c.phase == "failed" {
+					h.requireOperator(t)
+				}
+				c.repair(h, &m)
+			}
+			if e := m.Run(context.Background()); e != nil {
+				t.Fatal(e)
+			}
+			st := h.state()
+			b := st.Binding
+			if !st.AdmissionOpen || !st.WritersOpen || st.Operation.Phase != "complete" || b.Installed != h.target.BundleID || b.ControllerDigest != h.target.ControllerDigest || b.Origin != "https://zip-lifecycleurl.test" || b.ManagementOrigin != "https://zip-managementurl.test" || b.WebhookOrigin != "https://zip-webhookurl.test" {
+				t.Fatalf("after the move: %+v %+v", st.Operation, b)
+			}
+			if c.name == "uninterrupted" {
+				if got := h.stackCalls(); got != all {
+					t.Fatalf("stacks: %s", got)
+				}
+				// The GitHub App's addresses are printed once, when none is stale.
+				l := *log
+				if len(l) != 7 || strings.Join(slices.Concat(l[:4], l[5:]), ", ") != "grant, prepare, moved https://zip-lifecycleurl.test, moved https://zip-lifecycleurl.test, revoke, cleanup" {
+					t.Fatalf("log: %q", l)
+				}
+				for _, address := range []string{"https://zip-managementurl.test\n", "https://zip-managementurl.test/auth/callback", "https://zip-lifecycleurl.test/auth/callback", "https://zip-managementurl.test/github/install/callback", "https://zip-webhookurl.test"} {
+					if !strings.Contains(l[4], address) {
+						t.Errorf("address %q is not in: %s", address, l[4])
+					}
+				}
+			}
+		})
+	}
+}
+
+func (h *harness) requireOperator(t *testing.T) {
+	t.Helper()
+	page, before := h.page(nil), h.state()
+	if body := h.get(t, page, "/"); strings.Contains(body, "Start update") || !strings.Contains(body, "migrate-lambdas-to-zip") {
+		t.Fatal("update page did not direct the owner to finish the migration")
+	}
+	if w := h.post(t, page, "start", 1); w.Code != 409 || h.state().Revision != before.Revision {
+		t.Fatalf("browser bypassed operator cleanup: %d %s", w.Code, w.Body.String())
+	}
+	if e := h.controller().Start(context.Background(), 1, Readiness(before, h.target), h.target); e == nil || !strings.Contains(e.Error(), "migrate-lambdas-to-zip") {
+		t.Fatalf("controller did not require operator cleanup: %v", e)
+	}
+}
+
+func TestZipMigrationRetriesACleanupAfterANewerReleaseIsPublished(t *testing.T) {
+	h := newHarness(t)
+	withInstalledAddresses(h)
+	m, log := h.zipMigration()
+	cleanup := m.Cleanup
+	m.Cleanup = func(context.Context) error { return errors.New("throttled") }
+	if e := m.Run(context.Background()); e == nil || h.state().Operation.Phase != "complete" {
+		t.Fatalf("failed cleanup: %v %+v", e, h.state().Operation)
+	}
+	h.requireOperator(t)
+	m.Cleanup = cleanup
+	m.Target = func(context.Context, State) (Candidate, error) {
+		return Candidate{}, errors.New("the next release needs another worker")
+	}
+	*log, h.cloud.calls = nil, nil
+	done := m.Done
+	m.Done = func(context.Context) (bool, error) { return true, errors.New("throttled") }
+	if e := m.Run(context.Background()); e == nil || len(*log) != 0 {
+		t.Fatalf("a move of unknown state was taken as finished: %v %v", e, *log)
+	}
+	m.Done = done
+	if e := m.Run(context.Background()); e != nil || strings.Join(*log, ", ") != "revoke, cleanup" || h.stackCalls() != "" {
+		t.Fatalf("cleanup retry: %v %v %s", e, *log, h.stackCalls())
+	}
+	if !strings.Contains(h.get(t, h.page(nil), "/"), "Start update") {
+		t.Fatal("cleanup did not release the update page")
+	}
+}
+
+func TestZipMigrationAndUpdatePageLeaveEachOthersUpdatesAlone(t *testing.T) {
+	h := newHarness(t)
+	h.start(t)
+	m, log := h.zipMigration()
+	if e := m.Run(context.Background()); e == nil || len(*log) != 0 || len(h.cloud.calls) != 0 {
+		t.Fatalf("took over the page's update: %v %v %v", e, *log, h.cloud.calls)
+	}
+	h.store.state.Operation.Execution = operatorExecution + "id-1"
+	h.clock = h.clock.Add(time.Hour)
+	if changed, e := h.controller().Launched(context.Background(), h.state()); changed || e != nil || h.state().Operation.Phase != "running" {
+		t.Fatalf("the update page ended the operator's move: %v %v", changed, e)
+	}
+	// The page cannot finish the move's cleanup, so it must not retry its checks.
+	h.store.state.Operation.Phase, h.store.state.Operation.Step = "checks_failed", "check"
+	page, before := h.page(nil), h.state()
+	if body := h.get(t, page, "/"); strings.Contains(body, "Run checks again") || !strings.Contains(body, "run the migrate-lambdas-to-zip command again") {
+		t.Fatalf("the update page does not direct the owner to the command: %s", body)
+	}
+	launched := len(h.sfn.inputs)
+	if w := h.post(t, page, "retry-checks", 1); w.Code != 409 || !strings.Contains(w.Body.String(), "migrate-lambdas-to-zip") || len(h.sfn.inputs) != launched || h.state().Revision != before.Revision {
+		t.Fatalf("the update page retried the operator's checks: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// awsHTTP answers AWS API requests by "METHOD path" or, for CloudFormation
+// and IAM, by "Action name". It keeps the last form sent for each action.
+type awsHTTP struct {
+	answers map[string]string
+	deleted []string
+	forms   map[string]url.Values
+}
+
+func (a *awsHTTP) RoundTrip(r *http.Request) (*http.Response, error) {
+	key := r.Method + " " + r.URL.Path
+	if strings.HasPrefix(r.URL.Host, "cloudformation.") || strings.HasPrefix(r.URL.Host, "iam.") {
+		raw, _ := io.ReadAll(r.Body)
+		form, _ := url.ParseQuery(string(raw))
+		if a.forms == nil {
+			a.forms = map[string]url.Values{}
+		}
+		a.forms[form.Get("Action")] = form
+		key = form.Get("Action") + " " + form.Get("StackName") + form.Get("RoleName")
+	}
+	if name, ok := strings.CutPrefix(key, "DELETE /2015-03-31/functions/"); ok {
+		a.deleted = append(a.deleted, name)
+		return &http.Response{StatusCode: 204, Body: http.NoBody, Header: http.Header{}, Request: r}, nil
+	}
+	answer, ok := a.answers[key]
+	if !ok {
+		return nil, errors.New("unexpected request " + key)
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(answer)), Header: http.Header{}, Request: r}, nil
+}
+
+func (a *awsHTTP) client() *AWS {
+	return NewAWS(aws.Config{Region: "us-east-1", HTTPClient: &http.Client{Transport: a}, Credentials: aws.AnonymousCredentials{}}, func(key string) string {
+		return map[string]string{"MAR_DEPLOYMENT_ROLE": "arn:aws:iam::111122223333:role/deployment"}[key]
+	})
+}
+
+func TestZipMigrationKeepsReleaseImagesThroughTheAssetsStack(t *testing.T) {
+	template := func(policy, other string) string {
+		return string(mustJSON(map[string]any{"Resources": map[string]any{"Bucket": map[string]any{"Type": "AWS::S3::Bucket", "Metadata": other},
+			"Images": map[string]any{"Type": "AWS::ECR::Repository", "Properties": map[string]any{"LifecyclePolicy": map[string]any{"LifecyclePolicyText": policy}}}}}))
+	}
+	assets := &ct.Stack{StackName: aws.String("MarAssets"), StackId: aws.String("assets-id"), StackStatus: ct.StackStatusUpdateComplete, Parameters: []ct.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String("old")}}}
+	for installed, updates := range map[string]bool{"27 images": true, "untagged only": false} {
+		transport := &awsHTTP{answers: map[string]string{
+			"GetTemplate assets-id":    `<GetTemplateResponse><GetTemplateResult><TemplateBody><![CDATA[` + template(installed, "installed") + `]]></TemplateBody></GetTemplateResult></GetTemplateResponse>`,
+			"UpdateStack assets-id":    `<UpdateStackResponse><UpdateStackResult/></UpdateStackResponse>`,
+			"DescribeStacks assets-id": `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackStatus>UPDATE_COMPLETE</StackStatus></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`}}
+		if e := transport.client().keepImages(context.Background(), assets, []byte(template("untagged only", "target"))); e != nil {
+			t.Fatal(e)
+		}
+		form, updated := transport.forms["UpdateStack"]
+		if updated != updates || updates && (form.Get("TemplateBody") != template("untagged only", "installed") || form.Get("Parameters.member.1.ParameterKey") != "ReleaseID" || form.Get("Parameters.member.1.UsePreviousValue") != "true") {
+			t.Errorf("%s: %v", installed, form)
+		}
+	}
+}
+
+func TestZipMigrationTemporaryPermissionReadsOnlyLambdaPackages(t *testing.T) {
+	transport := &awsHTTP{answers: map[string]string{
+		"DescribeStacks MarAssets":    `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>artifacts</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`,
+		"PutRolePolicy deployment":    `<PutRolePolicyResponse/>`,
+		"DeleteRolePolicy deployment": `<DeleteRolePolicyResponse/>`}}
+	m := MigrateToZip(transport.client(), nil, "", nil, nil)
+	if e := errors.Join(m.Grant(context.Background()), m.Revoke(context.Background())); e != nil {
+		t.Fatal(e)
+	}
+	granted := transport.forms["PutRolePolicy"]
+	if granted.Get("PolicyDocument") != `{"Statement":[{"Action":["s3:GetObject","s3:GetObjectVersion"],"Effect":"Allow","Resource":"arn:aws:s3:::artifacts/lambda-code/*"}],"Version":"2012-10-17"}` || granted.Get("PolicyName") == "" || granted.Get("PolicyName") != transport.forms["DeleteRolePolicy"].Get("PolicyName") {
+		t.Fatalf("granted %v, removed %v", granted, transport.forms["DeleteRolePolicy"])
+	}
+}
+
+func TestZipMigrationDeletesOnlyTheFunctionsItReplaced(t *testing.T) {
+	const functions = `{"Functions":[
+		{"FunctionName":"MultiAgentReviewer-Webhook","FunctionArn":"app-id","PackageType":"Image"},
+		{"FunctionName":"MultiAgentReviewerLifecycle-Image","FunctionArn":"lifecycle-id","PackageType":"Image"},
+		{"FunctionName":"MultiAgentReviewerLifecycle-Zip","FunctionArn":"lifecycle-id","PackageType":"Zip"},
+		{"FunctionName":"MultiAgentReviewerSetup-StatusReporter","FunctionArn":"setup-id","PackageType":"Zip"},
+		{"FunctionName":"MultiAgentReviewer-ByHand","FunctionArn":"untagged","PackageType":"Zip"},
+		{"FunctionName":"Other-Image","FunctionArn":"app-id","PackageType":"Image"}]}`
+	for _, c := range []struct {
+		app, lifecycle string // the function each stack owns
+		deleted        string
+		moved          bool
+	}{
+		{"MultiAgentReviewer-Webhook", "MultiAgentReviewerLifecycle-Zip", "MultiAgentReviewerLifecycle-Image", false},
+		{"replacement", "MultiAgentReviewerLifecycle-Zip", "MultiAgentReviewer-Webhook,MultiAgentReviewerLifecycle-Image", true},
+	} {
+		transport := &awsHTTP{answers: map[string]string{"GET /2015-03-31/functions": functions, "GET /2017-03-31/tags/untagged": `{}`}}
+		for _, stack := range [][3]string{{"MultiAgentReviewer", "app-id", c.app}, {LifecycleStack, "lifecycle-id", c.lifecycle}, {"MultiAgentReviewerSetup", "setup-id"}} {
+			transport.answers["DescribeStacks "+stack[0]] = `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackId>` + stack[1] + `</StackId></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`
+			transport.answers["ListStackResources "+stack[1]] = `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries><member><PhysicalResourceId>` + stack[2] + `</PhysicalResourceId></member></StackResourceSummaries></ListStackResourcesResult></ListStackResourcesResponse>`
+			transport.answers["GET /2017-03-31/tags/"+stack[1]] = `{"Tags":{"aws:cloudformation:stack-id":"` + stack[1] + `"}}`
+		}
+		a := transport.client()
+		moved, e := MigrateToZip(a, nil, "", nil, nil).Done(context.Background())
+		if e != nil || moved != c.moved {
+			t.Errorf("%+v: moved %v, error %v", c, moved, e)
+		}
+		e = a.deleteReplaced(context.Background(), func(string) {})
+		if got := strings.Join(transport.deleted, ","); e != nil || got != c.deleted {
+			t.Errorf("%+v: deleted %q, error %v", c, got, e)
+		}
 	}
 }

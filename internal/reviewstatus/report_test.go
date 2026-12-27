@@ -1133,8 +1133,10 @@ func TestPreparationProgressRequiresEnteredTaskAfterSuccessfulAdmission(t *testi
 		{"admitted but preparation not entered", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}, false},
 		{"preparation without admission", []types.HistoryEvent{entered(1, "Prepare")}, false},
 		{"failed admission", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskFailed), entered(3, "Prepare")}, false},
-		{"capacity fallback running", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare"), ended(4, 3, types.HistoryEventTypeTaskFailed), entered(5, "ReviewMachinePrepareCapacityFallback")}, true},
+		{"earlier release's capacity fallback running", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare"), ended(4, 3, types.HistoryEventTypeTaskFailed), entered(5, "ReviewMachinePrepareCapacityFallback")}, true},
 		{"preparation running", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare")}, true},
+		{"preparation retry waiting", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare"), ended(4, 3, types.HistoryEventTypeTaskFailed), entered(5, "ReviewMachinePrepareRetryWait1")}, true},
+		{"preparation retry running", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare"), ended(4, 3, types.HistoryEventTypeTaskFailed), entered(5, "ReviewMachinePrepareRetry2")}, true},
 		{"preparation retry scheduled", []types.HistoryEvent{entered(1, "Admission"), ended(2, 1, types.HistoryEventTypeTaskSucceeded), entered(3, "Prepare"), ended(4, 3, types.HistoryEventTypeTaskScheduled), ended(5, 4, types.HistoryEventTypeTaskStartFailed), ended(6, 5, types.HistoryEventTypeTaskScheduled)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1356,34 +1358,37 @@ func TestRedriveDeadlineFailureRemainsTimedOutAndPublicationStillWins(t *testing
 
 func TestRedriveECSFailureUsesOriginalHourAndPublicationWins(t *testing.T) {
 	started := time.Now().Add(-2 * time.Hour)
-	for _, afterHour := range []bool{false, true} {
-		for _, published := range []bool{false, true} {
-			h := newHarness(t)
-			h.prepared()
-			h.execution.description.Status = types.ExecutionStatusFailed
-			h.execution.description.StartDate = aws.Time(started)
-			h.execution.description.RedriveDate = aws.Time(time.Now())
-			failedAt := started.Add(time.Hour - time.Second)
-			if afterHour {
-				failedAt = started.Add(time.Hour + time.Second)
-			}
-			h.execution.history = []types.HistoryEvent{
-				entered(1, "ReviewMachinePrepare"),
-				{Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed,
-					Timestamp: aws.Time(failedAt), TaskFailedEventDetails: &types.TaskFailedEventDetails{ResourceType: aws.String("ecs"), Error: aws.String("States.TaskFailed")}},
-			}
-			h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return published, nil }
-			check := h.report(t)
-			want := "failure"
-			if afterHour {
-				want = "timed_out"
-			}
-			if published {
-				want = "success"
-			}
-			if check.Conclusion != want {
-				t.Fatalf("after_hour=%t published=%t conclusion=%s want=%s", afterHour, published, check.Conclusion, want)
-			}
+	for mode := range 8 {
+		afterHour, published, stateTimeout := mode&1 != 0, mode&2 != 0, mode&4 != 0
+		h := newHarness(t)
+		h.prepared()
+		h.execution.description.Status = types.ExecutionStatusFailed
+		h.execution.description.StartDate = aws.Time(started)
+		h.execution.description.RedriveDate = aws.Time(time.Now())
+		failedAt := started.Add(time.Hour - time.Second)
+		if afterHour {
+			failedAt = started.Add(time.Hour + time.Second)
+		}
+		h.execution.history = []types.HistoryEvent{
+			entered(1, "ReviewMachinePrepare"),
+			{Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskFailed,
+				Timestamp: aws.Time(failedAt), TaskFailedEventDetails: &types.TaskFailedEventDetails{ResourceType: aws.String("ecs"), Error: aws.String("States.TaskFailed")}},
+		}
+		if stateTimeout {
+			h.execution.history[1] = types.HistoryEvent{Id: 2, PreviousEventId: 1, Type: types.HistoryEventTypeTaskTimedOut,
+				Timestamp: aws.Time(failedAt), TaskTimedOutEventDetails: &types.TaskTimedOutEventDetails{ResourceType: aws.String("ecs"), Error: aws.String("States.Timeout")}}
+		}
+		h.r.Published = func(context.Context, cloudstage.PrepareRequest) (bool, error) { return published, nil }
+		check := h.report(t)
+		want := "failure"
+		if afterHour {
+			want = "timed_out"
+		}
+		if published {
+			want = "success"
+		}
+		if check.Conclusion != want {
+			t.Fatalf("after_hour=%t published=%t conclusion=%s want=%s", afterHour, published, check.Conclusion, want)
 		}
 	}
 }

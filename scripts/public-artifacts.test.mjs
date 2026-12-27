@@ -275,9 +275,6 @@ test("retained template preserves original identity/trust/ECR scope and enforces
       "antigravity",
       "grok",
       "muse",
-      "webhook",
-      "review-status",
-      "management",
     ].map((t) => "arn:aws:ecr-public::555566667777:repository/mar/" + t),
   );
   for (const name of [

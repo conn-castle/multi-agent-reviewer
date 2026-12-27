@@ -22,7 +22,7 @@ export function bootstrapTemplate(application) {
     const urlID = ref(template.Outputs[output].Value);
     const fnID = ref(all[urlID].Properties.TargetFunctionArn);
     const fn = all[fnID];
-    if (fn.Type !== 'AWS::Lambda::Function' || fn.Properties.PackageType !== 'Image') throw new Error('Bootstrap requires permanent image functions');
+    if (fn.Type !== 'AWS::Lambda::Function' || fn.Properties.PackageType !== 'Zip') throw new Error('Bootstrap requires permanent ZIP functions');
     const role = ref(fn.Properties.Role);
     ref(fn.Properties.LoggingConfig.LogGroup);
     const [policyID, policy] = one('AWS::IAM::Policy', (_, r) => !r.Condition && !JSON.stringify(r.Properties?.PolicyDocument ?? {}).includes('"HasLifecycleKey"') && r.Properties.Roles?.some(r => r.Ref === role));

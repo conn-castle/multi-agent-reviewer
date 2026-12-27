@@ -112,6 +112,8 @@ type Options struct {
 	Installation, Account, Region, ReleaseID, Token, SetupToken, ReleaseSHA, WorkerSHA, Phase, CacheBucket string
 	AdminID                                                                                                int64
 	Callback                                                                                               Callback
+	// LambdaArchives are the Lambda packages the running worker carries.
+	LambdaArchives install.LambdaArchives
 }
 type Callback struct{ RequestID string }
 type Cache struct {
@@ -392,7 +394,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			return err
 		}
 		failureReason = "dashboard_deployment_failed"
-		installOpts := install.Options{Account: opts.Account, Region: opts.Region, LifecycleTemplateBucket: opts.CacheBucket, LogLevel: opts.LogLevel, NativeProgress: func(message string) error { return progress("installing", message) }}
+		installOpts := install.Options{Account: opts.Account, Region: opts.Region, LifecycleTemplateBucket: opts.CacheBucket, LogLevel: opts.LogLevel, LambdaArchives: opts.LambdaArchives, NativeProgress: func(message string) error { return progress("installing", message) }}
 		logctx.Phase(ctx, "plan_bootstrap_stack")
 		if err = install.BrowserPhase(ctx, bundle, installOpts, true); err != nil {
 			var native *install.Error
@@ -497,7 +499,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		return err
 	}
 	failureReason = "review_infrastructure_failed"
-	installOpts := install.Options{Account: opts.Account, Region: opts.Region}
+	installOpts := install.Options{Account: opts.Account, Region: opts.Region, LambdaArchives: opts.LambdaArchives}
 	controls, e := readLifecycle(ctx, p)
 	if e != nil {
 		return e

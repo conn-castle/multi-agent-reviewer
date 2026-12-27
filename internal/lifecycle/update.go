@@ -21,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	ct "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	rdsdatatypes "github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfnt "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
@@ -113,6 +114,9 @@ type Updater struct {
 	Tasks      TaskAPI
 	Migrate    func(context.Context, Binding, *Operation, func() error) (bool, error)
 	KickReplay func(context.Context) error
+	// NewAddresses accepts plans that replace Function URLs. Only the
+	// operator's ZipMigration sets it.
+	NewAddresses bool
 }
 
 // StepInput is one call from the update workflow. Step "wait" parks Token
@@ -448,8 +452,8 @@ func updateLogContext(ctx context.Context, o *Operation) context.Context {
 }
 
 // prepare re-verifies the accepted release, plans the three stack updates
-// (planning changes nothing) and hands image preparation to the CodeBuild job,
-// which runs the target release's worker.
+// (planning changes nothing) and hands image preparation and Lambda package
+// staging to the CodeBuild job, which runs the target release's worker.
 func (u Updater) prepare(ctx context.Context, st, next State) (StepOutput, error) {
 	o := next.Operation
 	if e := u.late(o, "The update workflow had not started preparing the new version", "later"); e != nil {
@@ -467,12 +471,12 @@ func (u Updater) prepare(ctx context.Context, st, next State) (StepOutput, error
 	if e != nil {
 		return StepOutput{}, e
 	}
-	repository := outputs(assets)["RepositoryUri"]
-	if repository == "" {
-		return StepOutput{}, errors.New("the MarAssets stack has no RepositoryUri output")
+	repository, bucket := outputs(assets)["RepositoryUri"], outputs(assets)["Bucket"]
+	if repository == "" || bucket == "" {
+		return StepOutput{}, errors.New("the MarAssets stack has no RepositoryUri or Bucket output")
 	}
 	if len(o.Changes) == 0 {
-		if e = u.plan(ctx, bundle, st, o); e != nil {
+		if e = u.plan(ctx, bundle, st, o, "assets", "application", "lifecycle"); e != nil {
 			return StepOutput{}, e
 		}
 		if _, e = u.save(ctx, st, next); e != nil {
@@ -483,6 +487,7 @@ func (u Updater) prepare(ctx context.Context, st, next State) (StepOutput, error
 		{"MAR_RELEASE_URL", o.Target.Release.URL}, {"MAR_RELEASE_SHA256", o.Target.Release.SHA256}, {"MAR_RELEASE_BYTES", strconv.FormatInt(o.Target.Release.Bytes, 10)},
 		{"MAR_WORKER_URL", o.Target.Worker.URL}, {"MAR_WORKER_SHA256", o.Target.Worker.SHA256}, {"MAR_WORKER_BYTES", strconv.FormatInt(o.Target.Worker.Bytes, 10)},
 		{"MAR_RELEASE_VERSION", o.Target.Version}, {"MAR_BUNDLE_ID", o.Target.BundleID}, {"MAR_REPOSITORY", repository},
+		{"MAR_ARTIFACTS_BUCKET", bucket}, {"MAR_EXPECTED_ACCOUNT", st.Binding.Account},
 	}
 	out := StepOutput{Done: true}
 	for _, v := range vars {
@@ -944,11 +949,12 @@ func (u Updater) wakeHistory(ctx context.Context) {
 	}
 }
 
-// plan creates the three change sets in o. Creating one changes nothing.
-func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *Operation) error {
-	images := map[string]string{}
-	for _, p := range install.ImageParameters(bundle) {
-		images[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
+// plan creates the change sets of the named stacks in o. Creating one changes
+// nothing.
+func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *Operation, names ...string) error {
+	artifacts := map[string]string{}
+	for _, p := range install.ReleaseParameters(bundle) {
+		artifacts[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
 	}
 	application, err := u.stack(ctx, st.Binding.AppStack)
 	if err != nil {
@@ -960,24 +966,29 @@ func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *O
 	if assetsRole == "" {
 		return errors.New("application stack output AssetsDeploymentRoleArn is missing; check the deployed application stack before retrying Update")
 	}
+	assets, err := u.stack(ctx, st.Binding.AssetsStack)
+	if err != nil {
+		return err
+	}
+	lifecycle, err := u.stack(ctx, LifecycleStack)
+	if err != nil {
+		return err
+	}
 	plans := []struct {
-		stack, name, role string
-		template          []byte
-		values            map[string]string
+		stack      *ct.Stack
+		name, role string
+		template   []byte
+		values     map[string]string
 	}{
-		{st.Binding.AssetsStack, "assets", assetsRole, bundle.AssetsTemplate, nil},
-		{st.Binding.AppStack, "application", u.DeploymentRole, bundle.ApplicationTemplate, images},
-		{LifecycleStack, "lifecycle", u.DeploymentRole, bundle.LifecycleTemplate, map[string]string{"ControllerDigest": o.Target.ManagementDigest()}},
+		{assets, "assets", assetsRole, bundle.AssetsTemplate, nil},
+		{application, "application", u.DeploymentRole, bundle.ApplicationTemplate, artifacts},
+		{lifecycle, "lifecycle", u.DeploymentRole, bundle.LifecycleTemplate, map[string]string{"ControllerDigest": o.Target.ControllerDigest, "ArtifactsBucket": outputs(assets)["Bucket"]}},
 	}
 	for _, p := range plans {
-		stack := application
-		if p.name != "application" {
-			var e error
-			stack, e = u.stack(ctx, p.stack)
-			if e != nil {
-				return e
-			}
+		if !slices.Contains(names, p.name) {
+			continue
 		}
+		stack := p.stack
 		if !slices.Contains(stable, stack.StackStatus) {
 			return fmt.Errorf("stack %s is %s; wait until CloudFormation finishes or repair it, then start the update again", aws.ToString(stack.StackName), stack.StackStatus)
 		}
@@ -1042,7 +1053,11 @@ func (u Updater) inspect(ctx context.Context, c StackChange, o *Operation) (stri
 		}
 		in.NextToken = page.NextToken
 	}
-	if e := DataStoreChanges(c.Stack, changes); e != nil {
+	e := DataStoreChanges(c.Stack, changes)
+	if e == nil && !u.NewAddresses {
+		e = EndpointChanges(c.Stack, changes)
+	}
+	if e != nil {
 		return "", errors.New(e.Error() + " " + unchanged(o))
 	}
 	return "ready", nil
@@ -1089,6 +1104,27 @@ func DataStoreChanges(stack string, changes []ct.Change) error {
 			}
 			return fmt.Errorf("update refused: it would %s data store %s (%s) in %s.", verb, aws.ToString(r.LogicalResourceId), aws.ToString(r.ResourceType), stack)
 		}
+	}
+	return nil
+}
+
+// EndpointChanges refuses a plan that removes or might replace a Function URL.
+// GitHub, browsers and the installation's own records hold those addresses, so
+// a new one needs the operator migration in docs/zip-lambda-migration.md.
+func EndpointChanges(stack string, changes []ct.Change) error {
+	for _, change := range changes {
+		r := change.ResourceChange
+		if r == nil || aws.ToString(r.ResourceType) != "AWS::Lambda::Url" || r.Action == ct.ChangeActionAdd {
+			continue
+		}
+		if r.Action == ct.ChangeActionModify && (r.Replacement == ct.ReplacementFalse || install.StableFunctionURL(r, changes)) {
+			continue
+		}
+		verb := "remove"
+		if r.Action == ct.ChangeActionModify {
+			verb = "replace"
+		}
+		return fmt.Errorf("update refused: it would %s endpoint %s (%s) in %s.", verb, aws.ToString(r.LogicalResourceId), aws.ToString(r.ResourceType), stack)
 	}
 	return nil
 }
@@ -1302,7 +1338,7 @@ func (u Updater) resume(ctx context.Context, st, next State) (StepOutput, error)
 	o.Phase, o.Failure = "failed", "The update to "+o.Target.Version+" did not finish: not every stack is at the new version. The checks passed. Reviews were reopened; start the update again."
 	if len(atRelease) == 3 {
 		next.Binding.Installed, next.Binding.Version, next.Binding.Schema = o.Target.BundleID, o.Target.Version, o.Target.Schema
-		next.Binding.ControllerDigest = o.Target.ManagementDigest()
+		next.Binding.ControllerDigest = o.Target.ControllerDigest
 		next.Binding.AppRevision, next.Binding.AssetsRevision = install.StackRevision(stacks[1]), install.StackRevision(stacks[0])
 		o.Phase, o.Failure = "complete", ""
 	}
@@ -1703,6 +1739,9 @@ func (c Controller) Start(ctx context.Context, owner int64, readiness string, ta
 	if st.Operation != nil && !st.Operation.Terminal() {
 		return errors.New("another update is still in progress; reload its status")
 	}
+	if st.Operation.needsOperator() && c.Machine != operatorMachine {
+		return errors.New("finish the move with the migrate-lambdas-to-zip command before starting another update")
+	}
 	if readiness != Readiness(st, target) {
 		return ErrStale
 	}
@@ -1740,6 +1779,9 @@ func (c Controller) RetryChecks(ctx context.Context, owner, revision int64) erro
 	}
 	if st.Revision != revision || st.Operation == nil || st.Operation.Phase != "checks_failed" {
 		return ErrStale
+	}
+	if st.Operation.operatorOwned() && c.Machine != operatorMachine {
+		return errors.New("an operator is moving this installation to ZIP functions; run the migrate-lambdas-to-zip command again instead")
 	}
 	next := st
 	o := *st.Operation
@@ -1795,7 +1837,7 @@ func (c Controller) run(ctx context.Context, st, next State, checks bool) error 
 // the state changed; an error means the execution could not be read.
 func (c Controller) Launched(ctx context.Context, st State) (bool, error) {
 	o := st.Operation
-	if o == nil || o.Phase != "running" || c.now().Sub(o.Updated) < launchGrace || c.SFN == nil {
+	if o == nil || o.Phase != "running" || o.operatorOwned() || c.now().Sub(o.Updated) < launchGrace || c.SFN == nil {
 		return false, nil
 	}
 	out, e := c.SFN.DescribeExecution(ctx, &sfn.DescribeExecutionInput{ExecutionArn: aws.String(o.Execution)})
@@ -1822,9 +1864,10 @@ func (c Controller) Launched(ctx context.Context, st State) (bool, error) {
 }
 
 // RunPrepare is the update's CodeBuild job, run by the target release's
-// worker: it downloads and verifies the accepted release, then prepares every
-// image in the private repository with the same loop as first installation.
-func RunPrepare(ctx context.Context, cfg aws.Config, getenv func(string) string) error {
+// worker: it downloads and verifies the accepted release, stages the Lambda
+// packages the worker carries, then prepares every image in the private
+// repository, all as first installation does.
+func RunPrepare(ctx context.Context, cfg aws.Config, archives install.LambdaArchives, getenv func(string) string) error {
 	size := func(key string) int64 { n, _ := strconv.ParseInt(getenv(key), 10, 64); return n }
 	target := Candidate{
 		Version: getenv("MAR_RELEASE_VERSION"), BundleID: getenv("MAR_BUNDLE_ID"),
@@ -1836,9 +1879,19 @@ func RunPrepare(ctx context.Context, cfg aws.Config, getenv func(string) string)
 	if e != nil {
 		return e
 	}
-	logctx.Phase(ctx, "prepare_update_images")
-	return install.PrepareImages(ctx, cfg, bundle, getenv("MAR_REPOSITORY"), func(message string) error {
+	return prepareArtifacts(ctx, cfg, bundle, archives, getenv("MAR_ARTIFACTS_BUCKET"), getenv("MAR_EXPECTED_ACCOUNT"), getenv("MAR_REPOSITORY"), func(message string) error {
 		slog.DebugContext(ctx, "lifecycle_prepare_progress", "message", message)
 		return nil
 	})
+}
+
+// prepareArtifacts copies a release's Lambda packages and images into the
+// installation's own bucket and repository.
+func prepareArtifacts(ctx context.Context, cfg aws.Config, bundle install.Bundle, archives install.LambdaArchives, bucket, account, repository string, progress func(string) error) error {
+	logctx.Phase(ctx, "stage_update_lambda_code")
+	if e := install.StageLambdaCode(ctx, s3.NewFromConfig(cfg), bucket, account, bundle, archives); e != nil {
+		return e
+	}
+	logctx.Phase(ctx, "prepare_update_images")
+	return install.PrepareImages(ctx, cfg, bundle, repository, progress)
 }

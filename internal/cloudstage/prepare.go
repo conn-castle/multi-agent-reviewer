@@ -1,7 +1,9 @@
 package cloudstage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -37,6 +40,8 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return preparationFailed("original_budget", err)
 	}
+	var description prepare.DescriptionCapture
+	ctx = prepare.WithDescriptionCapture(ctx, &description)
 	ctx, cancel := withStageTimeout(ctx, prepareDeadline)
 	defer cancel()
 	defer func() {
@@ -96,7 +101,7 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return preparationFailed("verify_admission", err)
 	}
 	phase = telemetry.StartStage(ctx, "verify_preparation_replay")
-	replayed, err := replayPreparation(ctx, store, req, &handoff)
+	replayed, err := replayPreparation(ctx, store, req, handoff)
 	phase(err)
 	if err != nil {
 		return preparationFailed("verify_preparation_replay", preparationOperationError(ctx, err))
@@ -113,24 +118,17 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		return preparationFailed("acquire_github_credentials", err)
 	}
 	phase = telemetry.StartStage(ctx, "write_github_credentials")
-	var deps prepare.Deps
-	if host.TokenRunner != nil {
-		deps.Run = host.TokenRunner(token)
-	} else {
-		err = writeGHToken(token)
-	}
-	err = preparationOperationError(ctx, err)
+	err = preparationOperationError(ctx, writeGHToken(token))
 	phase(err)
 	if err != nil {
 		return preparationFailed("write_github_credentials", err)
 	}
 	phase = telemetry.StartStage(ctx, "create_workspace")
-	root := host.PrepareRoot
-	workDir, err := createPrepareWorkDir(root)
+	workDir, err := createPrepareWorkDir(host.PrepareRoot)
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
-		return preparationFailed("create_workspace", preparationCapacity(ctx, host, store, req, root, err))
+		return preparationFailed("create_workspace", err)
 	}
 	logctx.Phase(ctx, "checkout_snapshot")
 	phase = telemetry.StartStage(ctx, "prepare_snapshot")
@@ -144,29 +142,49 @@ func Prepare(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 		ReviewerIDs:  SelectedReviewers(req.Providers),
 		RunID:        req.RunID,
 		WorkDir:      workDir,
-	}, deps)
+	}, prepare.Deps{})
 	err = preparationOperationError(ctx, err)
 	phase(err)
 	if err != nil {
-		return preparationFailed("prepare_snapshot", preparationCapacity(ctx, host, store, req, workDir, err))
+		return preparationFailed("prepare_snapshot", err)
 	}
-	if commitPhase, err := commitPreparation(ctx, host, store, req.Bucket, prepared, workDir); err != nil {
+	if commitPhase, err := commitPreparation(ctx, store, req.Bucket, prepared, workDir); err != nil {
 		return preparationFailed(commitPhase, err)
 	}
-	out := Outcome{Status: StatusRecorded, Classification: "success"}
 	prepare.CaptureDescription(ctx, prepared)
-	return out, nil
+	recordDescription(ctx, store, req, description.Committed)
+	return Outcome{Status: StatusRecorded, Classification: "success"}, nil
 }
 
-func commitPreparation(ctx context.Context, host Host, store artifacts.Store, bucket string, prepared prepare.Result, workDir string) (string, error) {
+// recordDescription saves the optional pull request facts for the execution
+// recorder. The preparation is already committed, so a failure only leaves them out.
+func recordDescription(ctx context.Context, store artifacts.Store, req PrepareRequest, description *reviewrecord.Description) {
+	if description == nil {
+		return
+	}
+	body, err := json.Marshal(description)
+	if err == nil && len(body) > reviewrecord.MaxDescriptionBytes {
+		err = artifacts.ErrSizeLimit
+	}
+	var key string
+	if err == nil {
+		key, err = artifacts.RunKey(req.RunID, artifacts.PrepareDescriptionPath)
+	}
+	if err == nil {
+		size, sum := artifacts.HashBytes(body)
+		err = artifacts.PutVerified(ctx, store, req.Bucket, key, bytes.NewReader(body), size, sum, "application/json")
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "review_description_not_recorded", "run_id", req.RunID, "detail", reviewer.FailureMessage(err), logctx.CauseOf(err).Attr())
+	}
+}
+
+func commitPreparation(ctx context.Context, store artifacts.Store, bucket string, prepared prepare.Result, workDir string) (string, error) {
 	const snapshot = "commit_snapshot"
 	logctx.Phase(ctx, snapshot)
 	done := telemetry.MarkPart(ctx, snapshot)
 	defer done()
 
-	if err := host.checkAlive(ctx); err != nil {
-		return snapshot, preparationOperationError(ctx, err)
-	}
 	err := stage.UploadRun(ctx, store, bucket, prepared, workDir)
 	var commitErr *stage.PrepareResultCommitError
 	if errors.As(err, &commitErr) {
@@ -210,8 +228,8 @@ func createPrepareWorkDir(root string) (string, error) {
 	return workDir, nil
 }
 
-// ECS capacity fallback carries the Lambda stage's original envelope. Local
-// invocations retain their existing deadline when no override is present.
+// The workflow's preparation budget starts when it first enters the stage, so a
+// launch retry gets only the rest of it. Local runs set no such budget.
 func preparationContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	value := os.Getenv("MAR_PREPARATION_DEADLINE")
 	if value == "" {
@@ -221,18 +239,8 @@ func preparationContext(ctx context.Context) (context.Context, context.CancelFun
 	if err != nil {
 		return ctx, func() {}, failure.New("the review ran out of time to prepare; start a new review")
 	}
-	cause := errStageDeadline
-	// The ECS override is min(captured stage+900s, original hour)-5s.
-	// Match the Lambda exit reserve without mistaking an older stage for an hour.
-	if hour, ok := ExecutionBound(ctx); ok && !hour.After(deadline.Add(5*time.Second)) {
-		cause = ErrExecutionDeadline
-	}
-	bounded, cancel := context.WithDeadlineCause(ctx, deadline, cause)
-	if cause == ErrExecutionDeadline {
-		bounded = logctx.WithStopCause(bounded, "execution_deadline", cause)
-	} else {
-		bounded = logctx.WithStopCause(bounded, "stage_deadline", cause)
-	}
+	bounded, cancel := context.WithDeadlineCause(ctx, deadline, errStageDeadline)
+	bounded = logctx.WithStopCause(bounded, "stage_deadline", errStageDeadline)
 	if bounded.Err() != nil {
 		cancel()
 		if errors.Is(context.Cause(bounded), ErrExecutionDeadline) {

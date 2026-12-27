@@ -46,18 +46,13 @@ type CatalogDocument struct {
 
 // Candidate is the pinned identity of the release an update installs.
 type Candidate struct {
-	Version  string            `json:"version"`
-	BundleID string            `json:"bundle_id"`
-	Schema   string            `json:"schema"`
-	Images   map[string]string `json:"images"`
-	Release  ObjectRef         `json:"release"`
-	Worker   ObjectRef         `json:"worker"`
-}
-
-// ManagementDigest is the image digest of the management and updater Lambdas.
-func (c Candidate) ManagementDigest() string {
-	_, digest, _ := strings.Cut(c.Images["management"], "@")
-	return digest
+	Version  string `json:"version"`
+	BundleID string `json:"bundle_id"`
+	Schema   string `json:"schema"`
+	// ControllerDigest identifies the code of the management and updater Lambdas.
+	ControllerDigest string    `json:"controller_digest"`
+	Release          ObjectRef `json:"release"`
+	Worker           ObjectRef `json:"worker"`
 }
 
 type Catalog struct {
@@ -253,7 +248,7 @@ func (c Catalog) Load(ctx context.Context, entry CatalogEntry) (Candidate, insta
 	if bundle.ID() != entry.BundleID || bundle.Version != entry.Version || bundle.NativeWorkerSHA != entry.Worker.SHA256 {
 		return Candidate{}, install.Bundle{}, fmt.Errorf("release %s metadata differs from its catalog entry", entry.Version)
 	}
-	return Candidate{Version: bundle.Version, BundleID: entry.BundleID, Schema: bundle.Schema, Images: bundle.Images, Release: entry.Release, Worker: entry.Worker}, bundle, nil
+	return Candidate{Version: bundle.Version, BundleID: entry.BundleID, Schema: bundle.Schema, ControllerDigest: bundle.ControllerDigest(), Release: entry.Release, Worker: entry.Worker}, bundle, nil
 }
 
 // Bundle downloads the accepted release again and verifies it is unchanged.

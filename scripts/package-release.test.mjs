@@ -9,12 +9,13 @@ import { createHash } from "node:crypto";
 import jsonata from "../infrastructure/node_modules/jsonata/jsonata.js";
 import { bootstrapTemplate } from "./browser-bootstrap.mjs";
 import { browserStarter } from "./browser-starter.mjs";
-import { checkImageParameters, targets } from "./package-release.mjs";
+import { checkArtifactParameters, lambdaPackages, targets } from "./package-release.mjs";
 
 const script = fileURLToPath(new URL("./package-release.mjs", import.meta.url));
 const digest = "a".repeat(64);
-const valid = Object.fromEntries(["trusted", "codex", "claude", "antigravity", "grok", "muse", "webhook", "review-status", "management"]
+const valid = Object.fromEntries(["trusted", "codex", "claude", "antigravity", "grok", "muse"]
   .map(target => [target, `public.ecr.aws/example/mar/${target}@sha256:${digest}`]));
+const lambdaCode = Object.fromEntries(lambdaPackages.map(name => [name, { sha256: digest, bytes: 1 }]));
 const ciEnv = { GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "2", GITHUB_REF: "refs/tags/v1.2.3", GITHUB_SHA: "c".repeat(40) };
 
 // Runs the packaging command as the release workflow does. The failing cases
@@ -34,7 +35,7 @@ function packageRelease(t, { version = "v1.2.3", images = valid, out, environmen
   fs.writeFileSync(worker,`#!${process.execPath}
 const fs=require('node:fs'),crypto=require('node:crypto');const a=process.argv.slice(2),arg=n=>a[a.indexOf(n)+1];
 const images=JSON.parse(fs.readFileSync(arg('--images')));
-fs.writeFileSync(arg('--out'),JSON.stringify({images,native_tools:${JSON.stringify(inventory)},native_recipe:${JSON.stringify(recipe)},worker_sha256:crypto.createHash('sha256').update(fs.readFileSync(__filename)).digest('hex'),prepared_images:Object.fromEntries(['codex','claude','antigravity','grok','muse'].map(p=>[p,'sha256:'+'b'.repeat(64)]))}));
+fs.writeFileSync(arg('--out'),JSON.stringify({images,native_tools:${JSON.stringify(inventory)},native_recipe:${JSON.stringify(recipe)},worker_sha256:crypto.createHash('sha256').update(fs.readFileSync(__filename)).digest('hex'),lambda_code:${JSON.stringify(lambdaCode)},prepared_images:Object.fromEntries(['codex','claude','antigravity','grok','muse'].map(p=>[p,'sha256:'+'b'.repeat(64)]))}));
 `,{mode:0o755});
   const result = spawnSync(process.execPath, [script, "--worker",worker, "--version", version, "--images", imagesFile, "--out", outDir],
     { encoding: "utf8", env: { ...process.env, ...ciEnv, ...environment } });
@@ -63,8 +64,8 @@ fs.writeFileSync(arg('--out'),JSON.stringify({images:JSON.parse(fs.readFileSync(
 `, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, "go"), `#!${process.execPath}
 ${record}
-record('build');
-fs.copyFileSync(${JSON.stringify(worker)},process.argv[process.argv.indexOf('-o')+1]);
+record(process.argv[2]==='run'?'lambda':'build');
+if(process.argv[2]==='build')fs.copyFileSync(${JSON.stringify(worker)},process.argv[process.argv.indexOf('-o')+1]);
 `, { mode: 0o755 });
   fs.writeFileSync(path.join(cdk, "cdk"), `${record}
 record('synth');process.exit(42);`);
@@ -102,7 +103,7 @@ record('synth');process.exit(42);`);
     assert.equal(result.status, 1, result.stderr);
     assert.equal(failureRecord(result).reason, "cdk_synth_failed");
     const children = fs.readFileSync(observations, "utf8").trim().split("\n").map(JSON.parse);
-    assert.deepEqual(children.map(child => child.stage), suppliedWorker ? ["pins", "synth"] : ["build", "pins", "synth"]);
+    assert.deepEqual(children.map(child => child.stage), suppliedWorker ? ["pins", "synth"] : ["lambda", "build", "pins", "synth"]);
     for (const { stage, env, args } of children) {
       assert.deepEqual(Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith("AWS_"))), stage === "pins" ? { ...session, AWS_CA_BUNDLE: caFile } : {}, stage);
       assert.deepEqual(Object.keys(env).filter(key => key.startsWith("ACTIONS_") || key.startsWith("GITHUB_") || key === "GH_TOKEN" || key === "NODE_OPTIONS" || key.startsWith("npm_config_")), [], stage);
@@ -142,21 +143,21 @@ test("rejects a malformed release version with usage", t => {
 });
 
 test("names missing, extra and invalid image targets", t => {
-  const { management, ...missing } = valid;
-  assert.ok(management);
+  const { trusted, ...missing } = valid;
+  assert.ok(trusted);
   const cases = [
-    [missing, "missing=[management] extra=[] invalid=[]"],
+    [missing, "missing=[trusted] extra=[] invalid=[]"],
     [{ ...valid, reviewer: valid.trusted }, "missing=[] extra=[reviewer] invalid=[]"],
     [{ ...valid, codex: `docker.io/owner/mar/codex@sha256:${digest}` }, "missing=[] extra=[] invalid=[codex]"],
     [{ ...valid, grok: "public.ecr.aws/example/mar/grok:v1.2.3" }, "missing=[] extra=[] invalid=[grok]"],
-    [{ ...valid, "review-status": `public.ecr.aws/example/mar/review-status@sha256:${"A".repeat(64)}` }, "missing=[] extra=[] invalid=[review-status]"],
-    [{ ...valid, webhook: 7 }, "missing=[] extra=[] invalid=[webhook]"],
+    [{ ...valid, muse: `public.ecr.aws/example/mar/muse@sha256:${"A".repeat(64)}` }, "missing=[] extra=[] invalid=[muse]"],
+    [{ ...valid, claude: 7 }, "missing=[] extra=[] invalid=[claude]"],
   ];
   for (const [images, detail] of cases) {
     const result = packageRelease(t, { images });
     assert.equal(result.status, 1, detail);
     assert.deepEqual(failureRecord(result), { ...failureRecord(result), reason: "invalid_images",
-      detail: `images.json invalid: ${detail}; each of the 9 targets needs a canonical digest-pinned public.ecr.aws/<alias>/mar/<target> reference with one shared alias` });
+      detail: `images.json invalid: ${detail}; each of the 6 targets needs a canonical digest-pinned public.ecr.aws/<alias>/mar/<target> reference with one shared alias` });
     assert.equal(fs.existsSync(result.outDir), false);
   }
 });
@@ -189,17 +190,17 @@ test("refuses to reuse an existing output directory", t => {
 // Parameter names as synthesized in MultiAgentReviewer.template.json and
 // submitted by internal/install.
 const synthesizedParameters = ["ArtifactsBucket", "ImageRepositoryName", "TrustedDigest", "CodexDigest", "ClaudeDigest",
-  "AntigravityDigest", "GrokDigest", "MuseDigest", "WebhookDigest", "ReviewStatusDigest", "ManagementDigest", "GitHubAppId", "GitHubInstallationId"];
+  "AntigravityDigest", "GrokDigest", "MuseDigest", "ManagementCode", "WebhookCode", "ReviewStatusCode", "ReviewRecorderCode", "GitHubAppId", "GitHubInstallationId"];
 const template = names => ({ Parameters: Object.fromEntries(names.map(name => [name, { Type: "String" }])) });
 
-test("application template digest parameters must match the release targets", () => {
-  assert.doesNotThrow(() => checkImageParameters(template(synthesizedParameters)));
-  assert.throws(() => checkImageParameters(template([...synthesizedParameters, "ScannerDigest"])),
+test("application template artifact parameters must match the release", () => {
+  assert.doesNotThrow(() => checkArtifactParameters(template(synthesizedParameters)));
+  assert.throws(() => checkArtifactParameters(template([...synthesizedParameters, "ScannerDigest"])),
     { reason: "template_parameters_mismatch",
-      message: "Application template image parameters differ from release targets: missing=[] extra=[ScannerDigest]" });
-  assert.throws(() => checkImageParameters(template(synthesizedParameters.filter(name => name !== "ReviewStatusDigest"))),
-    { message: "Application template image parameters differ from release targets: missing=[ReviewStatusDigest] extra=[]" });
-  assert.throws(() => checkImageParameters({}), /missing=\[TrustedDigest,CodexDigest/);
+      message: "Application template artifact parameters differ from the release: missing=[] extra=[ScannerDigest]" });
+  assert.throws(() => checkArtifactParameters(template(synthesizedParameters.filter(name => name !== "ReviewStatusCode"))),
+    { message: "Application template artifact parameters differ from the release: missing=[ReviewStatusCode] extra=[]" });
+  assert.throws(() => checkArtifactParameters({}), /missing=\[TrustedDigest,CodexDigest/);
 });
 
 test("reports an unreadable images file by reason without the path", t => {
@@ -238,6 +239,7 @@ test("packages browser metadata and matching checksums without public CLI archiv
   const bundle = JSON.parse(fs.readFileSync(path.join(result.outDir, "release.json"), "utf8"));
   assert.equal(bundle.version, "v1.2.3");
   assert.deepEqual(bundle.images, valid);
+  assert.deepEqual(bundle.lambda_code, lambdaCode);
   assert.ok(bundle.assets_template.Resources, "assets template");
   const schema = fs.readFileSync(fileURLToPath(new URL("../internal/postgres/schema.sql", import.meta.url)));
   assert.equal(bundle.schema, createHash("sha256").update(schema).digest("hex"), "release declares its history schema");
@@ -249,7 +251,7 @@ test("packages browser metadata and matching checksums without public CLI archiv
       assert.equal(JSON.stringify(resource).includes('"Ref":"ReleaseID"'), false, `${name}: release identity propagated to resource`);
     }
   }
-  assert.doesNotThrow(() => checkImageParameters(bundle.application_template));
+  assert.doesNotThrow(() => checkArtifactParameters(bundle.application_template));
   const starter = browserStarter();
   const assets = bundle.assets_template;
   const bucket = assets.Resources[assets.Outputs.Bucket.Value.Ref];
@@ -321,7 +323,7 @@ test("packages browser metadata and matching checksums without public CLI archiv
     const urlID = bootstrap.Outputs[key].Value["Fn::GetAtt"][0];
     assert.deepEqual(bootstrap.Resources[urlID], bundle.application_template.Resources[urlID], "Function URL resource was changed");
     const fnID = bootstrap.Resources[urlID].Properties.TargetFunctionArn["Fn::GetAtt"][0];
-    assert.equal(bootstrap.Resources[fnID].Properties.PackageType, "Image");
+    assert.equal(bootstrap.Resources[fnID].Properties.PackageType, "Zip");
     assert.deepEqual(bootstrap.Resources[fnID].Properties.Code, bundle.application_template.Resources[fnID].Properties.Code);
     const missingLevel = structuredClone(bundle.application_template);
     delete missingLevel.Resources[fnID].Properties.Environment.Variables.MAR_LOG_LEVEL;

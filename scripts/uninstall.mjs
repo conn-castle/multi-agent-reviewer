@@ -36,6 +36,7 @@ const NOT_FOUND_CODES = new Set([
   "DBClusterSnapshotNotFoundFault",
   "DBInstanceNotFound",
   "DBInstanceNotFoundFault",
+  "DBSubnetGroupNotFoundFault",
   "FileSystemNotFound",
   "MountTargetNotFound",
   "StateMachineDoesNotExist",
@@ -450,7 +451,7 @@ function emptyAndDeleteBucket(call, bucket) {
   return { bucket, deleted: true };
 }
 
-function deleteBackupVault(call, vaultName) {
+async function deleteBackupVault(call, vaultName, waitOpts) {
   if (!vaultName) return;
   const vault = ignoreSyncNotFound(
     () => call(["backup", "describe-backup-vault", "--backup-vault-name", vaultName]),
@@ -478,7 +479,17 @@ function deleteBackupVault(call, vaultName) {
     }
     nextToken = out?.NextToken;
   } while (nextToken);
-  ignoreSyncNotFound(() => call(["backup", "delete-backup-vault", "--backup-vault-name", vaultName]));
+  // DeleteRecoveryPoint can return before the vault is empty. Retry only
+  // that conflict, without deleting any additional recovery points.
+  await waitUntilAbsent(() => {
+    try {
+      ignoreSyncNotFound(() => call(["backup", "delete-backup-vault", "--backup-vault-name", vaultName]));
+      return false;
+    } catch (error) {
+      if (error.awsCode === "InvalidRequestException" && /contains recovery points/i.test(error.message)) return true;
+      throw error;
+    }
+  }, `backup vault ${vaultName}`, waitOpts);
 }
 
 function deleteEventRule(call, ruleName) {
@@ -1316,6 +1327,19 @@ function discoverLifecycleOrphans(call, lifecycleSnapshot) {
   };
 }
 
+// An unfinished ZIP move (docs/zip-lambda-migration.md) leaves functions that the
+// lifecycle stack replaced and no longer lists.
+function lifecycleFunctions(call) {
+  return (call(["lambda", "list-functions"])?.Functions ?? [])
+    // CloudFormation shortens the stack name in long function names.
+    .filter((f) => f.FunctionName.startsWith("MultiAgentReviewerLifecyc"))
+    .filter((f) => {
+      const out = ignoreSyncNotFound(() => call(["lambda", "list-tags", "--resource", f.FunctionArn]));
+      return out?.Tags?.["aws:cloudformation:stack-name"] === STACKS.lifecycle;
+    })
+    .map((f) => f.FunctionName);
+}
+
 function buildPlan({
   account,
   region,
@@ -1326,6 +1350,7 @@ function buildPlan({
   skipFinalSnapshot,
   extraLifecycleBackupVaults = [],
   extraLifecycleKmsKeys = [],
+  extraLifecycleLambdas = [],
   blockedLifecycleOrphans = [],
   unverifiedLifecycleOrphans = [],
 }) {
@@ -1378,6 +1403,7 @@ function buildPlan({
     const assetsResources = snapshots.assets.resources;
     plan.application = {
       stackExists: snapshots.app.exists,
+      subnetGroups: byType(appResources, "AWS::RDS::DBSubnetGroup").map((r) => r.physicalId),
       clusters: byType(appResources, "AWS::RDS::DBCluster").map((r) => r.physicalId),
       vpcs: byType(appResources, "AWS::EC2::VPC").map((r) => r.physicalId),
       efs: byType(appResources, "AWS::EFS::FileSystem").map((r) => r.physicalId),
@@ -1416,7 +1442,12 @@ function buildPlan({
       ),
       blockedOrphans: blockedLifecycleOrphans,
       unverifiedOrphans: unverifiedLifecycleOrphans,
-      lambdas: byType(lifecycleResources, "AWS::Lambda::Function").map((r) => r.physicalId),
+      lambdas: Array.from(
+        new Set([
+          ...byType(lifecycleResources, "AWS::Lambda::Function").map((r) => r.physicalId),
+          ...extraLifecycleLambdas,
+        ]),
+      ),
       alarms: byType(lifecycleResources, "AWS::CloudWatch::Alarm").map((r) => r.physicalId),
       logGroups: Array.from(
         new Set([
@@ -1429,6 +1460,10 @@ function buildPlan({
       stackExists: snapshots.assets.exists,
       buckets: byType(assetsResources, "AWS::S3::Bucket").map((r) => r.physicalId),
       backupVaults: byType(assetsResources, "AWS::Backup::BackupVault").map((r) => r.physicalId),
+      // CDK's notification handler creates its default log group on first invocation.
+      logGroups: byType(assetsResources, "AWS::Lambda::Function")
+        .filter((r) => r.logicalId?.startsWith("BucketNotificationsHandler"))
+        .map((r) => `/aws/lambda/${r.physicalId}`),
       repositories: byType(assetsResources, "AWS::ECR::Repository").map((r) => r.physicalId),
     };
   }
@@ -1479,6 +1514,7 @@ export async function uninstall(options, deps = {}) {
     skipFinalSnapshot: options.skipFinalSnapshot,
     extraLifecycleBackupVaults: lifecycleOrphans.backupVaults,
     extraLifecycleKmsKeys: lifecycleOrphans.kmsKeys,
+    extraLifecycleLambdas: options.cleanupSetupOnly ? [] : lifecycleFunctions(call),
     blockedLifecycleOrphans: lifecycleOrphans.blockedOrphans,
     unverifiedLifecycleOrphans: lifecycleOrphans.unverifiedOrphans,
   });
@@ -1607,7 +1643,14 @@ export async function uninstall(options, deps = {}) {
     if (!options.cleanupSetupOnly) {
       // 3. Aurora DeletionProtection removal, instance/cluster deletion & non-EFS ENI release before app stack deletion.
       if (plan.application.clusters.length > 0) {
-        await deleteAuroraClusters(call, plan.application.clusters, options, waitOpts);
+        // Aurora writers can take over ten minutes to disappear. Use the RDS
+        // waiter's half-minute cadence without slowing down other resources.
+        await deleteAuroraClusters(call, plan.application.clusters, options, {
+          ...waitOpts, intervalMs: deps.waitIntervalMs ?? 30000,
+        });
+      }
+      for (const group of plan.application.subnetGroups) {
+        ignoreSyncNotFound(() => call(["rds", "delete-db-subnet-group", "--db-subnet-group-name", group]));
       }
       if (plan.application.vpcs.length > 0 && (plan.application.clusters.length > 0 || snapshots.app.exists)) {
         await waitEnisReleased(call, plan.application.vpcs, waitOpts, { mode: "pre-stack" });
@@ -1640,7 +1683,7 @@ export async function uninstall(options, deps = {}) {
         }
         ignoreSyncNotFound(() => call(["efs", "delete-file-system", "--file-system-id", fsId]));
       }
-      for (const vault of plan.application.backupVaults) deleteBackupVault(call, vault);
+      for (const vault of plan.application.backupVaults) await deleteBackupVault(call, vault, waitOpts);
       for (const secretId of plan.application.secrets) {
         ignoreSyncNotFound(() =>
           call([
@@ -1668,7 +1711,7 @@ export async function uninstall(options, deps = {}) {
         ignoreSyncNotFound(() => call(["dynamodb", "delete-table", "--table-name", table]));
       }
       for (const bucket of plan.lifecycle.buckets) handleBucket(bucket);
-      for (const vault of plan.lifecycle.backupVaults) deleteBackupVault(call, vault);
+      for (const vault of plan.lifecycle.backupVaults) await deleteBackupVault(call, vault, waitOpts);
       for (const keyId of plan.lifecycle.kmsKeys) {
         ignoreSyncNotFound(
           () =>
@@ -1692,8 +1735,11 @@ export async function uninstall(options, deps = {}) {
 
       // 6. MarAssets stack + retained asset resources (best-effort continuation on COMPLIANCE Object Lock).
       await deleteStack(call, STACKS.assets, snapshots.assets, roleArnFor(snapshots.assets), waitOpts);
+      for (const group of plan.assets.logGroups) {
+        ignoreSyncNotFound(() => call(["logs", "delete-log-group", "--log-group-name", group]));
+      }
       for (const bucket of plan.assets.buckets) handleBucket(bucket);
-      for (const vault of plan.assets.backupVaults) deleteBackupVault(call, vault);
+      for (const vault of plan.assets.backupVaults) await deleteBackupVault(call, vault, waitOpts);
       for (const repo of plan.assets.repositories) {
         ignoreSyncNotFound(() =>
           call(["ecr", "delete-repository", "--repository-name", repo, "--force"]),

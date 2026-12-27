@@ -37,7 +37,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
-	"github.com/conn-castle/multi-agent-reviewer/internal/trustedworkflow"
 )
 
 func main() {
@@ -47,7 +46,7 @@ func main() {
 		err = normalization(os.Stdin, os.Stdout)
 	case len(os.Args) == 3 && os.Args[1] == "provider":
 		err = provider(os.Stdin, os.Stdout, os.Args[2])
-	case len(os.Args) == 2 && (os.Args[1] == "normalization" || os.Args[1] == "finalization"):
+	case len(os.Args) == 2 && (os.Args[1] == "preparation" || os.Args[1] == "normalization" || os.Args[1] == "finalization"):
 		err = consolidation(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "join":
 		err = join(os.Stdin, os.Stdout)
@@ -55,12 +54,6 @@ func main() {
 		err = outputs(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "deployment":
 		err = snapshot(os.Stdin, os.Stdout)
-	case len(os.Args) == 2 && os.Args[1] == "trusted":
-		var input trustedworkflow.StageInput
-		err = strict(os.Stdin, &input)
-		if err == nil {
-			err = json.NewEncoder(os.Stdout).Encode(input)
-		}
 	case len(os.Args) == 2 && os.Args[1] == "keys":
 		err = keys(os.Stdout)
 	default:
@@ -109,7 +102,7 @@ func normalization(in io.Reader, out io.Writer) error {
 	}{event.ExecutionARN, event.StageStartedAt, branch})
 }
 
-// normalization runs the production aggregate guard against trusted execution
+// consolidation runs the production stage-launch guard against trusted execution
 // input, so the synthesized flow test cannot replace no-start proof with a mock.
 func consolidation(in io.Reader, out io.Writer) error {
 	var input struct {
@@ -241,12 +234,13 @@ func keys(out io.Writer) error {
 		"review_result":          manifests.ReviewResultPath(provider, reviewerKey, attempt),
 		"review_launch_evidence": manifests.ReviewPrefix(provider, reviewerKey, attempt) + "/evidence/launch/0.json",
 
-		"prepare_result": artifacts.PrepareResultPath,
-		"stored_input":   cloudstage.StoredInputPath,
-		"recovery_input": cloudstage.RecoveryInputPath(1),
-		"admission":      "admission.json",
-		"license_block":  cloudstage.LicenseBlockPath(0),
-		"license_status": cloudstage.LicenseStatusPath,
+		"prepare_result":      artifacts.PrepareResultPath,
+		"prepare_description": artifacts.PrepareDescriptionPath,
+		"stored_input":        cloudstage.StoredInputPath,
+		"recovery_input":      cloudstage.RecoveryInputPath(1),
+		"admission":           "admission.json",
+		"license_block":       cloudstage.LicenseBlockPath(0),
+		"license_status":      cloudstage.LicenseStatusPath,
 
 		"normalize_result":          manifests.NormalizeResultPath(reviewerKey, norm),
 		"normalize_launch_evidence": manifests.NormalizePrefix(reviewerKey, norm) + "/" + manifests.NormalizationLaunchEvidenceName,

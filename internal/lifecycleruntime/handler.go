@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -29,6 +30,32 @@ type OAuth struct {
 	Origin          string            `json:"origin"`
 	Generation      string            `json:"app_generation"`
 }
+
+const oauthParameter = "/multi-agent-reviewer/lifecycle/oauth"
+
+// MoveOrigin records the update page's new address in its sign-in
+// configuration, which the page compares with the installation's record.
+func MoveOrigin(ctx context.Context, api *ssm.Client, origin string) error {
+	out, e := api.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(oauthParameter), WithDecryption: aws.Bool(true)})
+	if e != nil {
+		return e
+	}
+	var oauth OAuth
+	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &oauth) != nil || oauth.Origin == "" {
+		return errors.New("the update page's sign-in configuration is invalid")
+	}
+	if oauth.Origin == origin {
+		return nil
+	}
+	oauth.Origin = origin
+	raw, e := json.Marshal(oauth)
+	if e != nil {
+		return e
+	}
+	_, e = api.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(oauthParameter), Value: aws.String(string(raw)), Type: types.ParameterTypeSecureString, Overwrite: aws.Bool(true)})
+	return e
+}
+
 type originKey struct{}
 type authStore struct {
 	Private, Grants management.Store
@@ -186,7 +213,7 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 				unavailable("read_installation_binding", "read_failed", e, "Lifecycle installation binding is not ready. Return to installation progress.")
 				return
 			}
-			out, e := a.SSM.GetParameter(r.Context(), &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/lifecycle/oauth"), WithDecryption: aws.Bool(true)})
+			out, e := a.SSM.GetParameter(r.Context(), &ssm.GetParameterInput{Name: aws.String(oauthParameter), WithDecryption: aws.Bool(true)})
 			var oauth OAuth
 			if e != nil || out == nil || out.Parameter == nil || json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &oauth) != nil || oauth.Config.Owner.ID != st.Binding.OwnerID || oauth.Origin != st.Binding.Origin {
 				reason := "read_failed"

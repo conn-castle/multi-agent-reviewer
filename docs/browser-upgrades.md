@@ -4,6 +4,10 @@ A browser installation updates itself from its own update page. The page runs in
 the customer's AWS account in the `MultiAgentReviewerLifecycle` stack, next to
 the `MarAssets` and `MultiAgentReviewer` stacks it updates.
 
+Installations whose Lambda functions still run container images cannot update
+to the first ZIP release from this page; an operator
+[moves them once](zip-lambda-migration.md).
+
 Fresh deployments can set the application and lifecycle stacks' `CatalogURL`
 parameter; both default to `https://multiagentreviewer.com/api/releases`.
 
@@ -53,9 +57,10 @@ complete. See [How the update waits](#how-the-update-waits).
    `MarAssets`, `MultiAgentReviewer` and `MultiAgentReviewerLifecycle`.
    Creating one changes nothing. Then one CodeBuild job downloads the release
    worker, checks its SHA-256 and runs it. The worker verifies the release
-   metadata, then copies all nine images into the private `MarAssets`
-   repository with the same loop as first installation, including
-   checksum-pinned review tools from their official sources. Reviews keep
+   metadata, stores the four Lambda packages it carries in the `MarAssets`
+   bucket under `lambda-code/<sha256>/`, then copies all six images into the
+   private `MarAssets` repository with the same loop as first installation,
+   including checksum-pinned review tools from their official sources. Reviews keep
    running until Pause reviews closes admission.
 2. **Pause reviews.** Review admission closes. Reviews still running finish on
    their own, and Pause waits for them. Then the writer gate closes and MAR
@@ -122,7 +127,9 @@ complete. See [How the update waits](#how-the-update-waits).
    While they run, MAR checks each change set as CloudFormation finishes it and
    refuses the update if one would remove or replace a data store: an Aurora
    cluster, DynamoDB table, S3 bucket, EFS file system, KMS key, backup vault,
-   Secrets Manager secret or the ECR image repository. Back up finishes only
+   Secrets Manager secret or the ECR image repository. It also refuses a
+   change set that would remove or replace a Lambda Function URL, because
+   GitHub and browsers hold those addresses. Back up finishes only
    once Prepare has recorded all three change sets, CloudFormation has
    finished each and all three passed this check, so a refusal comes before
    or during Back up, before any stack changes. Active AWS Backup jobs are
@@ -236,8 +243,8 @@ waits for it as described above.
 ### How the update stack updates itself
 
 The lifecycle stack is updated last, by the same workflow, with the release's
-lifecycle template. Its Lambda functions run the release's management image
-from the private repository, selected by the `ControllerDigest` parameter. A
+lifecycle template. Its Lambda functions run the release's management package
+from the `MarAssets` bucket, selected by the `ControllerDigest` parameter. A
 change to the digest or the Lambda logging settings publishes a new Lambda version
 and moves each function's `active` alias to it. The workflow and event rules
 call `active`, so the following steps use the new version. A running workflow

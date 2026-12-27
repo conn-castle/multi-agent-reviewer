@@ -64,6 +64,10 @@ func joinArtifactKey(prefix, relative string) (string, error) {
 
 const PrepareResultPath = "prepare/result.json.gz"
 
+// PrepareDescriptionPath holds the pull request facts observed by the
+// preparation that committed the result. It is optional evidence.
+const PrepareDescriptionPath = "prepare/description.json"
+
 func SnapshotKey(runID, sha256 string) (string, error) {
 	if !ValidID(runID) {
 		return "", failure.New("snapshot run identity is invalid")

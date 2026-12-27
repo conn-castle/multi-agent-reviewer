@@ -13,6 +13,7 @@ import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
+import { GoFunction, type LambdaPackage } from "./lambda-code";
 import { reviewRecorder } from "./recorder";
 import type { ImageTarget } from "./stack";
 import {
@@ -24,7 +25,6 @@ import {
   NORMALIZATION_STATUS_READS,
   NORMALIZE_LAUNCH,
   NORMALIZE_RESULT,
-  PREPARED_RUN_OBJECTS,
   PREPARE_RESULT,
   RECOVERY_READS,
   REPORTING_READS,
@@ -39,7 +39,6 @@ import {
   grantCreatePatterns,
   grantExactListing,
   grantReadOnly,
-  grantVerifiedWrites,
   providerReviewPath,
 } from "./tasks";
 
@@ -77,6 +76,7 @@ export interface WorkflowProps {
   publishTask: StageTask;
   imageRepositoryName: string;
   imageDigests: Record<ImageTarget, string>;
+  lambdaCode: Record<LambdaPackage, lambda.Code>;
   githubAppId: number;
   githubInstallationId: number;
   githubPrivateKeyParameterName: string;
@@ -92,20 +92,19 @@ export interface NativeStage {
 
 export interface WorkflowResources {
   nativeStages: NativeStage[];
-  completionBroker: lambda.DockerImageFunction;
-  stoppedObserver: lambda.DockerImageFunction;
+  completionBroker: lambda.Function;
+  stoppedObserver: lambda.Function;
   statusDLQ: sqs.Queue;
   statusQueue: sqs.Queue;
-  reporting: lambda.DockerImageFunction;
-  normalizationStatus: lambda.DockerImageFunction;
-  reconciliation: lambda.DockerImageFunction;
-  admission: lambda.DockerImageFunction;
-  prepareLambda: lambda.DockerImageFunction;
+  reporting: lambda.Function;
+  normalizationStatus: lambda.Function;
+  reconciliation: lambda.Function;
+  admission: lambda.Function;
   reviewMachine: sfn.StateMachine;
   canaryMachine?: sfn.StateMachine;
   reportedMachines: sfn.StateMachine[];
   completionPrefixes: string[];
-  webhook: lambda.DockerImageFunction;
+  webhook: lambda.Function;
   webhookUrl: lambda.FunctionUrl;
 }
 
@@ -113,9 +112,7 @@ export function createWorkflow(
   scope: cdk.Stack,
   props: WorkflowProps,
 ): WorkflowResources {
-  const reportingCode = lambda.DockerImageCode.fromEcr(props.repository, {
-    tagOrDigest: props.imageDigests["review-status"],
-  });
+  const reportingCode = props.lambdaCode["review-status"];
   // runTask.sync owns launches. The broker completes verified native work.
   // The STOPPED observer logs diagnostics. The recorder retains stop reports.
   const nativeStages: NativeStage[] = [
@@ -183,9 +180,8 @@ export function createWorkflow(
     })),
   };
   const completionFunction = (id: string, mode: string) => {
-    const fn = new lambda.DockerImageFunction(scope, id, {
+    const fn = new GoFunction(scope, id, {
       code: reportingCode,
-      architecture: lambda.Architecture.X86_64,
       memorySize: 256,
       timeout: cdk.Duration.seconds(20),
       retryAttempts: mode === "ecs-stopped" ? 2 : 0,
@@ -212,12 +208,6 @@ export function createWorkflow(
         retention: logs.RetentionDays.ONE_MONTH,
       }),
     });
-    (fn.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
-      "Code.ImageUri",
-      props.repository.repositoryUriForDigest(
-        props.imageDigests["review-status"],
-      ),
-    );
     return fn;
   };
   const completionBroker = completionFunction(
@@ -298,9 +288,8 @@ export function createWorkflow(
   new cdk.CfnOutput(scope, "ReviewStatusQueueUrl", {
     value: statusQueue.queueUrl,
   });
-  const reporting = new lambda.DockerImageFunction(scope, "ReviewStatus", {
+  const reporting = new GoFunction(scope, "ReviewStatus", {
     code: reportingCode,
-    architecture: lambda.Architecture.X86_64,
     memorySize: 256,
     timeout: cdk.Duration.seconds(90),
     // One FIFO group serializes status writes without reserved Lambda slots.
@@ -317,13 +306,6 @@ export function createWorkflow(
       retention: logs.RetentionDays.ONE_MONTH,
     }),
   });
-  // Explicit digest URI also handles unresolved release parameters for Lambda.
-  (reporting.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(
-      props.imageDigests["review-status"],
-    ),
-  );
   reporting.addEventSource(
     new sources.SqsEventSource(statusQueue, {
       batchSize: 1,
@@ -371,33 +353,20 @@ export function createWorkflow(
   ]);
   // Branch normalization bookkeeping uses the reporting image, but has its
   // own capacity and no GitHub identity or Check-writing permissions.
-  const normalizationStatus = new lambda.DockerImageFunction(
-    scope,
-    "ExtractionStatus",
-    {
-      code: reportingCode,
-      architecture: lambda.Architecture.X86_64,
-      memorySize: 256,
-      timeout: cdk.Duration.seconds(90),
-      retryAttempts: 0,
-      environment: {
-        MAR_HANDLER_MODE: "extraction",
-        MAR_EXECUTION_PREFIX: `arn:${scope.partition}:states:${scope.region}:${scope.account}:execution:`,
-        MAR_BUCKET: props.bucket.bucketName,
-      },
-      logGroup: new logs.LogGroup(scope, "ExtractionStatusLogs", {
-        retention: logs.RetentionDays.ONE_MONTH,
-      }),
+  const normalizationStatus = new GoFunction(scope, "ExtractionStatus", {
+    code: reportingCode,
+    memorySize: 256,
+    timeout: cdk.Duration.seconds(90),
+    retryAttempts: 0,
+    environment: {
+      MAR_HANDLER_MODE: "extraction",
+      MAR_EXECUTION_PREFIX: `arn:${scope.partition}:states:${scope.region}:${scope.account}:execution:`,
+      MAR_BUCKET: props.bucket.bucketName,
     },
-  );
-  (
-    normalizationStatus.node.defaultChild as lambda.CfnFunction
-  ).addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(
-      props.imageDigests["review-status"],
-    ),
-  );
+    logGroup: new logs.LogGroup(scope, "ExtractionStatusLogs", {
+      retention: logs.RetentionDays.ONE_MONTH,
+    }),
+  });
   grantReadOnly(
     props.bucket,
     normalizationStatus.role!,
@@ -417,29 +386,18 @@ export function createWorkflow(
       ),
     }),
   );
-  const reconciliation = new lambda.DockerImageFunction(
-    scope,
-    "LaunchReconciliation",
-    {
-      code: reportingCode,
-      architecture: lambda.Architecture.X86_64,
-      memorySize: 256,
-      timeout: cdk.Duration.seconds(30),
-      retryAttempts: 0,
-      environment: {
-        MAR_HANDLER_MODE: "reconcile-launch",
-      },
-      logGroup: new logs.LogGroup(scope, "LaunchReconciliationLogs", {
-        retention: logs.RetentionDays.ONE_MONTH,
-      }),
+  const reconciliation = new GoFunction(scope, "LaunchReconciliation", {
+    code: reportingCode,
+    memorySize: 256,
+    timeout: cdk.Duration.seconds(30),
+    retryAttempts: 0,
+    environment: {
+      MAR_HANDLER_MODE: "reconcile-launch",
     },
-  );
-  (reconciliation.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(
-      props.imageDigests["review-status"],
-    ),
-  );
+    logGroup: new logs.LogGroup(scope, "LaunchReconciliationLogs", {
+      retention: logs.RetentionDays.ONE_MONTH,
+    }),
+  });
   reconciliation.addEnvironment(
     "MAR_RECONCILER_IDENTITY",
     reconciliation.role!.roleArn,
@@ -465,9 +423,8 @@ export function createWorkflow(
       resources: [props.repository.repositoryArn],
     }),
   );
-  const admission = new lambda.DockerImageFunction(scope, "ReviewAdmission", {
+  const admission = new GoFunction(scope, "ReviewAdmission", {
     code: reportingCode,
-    architecture: lambda.Architecture.X86_64,
     memorySize: 256,
     timeout: cdk.Duration.seconds(60),
     environment: {
@@ -481,12 +438,6 @@ export function createWorkflow(
       retention: logs.RetentionDays.ONE_MONTH,
     }),
   });
-  (admission.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(
-      props.imageDigests["review-status"],
-    ),
-  );
   props.githubKey.grantRead(admission);
   admission.addToRolePolicy(
     new iam.PolicyStatement({
@@ -516,57 +467,11 @@ export function createWorkflow(
   grantReadOnly(props.bucket, props.prepareTask.definition.taskRole, [
     "runs/*/admission.json",
   ]);
-  // ECS remains reachable for proven local scratch exhaustion before uploads.
-  const prepareFunction = (id: string, mode: string) => {
-    const fn = new lambda.DockerImageFunction(scope, id, {
-      code: lambda.DockerImageCode.fromEcr(props.repository, {
-        tagOrDigest: props.imageDigests.trusted,
-        entrypoint: ["/opt/mar/trusted-stage"],
-        // Override the image’s ECS command; the Go Lambda entrypoint ignores argv.
-        cmd: ["bootstrap"],
-      }),
-      architecture: lambda.Architecture.X86_64,
-      memorySize: 2048,
-      timeout: cdk.Duration.seconds(895),
-      ephemeralStorageSize: cdk.Size.gibibytes(10),
-      environment: { MAR_HANDLER_MODE: mode },
-      logGroup: new logs.LogGroup(scope, `${id}Logs`, {
-        retention: logs.RetentionDays.ONE_MONTH,
-      }),
-    });
-    (fn.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
-      "Code.ImageUri",
-      props.repository.repositoryUriForDigest(props.imageDigests.trusted),
-    );
-    grantReadOnly(props.bucket, fn.role!, [
-      "runs/*/execution-input.json",
-      "runs/*/admission.json",
-      "deployments/*.json",
-    ]);
-    grantVerifiedWrites(props.bucket, fn.role!, PREPARED_RUN_OBJECTS);
-    return fn;
-  };
-  const prepareLambda = prepareFunction("PrepareLambda", "prepare");
-  props.githubKey.grantRead(prepareLambda);
-  prepareLambda.addEnvironment(
-    "MAR_GITHUB_PRIVATE_KEY_PARAMETER",
-    props.githubPrivateKeyParameterName,
-  );
-  prepareLambda.addEnvironment(
-    "MAR_GITHUB_APP_ID",
-    githubIdString(props.githubAppId),
-  );
-  prepareLambda.addEnvironment(
-    "MAR_GITHUB_INSTALLATION_ID",
-    githubIdString(props.githubInstallationId),
-  );
-
   const reviewMachine = stateMachine(scope, "ReviewMachine", {
     admission,
     vpc: props.vpc,
     cluster: props.cluster,
     prepare: props.prepareTask,
-    prepareLambda,
     prepareSg: props.prepareSg,
     reviewTasks: props.reviewTasks,
     modelSg: props.modelSg,
@@ -595,7 +500,6 @@ export function createWorkflow(
           vpc: props.vpc,
           cluster: props.cluster,
           prepare: props.prepareTask,
-          prepareLambda,
           prepareSg: props.prepareSg,
           reviewTasks: props.canaryTasks.reviewTasks,
           modelSg: props.modelSg,
@@ -625,24 +529,6 @@ export function createWorkflow(
   const reportedMachines = canaryMachine
     ? [reviewMachine, canaryMachine]
     : [reviewMachine];
-  // A separate policy avoids a cycle: machine definitions invoke these
-  // functions, while these read-only grants reference the resulting machines.
-  new iam.Policy(scope, "PreparationWorkflowStatus", {
-    roles: [prepareLambda.role!],
-    statements: [
-      new iam.PolicyStatement({
-        actions: ["states:DescribeExecution"],
-        resources: reportedMachines.map((machine) =>
-          scope.formatArn({
-            service: "states",
-            resource: "execution",
-            resourceName: `${machine.stateMachineName}:*`,
-            arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
-          }),
-        ),
-      }),
-    ],
-  });
   const completionMachines = reportedMachines;
   // CloudFormation's generated state machine names begin with logical-ID-. Derive
   // that namespace without a machine Ref, avoiding a machine -> broker ->
@@ -835,12 +721,8 @@ export function createWorkflow(
       parameterName: webhookSecretName,
     },
   );
-  const webhookCode = lambda.DockerImageCode.fromEcr(props.repository, {
-    tagOrDigest: props.imageDigests.webhook,
-  });
-  const webhook = new lambda.DockerImageFunction(scope, "Webhook", {
-    code: webhookCode,
-    architecture: lambda.Architecture.X86_64,
+  const webhook = new GoFunction(scope, "Webhook", {
+    code: props.lambdaCode.webhook,
     memorySize: 128,
     timeout: cdk.Duration.seconds(8),
     ...(props.functionUrlConcurrencyCap !== undefined
@@ -855,10 +737,6 @@ export function createWorkflow(
       retention: logs.RetentionDays.ONE_MONTH,
     }),
   });
-  (webhook.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(props.imageDigests.webhook),
-  );
   webhookSecret.grantRead(webhook);
   statusQueue.grantSendMessages(webhook);
   webhook.addEnvironment("MAR_STATUS_QUEUE_URL", statusQueue.queueUrl);
@@ -886,7 +764,6 @@ export function createWorkflow(
     normalizationStatus,
     reconciliation,
     admission,
-    prepareLambda,
     reviewMachine,
     canaryMachine,
     reportedMachines,
@@ -901,9 +778,8 @@ export function createStopOnlyRulesAndRecorder(
   props: {
     cluster: ecs.Cluster;
     bucket: s3.IBucket;
-    repository: ecr.IRepository;
-    reviewStatusDigest: string;
-    stoppedObserver: lambda.DockerImageFunction;
+    recorderCode: lambda.Code;
+    stoppedObserver: lambda.Function;
     historyReader: cdk.CustomResource;
     prepareTask: StageTask;
     publishTask: StageTask;
@@ -1025,8 +901,7 @@ export function createStopOnlyRulesAndRecorder(
   const allRecorderMachines = (1 << recorderMachines.length) - 1;
   return reviewRecorder(scope, {
     bucket: props.bucket,
-    repository: props.repository,
-    digest: props.reviewStatusDigest,
+    code: props.recorderCode,
     clusterArn: props.cluster.clusterArn,
     groupPrefixes: props.completionPrefixes,
     machines: recorderMachines,
@@ -1059,7 +934,6 @@ interface MachineOpts {
   vpc: ec2.Vpc;
   cluster: ecs.Cluster;
   prepare: StageTask;
-  prepareLambda: lambda.IFunction;
   prepareSg: ec2.ISecurityGroup;
   reviewTasks: Record<string, StageTask>;
   modelSg: ec2.ISecurityGroup;
@@ -1125,7 +999,6 @@ function stateMachine(
     }),
   );
 
-  opts.prepareLambda.grantInvoke(role);
   const definition = reviewDefinition(scope, id, opts);
   opts.reporting.grantSendMessages(role);
   opts.admission.grantInvoke(role);
@@ -1145,47 +1018,6 @@ function reviewDefinition(
   id: string,
   opts: MachineOpts,
 ): sfn.IChainable {
-  const prepare = new sfn.CustomState(scope, `${id}Prepare`, {
-    stateJson: {
-      Type: "Task",
-      QueryLanguage: "JSONata",
-      Resource: "arn:aws:states:::lambda:invoke",
-      Arguments: {
-        FunctionName: opts.prepareLambda.functionArn,
-        Payload: {
-          request: prepareRequest(),
-          execution_arn: "{% $states.context.Execution.Id %}",
-          execution_deadline: executionDeadline(),
-          stage_started_at: lambdaStartedAt(`${id}Prepare`),
-          redrive_count:
-            "{% $exists($states.context.Execution.RedriveCount) ? $states.context.Execution.RedriveCount : 0 %}",
-        },
-      },
-      TimeoutSeconds: preparationRemaining(id),
-      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
-      Output: "{% $states.input %}",
-    },
-  });
-  (prepare as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
-    sfn.QueryLanguage.JSONATA;
-  const prepareEntry = captureLambdaStart(scope, `${id}Prepare`, prepare);
-  const fallback = ecsTask(
-    scope,
-    `${id}PrepareCapacityFallback`,
-    opts.cluster,
-    opts.vpc,
-    opts.prepare,
-    opts.prepareSg,
-    900,
-    prepareRequest(),
-    true,
-    true,
-    id,
-  );
-  prepare.addCatch(fallback, {
-    errors: ["PrepareCapacity"],
-    outputs: "{% $states.input %}",
-  });
   const map = new sfn.Map(scope, `${id}Providers`, {
     maxConcurrency: WORKFLOW_RUNTIME.provider_concurrency,
     queryLanguage: sfn.QueryLanguage.JSONATA,
@@ -1198,9 +1030,10 @@ function reviewDefinition(
       '{% $merge([$states.input, {"provider_results": $states.result}]) %}',
   });
   map.itemProcessor(branch(scope, id, opts));
-  const caughtStage = (stage: "admission" | "prepare"): sfn.CatchProps => ({
-    outputs: `{% $merge([$states.input, {"workflow_failure": {"stage": "${stage}", "error": $states.errorOutput.Error}}]) %}`,
-  });
+  const caughtAdmission: sfn.CatchProps = {
+    outputs:
+      '{% $merge([$states.input, {"workflow_failure": {"stage": "admission", "error": $states.errorOutput.Error}}]) %}',
+  };
   const failed = new sfn.Fail(scope, `${id}Failed`, {
     error: "finalizer_failed",
   });
@@ -1309,12 +1142,6 @@ function reviewDefinition(
   });
   admissionDecision.when(
     sfn.Condition.jsonata(
-      '{% $states.input.admission_result.decision = "accepted" %}',
-    ),
-    prepareEntry,
-  );
-  admissionDecision.when(
-    sfn.Condition.jsonata(
       '{% $states.input.admission_result.decision = "duplicate_head" %}',
     ),
     new sfn.Succeed(scope, `${id}AdmissionDuplicate`, {
@@ -1354,9 +1181,7 @@ function reviewDefinition(
     preparationFailed,
     true,
   );
-  prepare.addCatch(reportPreparationFailure, caughtStage("prepare"));
-  fallback.addCatch(reportPreparationFailure, caughtStage("prepare"));
-  admit.addCatch(reportPreparationFailure, caughtStage("admission"));
+  admit.addCatch(reportPreparationFailure, caughtAdmission);
   const reportPrepared = reportThen(
     scope,
     `${id}ReportPrepared`,
@@ -1370,6 +1195,26 @@ function reviewDefinition(
     map,
   );
   admit.next(admissionDecision);
+  const accepted = (next: sfn.IChainable) =>
+    admissionDecision.when(
+      sfn.Condition.jsonata(
+        '{% $states.input.admission_result.decision = "accepted" %}',
+      ),
+      captureStart(
+        scope,
+        `${id}Prepare`,
+        guardedPullFlow(
+          scope,
+          id,
+          opts,
+          "Prepare",
+          opts.prepare,
+          prepareRequest(),
+          next,
+          reportPreparationFailure,
+        ),
+      ),
+    );
   const mode = new sfn.Choice(scope, `${id}RecoveryMode`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
@@ -1392,10 +1237,7 @@ function reviewDefinition(
     (
       preAgentLicense as unknown as { queryLanguage: sfn.QueryLanguage }
     ).queryLanguage = sfn.QueryLanguage.JSONATA;
-    preAgentLicense.addCatch(
-      reportPreparationFailure,
-      caughtStage("admission"),
-    );
+    preAgentLicense.addCatch(reportPreparationFailure, caughtAdmission);
     const preAgentLicenseChoice = new sfn.Choice(
       scope,
       `${id}PreAgentLicenseChoice`,
@@ -1437,13 +1279,12 @@ function reviewDefinition(
     );
     preAgentLicenseChoice.otherwise(invalidAdmission);
     preAgentLicense.next(preAgentLicenseChoice);
-    const preAgentEntry = captureLambdaStart(
+    const preAgentEntry = captureStart(
       scope,
       `${id}PreAgentLicense`,
       preAgentLicense,
     );
-    prepare.next(preAgentEntry);
-    fallback.next(preAgentEntry);
+    accepted(preAgentEntry);
     mode.when(
       sfn.Condition.jsonata(
         "{% $exists($states.input.recovery.generation) and $states.input.recovery.generation > 0 %}",
@@ -1451,8 +1292,7 @@ function reviewDefinition(
       preAgentEntry,
     );
   } else {
-    prepare.next(reportPrepared);
-    fallback.next(reportPrepared);
+    accepted(reportPrepared);
     mode.when(
       sfn.Condition.jsonata(
         "{% $exists($states.input.recovery.generation) and $states.input.recovery.generation > 0 %}",
@@ -1460,7 +1300,7 @@ function reviewDefinition(
       reportRecovery,
     );
   }
-  mode.otherwise(captureLambdaStart(scope, `${id}Admission`, admit));
+  mode.otherwise(captureStart(scope, `${id}Admission`, admit));
   if (opts.canaryRepository === undefined) return mode;
   // Operator starts and their recoveries serve only the configured
   // repository; anything else fails before any stage runs.
@@ -1653,10 +1493,10 @@ function lambdaRemaining(
 // Assign before invocation rather than on the retried Task: neither a caller's
 // input nor another attempt can reset this stage's budget. Unique variables
 // also keep Map branches independent of parent reporting stages.
-function captureLambdaStart(
+function captureStart(
   scope: Construct,
   id: string,
-  task: sfn.CustomState,
+  task: sfn.State,
 ): sfn.Chain {
   return sfn.Chain.start(
     new sfn.Pass(scope, `${id}Budget`, {
@@ -1716,7 +1556,7 @@ function reportNormalization(
       '{% $merge([$states.input, {"extraction_report_error": $states.errorOutput.Error}]) %}',
   });
   report.next(next);
-  return captureLambdaStart(scope, id, report);
+  return captureStart(scope, id, report);
 }
 
 function agentStageFlow(
@@ -1757,15 +1597,28 @@ function agentStageFlow(
   );
 }
 
+// prefix names each guarded stage in its retry probe, and in the state input
+// that carries its caught failure and the verdict.
+const GUARDED_STAGES = {
+  // Preparation, with its launch retries, has 15 minutes from the first entry.
+  // The task itself enforces the original execution hour (MAR_EXECUTION_DEADLINE),
+  // so its failure is recorded at or after that hour and reports a timeout.
+  Prepare: { prefix: "preparation", group: "prepareSg", seconds: 15 * 60 },
+  Extract: { prefix: "extraction", group: "modelSg", seconds: 45 * 60 },
+  Normalize: { prefix: "normalization", group: "modelSg", seconds: 45 * 60 },
+  Finalize: { prefix: "finalization", group: "publishSg", seconds: 5 * 60 },
+} as const;
+type GuardedStage = keyof typeof GUARDED_STAGES;
+
 // Only a trusted pre-start launch verdict (image pull, or transient secret or
-// registry-auth initialization) admits another launch. Both model
-// stages share the normalization policy: three launches, 15/30-second waits, and
+// registry-auth initialization) admits another launch. Every guarded
+// stage shares one policy: three launches, 15/30-second waits, and
 // removal of the old failure before recovery. Started work is never retried.
 function guardedPullFlow(
   scope: Construct,
   id: string,
   opts: MachineOpts,
-  stage: "Extract" | "Normalize" | "Finalize",
+  stage: GuardedStage,
   task: StageTask,
   request: string,
   next: sfn.IChainable,
@@ -1773,32 +1626,32 @@ function guardedPullFlow(
 ): sfn.CustomState {
   if (!task.expectedImage)
     throw new Error(`${id} ${stage} is missing its pinned image identity`);
-  const prefix =
-    stage === "Extract"
-      ? "extraction"
-      : stage === "Normalize"
-        ? "normalization"
-        : "finalization";
+  const { prefix, group, seconds } = GUARDED_STAGES[stage];
   const failure = `${prefix}_failure`;
   const retry = `${prefix}_retry`;
+  const cleared = `$sift($states.input, function($v, $k) {$k != "${failure}" and $k != "${retry}"})`;
   // Aggregate reporting derives failures from durable completion artifacts.
   // Branch normalization reporting still needs its caught ECS failure contract.
   const completed =
     stage === "Normalize"
       ? new sfn.Pass(scope, `${id}${stage}Complete`, {
           queryLanguage: sfn.QueryLanguage.JSONATA,
-          outputs: `{% $sift($states.input, function($v, $k) {$k != "${failure}" and $k != "${retry}"}) %}`,
+          outputs: `{% ${cleared} %}`,
         })
       : undefined;
   completed?.next(next);
   const exit = completed ?? next;
-  const failedInput =
-    stage === "Finalize" && failureDestination
-      ? new sfn.Pass(scope, `${id}${stage}FailedInput`, {
-          queryLanguage: sfn.QueryLanguage.JSONATA,
-          outputs: `{% $sift($states.input, function($v, $k) {$k != "${failure}" and $k != "${retry}"}) %}`,
-        })
-      : undefined;
+  const failedInput = failureDestination
+    ? new sfn.Pass(scope, `${id}${stage}FailedInput`, {
+        queryLanguage: sfn.QueryLanguage.JSONATA,
+        // The failure report names why no prepared run exists. Later stages
+        // leave durable records of their own failures.
+        outputs:
+          stage === "Prepare"
+            ? `{% $merge([${cleared}, {"workflow_failure": {"stage": "prepare", "error": $states.input.${failure}.Error}}]) %}`
+            : `{% ${cleared} %}`,
+      })
+    : undefined;
   failedInput?.next(failureDestination!);
   const failed = failedInput ?? failureDestination ?? exit;
   let first!: sfn.CustomState;
@@ -1810,10 +1663,12 @@ function guardedPullFlow(
       opts.cluster,
       opts.vpc,
       task,
-      stage === "Finalize" ? opts.publishSg : opts.modelSg,
-      stage === "Finalize" ? 5 * 60 : 45 * 60,
+      opts[group],
+      seconds,
       request,
       stage !== "Finalize",
+      true,
+      stage === "Prepare" ? `${id}Prepare` : undefined,
     );
     if (attempt === 0) first = launch;
     if (previousRetryInput) previousRetryInput.next(launch);
@@ -1861,7 +1716,7 @@ function guardedPullFlow(
       `${id}${stage}RetryInput${attempt + 1}`,
       {
         queryLanguage: sfn.QueryLanguage.JSONATA,
-        outputs: `{% $sift($states.input, function($v, $k) {$k != "${failure}" and $k != "${retry}"}) %}`,
+        outputs: `{% ${cleared} %}`,
       },
     );
     wait.next(retryInput);
@@ -1874,15 +1729,10 @@ function stageRetryProbe(
   scope: Construct,
   id: string,
   opts: MachineOpts,
-  stage: "Extract" | "Normalize" | "Finalize",
+  stage: GuardedStage,
   task: StageTask,
 ): sfn.Chain {
-  const prefix =
-    stage === "Extract"
-      ? "extraction"
-      : stage === "Normalize"
-        ? "normalization"
-        : "finalization";
+  const { prefix } = GUARDED_STAGES[stage];
   const taskFailure = {
     error: `{% $states.input.${prefix}_failure.Error %}`,
     cause: `{% $exists($states.input.${prefix}_failure.Cause) ? $states.input.${prefix}_failure.Cause : '' %}`,
@@ -1907,8 +1757,10 @@ function stageRetryProbe(
           [prefix]: {
             task_failure: taskFailure,
             task: identity,
-            fixture: injectsOutcomes(opts),
-            skip_github: false,
+            // Prepare's request carries no fixture outcome.
+            ...(stage === "Prepare"
+              ? {}
+              : { fixture: injectsOutcomes(opts), skip_github: false }),
           },
         };
   const probe = new sfn.CustomState(scope, id, {
@@ -1936,7 +1788,7 @@ function stageRetryProbe(
   });
   (probe as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
     sfn.QueryLanguage.JSONATA;
-  return captureLambdaStart(scope, id, probe);
+  return captureStart(scope, id, probe);
 }
 
 function providerLaunchFlow(
@@ -2065,7 +1917,7 @@ function reconcileLaunch(
     outputs:
       '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation_failure": $states.errorOutput, "reconciliation": {"status": "unreconciled", "failure": $states.errorOutput}}]) %}',
   });
-  return captureLambdaStart(scope, id, reconcile);
+  return captureStart(scope, id, reconcile);
 }
 
 function reportThen(
@@ -2135,11 +1987,8 @@ function reportThen(
   return report;
 }
 
-function preparationDeadline(id: string): string {
-  return `$min([$toMillis($${id}PrepareStartedAt) + 900000, $toMillis($states.context.Execution.StartTime) + 3600000])`;
-}
-function preparationRemaining(id: string): string {
-  return `{% $max([1, $floor((${preparationDeadline(id)} - $millis()) / 1000)]) %}`;
+function stageDeadline(startId: string, seconds: number): string {
+  return `$toMillis($${startId}StartedAt) + ${seconds * 1000}`;
 }
 
 export function ecsTask(
@@ -2153,7 +2002,9 @@ export function ecsTask(
   request: string = "{% $string($states.input) %}",
   retryTransient = true,
   reviewExecution = true,
-  preparationId?: string,
+  // Names a start captured by captureStart, which every launch of the stage
+  // shares: timeoutSeconds then runs from it, not from this launch.
+  startId?: string,
 ): sfn.CustomState {
   task.timeoutSeconds = timeoutSeconds;
   const state: Record<string, unknown> = {
@@ -2194,11 +2045,12 @@ export function ecsTask(
                     },
                   ]
                 : []),
-              ...(preparationId
+              ...(startId
                 ? [
                     {
+                      // The task ends its own work before Step Functions does.
                       Name: "MAR_PREPARATION_DEADLINE",
-                      Value: `{% $fromMillis(${preparationDeadline(preparationId)} - 5000) %}`,
+                      Value: `{% $fromMillis(${stageDeadline(startId, timeoutSeconds - 5)}) %}`,
                     },
                   ]
                 : []),
@@ -2225,8 +2077,10 @@ export function ecsTask(
         ],
       },
     },
-    TimeoutSeconds: preparationId
-      ? preparationRemaining(preparationId)
+    TimeoutSeconds: startId
+      ? // A redrive can enter the stage late in the original hour. Rounding that
+        // bound up keeps a timeout at or after the hour, which reports need.
+        `{% $max([1, $min([$floor((${stageDeadline(startId, timeoutSeconds)} - $millis()) / 1000), $ceil(($toMillis($states.context.Execution.StartTime) + 3600000 - $millis()) / 1000)])]) %}`
       : timeoutSeconds,
     Output: "{% $states.input %}",
   };

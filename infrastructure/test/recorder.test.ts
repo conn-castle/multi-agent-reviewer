@@ -14,8 +14,8 @@ const productionContext = JSON.parse(
 // the IAM grants for Prepare, Review, Normalize, Consolidate, and Publish results.
 // Regenerate them only for an intended change outside the recorder.
 const baseline = {
-  default: "501fc6e75de922be239198be94fa04d52c985ecae69e69cf3f713a75910ca78a",
-  canary: "93b125cef72a810ae8ef19761a2078d1556c0a339f666a288bf9d30a33eb4a02",
+  default: "ab0707ee47a35c0dca15cf4fd39c9cdcb2d911cc5c9245bd96d11ad564feb977",
+  canary: "e1703c808dabbb6b0446da7330c81f157bc381dfff8e1e5eefeeeadd9c2a1e60",
 };
 
 function synth(canary: boolean) {
@@ -123,7 +123,7 @@ test.each([false, true])(
     expect(log.Properties.RetentionInDays).toBe(30);
     expect(fn.Properties).toMatchObject({
       Architectures: ["x86_64"],
-      ImageConfig: { EntryPoint: ["/var/runtime/review-recorder"] },
+      PackageType: "Zip",
       LoggingConfig: {
         LogGroup: { Ref: logID },
         LogFormat: "JSON",
@@ -141,7 +141,7 @@ test.each([false, true])(
       Timeout: 120,
     });
     expect(fn.Properties).not.toHaveProperty("ReservedConcurrentExecutions");
-    expect(JSON.stringify(fn.Properties.Code)).toContain("ReviewStatusDigest");
+    expect(JSON.stringify(fn.Properties.Code)).toContain("ReviewRecorderCode");
     const [, mapping] = get(
       "ReviewRecorderQueue",
       "AWS::Lambda::EventSourceMapping",
@@ -288,7 +288,12 @@ test.each([false, true])(
       expect.objectContaining({
         Action: "s3:ListBucket",
         Condition: {
-          StringLike: { "s3:prefix": "runs/*/execution-end/0-*.json" },
+          StringLike: {
+            "s3:prefix": [
+              "runs/*/execution-end/0-*.json",
+              "runs/*/prepare/description.json",
+            ],
+          },
         },
       }),
     );
@@ -300,7 +305,14 @@ test.each([false, true])(
         grant.Resource.map((arn: { "Fn::Join": [string, unknown[]] }) =>
           arn["Fn::Join"][1].at(-1),
         ),
-      ).toEqual(["/ecs-stop-reports/*.json", "/runs/*/execution-end/*.json"]);
+      ).toEqual([
+        "/ecs-stop-reports/*.json",
+        "/runs/*/execution-end/*.json",
+        // The recorder reads the pull request that Prepare described.
+        ...(action === "s3:GetObject"
+          ? ["/runs/*/prepare/description.json"]
+          : []),
+      ]);
     }
     const namespaceParts =
       fn.Properties.Environment.Variables.MAR_RECORDER_NAMESPACE["Fn::Join"][1];

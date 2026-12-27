@@ -13,6 +13,7 @@ import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
+import { GO_FUNCTION, LAMBDA_CODE_PREFIX, lambdaCodeKey } from "./lambda-code";
 import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
 import { parseFunctionUrlConcurrencyCap } from "./release";
 
@@ -37,6 +38,11 @@ export class LifecycleStack extends cdk.Stack {
       type: "String",
       minLength: 1,
     });
+    const artifactsBucket = new cdk.CfnParameter(this, "ArtifactsBucket", {
+      type: "String",
+      minLength: 1,
+    });
+    // The management Lambda package of the release that serves updates.
     const digest = new cdk.CfnParameter(this, "ControllerDigest", {
       type: "String",
       allowedPattern: "sha256:[a-f0-9]{64}",
@@ -219,7 +225,7 @@ export class LifecycleStack extends cdk.Stack {
         );
     const parameter = (path: string) =>
       arn("ssm", `parameter/multi-agent-reviewer/${path}`);
-    const image = `${this.account}.dkr.ecr.${this.region}.amazonaws.com/${repository.valueAsString}@${digest.valueAsString}`;
+    const lambdaCodeObjects = `arn:${this.partition}:s3:::${artifactsBucket.valueAsString}/${LAMBDA_CODE_PREFIX}*`;
     const env = {
       MAR_LIFECYCLE_TABLE: table.tableName,
       MAR_LIFECYCLE_CACHE: cache.bucketName,
@@ -246,10 +252,16 @@ export class LifecycleStack extends cdk.Stack {
         removalPolicy: cdk.RemovalPolicy.RETAIN,
       });
       const f = new lambda.CfnFunction(this, id, {
-        packageType: "Image",
-        code: { imageUri: image },
+        ...GO_FUNCTION,
+        architectures: [...GO_FUNCTION.architectures],
+        code: {
+          s3Bucket: artifactsBucket.valueAsString,
+          s3Key: lambdaCodeKey(
+            "management",
+            cdk.Fn.select(1, cdk.Fn.split(":", digest.valueAsString)),
+          ),
+        },
         role: role.roleArn,
-        architectures: ["x86_64"],
         memorySize: 512,
         timeout: seconds,
         ...(id === "ControlHTTP" && functionUrlConcurrencyCap !== undefined
@@ -258,6 +270,7 @@ export class LifecycleStack extends cdk.Stack {
         environment: { variables: { ...env, MAR_HANDLER_MODE: mode } },
         loggingConfig: { logGroup: log.logGroupName },
       });
+      f.addPropertyOverride("Code.S3ObjectStorageMode", "COPY");
       table.grantReadWriteData(role);
       f.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
       // Published versions snapshot configuration and logging settings via the
@@ -327,8 +340,8 @@ export class LifecycleStack extends cdk.Stack {
         machineArn,
       );
 
-    // Image preparation runs the target release's worker, verified against the
-    // SHA-256 in the release catalog, with the first-install image loop.
+    // Release preparation runs the target release's worker, verified against
+    // the SHA-256 in the release catalog, with the first-install image loop.
     const buildLogs = new logs.LogGroup(this, "ApplyBuildLogs", {
       retention: logs.RetentionDays.ONE_MONTH,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
@@ -358,6 +371,21 @@ export class LifecycleStack extends cdk.Stack {
           "ecr:PutImage",
         ],
         resources: [arn("ecr", `repository/${repository.valueAsString}`)],
+      }),
+    );
+    // The same job stages the release's Lambda packages: create only, and read
+    // back an object that already exists to verify it.
+    buildRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:PutObject"],
+        resources: [lambdaCodeObjects],
+        conditions: { Null: { "s3:if-none-match": "false" } },
+      }),
+    );
+    buildRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["s3:GetObject"],
+        resources: [lambdaCodeObjects],
       }),
     );
     buildRole.addToPolicy(
@@ -1354,11 +1382,9 @@ export class LifecycleStack extends cdk.Stack {
         },
       }),
     );
-    // Lambda image deployment may check or add its retrieval policy.
-    allow(
-      ["ecr:GetRepositoryPolicy", "ecr:SetRepositoryPolicy"],
-      [arn("ecr", "repository/marassets-*")],
-    );
+    // Lambda copies each function's package while CloudFormation creates,
+    // updates or rolls back the function.
+    allow(["s3:GetObject", "s3:GetObjectVersion"], [lambdaCodeObjects]);
     allow(
       [
         "dynamodb:DescribeTable",
@@ -1637,10 +1663,12 @@ export class LifecycleStack extends cdk.Stack {
           Architectures: props.Architectures,
           Code: props.Code,
           Environment: props.Environment,
+          Handler: props.Handler,
           LoggingConfig: props.LoggingConfig,
           MemorySize: props.MemorySize,
           PackageType: props.PackageType,
           Role: props.Role,
+          Runtime: props.Runtime,
           Timeout: props.Timeout,
         });
         const cfgHash = createHash("sha256")

@@ -161,9 +161,10 @@ export default function ManageGuide() {
           release images, pauses new reviews, lets active work finish, backs up
           Aurora review history and <code>ManagementAuth</code> settings for 30
           days via AWS Backup, refuses any CloudFormation change set that would
-          remove or replace stateful data stores, applies stack changes, and
-          runs any forward-only backward-compatible database schema migration
-          during <strong>Check</strong>.
+          remove or replace stateful data stores or change the installation’s
+          web addresses, applies stack changes, and runs any forward-only
+          backward-compatible database schema migration during{" "}
+          <strong>Check</strong>.
         </li>
         <li>
           Follow the checks on the update page. If verification fails and the
@@ -189,10 +190,10 @@ export default function ManageGuide() {
         while allowing your AWS account administrators to manage or delete
         objects. Temporary prefixes (<code>snapshots/</code>,{" "}
         <code>status-queue/</code>, <code>releases/</code>), update operation
-        caches, CodeBuild logs (30 days), and ECR images (27 <code>v*</code>
-        -tagged, 1 untagged) expire automatically through lifecycle rules.
-        Recover backups into separate resources and verify the data before any
-        cutover.
+        caches, CodeBuild logs (30 days), and untagged ECR images expire
+        automatically through lifecycle rules. Tagged release images stay in
+        your ECR repository, so its storage grows with updates. Recover backups
+        into separate resources and verify the data before any cutover.
       </p>
 
       <h2 id="uninstall">Uninstall MAR cleanly</h2>

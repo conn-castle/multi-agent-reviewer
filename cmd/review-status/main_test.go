@@ -194,7 +194,12 @@ func TestNormalizationHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 		event.Publish = publication
 		events = append(events, event)
 	}
-	events = append(events, reviewstatus.Event{ExecutionARN: arn, Normalization: branch, Consolidation: consolidation}, reviewstatus.Event{ExecutionARN: arn, Normalization: branch, Publish: publication}, reviewstatus.Event{ExecutionARN: arn, Consolidation: consolidation, Publish: publication})
+	for _, event := range mixedEvents {
+		event.Normalization = nil
+		event.Preparation = consolidation
+		events = append(events, event)
+	}
+	events = append(events, reviewstatus.Event{ExecutionARN: arn, Preparation: consolidation, Publish: publication}, reviewstatus.Event{ExecutionARN: arn, Normalization: branch, Consolidation: consolidation}, reviewstatus.Event{ExecutionARN: arn, Normalization: branch, Publish: publication}, reviewstatus.Event{ExecutionARN: arn, Consolidation: consolidation, Publish: publication})
 	for _, event := range events {
 		ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "extraction-rejection-request"})
 		if _, err := logctxtest.Invoke(t, ctx, invocation("extraction", report, aws.Config{}, ""), event); invokeError(t, err).Type != "ReportFailed.invalid_request" {
@@ -228,6 +233,10 @@ func TestNormalizationHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 	result, err = probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Publish: publication})
 	if err != nil || result.PublicationRetry == nil || *result.PublicationRetry || result.Branch != nil {
 		t.Fatalf("Publish probe = %+v, %v", result, err)
+	}
+	result, err = probeHandler.(func(context.Context, reviewstatus.Event) (reviewstatus.Result, error))(context.Background(), reviewstatus.Event{ExecutionARN: arn, Preparation: consolidation})
+	if err != nil || result.PreparationRetry == nil || *result.PreparationRetry || result.Branch != nil {
+		t.Fatalf("Prepare probe = %+v, %v", result, err)
 	}
 }
 

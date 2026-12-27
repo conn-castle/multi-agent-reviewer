@@ -14,6 +14,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 )
 
+const storedDescriptionKey = "runs/" + runID + "/prepare/description.json"
 const firstEndKey = "runs/" + runID + "/execution-end/0-0.json"
 
 func reviewDescriptionBody(t *testing.T, title string) []byte {
@@ -56,7 +57,7 @@ func TestRecorderDescriptionAttributionAndIsolation(t *testing.T) {
 		{name: "canary original", machine: canary, state: "ResumeCanaryMachinePrepare", saved: true},
 		{name: "Resume", machine: canary, state: "ResumeCanaryMachinePrepare", generation: 2},
 		{name: "other machine's state", state: "ResumeCanaryMachinePrepare"},
-		{name: "capacity fallback", state: "ReviewMachinePrepareCapacityFallback"},
+		{name: "earlier release's capacity fallback", state: "ReviewMachinePrepareCapacityFallback"},
 		{name: "foreign run", run: "aaaaaaaaaaaaaaaa", member: "invalid"},
 		{name: "foreign stage", stage: "admission"},
 		{name: "unrecorded", status: "prepare_failed"},
@@ -263,6 +264,56 @@ func TestRecorderDescriptionChecksEarlierCutForObservation(t *testing.T) {
 		t.Fatal("redrive repeated an already saved observation")
 	}
 	assertLog(t, logs, "")
+}
+
+// Preparation tasks store their observation. Each original attempt's record
+// takes it unless an earlier one already has it; a Resume never does.
+func TestRecorderStoredDescription(t *testing.T) {
+	stored := reviewDescriptionBody(t, "Stored observation")
+	later := wireEndStop.Add(time.Second)
+	for _, tc := range []struct {
+		name       string
+		body       []byte
+		generation int64
+		saved      bool
+		log        string
+	}{
+		{name: "saved once", body: stored, saved: true},
+		{name: "not prepared"},
+		{name: "Resume", body: stored, generation: 2},
+		{name: "malformed", body: []byte(`{"title":"PRIVATE invalid"}`), log: "validate_review_description"},
+		{name: "oversized", body: reviewDescriptionBody(t, strings.Repeat("<", 6000)), log: "validate_review_description"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, f, logs := startHandler(t)
+			req, arn := testInput(), executionARN
+			if tc.generation != 0 {
+				req.Recovery = &cloudstage.RecoveryReference{Generation: tc.generation}
+				arn = execution(review, "resume-"+runID+"-2")
+			}
+			describes(t, f, description(t, review, arn, "SUCCEEDED", req))
+			if tc.body != nil {
+				f.objects[storedDescriptionKey] = tc.body
+			}
+			f.history = func(int) *http.Response {
+				return page(t, 0, timedEvent(1, 0, "ExecutionStarted", endStart), closing(2, 1, "ExecutionFailed", wireEndStop, "States.TaskFailed"),
+					timedEvent(3, 2, "ExecutionRedriven", wireEndStop), timedEvent(4, 3, "ExecutionSucceeded", later))
+			}
+			for redrive, event := range []string{endEvent(t, review, arn, "FAILED"), endEventAt(t, review, arn, "SUCCEEDED", later)} {
+				f.pages = 0
+				invoke(t, h, event, time.Now().Add(time.Minute), false)
+				record, err := DecodeExecutionEnd(f.objects[ExecutionEndKey(runID, tc.generation, int32(redrive))], runID, tc.generation, int32(redrive))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := tc.saved && redrive == 0; want != (len(record.Description) != 0) || want && !bytes.Contains(record.Description, []byte("Stored observation")) {
+					t.Fatalf("redrive %d description %s", redrive, record.Description)
+				}
+				assertLog(t, logs, tc.log)
+				logs.Reset()
+			}
+		})
+	}
 }
 
 // A malformed member in an earlier attempt must not hide a later valid one.

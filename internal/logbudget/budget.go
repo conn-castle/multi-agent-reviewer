@@ -12,8 +12,8 @@ import (
 // Round down, with no credit for compression, free tiers or volume pricing.
 const (
 	Limit = 169_000
-	// ApplicationTarget leaves at least 33 KB for platform and workload variance.
-	ApplicationTarget = 136_000
+	// ApplicationTarget leaves at least 30 KB for platform and workload variance.
+	ApplicationTarget = 139_000
 )
 
 const (
@@ -40,9 +40,7 @@ const (
 	WebhookAccepted   Unit = "webhook accepted"
 	WebhookIgnored    Unit = "webhook ignored"
 	Admission         Unit = "admission"
-	PrepareLambda     Unit = "preparation Lambda"
-	PrepareCapacity   Unit = "preparation Lambda capacity failure"
-	PrepareTask       Unit = "preparation ECS fallback"
+	PrepareTask       Unit = "preparation"
 	Review            Unit = "native review"
 	Normalize         Unit = "normalization"
 	NormalizeFailed   Unit = "failed normalization"
@@ -87,8 +85,6 @@ var allocations = map[Unit]Allocation{
 	WebhookAccepted:   {Target: 1_770, Observed: 1_607, Lambda: true},
 	WebhookIgnored:    {Target: 1_240, Observed: 1_120, Lambda: true},
 	Admission:         {Target: 1_680, Observed: 1_526, Lambda: true},
-	PrepareLambda:     {Target: 1_980, Observed: 1_793, Lambda: true},
-	PrepareCapacity:   {Target: 1_910, Observed: 1_729, Lambda: true},
 	PrepareTask:       {Target: 1_050, Observed: 946},
 	Review:            {Target: 1_960, Observed: 1_773},
 	Normalize:         {Target: 1_550, Observed: 1_408},
@@ -193,7 +189,7 @@ func Workloads(reviewers int) []Workload {
 	review := func(units map[Unit]int) map[Unit]int {
 		for unit, n := range map[Unit]int{
 			WebhookAccepted: 2, WebhookIgnored: 2,
-			Admission: 1, PrepareLambda: 1, Join: 1,
+			Admission: 1, Join: 1,
 		} {
 			units[unit] += n
 		}
@@ -205,16 +201,17 @@ func Workloads(reviewers int) []Workload {
 	// Healthy branches use the measured recorded-status path. PublishStage
 	// already covers the logs from publish.Run within the stage invocation.
 	normal := func(name string, elapsed, preparationEnd, start time.Duration) Workload {
-		tasks := 2*r + 2                     // reviews, normalization results, consolidation, publication
+		tasks := 2*r + 3                     // preparation, reviews, normalization results, consolidation, publication
 		reports := 1 + r + 1 + 1 + tasks + 1 // prepared, providers, normalized, complete, RUNNING, terminal
 		return Workload{name, elapsed, preparationEnd, []TaskGroup{
+			{PrepareTask, 1, time.Minute, preparationEnd - time.Minute, false},
 			{Review, r, start, 2 * time.Minute, false},
 			{Normalize, r, start + 2*time.Minute, time.Minute, false},
 			{Consolidate, 1, start + 4*time.Minute, 4 * time.Minute, false},
 			{PublishStage, 1, start + 8*time.Minute, time.Minute, false},
 		}, review(map[Unit]int{
 			Report: reports, Queue: reports + 1, NormalizeRecorded: r,
-			Completion: tasks - 1, TaskStopped: tasks, Wake: tasks + 1 + 2,
+			Completion: tasks - 2, TaskStopped: tasks, Wake: tasks + 1 + 2,
 		})}
 	}
 	typical := normal("normal", 12*time.Minute+30*time.Second, 3*time.Minute, 3*time.Minute)
@@ -229,16 +226,17 @@ func Workloads(reviewers int) []Workload {
 	// normalized result and run publication in the rest of the reserve;
 	// charge those too, with publication at its two-minute work limit.
 	groupStart := time.Hour - CompletionReserve - time.Minute
-	tasks := 2*r + 2                     // reviews, normalization results, consolidation, publication
+	tasks := 2*r + 3                     // preparation, reviews, normalization results, consolidation, publication
 	reports := 1 + r + 1 + 1 + tasks + 1 // prepared, providers, normalized, complete, RUNNING, terminal
 	hour := Workload{"slow / full hour", time.Hour, 10 * time.Minute, []TaskGroup{
+		{PrepareTask, 1, 2 * time.Minute, 8 * time.Minute, false},
 		{Review, r, 10 * time.Minute, 28 * time.Minute, false},
 		{Normalize, r, 38 * time.Minute, groupStart - 38*time.Minute, false},
 		{ConsolidateFailed, 1, groupStart, time.Hour - groupStart, false},
 		{PublishStage, 1, time.Hour - 2*time.Minute, 2 * time.Minute, false},
 	}, review(map[Unit]int{
 		Report: reports, Queue: reports + 1, NormalizeStatus: r,
-		Completion: tasks - 1, TaskStopped: tasks - 1, TaskKilled: 1, StopRequest: 2,
+		Completion: tasks - 2, TaskStopped: tasks - 1, TaskKilled: 1, StopRequest: 2,
 		Wake: tasks + 1 + 2,
 	})}
 
@@ -266,30 +264,18 @@ func Workloads(reviewers int) []Workload {
 	// completion root only when the stage returns no error
 	// (cmd/reviewer runCloudStage), so neither failed task completes. The
 	// blocked join fails the execution before Consolidate.
-	tasks = 2*r - 1
+	tasks = 2 * r               // preparation, reviews, and normalization results
 	reports = 1 + r + tasks + 1 // prepared, providers, RUNNING, terminal
 	failed := Workload{"failing", 25 * time.Minute, 3 * time.Minute, []TaskGroup{
+		{PrepareTask, 1, time.Minute, 2 * time.Minute, false},
 		{Review, r - 1, 3 * time.Minute, 2 * time.Minute, false},
 		{Review, 1, 3 * time.Minute, 12 * time.Minute, true},
 		{Normalize, r - 2, 5 * time.Minute, time.Minute, false},
 		{NormalizeFailed, 1, 5 * time.Minute, time.Minute, false},
 	}, review(map[Unit]int{
 		Report: reports, Queue: reports + 1, NormalizeStatus: r - 1, NormalizeRetry: 1,
-		Completion: tasks - 2, TaskStopped: tasks - 1, TaskKilled: 1, KillReplay: 1,
+		Completion: tasks - 3, TaskStopped: tasks - 1, TaskKilled: 1, KillReplay: 1,
 		Wake: tasks + 1 + 1 + 2, Reconcile: 1,
 	})}
-
-	// Optional capacity fallback uses the original preparation window. It is
-	// an alternative to a successful preparation Lambda, on a shorter clock
-	// than the slow case above. Its ECS task adds a RUNNING refresh, one
-	// STOPPED observer invocation and a wake. Preparation
-	// uses .sync without the broker.
-	fallback := normal("slow / preparation fallback", 30*time.Minute, 10*time.Minute, 10*time.Minute)
-	fallback.Tasks = append(fallback.Tasks, TaskGroup{PrepareTask, 1, 2 * time.Minute, 8 * time.Minute, false})
-	delete(fallback.Units, PrepareLambda)
-	fallback.Units[PrepareCapacity] = 1
-	for _, unit := range []Unit{TaskStopped, Wake, Queue, Report} {
-		fallback.Units[unit]++
-	}
-	return []Workload{typical, hour, retrying, failed, fallback}
+	return []Workload{typical, hour, retrying, failed}
 }

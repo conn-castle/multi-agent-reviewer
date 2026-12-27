@@ -512,7 +512,7 @@ func TestLambdaWriterLeaseAndDeadlineClamping(t *testing.T) {
 		}
 	})
 
-	t.Run("Wrap with 895s PrepareLambda deadline clamps strictly below 15m and above deadline", func(t *testing.T) {
+	t.Run("Wrap with 895s deadline clamps strictly below 15m and above deadline", func(t *testing.T) {
 		lastNotBefore.Store(0)
 		start := time.Now()
 		deadline := start.Add(895 * time.Second)

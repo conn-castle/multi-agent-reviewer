@@ -30,7 +30,7 @@ func endHistory(status types.ExecutionStatus) []types.HistoryEvent {
 		events = append(events, entry, exit)
 		prior = exit.Id
 	}
-	for i, state := range []string{"ReviewMachinePrepareCapacityFallback", "ReviewMachineGrokReview2", "ReviewMachineExtractRetry3", "ReviewMachineNormalize", "ReviewMachineFinalizeRetry2"} {
+	for i, state := range []string{"ReviewMachinePrepareRetry2", "ReviewMachineGrokReview2", "ReviewMachineExtractRetry3", "ReviewMachineNormalize", "ReviewMachineFinalizeRetry2"} {
 		id := int64(len(events) + 1)
 		entry := entered(id, strings.TrimPrefix(state, "ReviewMachine"))
 		entry.PreviousEventId, entry.Timestamp = prior, aws.Time(endStart.Add(time.Duration(id)*time.Second))
@@ -175,7 +175,7 @@ func TestDeriveExecutionEndRecordsAWSFacts(t *testing.T) {
 			if len(tasks) != 5 || len(waits) != 6 || waits[5].State != "ReviewMachineReportRecovery" || waits[5].ExitedAt == nil {
 				t.Fatalf("missing execution details: %s", body)
 			}
-			for i, ordinal := range []int{0, 1, 2, 0, 1} {
+			for i, ordinal := range []int{1, 1, 2, 0, 1} {
 				if waits[i].EnteredAt == nil || waits[i].ExitedAt == nil || tasks[i].LaunchOrdinal == nil || *tasks[i].LaunchOrdinal != ordinal ||
 					aws.ToString(tasks[i].TaskARN) != fmt.Sprintf("arn:aws:ecs:us-east-1:123456789012:task/review/%032x", i+1) ||
 					!waits[i].EnteredAt.Equal(endStart.Add(time.Duration(2+i*2)*time.Second)) ||

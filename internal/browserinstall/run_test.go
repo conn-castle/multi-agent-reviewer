@@ -475,8 +475,9 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		}
 		parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
 	}
+	lambdaCode, archives := lambdaFixture(parameters)
 	template, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}})
-	bundle := install.Bundle{Schema: strings.Repeat("a", 64), NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template, LifecycleTemplate: template}
+	bundle := install.Bundle{Schema: strings.Repeat("a", 64), NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, LambdaCode: lambdaCode, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template, LifecycleTemplate: template}
 	for _, p := range install.NativeTargets {
 		bundle.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
 	}
@@ -620,7 +621,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		}
 		return original.RoundTrip(r)
 	})
-	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	err := Run(context.Background(), Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
 	if uploads != 2 {
 		t.Fatalf("worker and manifest not cached before endpoint deployment: uploads=%d", uploads)
 	}
@@ -632,7 +633,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		t.Fatalf("first bootstrap did not reach the expected checkpoint failure: %v", err)
 	}
 	attempted = false
-	err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	err = Run(context.Background(), Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
 	if cachedGets != 1 || downloads != 1 || uploads != 2 {
 		t.Fatalf("pre-app cache resume redownloaded or replaced material: cachegets=%d downloads=%d uploads=%d", cachedGets, downloads, uploads)
 	}
@@ -648,7 +649,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 	}
 	allowAttempt = true
 	t.Setenv("MAR_INSTALL_EXECUTION", "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:bootstrap-request-id")
-	err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	err = Run(context.Background(), Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
 	if err == nil || !strings.Contains(err.Error(), "10 available") {
 		t.Fatalf("fixture did not reach quota rejection: %v", err)
 	}
@@ -724,7 +725,7 @@ finally:
 		}
 		deploy = true
 		values["/multi-agent-reviewer/setup/control"] = `{"installation":"` + installation + `","release":"` + release + `"}`
-		opts := Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: bundle.NativeWorkerSHA, CacheBucket: "control-cache", Callback: Callback{RequestID: "request-id"}, LogLevel: "WARN"}
+		opts := Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: bundle.NativeWorkerSHA, CacheBucket: "control-cache", Callback: Callback{RequestID: "request-id"}, LogLevel: "WARN"}
 		if err := Run(context.Background(), opts); err != nil {
 			t.Fatalf("bootstrap: %v", err)
 		}
@@ -877,6 +878,8 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 			for _, target := range install.NativeTargets {
 				bundle.PreparedImages[target] = "sha256:" + strings.Repeat("a", 64)
 			}
+			lambdaCode, archives := lambdaFixture(parameters)
+			bundle.LambdaCode = lambdaCode
 			tmpl, _ := json.Marshal(map[string]any{"Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}})
 			bundle.AssetsTemplate, bundle.ApplicationTemplate, bundle.BootstrapTemplate, bundle.LifecycleTemplate = tmpl, tmpl, tmpl, tmpl
 			rawBundle, _ := json.Marshal(bundle)
@@ -1132,7 +1135,7 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 				}
 				return original.RoundTrip(r)
 			})
-			err = Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "complete", CacheBucket: "control-cache"})
+			err = Run(context.Background(), Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "complete", CacheBucket: "control-cache"})
 			if (err != nil) != tc.wantRunErr {
 				t.Fatalf("Run err = %v, wantErr = %v", err, tc.wantRunErr)
 			}
@@ -1160,4 +1163,18 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 			}
 		})
 	}
+}
+
+// lambdaFixture declares the Lambda package parameters in a release template
+// and returns the packages a worker would carry with their release pins.
+func lambdaFixture(parameters map[string]any) (map[string]install.CodeIdentity, install.LambdaArchives) {
+	pins, archives := map[string]install.CodeIdentity{}, install.LambdaArchives{}
+	for _, name := range install.LambdaPackages {
+		archives[name] = []byte(name)
+		pins[name] = install.IdentifyCode(archives[name])
+	}
+	for _, name := range []string{"ManagementCode", "WebhookCode", "ReviewStatusCode", "ReviewRecorderCode"} {
+		parameters[name] = map[string]string{"Type": "String"}
+	}
+	return pins, archives
 }

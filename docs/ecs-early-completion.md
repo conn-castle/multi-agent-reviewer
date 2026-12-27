@@ -6,7 +6,7 @@ The root host receives `Task.Token` in a separate environment override. After
 the native session finishes, root verifies whole native UID termination,
 including processes that escaped with `setsid`, and the exact immutable results.
 It sends a domain-separated private token-hash capability and its task ARN to
-the completion broker in the existing review-status image.
+the completion broker, a function of the review-status Lambda package.
 
 The broker independently reads canonical ECS overrides, checks the task,
 cluster, execution Group and request/attempt against the verified execution

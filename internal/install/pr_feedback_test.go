@@ -87,7 +87,7 @@ func TestBrowserPreparationReportsProgressOnceForCachedImages(t *testing.T) {
 	cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, lifecycleCatalogDefault: "https://multiagentreviewer.com/api/releases", ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 	useAWS(t, cloud)
 	preparing := 0
-	err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", NativeProgress: func(message string) error {
+	err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1", LifecycleTemplateBucket: "independent-setup-cache", NativeProgress: func(message string) error {
 		if message == "Preparing review tools" {
 			preparing++
 		}
@@ -121,7 +121,7 @@ func TestBrowserPreparationPreservesRegistryRefusalCause(t *testing.T) {
 			}
 			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: installedAssets, ecrToken: base64.StdEncoding.EncodeToString([]byte("AWS:password"))}
 			useAWS(t, cloud)
-			err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, true)
+			err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, true)
 			var typed *Error
 			if !errors.As(err, &typed) || typed.Reason != "native_tool_preparation_failed" || typed.ImageTarget != "trusted" || cloud.calls["PutObject"] != 0 {
 				t.Fatalf("err=%v detail=%+v calls=%v", err, typed, cloud.calls)

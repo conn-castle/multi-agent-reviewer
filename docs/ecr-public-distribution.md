@@ -1,7 +1,8 @@
 # ECR Public release distribution
 
 The browser installer uses installer interface 5 (`installer_interface: 5`). Official images use one actual
-publisher alias and exactly nine repositories:
+publisher alias and exactly six image targets (`codex`, `claude`,
+`antigravity`, `grok`, `muse` and `trusted`):
 `public.ecr.aws/<alias>/mar/<target>@sha256:<digest>`. All targets, templates,
 linux/amd64 single-platform validation and the original `Bundle.ID()` algorithm
 remain required. A release artifact's byte SHA-256 is separate from that ID.
@@ -10,6 +11,8 @@ remain required. A release artifact's byte SHA-256 is separate from that ID.
 (maximum 2 MiB) without reserializing it. `manifest.json` identifies `installer_interface: 5`,
 the release ID, and the worker/release byte lengths and SHA-256 values. The browser metadata
 packager has no registry credentials, image downloads, `images/`, OCI export or `bundle.tar`.
+The worker embeds the four Lambda ZIP packages, whose SHA-256 and size
+`release.json` pins in `lambda_code`, so they need no download of their own.
 The website signs version-pinned private worker/metadata objects only; image
 payloads never pass through the website or its API. The release preparation
 worker downloads the pinned artifacts to compute runtime digests.
@@ -20,7 +23,9 @@ CSRF and customer-owned deployment controls still apply.
 ## Publisher prerequisites and publication gates
 
 The publisher deploys into `<publisher-account-id>`, region **us-east-1**,
-using the `mar-ecr-public-publisher` stack with nine retained repositories,
+using the `mar-ecr-public-publisher` stack with nine retained repositories (the
+six current targets and the retired `webhook`, `review-status` and `management`,
+which keep the images of earlier releases and receive no more),
 the GitHub OIDC provider, `MarECRPublicPublisher`, `MarECRPublicReader`,
 `MarReleaseWithdrawal`, and the retained versioned `ArtifactBucket` plus
 CloudFront OAC distribution. Repository Actions variables `MAR_ECR_PUBLIC_ALIAS`,
@@ -51,7 +56,7 @@ review every workflow that can request OIDC on a release tag. Required branch CI
 checks remain enforced separately.
 [GitHub documents that AWS does not support custom OIDC claims](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws);
 no `job_workflow_ref` IAM condition or subject-setting mutation is used. ECR push permissions cover
-only those repositories, without create/delete/policy writes. Authentication
+only the six current repositories, without create/delete/policy writes. Authentication
 uses OIDC, with no long-lived AWS keys. The AWS credentials action is pinned to
 commit `8e892652a41b1e9ca2f311aa8742dfd36271f739`.
 
@@ -107,7 +112,7 @@ ECR Public login requires both `ecr-public:GetAuthorizationToken` and
 requiring caller service context, following the [AWS bearer-token policy example](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_bearer.html)
 and [ECR Public policy example](https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonElasticContainerRegistryPublicPowerUser.html).
 Tokens work only in the generating service and region. Repository writes remain
-limited to the nine exact repository ARNs above.
+limited to the exact ARNs of the six current repositories.
 
 Before the first authorized publication, the release workflow must probe
 **verified preexisting empty** vendor public repositories with the intended
@@ -115,7 +120,7 @@ OIDC publisher identity. After authentication,
 `node scripts/publish-public-release.mjs --probe` runs before any image build or
 push. This read-only command requires the exact tagged revision/run identity and
 publisher role session. It records the CLI version, identity, ref/SHA and raw
-complete, untargeted inventories for all nine repositories. AWS CLI automatic
+complete, untargeted inventories for the six current repositories. AWS CLI automatic
 pagination has no item limit or image-ID filter; residual pagination tokens,
 malformed output and API errors fail the job instead of implying tag absence.
 
@@ -165,7 +170,7 @@ BuildKit/the local daemon/registries, without retained full-image export archive
 interrupted publication, in a separate artifact for each run attempt. Preserve
 active-candidate records and qualification evidence in the operator inventory
 before CI artifact retention expires; successful release pins remain in the
-GitHub release assets. After all nine candidates pass, preflight **all** version
+GitHub release assets. After all six candidates pass, preflight **all** version
 tags before any release-tag promotion. Candidate pushes necessarily precede
 this conflict preflight; each exact base is scanned before upload.
 Recheck each version tag immediately before its write, skip an identical digest
@@ -194,7 +199,7 @@ CLI upgrade/native/integration gates and the draft human release remain intact.
 
 ## Customer-AWS native acquisition
 
-The nine public targets are payload-free bases. Five provider runtimes are
+The six public targets are payload-free bases. Five provider runtimes are
 prepared in customer AWS by the SHA-pinned target worker using
 `internal/install/native-tools.json`. That one inventory contains official URLs,
 versions, checksums, layouts, environment settings and extraction limits. al and
@@ -204,11 +209,12 @@ have been retired. Mechanical checks retain notice inheritance and ADD checksums
 The publisher scans every layer of each exact built base before uploading that
 same image and verifies the actual published manifest/config identities.
 
-`release.json` retains all nine public base references in `images`. Its required
+`release.json` retains all six public base references in `images`. Its required
 `native_tools`, `native_recipe`, `native_worker_sha256` and five-entry
 `prepared_images` bind the recipe, exact preparation worker and expected runtime
-manifest digests into the original Bundle ID. Management always uses its
-unchanged public base digest. No prepared runtime is assigned a public URL.
+manifest digests into the original Bundle ID, together with the four
+`lambda_code` identities. `trusted` always uses its unchanged public base
+digest. No prepared runtime is assigned a public URL.
 
 Packaging builds one Linux/amd64 worker, executes its internal native-pin mode
 against the actual published bases using authenticated ECR Public reads, and
@@ -230,8 +236,8 @@ finite transient retries. Retry-After is capped and cancellation interrupts wait
 Completed providers and already uploaded layers survive retries. Partial vendor
 downloads are restarted; byte-range resumption is not promised.
 
-Fresh setup provisions the private repository, prepares all nine final images,
-then deploys them. Cached GitHub/completion phases read private expected runtime
+Fresh setup provisions the private repository, prepares all six final images,
+stores the four Lambda packages, then deploys them. Cached GitHub/completion phases read private expected runtime
 pins. Updates run the same preparation loop in one CodeBuild job, using the
 target release's worker, while the current version keeps serving reviews; see
 [browser updates](browser-upgrades.md). No preparation receipt store replaces

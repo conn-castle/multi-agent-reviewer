@@ -12,7 +12,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
 
 func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
@@ -44,8 +43,7 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 				}
 				key := artifacts.RunPrefix(stored.RunID) + "/" + path
 				host := Host{
-					Mint:        func(context.Context, string, string, bool) (string, error) { return "fixture-token", nil },
-					TokenRunner: func(string) prepare.Runner { return nil },
+					Mint: func(context.Context, string, string, bool) (string, error) { return "fixture-token", nil },
 					Schemas: func() (findings.OperationSchemas, error) {
 						return findings.OperationSchemas{}, errors.New("test schema unavailable")
 					},

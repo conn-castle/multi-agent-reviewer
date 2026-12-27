@@ -187,7 +187,7 @@ test.each([false, true])(
     expect(Object.keys(functions).sort()).toEqual(endpointFnIds.sort());
     for (const [id, resource] of Object.entries(functions)) {
       const fullConfig = application.Resources[id].Properties.LoggingConfig;
-      expect(resource.Properties.PackageType).toBe("Image");
+      expect(resource.Properties.PackageType).toBe("Zip");
       expect(resource.Properties.LoggingConfig).toEqual({
         LogFormat: "JSON",
         ApplicationLogLevel: "DEBUG",
@@ -236,8 +236,22 @@ test("the update stack pins function and state machine logging", () => {
       new RegExp(`^${id}Logs[A-F0-9]{8}$`).test(group),
     );
     expect(groupIds).toHaveLength(1);
-    expect(fn.Properties.PackageType).toBe("Image");
-    expect(fn.Properties.Runtime).toBeUndefined();
+    // The controller is the management package that ControllerDigest names.
+    expect(fn.Properties).toMatchObject({
+      PackageType: "Zip",
+      Runtime: "provided.al2023",
+      Handler: "bootstrap",
+      Architectures: ["x86_64"],
+      Code: {
+        S3Bucket: { Ref: "ArtifactsBucket" },
+        S3ObjectStorageMode: "COPY",
+      },
+    });
+    expect(
+      literal(fn.Properties.Code.S3Key, {
+        ControllerDigest: `sha256:${"a".repeat(64)}`,
+      }),
+    ).toBe(`lambda-code/${"a".repeat(64)}/management.zip`);
     expect(fn.Properties.LoggingConfig).toEqual({
       LogFormat: "JSON",
       ApplicationLogLevel: "DEBUG",
@@ -1169,7 +1183,7 @@ test.each([
   },
 );
 
-test("application deployment can manage the imported bucket policy and Lambda image policy", () => {
+test("application deployment can manage the imported bucket policy and read only Lambda packages", () => {
   const deployment = deploymentStatements();
   const bucket = "arn:aws:s3:::marassets-artifacts82dd59a1-4ukiglzx4ptw";
   const sameAccount = { "aws:ResourceAccount": "111122223333" };
@@ -1191,9 +1205,24 @@ test("application deployment can manage the imported bucket policy and Lambda im
     expect(permits(deployment, action, bucket)).toBe(false);
   const repository =
     "arn:aws:ecr:us-east-1:111122223333:repository/marassets-images2d38c313-hhbc6nnijfp4";
-  for (const action of ["ecr:GetRepositoryPolicy", "ecr:SetRepositoryPolicy"])
-    expect(permits(deployment, action, repository)).toBe(true);
+  for (const action of ["s3:GetObject", "s3:GetObjectVersion"])
+    for (const [key, allowed] of [
+      [`lambda-code/${"a".repeat(64)}/webhook.zip`, true],
+      ["runs/run/result.json", false],
+    ] as const)
+      expect(
+        permits(
+          deployment,
+          action,
+          `${bucket}/${key}`,
+          {},
+          {
+            ArtifactsBucket: bucket.slice("arn:aws:s3:::".length),
+          },
+        ),
+      ).toBe(allowed);
   for (const action of [
+    "ecr:SetRepositoryPolicy",
     "ecr:PutImage",
     "ecr:PutImageTagMutability",
     "ecr:TagResource",
@@ -2140,7 +2169,27 @@ test("image preparation runs the release worker only after checking its SHA-256"
     statements
       .flatMap(actions)
       .filter((a: string) => /^(s3|dynamodb|cloudformation):/.test(a)),
-  ).toEqual([]);
+  ).toEqual(["s3:PutObject", "s3:GetObject"]);
+  // Staging creates Lambda packages and never overwrites one.
+  const conditional = { "s3:if-none-match": "*" };
+  for (const [action, key, context, allowed] of [
+    ["s3:PutObject", "lambda-code/a/webhook.zip", conditional, true],
+    ["s3:PutObject", "lambda-code/a/webhook.zip", {}, false],
+    ["s3:PutObject", "releases/a/application.json", conditional, false],
+    ["s3:GetObject", "lambda-code/a/webhook.zip", {}, true],
+    ["s3:GetObject", "runs/a/result.json", {}, false],
+  ] as Array<[string, string, Record<string, string>, boolean]>)
+    expect({
+      action,
+      key,
+      allowed: permits(
+        statements,
+        action,
+        `arn:aws:s3:::artifacts/${key}`,
+        context,
+        { ArtifactsBucket: "artifacts" },
+      ),
+    }).toEqual({ action, key, allowed });
   const applyBuildLogs = Object.entries(resources).filter(
     ([id, r]: [string, any]) =>
       id.startsWith("ApplyBuildLogs") && r.Type === "AWS::Logs::LogGroup",
@@ -3102,16 +3151,6 @@ test("the artifacts bucket keeps Object Lock enabled without default retention a
     rules: [
       {
         rulePriority: 1,
-        selection: {
-          tagStatus: "tagged",
-          tagPrefixList: ["v"],
-          countType: "imageCountMoreThan",
-          countNumber: 27,
-        },
-        action: { type: "expire" },
-      },
-      {
-        rulePriority: 2,
         selection: {
           tagStatus: "untagged",
           countType: "imageCountMoreThan",

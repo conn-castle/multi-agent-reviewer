@@ -282,7 +282,8 @@ application Outputs exist. Cache does not bypass first administrator
 verification. Later phases use customer caches and customer ECR and do not
 require vendor downloads or public ECR authorization. Bootstrap alone
 authenticates with customer AWS credentials against ECR Public in us-east-1 and
-directly copies all nine images into regional customer ECR. There is no archive
+directly copies all six images into regional customer ECR and stores its four
+Lambda packages in the artifacts bucket. There is no archive
 or OCI staging transport. Application/data resources, App conversion checkpoints
 and settings remain separate and retained.
 

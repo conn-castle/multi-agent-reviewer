@@ -45,12 +45,31 @@ Step Functions records Normalize, Consolidate, and Publish task names as
 | Status and recovery | Report execution health; admit eligible usage-limit recovery                             | [infrastructure](../infrastructure/lib/stack.ts) (`network.ts`, `storage.ts`, `tasks.ts`, `workflow.ts`, `management.ts`), [recovery](../internal/recovery/) |
 | Management          | GitHub sign-in, access grants, provider connections, effective review settings           | [management](../internal/management/)                                               |
 
+## Lambda functions
+
+Every MAR Lambda function is Go code on the `provided.al2023` x86-64 runtime,
+outside any VPC, deployed as a ZIP package that Lambda copies into its own
+storage. No function runs a container image, so none can fail its first request
+after weeks without use while AWS prepares an image again.
+
+| Package               | Functions                                                                                                     |
+| --------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `management.zip`      | Dashboard, sign-in and catalog controls, review authorization, history reader, and the four update functions  |
+| `webhook.zip`         | GitHub App webhook                                                                                            |
+| `review-status.zip`   | Status and Check reporting, admission, normalization bookkeeping, launch reconciliation, completion and stops |
+| `review-recorder.zip` | ECS stop and execution-end records                                                                            |
+
+The release worker carries the packages and stores them in the `MarAssets`
+bucket as `lambda-code/<sha256>/<name>.zip`; only CloudFormation reads them.
+`release.json` pins each package's SHA-256 and size. Review tasks run the six
+container images. Installations from before the ZIP packages need one
+[operator migration](zip-lambda-migration.md).
+
 ## Review inputs and native behavior
 
-Hosted preparation runs the existing trusted image in a non-VPC Lambda, with
-the existing Fargate preparer retained for proven scratch exhaustion before
-upload. Invocation replay verifies the immutable snapshot; both paths share the
-original stage budget and identity.
+Hosted preparation runs `cloud-stage prepare` in the trusted image on Fargate.
+A replay verifies the immutable snapshot instead of preparing again, and every
+relaunch keeps the original stage budget and identity.
 
 Admission writes `runs/<run_id>/admission.json` with the resolved head, policy
 decision, and checkpoint. Prepare pins the repository, pull request, commits,
@@ -227,8 +246,9 @@ All-native-failure runs skip consolidation. An uncommitted/unreconciled branch i
 infrastructure failure, not a fabricated provider result. Diagnostic storage
 loss can coexist with an otherwise committed result and is reported explicitly.
 
-Native review and normalization may relaunch after trusted evidence proves the
-task failed **before native work started**, under bounded retry rules. They do
+Preparation, native review and normalization may relaunch after trusted
+evidence proves the task failed **before its work started**, under bounded
+retry rules. They do
 not automatically replay an executed model. Normalize and Consolidate corrections use
 the same session. Antigravity's supported continuation resumes the exact native
 session; its stall detector and cleanup rules are documented in
@@ -361,7 +381,7 @@ receives the master secret. Like any ordinary PostgreSQL role it keeps built-in
 PUBLIC capabilities unrelated to MAR's tables, such as platform-owned functions.
 The application stack uses the lifecycle schema provisioning task to create the
 reader role. `Custom::HistoryReader` runs provisioning on creation and when its
-properties change, including the management image, reader secret ARN, version,
+properties change, including the management code hash, reader secret ARN, version,
 or SQL task binding. Changing the reader password outside the stack breaks
 history reads until provisioning runs again. The task connects to private
 PostgreSQL as the database owner and binds a client-computed SCRAM verifier for
@@ -398,10 +418,13 @@ object-lock renewal exists. `ArtifactsPolicy`
 only to MAR's own IAM roles (`${stackName}-*`, `MultiAgentReviewer-*`,
 `MultiAgentReviewerLifecycle-*`, and `MultiAgentReviewerLifecyc-*`), allowing
 account administrators to delete objects or buckets. Automatic S3 lifecycle
-rules expire `snapshots/` and `status-queue/` (14 days current / 1 day
+rules never expire `lambda-code/`, which holds the Lambda packages of installed
+and earlier releases. They expire `snapshots/` and `status-queue/` (14 days current / 1 day
 noncurrent) and `releases/` (30 days current / 7 days noncurrent), `RecoveryCache`
 expires `operations/` (30 days current / 7 days noncurrent), and `MarAssets/Images`
-ECR retains up to 27 `v*`-tagged images and 1 untagged image. Clean teardown is
+ECR keeps 1 untagged image. Tagged release images never expire: releases share
+unchanged images, whose first push time does not show that they are still
+deployed or needed for a rollback. Clean teardown is
 handled by `scripts/uninstall.mjs` (`--plan`, `--execute`,
 `--cleanup-setup-only`).
 

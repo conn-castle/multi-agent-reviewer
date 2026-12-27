@@ -19,6 +19,7 @@ the current software; proposed behavior is labeled separately.
 
 - [Online user documentation](https://multiagentreviewer.com/docs) — guided onboarding, AWS setup, billing, and troubleshooting on `multiagentreviewer.com`.
 - [Browser updates](browser-upgrades.md) — the six update steps, failure handling, and backups.
+- [Move to ZIP Lambda functions](zip-lambda-migration.md) — the one-time operator move from container-image functions, GitHub App changes, and recovery.
 
 ## Understand and develop MAR
 

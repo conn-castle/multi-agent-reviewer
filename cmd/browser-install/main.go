@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/browserinstall"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacode"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/nativebuild"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strconv"
 	"time"
 )
@@ -20,6 +22,15 @@ func main() {
 		defer cancel()
 		if err := nativebuild.RunNativeEngineering(ctx, os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "preparing the review tools failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == zipMigration {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		if err := migrateLambdas(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, zipMigration+":", err)
 			os.Exit(1)
 		}
 		return
@@ -43,7 +54,7 @@ func main() {
 		defer cancel()
 		cfg, e := awsbody.LoadConfig(ctx)
 		if e == nil {
-			e = lifecycle.RunPrepare(ctx, cfg, os.Getenv)
+			e = lifecycle.RunPrepare(ctx, cfg, lambdacode.Archives(), os.Getenv)
 		}
 		if e != nil {
 			slog.Error("lifecycle_prepare_failed", "error_type", fmt.Sprintf("%T", e), "reason", lifecycle.SafeDiagnostic(e))
@@ -67,7 +78,7 @@ func main() {
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	err = browserinstall.Run(ctx, browserinstall.Options{LogLevel: os.Getenv("MAR_LOG_LEVEL"), Installation: os.Getenv("MAR_INSTALLATION_ID"), CacheBucket: os.Getenv("MAR_INSTALL_CACHE_BUCKET"), Account: os.Getenv("MAR_EXPECTED_ACCOUNT"), Region: os.Getenv("AWS_REGION"), AdminID: id, ReleaseID: os.Getenv("MAR_RELEASE_ID"), Token: os.Getenv("MAR_DOWNLOAD_TOKEN"), SetupToken: os.Getenv("MAR_SETUP_TOKEN"), ReleaseSHA: os.Getenv("MAR_RELEASE_SHA256"), WorkerSHA: os.Getenv("MAR_WORKER_SHA256"), Phase: phase, Callback: browserinstall.Callback{RequestID: os.Getenv("MAR_CFN_REQUEST_ID")}})
+	err = browserinstall.Run(ctx, browserinstall.Options{LambdaArchives: lambdacode.Archives(), LogLevel: os.Getenv("MAR_LOG_LEVEL"), Installation: os.Getenv("MAR_INSTALLATION_ID"), CacheBucket: os.Getenv("MAR_INSTALL_CACHE_BUCKET"), Account: os.Getenv("MAR_EXPECTED_ACCOUNT"), Region: os.Getenv("AWS_REGION"), AdminID: id, ReleaseID: os.Getenv("MAR_RELEASE_ID"), Token: os.Getenv("MAR_DOWNLOAD_TOKEN"), SetupToken: os.Getenv("MAR_SETUP_TOKEN"), ReleaseSHA: os.Getenv("MAR_RELEASE_SHA256"), WorkerSHA: os.Getenv("MAR_WORKER_SHA256"), Phase: phase, Callback: browserinstall.Callback{RequestID: os.Getenv("MAR_CFN_REQUEST_ID")}})
 	if err != nil {
 		browserinstall.LogFailure(ctx, err)
 		os.Exit(1)

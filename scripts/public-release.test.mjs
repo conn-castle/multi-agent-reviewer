@@ -53,10 +53,8 @@ test('manifest verification hashes exact raw bytes and requires schema2 Docker d
 });
 test('public bases retain ordinary notice inheritance and checksum-pinned remaining ADD inputs',()=>{
  checkBaseInstructions(source);
- for(const stage of ['management','runtime-deps']) {
-  const changed=source.replace(new RegExp(`( AS ${stage}\\n)COPY docs/redistribution /usr/share/doc/mar/third-party\\n`),'$1');
-  assert.notEqual(changed,source);assert.throws(()=>checkBaseInstructions(changed),/Notice lineage/);
- }
+ const changed=source.replace(/( AS runtime-deps\n)COPY docs\/redistribution \/usr\/share\/doc\/mar\/third-party\n/,'$1');
+ assert.notEqual(changed,source);assert.throws(()=>checkBaseInstructions(changed),/Notice lineage/);
  assert.throws(()=>checkBaseInstructions(source+'\nADD https://example.invalid/a /input\n'),/checksum/);
  assert.throws(()=>checkBaseInstructions(source+'\nADD --checksum=sha256:'+'a'.repeat(64)+' https://x.ai/cli/grok-1 /grok\n'),/provider payload/);
 });
@@ -75,9 +73,11 @@ test('canonical infrastructure has observed immutable repository subject and onl
       Description: 'Existing installation-distribution Downloads bucket; never replace or clear.',
     },
   });
+  // Releases up to the last image Lambdas still pull the last three.
+  const repositories = [...targets, 'webhook', 'review-status', 'management'];
   // A new resource or attached policy expands the reviewed publisher boundary.
   assert.deepEqual(Object.fromEntries(Object.entries(template.Resources).map(([name, resource]) => [name, resource.Type])), {
-    ...Object.fromEntries(targets.map((_, i) => [`Repository${i}`, 'AWS::ECR::PublicRepository'])),
+    ...Object.fromEntries(repositories.map((_, i) => [`Repository${i}`, 'AWS::ECR::PublicRepository'])),
     PublisherRole: 'AWS::IAM::Role',
     ReleaseWithdrawalRole: 'AWS::IAM::Role',
     PackageReaderRole: 'AWS::IAM::Role',
@@ -88,7 +88,7 @@ test('canonical infrastructure has observed immutable repository subject and onl
     ArtifactBucketPolicy: 'AWS::S3::BucketPolicy',
   });
   const repos = Object.values(template.Resources).filter(r => r.Type === 'AWS::ECR::PublicRepository');
-  assert.deepEqual(repos.map(r => r.Properties.RepositoryName), targets.map(t => `mar/${t}`));
+  assert.deepEqual(repos.map(r => r.Properties.RepositoryName), repositories.map(t => `mar/${t}`));
   assert.ok(repos.every(r => r.DeletionPolicy === 'Retain' && r.UpdateReplacePolicy === 'Retain'));
   const role = template.Resources.PublisherRole.Properties, trust = role.AssumeRolePolicyDocument.Statement[0];
   assert.equal(role.MaxSessionDuration, 3600);
@@ -281,7 +281,7 @@ if(name==='aws') {
  case 'get-login-password':process.stdout.write('synthetic-test-password');break;
  case 'describe-images':{
   const r=repo(target);
-  if(mode==='conflict-last'&&target==='management')r.tags['v1.2.3']='sha256:'+'b'.repeat(64);
+  if(mode==='conflict-last'&&target==='muse')r.tags['v1.2.3']='sha256:'+'b'.repeat(64);
   const tags={...r.tags};
   const readback=state.readback;
   if(readback?.target===target) {
@@ -348,8 +348,8 @@ test('publisher single-build immutable candidates promote exact bytes and reuse 
   const f = publisherFixture('valid');
   const result = f.invoke(); assert.equal(result.status, 0, result.stderr);
   let state = f.read();
-  assert.equal(state.events.filter(e => e.kind === 'build').length, 9);
-  assert.equal(state.events.filter(e => e.kind === 'promote').length, 9);
+  assert.equal(state.events.filter(e => e.kind === 'build').length, targets.length);
+  assert.equal(state.events.filter(e => e.kind === 'promote').length, targets.length);
   assert.ok(state.events.filter(e => e.kind === 'build').every(e => e.tag === candidateTag(release, revision)));
   assert.notEqual(candidateTag(release, revision), candidateTag(release, 'd'.repeat(40)));
   const bounds = state.events.filter(e => e.kind === 'bound');
@@ -359,8 +359,8 @@ test('publisher single-build immutable candidates promote exact bytes and reuse 
   const retry = f.invoke(); assert.equal(retry.status, 0, retry.stderr);
   state = f.read();
   assert.deepEqual(state.images, pins);
-  assert.equal(state.events.filter(e => e.kind === 'build').length, 9);
-  assert.equal(state.events.filter(e => e.kind === 'promote').length, 9);
+  assert.equal(state.events.filter(e => e.kind === 'build').length, targets.length);
+  assert.equal(state.events.filter(e => e.kind === 'promote').length, targets.length);
   const images = JSON.parse(fs.readFileSync(`${f.root}/release-images/images.json`));
   assert.deepEqual(Object.keys(images), targets);
   for (const target of targets) {
@@ -445,7 +445,7 @@ test('saved candidate records refuse remote tag drift or disappearance without r
 test('publisher verifies all candidates and refuses last-target version conflict before ANY promotion', () => {
   const f = publisherFixture('conflict-last'), result = f.invoke();
   assert.equal(result.status, 1); assert.match(result.stderr, /refusing overwrite/);
-  assert.equal(f.read().events.filter(e => e.kind === 'build').length, 9);
+  assert.equal(f.read().events.filter(e => e.kind === 'build').length, targets.length);
   assert.equal(f.read().events.filter(e => e.kind === 'promote').length, 0);
 });
 test('publisher resumes interrupted candidate push and partial promotion without any rebuild or tag move', () => {
@@ -454,8 +454,8 @@ test('publisher resumes interrupted candidate push and partial promotion without
     const before = f.read(), pins = Object.fromEntries(Object.entries(before.images).map(([t, r]) => [t, { ...r.tags }]));
     const retry = f.invoke(); assert.equal(retry.status, 0, retry.stderr);
     const state = f.read();
-    assert.equal(state.events.filter(e => e.kind === 'build').length, 9, mode);
-    assert.equal(state.events.filter(e => e.kind === 'promote').length, 9, mode);
+    assert.equal(state.events.filter(e => e.kind === 'build').length, targets.length, mode);
+    assert.equal(state.events.filter(e => e.kind === 'promote').length, targets.length, mode);
     for (const [target, tags] of Object.entries(pins)) for (const [tag, value] of Object.entries(tags)) assert.equal(state.images[target].tags[tag], value);
   }
 });
@@ -471,12 +471,10 @@ test('publisher rejects corrupt bytes, unsupported descriptors/platform and mism
   }
 });
 test('notice removal blocks actual publisher before cloud authentication or any candidate push even with refreshed checksum', () => {
-  for (const stage of ['management', 'runtime-deps']) {
-    const changed = source.replace(new RegExp(`( AS ${stage}\\n)COPY docs/redistribution /usr/share/doc/mar/third-party\\n`), '$1');
-    const f = publisherFixture('valid', { dockerfile: changed }), result = f.invoke();
-    assert.equal(result.status, 1); assert.match(result.stderr, /Notice lineage/);
-    assert.deepEqual(f.read().events, []);
-  }
+  const changed = source.replace(/( AS runtime-deps\n)COPY docs\/redistribution \/usr\/share\/doc\/mar\/third-party\n/, '$1');
+  const f = publisherFixture('valid', { dockerfile: changed }), result = f.invoke();
+  assert.equal(result.status, 1); assert.match(result.stderr, /Notice lineage/);
+  assert.deepEqual(f.read().events, []);
 });
 
 test('empty RUNNER_TEMP and MAR_RELEASE_IMAGES_DIR fall back to os.tmpdir rather than cwd', () => {

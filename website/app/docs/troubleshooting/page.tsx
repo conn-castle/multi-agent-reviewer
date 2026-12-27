@@ -72,7 +72,8 @@ export default function TroubleshootingGuide() {
           <code>MarAssets</code>
         </dt>
         <dd>
-          Holds deployment assets, including the private ECR image repository.
+          Holds deployment assets, including the private ECR image repository
+          and the Lambda packages.
         </dd>
         <dt>
           <code>MultiAgentReviewer</code>

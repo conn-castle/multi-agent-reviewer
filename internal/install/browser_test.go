@@ -55,7 +55,7 @@ func TestBrowserBootstrapAcknowledgesAssetIAMResources(t *testing.T) {
 	}))
 	stop := errors.New("stop before image preparation")
 	err := BrowserPhase(context.Background(), b, Options{
-		Account: "123456789012", Region: "us-east-1",
+		LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1",
 		NativeProgress: func(string) error { return stop },
 	}, true)
 	if !errors.Is(err, stop) || cloud.calls["CreateStack"] != 1 {
@@ -126,7 +126,7 @@ func TestBrowserSetupResumesExactReleaseWithoutCreatingResources(t *testing.T) {
 			}))
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			err := BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, test.bootstrap)
+			err := BrowserPhase(ctx, b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, test.bootstrap)
 			if test.wantReason == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -222,7 +222,7 @@ func TestBrowserCompletionJoinPreservesEndpointsAndReportsRollback(t *testing.T)
 			}))
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			err := BrowserPhase(ctx, b, Options{Account: "123456789012", Region: "us-east-1"}, false)
+			err := BrowserPhase(ctx, b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, false)
 			want := "bootstrap_endpoint_changed"
 			if scenario == "rollback" || scenario == "early rollback" {
 				want = "stack_rolled_back"
@@ -318,7 +318,7 @@ func TestBrowserAttachmentTargetsMustBeNewApplicationSecrets(t *testing.T) {
 				requests++
 				http.Error(w, "stop at first local AWS request", http.StatusBadRequest)
 			}))
-			err := BrowserPhase(context.Background(), b, Options{Account: "123456789012", Region: "us-east-1"}, tc.bootstrapWriter != "")
+			err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, tc.bootstrapWriter != "")
 			var typed *Error
 			if tc.allowed {
 				if decodeErr != nil || requests == 0 || errors.As(err, &typed) && typed.Reason == "release_invalid" {

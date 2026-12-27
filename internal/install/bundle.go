@@ -15,22 +15,25 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 )
 
-var Targets = slices.Concat([]string{"trusted"}, reviewsettings.Providers, []string{"webhook", "review-status", "management"})
+// Targets are the release's container images. Only ECS tasks run them.
+var Targets = slices.Concat([]string{"trusted"}, reviewsettings.Providers)
 var versionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$`)
 var publicAliasPattern = regexp.MustCompile(`^[a-z][a-z0-9]+([._-][a-z0-9]+)*$`)
 var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
 type Bundle struct {
-	NativeWorkerSHA     string            `json:"native_worker_sha256"`
-	NativeTools         NativeRecipe      `json:"native_tools"`
-	NativeRecipe        string            `json:"native_recipe"`
-	PreparedImages      map[string]string `json:"prepared_images"`
-	Version             string            `json:"version"`
-	Images              map[string]string `json:"images"`
-	AssetsTemplate      json.RawMessage   `json:"assets_template"`
-	ApplicationTemplate json.RawMessage   `json:"application_template"`
-	BootstrapTemplate   json.RawMessage   `json:"bootstrap_template"`
-	LifecycleTemplate   json.RawMessage   `json:"lifecycle_template"`
+	NativeWorkerSHA string            `json:"native_worker_sha256"`
+	NativeTools     NativeRecipe      `json:"native_tools"`
+	NativeRecipe    string            `json:"native_recipe"`
+	PreparedImages  map[string]string `json:"prepared_images"`
+	Version         string            `json:"version"`
+	Images          map[string]string `json:"images"`
+	// LambdaCode pins the Lambda packages the release worker carries.
+	LambdaCode          map[string]CodeIdentity `json:"lambda_code"`
+	AssetsTemplate      json.RawMessage         `json:"assets_template"`
+	ApplicationTemplate json.RawMessage         `json:"application_template"`
+	BootstrapTemplate   json.RawMessage         `json:"bootstrap_template"`
+	LifecycleTemplate   json.RawMessage         `json:"lifecycle_template"`
 	// Schema is the SHA-256 of the release's history database schema. Updates
 	// only install releases whose schema equals the installed one.
 	Schema string `json:"schema"`
@@ -70,10 +73,10 @@ func (b Bundle) validate() error {
 		}
 		alias = publicAlias
 	}
-	if err := b.validateTemplates(); err != nil {
+	if err := b.validateLambdaCode(); err != nil {
 		return err
 	}
-	return nil
+	return b.validateTemplates()
 }
 
 func (b Bundle) validateTemplates() error {
@@ -163,14 +166,15 @@ func publicImageAlias(source, target string) (string, bool) {
 	return parts[1], true
 }
 
-// digestParameter is the application-template parameter carrying target's
-// image digest. It mirrors imageParameter in infrastructure/lib/release.ts.
-func digestParameter(target string) string {
-	parts := strings.Split(target, "-")
+// artifactParameter is the application-template parameter carrying an image's
+// digest (kind Digest) or a Lambda package's SHA-256 (kind Code). It mirrors
+// artifactParameter in infrastructure/lib/release.ts.
+func artifactParameter(name, kind string) string {
+	parts := strings.Split(name, "-")
 	for i, p := range parts {
 		parts[i] = strings.ToUpper(p[:1]) + p[1:]
 	}
-	return strings.Join(parts, "") + "Digest"
+	return strings.Join(parts, "") + kind
 }
 
 // applicationParameterKeys lists every parameter BrowserPhase or GitHub connect
@@ -178,16 +182,23 @@ func digestParameter(target string) string {
 func applicationParameterKeys() []string {
 	keys := []string{"ReleaseID", "ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId"}
 	for _, target := range Targets {
-		keys = append(keys, digestParameter(target))
+		keys = append(keys, artifactParameter(target, "Digest"))
+	}
+	for _, name := range LambdaPackages {
+		keys = append(keys, artifactParameter(name, "Code"))
 	}
 	return keys
 }
 
-// ImageParameters are the application stack image digest parameters.
-func ImageParameters(b Bundle) []cfntypes.Parameter {
-	parameters := make([]cfntypes.Parameter, 0, len(Targets))
+// ReleaseParameters are the application stack's image digest and Lambda
+// package parameters.
+func ReleaseParameters(b Bundle) []cfntypes.Parameter {
+	parameters := make([]cfntypes.Parameter, 0, len(Targets)+len(LambdaPackages))
 	for _, target := range Targets {
-		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String(digestParameter(target)), ParameterValue: aws.String(b.DeploymentDigest(target))})
+		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String(artifactParameter(target, "Digest")), ParameterValue: aws.String(b.DeploymentDigest(target))})
+	}
+	for _, name := range LambdaPackages {
+		parameters = append(parameters, cfntypes.Parameter{ParameterKey: aws.String(artifactParameter(name, "Code")), ParameterValue: aws.String(b.LambdaCode[name].SHA256)})
 	}
 	return parameters
 }

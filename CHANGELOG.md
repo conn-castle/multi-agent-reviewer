@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Repository governance baseline (`LICENSE`, `SECURITY.md`, `CHANGELOG.md`, and GitHub issue/PR templates).
 - Commercial v1 launch-readiness work in progress.
+- `migrate-lambdas-to-zip`, a release-worker command that moves an installation from container-image to ZIP Lambda functions ([runbook](docs/zip-lambda-migration.md)).
+
+### Changed
+- All Lambda functions run from ZIP packages on `provided.al2023` instead of container images, so AWS no longer rejects their first request after weeks without use. A release now has six container images and four Lambda packages. **Existing installations need the one-time operator migration, which changes the dashboard, webhook and update page addresses.**
+- Pull request preparation always runs on Fargate.
+- Browser updates refuse a plan that would replace a Lambda Function URL.
 
 ## [0.1.0-alpha.55] - 2026-11-27
 

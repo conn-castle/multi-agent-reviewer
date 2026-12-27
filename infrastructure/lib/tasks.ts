@@ -58,6 +58,8 @@ export const NORMALIZATION_FAILURE_OBJECTS = [
 export const SNAPSHOT_OBJECT = "snapshots/*/*.tar.gz";
 export const PREPARE_RESULT = "runs/*/prepare/result.json.gz";
 export const PREPARED_RUN_OBJECTS = [PREPARE_RESULT, SNAPSHOT_OBJECT];
+// The pull request as Prepare saw it, for the review recorder only.
+export const PREPARE_DESCRIPTION = "runs/*/prepare/description.json";
 
 // The objects Publish probes by exact key before reading.
 export const PUBLISH_EXACT_OBJECTS = [
@@ -204,10 +206,13 @@ export function createTasks(
       githubKey: props.githubKey,
       githubAppId: props.githubAppId,
       githubInstallationId: props.githubInstallationId,
-      s3VerifiedWrites: PREPARED_RUN_OBJECTS,
+      s3VerifiedWrites: [...PREPARED_RUN_OBJECTS, PREPARE_DESCRIPTION],
       s3ReadPatterns: ["runs/*/execution-input.json"],
     },
     props.droppedCapabilities,
+  );
+  prepareTask.expectedImage = props.repository.repositoryUriForDigest(
+    props.imageDigests.trusted,
   );
 
   const reviewReads = PREPARED_RUN_OBJECTS;

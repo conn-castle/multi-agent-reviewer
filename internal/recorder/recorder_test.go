@@ -236,11 +236,14 @@ func (f *awsTransport) object(req *http.Request) (*http.Response, error) {
 		return response(200, ""), nil
 	case http.MethodGet:
 		if req.URL.Query().Get("list-type") == "2" {
-			f.operations = append(f.operations, "probe-end")
 			prefix := req.URL.Query().Get("prefix")
-			if !strings.HasPrefix(prefix, "runs/"+runID+"/execution-end/0-") ||
-				!strings.HasSuffix(prefix, ".json") || req.URL.Query().Get("max-keys") != "1" {
-				f.t.Fatalf("unexpected end existence probe: %v", req.URL.Query())
+			description := prefix == storedDescriptionKey
+			if !description {
+				f.operations = append(f.operations, "probe-end")
+			}
+			if !description && (!strings.HasPrefix(prefix, "runs/"+runID+"/execution-end/0-") ||
+				!strings.HasSuffix(prefix, ".json")) || req.URL.Query().Get("max-keys") != "1" {
+				f.t.Fatalf("unexpected existence probe: %v", req.URL.Query())
 			}
 			body := "<ListBucketResult>"
 			if _, found := f.objects[prefix]; found {

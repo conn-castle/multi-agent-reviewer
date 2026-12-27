@@ -368,12 +368,14 @@ S3 lifecycle rules automatically expire temporary prefixes in `MarAssets/Artifac
 
 In `MultiAgentReviewerLifecycle`, the `RecoveryCache` bucket expires
 `operations/` objects after 30 days (noncurrent after 7 days) while preserving
-`initialization/`. `MarAssets/Images` ECR retains up to 27 `v*`-tagged images
-and up to 1 untagged image, and `ApplyBuildLogs` retains CodeBuild logs for 30
-days.
+`initialization/`. `MarAssets/Images` ECR keeps up to 1
+untagged image, and `ApplyBuildLogs` retains CodeBuild logs for 30 days.
+Tagged release images never expire, so ECR storage grows with each update that
+changes an image.
 
 Review findings and evidence under `runs/`, `ecs-stop-reports/`, and
-`deployments/` have no automatic S3 expiration rule. If a pinned snapshot expires
+`deployments/`, and the Lambda packages under `lambda-code/`, have no automatic
+S3 expiration rule. If a pinned snapshot expires
 before **Resume review**, start a new review on the pull request; review
 findings and evidence remain available. `ReviewBackupVaultName` identifies the
 retained review-file backup vault.

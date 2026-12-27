@@ -67,6 +67,8 @@ type Event struct {
 	// Normalization requests one branch's typed normalization result instead of a
 	// Check update. It never reaches the native-provider reconciler.
 	Normalization *NormalizationReport `json:"extraction,omitempty"`
+	// Preparation probes preparation startup without writing a Check.
+	Preparation *PreparationRetryProbe `json:"preparation,omitempty"`
 	// Consolidation probes aggregate startup without writing a Check.
 	Consolidation *ConsolidationRetryProbe `json:"normalization,omitempty"`
 	// Publication only proves startup safety; it never reports publication.
@@ -78,6 +80,31 @@ type Event struct {
 	// StageStartedAt is overwritten by SFN from a once-captured host timestamp.
 	StageStartedAt    string `json:"stage_started_at,omitempty"`
 	ExecutionDeadline string `json:"execution_deadline,omitempty"`
+}
+
+// stageProbes counts the startup probes of stages that no branch report covers.
+func (e Event) stageProbes() (n int) {
+	for _, probe := range []*ConsolidationRetryProbe{e.Preparation, e.Consolidation, e.Publish} {
+		if probe != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// writesCheck reports a request that only the Check-writing reporter serves.
+func (e Event) writesCheck() bool {
+	return e.CheckAction != nil || e.ProviderBranch != nil || e.Join != nil || e.Failed || e.WorkflowFailure != nil || e.FixtureJoin
+}
+
+// CredentialFree reports exactly one branch report or startup probe, the only
+// work of the reporter that has no GitHub credentials or Check permissions.
+func (e Event) CredentialFree() bool {
+	reports := e.stageProbes()
+	if e.Normalization != nil {
+		reports++
+	}
+	return reports == 1 && !e.writesCheck()
 }
 
 // WorkflowFailure is the safe part of a caught Admission or Prepare task
@@ -103,6 +130,7 @@ type Result struct {
 	Status             string         `json:"status,omitempty"`
 	Conclusion         string         `json:"conclusion,omitempty"`
 	Branch             *BranchResult  `json:"branch,omitempty"`
+	PreparationRetry   *bool          `json:"preparation_retry,omitempty"`
 	NormalizationRetry *bool          `json:"extraction_retry,omitempty"`
 	ConsolidationRetry *bool          `json:"normalization_retry,omitempty"`
 	PublicationRetry   *bool          `json:"finalization_retry,omitempty"`
@@ -179,8 +207,9 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	}
 	ctx = logctx.With(ctx, logctx.RunID, req.RunID, logctx.Generation, generation,
 		logctx.ConsolidationAttemptID, req.ConsolidationAttemptID)
-	if (event.Consolidation != nil || event.Publish != nil) && (event.Consolidation != nil && event.Publish != nil || event.Normalization != nil || event.CheckAction != nil || event.ProviderBranch != nil || event.Join != nil || event.Failed || event.WorkflowFailure != nil || event.FixtureJoin) {
-		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "aggregate retry probe cannot be combined with a Check update or branch report"}
+	probes := event.stageProbes()
+	if probes > 0 && (probes > 1 || event.Normalization != nil || event.writesCheck()) {
+		return &reviewer.Error{Classification: reviewer.InvalidRequest, Phase: "report", Message: "stage retry probe cannot be combined with a Check update or branch report"}
 	}
 	if event.ProviderBranch != nil {
 		branch, found := branchOf(req, *event.ProviderBranch)
@@ -204,7 +233,7 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	// executions cannot create Checks or overwrite the latest attempt.
 	knownCheckID := int64(0)
 	var previousExecutionARN string
-	if event.Normalization == nil && event.Consolidation == nil && event.Publish == nil && r.Recovery != nil {
+	if event.Normalization == nil && probes == 0 && r.Recovery != nil {
 		var superseded bool
 		knownCheckID, previousExecutionARN, superseded, err = r.latestAttempt(ctx, arn, req, event.Join, result)
 		if superseded || err != nil {
@@ -231,6 +260,8 @@ func (r Reporter) report(ctx context.Context, event Event, result *Result) (retE
 	}
 
 	switch {
+	case event.Preparation != nil:
+		return r.preparationRetry(ctx, req, *event.Preparation, result)
 	case event.Publish != nil:
 		return r.publicationRetry(ctx, req, *event.Publish, result)
 	case event.Consolidation != nil:
@@ -1486,11 +1517,13 @@ func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWo
 }
 
 func stageName(name string) string {
+	// Executions of earlier releases retain this preparation state.
 	if strings.HasSuffix(name, "PrepareCapacityFallback") {
 		return "Prepare"
 	}
 	// These suffixes are the deployed state names retained in execution history.
 	for _, stage := range []struct{ state, step string }{
+		{"Prepare", "Prepare"},
 		{"Extract", "Normalize"},
 		{"Normalize", "Consolidate"},
 		{"Finalize", "Publish"},
@@ -1501,10 +1534,8 @@ func stageName(name string) string {
 			}
 		}
 	}
-	for _, stage := range []string{"Admission", "Prepare"} {
-		if strings.HasSuffix(name, stage) {
-			return stage
-		}
+	if strings.HasSuffix(name, "Admission") {
+		return "Admission"
 	}
 	for _, provider := range []string{"Codex", "Claude", "Grok", "Antigravity", "Muse"} {
 		for _, suffix := range []string{"Review1", "Review2", "Review3"} {
@@ -1530,11 +1561,11 @@ func originalExecutionTimedOut(history []types.HistoryEvent, terminalError strin
 		// cannot transport the host's typed deadline error. Use AWS's task
 		// failure timestamp and original execution start, never reporter time
 		// or RedriveDate, to retain exhaustion of the original hour.
-		failed := event.TaskFailedEventDetails
-		if started != nil && event.Type == types.HistoryEventTypeTaskFailed &&
-			failed != nil && aws.ToString(failed.ResourceType) == "ecs" &&
-			aws.ToString(failed.Error) == "States.TaskFailed" &&
-			event.Timestamp != nil && !event.Timestamp.Before(started.Add(time.Hour)) {
+		// A task that could not end itself in time is a state timeout instead.
+		failed, timedOut := event.TaskFailedEventDetails, event.TaskTimedOutEventDetails
+		ended := failed != nil && aws.ToString(failed.ResourceType) == "ecs" && aws.ToString(failed.Error) == "States.TaskFailed" ||
+			timedOut != nil && aws.ToString(timedOut.ResourceType) == "ecs"
+		if started != nil && ended && event.Timestamp != nil && !event.Timestamp.Before(started.Add(time.Hour)) {
 			return true
 		}
 	}

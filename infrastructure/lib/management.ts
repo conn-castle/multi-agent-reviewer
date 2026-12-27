@@ -15,6 +15,7 @@ import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as ssm from "aws-cdk-lib/aws-ssm";
+import { GoFunction, type LambdaPackage } from "./lambda-code";
 import { createAuthTable, createHistoryReaderSecret } from "./storage";
 import type { ImageTarget } from "./stack";
 import {
@@ -56,11 +57,13 @@ export interface ManagementProps {
   >;
   trustedImage: ecs.ContainerImage;
   authTasks: Record<string, StageTask>;
-  reporting: lambda.DockerImageFunction;
-  admission: lambda.DockerImageFunction;
+  reporting: lambda.Function;
+  admission: lambda.Function;
   reviewMachine: sfn.StateMachine;
   reportedMachines: sfn.StateMachine[];
   imageDigests: Record<ImageTarget, string>;
+  lambdaCode: Record<LambdaPackage, lambda.Code>;
+  managementCodeSHA256: string;
   githubAppId: number;
   githubInstallationId: number;
   githubPrivateKeyParameterName: string;
@@ -71,7 +74,7 @@ export interface ManagementProps {
 export interface ManagementResources {
   connectionMachines: Record<string, sfn.StateMachine>;
   authTable: dynamodb.Table;
-  authorizer: lambda.DockerImageFunction;
+  authorizer: lambda.Function;
   historyReaderSecret: secretsmanager.Secret;
   lifecycleTable: string;
   lifecycleCache: string;
@@ -84,9 +87,9 @@ export interface ManagementResources {
     Subnets: string[];
     SecurityGroups: string[];
   };
-  historyReaderProvisioner: lambda.DockerImageFunction;
+  historyReaderProvisioner: lambda.Function;
   historyReader: cdk.CustomResource;
-  management: lambda.DockerImageFunction;
+  management: lambda.Function;
   catalogTasks: StageTask[];
   catalogMachine: sfn.StateMachine;
 }
@@ -214,11 +217,8 @@ export function createManagement(
       ],
     }),
   );
-  const authorizer = new lambda.DockerImageFunction(scope, "ReviewAuthorizer", {
-    code: lambda.DockerImageCode.fromEcr(props.repository, {
-      tagOrDigest: props.imageDigests.management,
-    }),
-    architecture: lambda.Architecture.X86_64,
+  const authorizer = new GoFunction(scope, "ReviewAuthorizer", {
+    code: props.lambdaCode.management,
     memorySize: 128,
     timeout: cdk.Duration.seconds(15),
     environment: {
@@ -229,10 +229,6 @@ export function createManagement(
       retention: logs.RetentionDays.ONE_MONTH,
     }),
   });
-  (authorizer.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(props.imageDigests.management),
-  );
   authorizer.addToRolePolicy(
     new iam.PolicyStatement({
       actions: ["ssm:GetParameters"],
@@ -325,14 +321,11 @@ export function createManagement(
     vpc: props.vpc,
     droppedCapabilities: props.droppedCapabilities,
   });
-  const historyReaderProvisioner = new lambda.DockerImageFunction(
+  const historyReaderProvisioner = new GoFunction(
     scope,
     "HistoryReaderProvisioner",
     {
-      code: lambda.DockerImageCode.fromEcr(props.repository, {
-        tagOrDigest: props.imageDigests.management,
-      }),
-      architecture: lambda.Architecture.X86_64,
+      code: props.lambdaCode.management,
       memorySize: 128,
       // Aurora Serverless v2 may resume from zero capacity first.
       timeout: cdk.Duration.minutes(10),
@@ -348,22 +341,19 @@ export function createManagement(
       }),
     },
   );
-  (
-    historyReaderProvisioner.node.defaultChild as lambda.CfnFunction
-  ).addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(props.imageDigests.management),
-  );
-  const historyReader = new cdk.CustomResource(scope, "HistoryReader", {
+  // Not named HistoryReader: CloudFormation refuses a new ServiceToken on an
+  // existing custom resource, and installations made from container images
+  // have a HistoryReader that names a function this release replaces.
+  const historyReader = new cdk.CustomResource(scope, "HistoryAccess", {
     serviceToken: historyReaderProvisioner.functionArn,
     resourceType: "Custom::HistoryReader",
     serviceTimeout: cdk.Duration.minutes(15),
     properties: {
       Cluster: props.aurora.clusterArn,
       ReaderSecret: historyReaderSecret.secretArn,
-      ManagementImage: props.imageDigests.management,
+      ManagementCode: props.managementCodeSHA256,
       // Increment when the provisioning SQL changes, so every installation
-      // converges even if a release reuses the management image.
+      // converges even if a release reuses the management code.
       Version: "3",
       SQLTask: cdk.Stack.of(scope).toJsonString(lifecycleSQLBinding),
     },
@@ -480,11 +470,8 @@ export function createManagement(
   (historyReader.node.defaultChild as cdk.CfnResource).addResourceDependency(
     historyReaderKeyCfnPolicy,
   );
-  const management = new lambda.DockerImageFunction(scope, "Management", {
-    code: lambda.DockerImageCode.fromEcr(props.repository, {
-      tagOrDigest: props.imageDigests.management,
-    }),
-    architecture: lambda.Architecture.X86_64,
+  const management = new GoFunction(scope, "Management", {
+    code: props.lambdaCode.management,
     memorySize: 128,
     timeout: cdk.Duration.seconds(30),
     ...(props.functionUrlConcurrencyCap !== undefined
@@ -510,10 +497,6 @@ export function createManagement(
       retention: logs.RetentionDays.ONE_MONTH,
     }),
   });
-  (management.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(props.imageDigests.management),
-  );
   authTable.grant(
     management,
     "dynamodb:GetItem",
@@ -765,29 +748,18 @@ export function createManagement(
   // Metadata discovery shares management admission, so release maintenance
   // requires operators to pause Management as well as Webhook, covering HTTP
   // and scheduled refresh starts. No inference is performed.
-  const catalogResult = new lambda.DockerImageFunction(
-    scope,
-    "ModelCatalogResult",
-    {
-      code: lambda.DockerImageCode.fromEcr(props.repository, {
-        tagOrDigest: props.imageDigests.management,
-      }),
-      architecture: lambda.Architecture.X86_64,
-      memorySize: 128,
-      timeout: cdk.Duration.seconds(20),
-      environment: {
-        MAR_HANDLER_MODE: "model-catalog-result",
-        MAR_AUTH_TABLE: authTable.tableName,
-      },
-      logGroup: new logs.LogGroup(scope, "ModelCatalogResultLogs", {
-        retention: logs.RetentionDays.ONE_MONTH,
-      }),
+  const catalogResult = new GoFunction(scope, "ModelCatalogResult", {
+    code: props.lambdaCode.management,
+    memorySize: 128,
+    timeout: cdk.Duration.seconds(20),
+    environment: {
+      MAR_HANDLER_MODE: "model-catalog-result",
+      MAR_AUTH_TABLE: authTable.tableName,
     },
-  );
-  (catalogResult.node.defaultChild as lambda.CfnFunction).addPropertyOverride(
-    "Code.ImageUri",
-    props.repository.repositoryUriForDigest(props.imageDigests.management),
-  );
+    logGroup: new logs.LogGroup(scope, "ModelCatalogResultLogs", {
+      retention: logs.RetentionDays.ONE_MONTH,
+    }),
+  });
   const catalogRole = new iam.Role(scope, "ModelCatalogRole", {
     assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
   });
@@ -1016,13 +988,12 @@ export function wireManagementOutputs(
     };
     publishTask: StageTask;
     authTasks: Record<string, StageTask>;
-    webhook: lambda.DockerImageFunction;
+    webhook: lambda.Function;
     webhookUrl: lambda.FunctionUrl;
-    admission: lambda.DockerImageFunction;
-    reporting: lambda.DockerImageFunction;
-    reconciliation: lambda.DockerImageFunction;
-    prepareLambda: lambda.DockerImageFunction;
-    recorder: lambda.DockerImageFunction;
+    admission: lambda.Function;
+    reporting: lambda.Function;
+    reconciliation: lambda.Function;
+    recorder: lambda.Function;
     reviewMachine: sfn.StateMachine;
     canaryMachine?: sfn.StateMachine;
     canaryRepository?: string;
@@ -1036,7 +1007,7 @@ export function wireManagementOutputs(
       Subnets: string[];
       SecurityGroups: string[];
     };
-    management: lambda.DockerImageFunction;
+    management: lambda.Function;
     catalogMachine: sfn.StateMachine;
     artifactBucketName: string;
     imageDigests: Record<ImageTarget, string>;
@@ -1180,7 +1151,6 @@ export function wireManagementOutputs(
         admission: props.admission,
         reporting: props.reporting,
         reconciliation: props.reconciliation,
-        prepare: props.prepareLambda,
         // Listed so a reader of stored reviews can tell that the deployment
         // a review started under included the recorder.
         recorder: props.recorder,

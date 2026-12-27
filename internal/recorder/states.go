@@ -115,6 +115,14 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 	var malformedDescription bool
 	if id.generation == 0 {
 		description, first, malformed := history.reviewDescription(r.machines[e.Machine], id.run, redrive)
+		if description == nil && !malformed {
+			// Preparation Lambdas of earlier releases returned the facts in
+			// their output; preparation tasks store them.
+			var result outcome
+			if description, malformed, result = r.storedDescription(reads, id.run); result != (outcome{}) {
+				return id, result
+			}
+		}
 		malformedDescription = malformed
 		if description != nil {
 			earlier, result := r.earlierDescriptionCut(reads, id.run, e.Execution, first, redrive, description)

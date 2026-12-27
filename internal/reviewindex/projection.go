@@ -779,7 +779,7 @@ func fileKey(key string) bool {
 		return false
 	}
 	switch {
-	case rel == artifacts.PrepareResultPath, rel == cloudstage.StoredInputPath, rel == "admission.json",
+	case rel == artifacts.PrepareResultPath, rel == artifacts.PrepareDescriptionPath, rel == cloudstage.StoredInputPath, rel == "admission.json",
 		attemptKind(rel) != "", strings.HasPrefix(rel, "execution-end/"),
 		publishSource(rel) && strings.HasSuffix(rel, ".json"),
 		strings.HasPrefix(rel, "recovery/") && path.Base(rel) == cloudstage.StoredInputPath:
@@ -865,7 +865,7 @@ func (p *projection) collect(keys []string) map[string]string {
 	p.readManifest()
 	for _, key := range keys {
 		rel := strings.TrimPrefix(key, p.prefix)
-		if rel == "" || rel == artifacts.PrepareResultPath || rel == cloudstage.StoredInputPath {
+		if rel == "" || rel == artifacts.PrepareResultPath || rel == artifacts.PrepareDescriptionPath || rel == cloudstage.StoredInputPath {
 			continue
 		}
 		switch {

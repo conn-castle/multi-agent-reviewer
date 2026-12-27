@@ -473,8 +473,9 @@ func DeriveExecutionEnd(ex *sfn.DescribeExecutionOutput, history *ExecutionHisto
 }
 
 var (
-	launchState  = regexp.MustCompile(`(?:PrepareCapacityFallback|(?:Codex|Claude|Antigravity|Grok|Muse)(?:LaunchFixture)?Review([123])|(?:Extract|Normalize|Finalize)(?:Retry([23]))?)$`)
-	controlState = regexp.MustCompile(`(?:Report(?:Prepared|Recovery|Provider|Joined|Unreconciled|Extraction|Normalized|PreparationFailure|Complete|Failure)|Reconcile[123]|(?:Extract|Normalize|Finalize)Retry(?:Probe|Wait)[12])$`)
+	launchState  = regexp.MustCompile(`(?:PrepareCapacityFallback|(?:Codex|Claude|Antigravity|Grok|Muse)(?:LaunchFixture)?Review([123])|(?:Prepare|Extract|Normalize|Finalize)(?:Retry([23]))?)$`)
+	prepareState = regexp.MustCompile(`Prepare(?:CapacityFallback|Retry[23])?$`)
+	controlState = regexp.MustCompile(`(?:Report(?:Prepared|Recovery|Provider|Joined|Unreconciled|Extraction|Normalized|PreparationFailure|Complete|Failure)|Reconcile[123]|(?:Prepare|Extract|Normalize|Finalize)Retry(?:Probe|Wait)[12])$`)
 )
 
 // project keeps every event of the cut history and the control states and
@@ -740,7 +741,7 @@ func stageName(name string) string {
 	switch {
 	case strings.HasSuffix(name, "Admission"):
 		return "Admission"
-	case strings.HasSuffix(name, "Prepare"), strings.HasSuffix(name, "PrepareCapacityFallback"):
+	case prepareState.MatchString(name):
 		return "Prepare"
 	default:
 		return ""

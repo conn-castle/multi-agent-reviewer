@@ -90,6 +90,7 @@ export function createStorage(
       "ecr:DeleteLifecyclePolicy",
       "ecr:GetRepositoryPolicy",
       "ecr:SetRepositoryPolicy",
+      "ecr:DeleteRepositoryPolicy",
       "ecr:PutImageScanningConfiguration",
       "ecr:PutImageTagMutability",
       "ecr:TagResource",

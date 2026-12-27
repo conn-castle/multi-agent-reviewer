@@ -147,10 +147,7 @@
                     "arn:aws:ecr-public::555566667777:repository/mar/claude",
                     "arn:aws:ecr-public::555566667777:repository/mar/antigravity",
                     "arn:aws:ecr-public::555566667777:repository/mar/grok",
-                    "arn:aws:ecr-public::555566667777:repository/mar/muse",
-                    "arn:aws:ecr-public::555566667777:repository/mar/webhook",
-                    "arn:aws:ecr-public::555566667777:repository/mar/review-status",
-                    "arn:aws:ecr-public::555566667777:repository/mar/management"
+                    "arn:aws:ecr-public::555566667777:repository/mar/muse"
                   ]
                 }
               ]
