@@ -230,6 +230,62 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 	}, nil
 }
 
+// licenseEvaluator returns the admission license check backed by this
+// installation's MAR account connection.
+func licenseEvaluator(env func(string) string, c awsClients) func(context.Context, cloudstage.LicenseCheckRequest) (cloudstage.LicenseCheckResult, error) {
+	var licConn *management.LicenseConnection
+	licDB := c.LicenseDB
+	if licDB == nil {
+		licDB, _ = c.DynamoDB.(management.DynamoAPI)
+	}
+	if authTable := env("MAR_AUTH_TABLE"); authTable != "" && licDB != nil && c.SSM != nil {
+		licStore := management.DynamoStore{API: licDB, Table: authTable}
+		licClient := c.LicenseClient
+		if licClient == nil {
+			licClient = licensing.NewClient()
+		}
+		licConn = &management.LicenseConnection{
+			Store:      licStore,
+			CacheStore: licStore,
+			Parameters: readOnlyParameters{ssm: c.SSM},
+			Client:     licClient,
+		}
+	}
+	return func(ctx context.Context, req cloudstage.LicenseCheckRequest) (cloudstage.LicenseCheckResult, error) {
+		if licConn == nil {
+			return cloudstage.LicenseCheckResult{}, failure.New("the MAR account connection for license checks is not configured")
+		}
+		decision, err := licConn.EvaluateReview(ctx, management.ReviewAdmissionRequest{
+			AuthorID:        req.AuthorID,
+			AuthorType:      req.AuthorType,
+			AuthorLogin:     req.AuthorLogin,
+			AllowTrialStart: req.AllowTrialStart,
+		})
+		if err != nil {
+			if blocked, ok := classifyLicenseEvaluationError(err); ok {
+				return blocked, nil
+			}
+			return cloudstage.LicenseCheckResult{}, err
+		}
+		res := cloudstage.LicenseCheckResult{
+			Allowed:         decision.Allowed,
+			Reason:          decision.Reason,
+			Use:             decision.Use,
+			Status:          decision.Status,
+			PaymentWarning:  decision.PaymentWarning,
+			UsedOutageGrace: decision.UsedOutageGrace,
+			TrialStarted:    decision.TrialStarted,
+			TrialEndsAt:     decision.TrialEndsAt,
+			PaidThrough:     decision.PaidThrough,
+			RecoveryEndsAt:  decision.RecoveryEndsAt,
+		}
+		if decision.Denial != nil {
+			res.ErrorCode = decision.Denial.Code
+		}
+		return res, nil
+	}
+}
+
 // configureHandler constructs the existing operation independently of delivery.
 // Only newHandler exposes it to Lambda, behind the SQS boundary for reporting.
 func configureHandler(mode string, env func(string) string, c awsClients) (any, error) {
@@ -358,25 +414,6 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 	bucket := env("MAR_BUCKET")
 	progress := reviewprogress.DynamoStore{API: c.DynamoDB, Table: env("MAR_REVIEW_PROGRESS_TABLE"), LifecycleTable: env("MAR_LIFECYCLE_TABLE")}
 	if mode == "admission" {
-		var licConn *management.LicenseConnection
-		var licStore management.DynamoStore
-		licDB := c.LicenseDB
-		if licDB == nil {
-			licDB, _ = c.DynamoDB.(management.DynamoAPI)
-		}
-		if authTable := env("MAR_AUTH_TABLE"); authTable != "" && licDB != nil && c.SSM != nil {
-			licStore = management.DynamoStore{API: licDB, Table: authTable}
-			licClient := c.LicenseClient
-			if licClient == nil {
-				licClient = licensing.NewClient()
-			}
-			licConn = &management.LicenseConnection{
-				Store:      licStore,
-				CacheStore: licStore,
-				Parameters: readOnlyParameters{ssm: c.SSM},
-				Client:     licClient,
-			}
-		}
 		host := cloudstage.Host{
 			Store:    &artifacts.S3{Client: c.S3},
 			Progress: progress,
@@ -388,43 +425,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 				client := githubapp.Client{Config: githubapp.Config{Owner: owner, AppID: appID, InstallationID: installation}}
 				return client.Mint(ctx, name, key)
 			},
-			EvaluateLicense: func(ctx context.Context, req cloudstage.LicenseCheckRequest) (cloudstage.LicenseCheckResult, error) {
-				if licConn == nil {
-					return cloudstage.LicenseCheckResult{}, failure.New("the MAR account connection for license checks is not configured")
-				}
-				decision, err := licConn.EvaluateReview(ctx, management.ReviewAdmissionRequest{
-					AuthorID:        req.AuthorID,
-					AuthorType:      req.AuthorType,
-					AuthorLogin:     req.AuthorLogin,
-					AllowTrialStart: req.AllowTrialStart,
-				})
-				if err != nil {
-					if blocked, ok := classifyLicenseEvaluationError(err); ok {
-						return blocked, nil
-					}
-					return cloudstage.LicenseCheckResult{}, err
-				}
-				res := cloudstage.LicenseCheckResult{
-					Allowed:         decision.Allowed,
-					Reason:          decision.Reason,
-					Use:             decision.Use,
-					Status:          decision.Status,
-					PaymentWarning:  decision.PaymentWarning,
-					UsedOutageGrace: decision.UsedOutageGrace,
-					TrialStarted:    decision.TrialStarted,
-				}
-				if decision.Denial != nil {
-					res.ErrorCode = decision.Denial.Code
-				}
-				if !decision.Allowed || decision.PaymentWarning {
-					if cache, _, cacheErr := licStore.GetLicenseCache(ctx); cacheErr == nil && cache.Outcome == "license" && cache.License != nil {
-						res.TrialEndsAt = cache.License.TrialEndsAt
-						res.PaidThrough = cache.License.PaidThrough
-						res.RecoveryEndsAt = cache.License.RecoveryEndsAt
-					}
-				}
-				return res, nil
-			},
+			EvaluateLicense: licenseEvaluator(env, c),
 		}
 		return func(ctx context.Context, raw json.RawMessage) (cloudstage.AdmissionResult, error) {
 			ctx, raw, cancel, err := rawStageContext(ctx, raw, 60*time.Second)

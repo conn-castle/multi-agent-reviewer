@@ -81,6 +81,31 @@ type ReviewAdmissionDecision struct {
 	PendingTrialStart bool
 	GenuineDependabot bool
 	Denial            *LicenseDenial
+	// Dates of the evaluated license; empty when no license was evaluated.
+	TrialEndsAt    string
+	PaidThrough    string
+	RecoveryEndsAt string
+}
+
+// evaluate projects a license into the decision for the request's author and
+// reports whether the license's trial must start first.
+func (req ReviewAdmissionRequest) evaluate(lic licensing.License) (ReviewAdmissionDecision, bool) {
+	eval := lic.Evaluate(licensing.EvaluationInput{
+		AuthorID:    req.AuthorID,
+		AuthorType:  req.AuthorType,
+		AuthorLogin: req.AuthorLogin,
+	})
+	return ReviewAdmissionDecision{
+		Allowed:           eval.Allowed,
+		Reason:            eval.Reason,
+		Use:               lic.Use,
+		Status:            lic.Status,
+		PaymentWarning:    eval.PaymentWarning,
+		GenuineDependabot: eval.GenuineDependabot,
+		TrialEndsAt:       lic.TrialEndsAt,
+		PaidThrough:       lic.PaidThrough,
+		RecoveryEndsAt:    lic.RecoveryEndsAt,
+	}, eval.NeedsTrialStart
 }
 
 func (p *LicenseConnection) now() time.Time {
@@ -393,7 +418,7 @@ func (p *LicenseConnection) view(ctx context.Context, start bool, label string, 
 			if e != nil {
 				return e
 			}
-			if _, e = p.syncCacheReconnect(ctx, state, license, p.now()); e != nil {
+			if _, e = p.replaceCachedLicense(ctx, state, license, p.now()); e != nil {
 				return e
 			}
 			view = connectedLicenseView(state.Use, state.Status)
@@ -601,29 +626,13 @@ func (p *LicenseConnection) evaluateLiveLicense(ctx context.Context, r Record, k
 }
 
 func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Record, key string, lic licensing.License, req ReviewAdmissionRequest, now time.Time, allowCommercialRetry bool) (ReviewAdmissionDecision, error) {
-	eval := lic.Evaluate(licensing.EvaluationInput{
-		AuthorID:    req.AuthorID,
-		AuthorType:  req.AuthorType,
-		AuthorLogin: req.AuthorLogin,
-	})
-	if !eval.NeedsTrialStart {
-		return ReviewAdmissionDecision{
-			Allowed:           eval.Allowed,
-			Reason:            eval.Reason,
-			Use:               lic.Use,
-			Status:            lic.Status,
-			PaymentWarning:    eval.PaymentWarning,
-			GenuineDependabot: eval.GenuineDependabot,
-		}, nil
+	decision, needsTrialStart := req.evaluate(lic)
+	if !needsTrialStart {
+		return decision, nil
 	}
+	decision.Allowed = true
 	if !req.AllowTrialStart {
-		return ReviewAdmissionDecision{
-			Allowed:           true,
-			Reason:            "trial_not_started",
-			Use:               lic.Use,
-			Status:            lic.Status,
-			GenuineDependabot: eval.GenuineDependabot,
-		}, nil
+		return decision, nil
 	}
 
 	state := *r.License
@@ -633,19 +642,8 @@ func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Re
 	}
 	// If a concurrent caller already activated the trial, evaluate the updated license.
 	if cache.Outcome == "license" && cache.License != nil && cache.License.Status != "trial_not_started" {
-		updatedEval := cache.License.Evaluate(licensing.EvaluationInput{
-			AuthorID:    req.AuthorID,
-			AuthorType:  req.AuthorType,
-			AuthorLogin: req.AuthorLogin,
-		})
-		return ReviewAdmissionDecision{
-			Allowed:           updatedEval.Allowed,
-			Reason:            updatedEval.Reason,
-			Use:               cache.License.Use,
-			Status:            cache.License.Status,
-			PaymentWarning:    updatedEval.PaymentWarning,
-			GenuineDependabot: updatedEval.GenuineDependabot,
-		}, nil
+		decision, _ = req.evaluate(*cache.License)
+		return decision, nil
 	}
 	if cache.PendingTrialStart == nil {
 		return ReviewAdmissionDecision{}, fail("license_cache_invalid", "The trial start could not be saved. Retry shortly.", nil)
@@ -689,15 +687,10 @@ func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Re
 			return p.evaluateLiveLicenseAttempt(ctx, r, key, refreshed, req, now, false)
 		case licensing.IsTransient(startErr):
 			p.touchCacheOutage(ctx, state.KeyAttempt, now)
-			return ReviewAdmissionDecision{
-				Allowed:           true,
-				Reason:            "allowed",
-				Use:               lic.Use,
-				Status:            lic.Status,
-				UsedOutageGrace:   true,
-				PendingTrialStart: true,
-				GenuineDependabot: eval.GenuineDependabot,
-			}, nil
+			decision.Reason = "allowed"
+			decision.UsedOutageGrace = true
+			decision.PendingTrialStart = true
+			return decision, nil
 		default:
 			if licensing.IsIdempotencyConflict(startErr) {
 				if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
@@ -708,42 +701,13 @@ func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Re
 		}
 	}
 
-	if activated.AccountID != state.AccountID {
-		return ReviewAdmissionDecision{Allowed: false, Reason: "license_account_mismatch"}, fail("license_account_changed", licenseAccountChanged, nil)
-	}
-	if state.Use != activated.Use || state.Status != activated.Status {
-		state.Use = activated.Use
-		state.Status = activated.Status
-		if updated, updErr := p.updateAttemptState(ctx, r, state); updErr == nil {
-			r = updated
-			state = *r.License
-		}
-	}
-	if _, err := p.updateCacheForAttempt(ctx, state.KeyAttempt, true, func(*LicenseCache) (LicenseCache, bool, error) {
-		return LicenseCache{
-			InstallationID: state.Installation,
-			KeyAttempt:     state.KeyAttempt,
-			Outcome:        "license",
-			License:        &activated,
-			UpdatedAt:      now.UTC().Format(time.RFC3339),
-		}, true, nil
-	}); err != nil {
+	_, activated, err = p.saveActivatedTrial(ctx, r, activated, now)
+	if err != nil {
 		return ReviewAdmissionDecision{}, err
 	}
-	activatedEval := activated.Evaluate(licensing.EvaluationInput{
-		AuthorID:    req.AuthorID,
-		AuthorType:  req.AuthorType,
-		AuthorLogin: req.AuthorLogin,
-	})
-	return ReviewAdmissionDecision{
-		Allowed:           activatedEval.Allowed,
-		Reason:            activatedEval.Reason,
-		Use:               activated.Use,
-		Status:            activated.Status,
-		PaymentWarning:    activatedEval.PaymentWarning,
-		TrialStarted:      true,
-		GenuineDependabot: activatedEval.GenuineDependabot,
-	}, nil
+	decision, _ = req.evaluate(activated)
+	decision.TrialStarted = true
+	return decision, nil
 }
 
 func (p *LicenseConnection) evaluateCachedOutage(ctx context.Context, cs LicenseCacheStore, state licenseState, req ReviewAdmissionRequest, now time.Time) (ReviewAdmissionDecision, error) {
@@ -772,65 +736,31 @@ func (p *LicenseConnection) evaluateCachedOutage(ctx context.Context, cs License
 	if cache.Outcome != "license" || cache.License == nil || !cache.License.Valid() || cache.License.AccountID != state.AccountID {
 		return ReviewAdmissionDecision{Allowed: false, Reason: "outage_no_cache", UsedOutageGrace: true}, nil
 	}
-	eval := cache.License.Evaluate(licensing.EvaluationInput{
-		AuthorID:    req.AuthorID,
-		AuthorType:  req.AuthorType,
-		AuthorLogin: req.AuthorLogin,
-	})
-	if eval.NeedsTrialStart {
-		if !req.AllowTrialStart {
-			return ReviewAdmissionDecision{
-				Allowed:           true,
-				Reason:            "trial_not_started",
-				Use:               cache.License.Use,
-				Status:            cache.License.Status,
-				UsedOutageGrace:   true,
-				PendingTrialStart: cache.PendingTrialStart != nil,
-				GenuineDependabot: eval.GenuineDependabot,
-			}, nil
-		}
-		updated, err := p.ensurePendingTrialStart(ctx, state, now)
-		if err != nil {
-			return ReviewAdmissionDecision{}, err
-		}
-		if updated.Outcome == "denied" {
-			return ReviewAdmissionDecision{Allowed: false, Reason: denialReason(updated.Denial), Denial: updated.Denial, UsedOutageGrace: true}, nil
-		}
-		if updated.License != nil && updated.License.Status != "trial_not_started" {
-			updatedEval := updated.License.Evaluate(licensing.EvaluationInput{
-				AuthorID:    req.AuthorID,
-				AuthorType:  req.AuthorType,
-				AuthorLogin: req.AuthorLogin,
-			})
-			return ReviewAdmissionDecision{
-				Allowed:           updatedEval.Allowed,
-				Reason:            updatedEval.Reason,
-				Use:               updated.License.Use,
-				Status:            updated.License.Status,
-				PaymentWarning:    updatedEval.PaymentWarning,
-				UsedOutageGrace:   true,
-				GenuineDependabot: updatedEval.GenuineDependabot,
-			}, nil
-		}
-		return ReviewAdmissionDecision{
-			Allowed:           true,
-			Reason:            "allowed",
-			Use:               cache.License.Use,
-			Status:            cache.License.Status,
-			UsedOutageGrace:   true,
-			PendingTrialStart: true,
-			GenuineDependabot: eval.GenuineDependabot,
-		}, nil
+	decision, needsTrialStart := req.evaluate(*cache.License)
+	decision.UsedOutageGrace = true
+	if !needsTrialStart {
+		return decision, nil
 	}
-	return ReviewAdmissionDecision{
-		Allowed:           eval.Allowed,
-		Reason:            eval.Reason,
-		Use:               cache.License.Use,
-		Status:            cache.License.Status,
-		PaymentWarning:    eval.PaymentWarning,
-		UsedOutageGrace:   true,
-		GenuineDependabot: eval.GenuineDependabot,
-	}, nil
+	decision.Allowed = true
+	if !req.AllowTrialStart {
+		decision.PendingTrialStart = cache.PendingTrialStart != nil
+		return decision, nil
+	}
+	updated, err := p.ensurePendingTrialStart(ctx, state, now)
+	if err != nil {
+		return ReviewAdmissionDecision{}, err
+	}
+	if updated.Outcome == "denied" {
+		return ReviewAdmissionDecision{Allowed: false, Reason: denialReason(updated.Denial), Denial: updated.Denial, UsedOutageGrace: true}, nil
+	}
+	if updated.License != nil && updated.License.Status != "trial_not_started" {
+		decision, _ = req.evaluate(*updated.License)
+		decision.UsedOutageGrace = true
+		return decision, nil
+	}
+	decision.Reason = "allowed"
+	decision.PendingTrialStart = true
+	return decision, nil
 }
 
 func denialReason(denial *LicenseDenial) string {
@@ -840,7 +770,26 @@ func denialReason(denial *LicenseDenial) string {
 	return "disconnected"
 }
 
-func (p *LicenseConnection) syncCacheReconnect(ctx context.Context, state licenseState, lic licensing.License, now time.Time) (LicenseCache, error) {
+// saveActivatedTrial records the license returned by StartTrial. The connection
+// state update is best effort; the cache write also clears the pending start.
+func (p *LicenseConnection) saveActivatedTrial(ctx context.Context, r Record, activated licensing.License, now time.Time) (Record, licensing.License, error) {
+	state := *r.License
+	if activated.AccountID != state.AccountID {
+		return r, licensing.License{}, fail("license_account_changed", licenseAccountChanged, nil)
+	}
+	if state.Use != activated.Use || state.Status != activated.Status {
+		state.Use = activated.Use
+		state.Status = activated.Status
+		if updated, err := p.updateAttemptState(ctx, r, state); err == nil {
+			r = updated
+			state = *r.License
+		}
+	}
+	_, err := p.replaceCachedLicense(ctx, state, activated, now)
+	return r, activated, err
+}
+
+func (p *LicenseConnection) replaceCachedLicense(ctx context.Context, state licenseState, lic licensing.License, now time.Time) (LicenseCache, error) {
 	return p.updateCacheForAttempt(ctx, state.KeyAttempt, true, func(*LicenseCache) (LicenseCache, bool, error) {
 		return LicenseCache{
 			InstallationID: state.Installation,
@@ -947,30 +896,7 @@ func (p *LicenseConnection) syncConnectedLicenseAttempt(ctx context.Context, r R
 				return r, lic, startErr
 			}
 		}
-		if activated.AccountID != state.AccountID {
-			return r, licensing.License{}, fail("license_account_changed", licenseAccountChanged, nil)
-		}
-		lic = activated
-		if state.Use != lic.Use || state.Status != lic.Status {
-			state.Use = lic.Use
-			state.Status = lic.Status
-			if updated, updErr := p.updateAttemptState(ctx, r, state); updErr == nil {
-				r = updated
-				state = *r.License
-			}
-		}
-		if _, err := p.updateCacheForAttempt(ctx, state.KeyAttempt, true, func(*LicenseCache) (LicenseCache, bool, error) {
-			return LicenseCache{
-				InstallationID: state.Installation,
-				KeyAttempt:     state.KeyAttempt,
-				Outcome:        "license",
-				License:        &lic,
-				UpdatedAt:      now.UTC().Format(time.RFC3339),
-			}, true, nil
-		}); err != nil {
-			return r, lic, err
-		}
-		return r, lic, nil
+		return p.saveActivatedTrial(ctx, r, activated, now)
 	}
 	if _, err := p.clearPendingTrialStart(ctx, state.KeyAttempt); err != nil {
 		return r, lic, err

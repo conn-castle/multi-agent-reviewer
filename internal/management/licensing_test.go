@@ -1274,6 +1274,33 @@ func TestEvaluateReviewNeverConnectedAndOutageWithoutCache(t *testing.T) {
 	if _, _, cacheErr := store.GetLicenseCache(context.Background()); !errors.Is(cacheErr, ErrMissing) {
 		t.Fatalf("outage invented cache entry: %v", cacheErr)
 	}
+
+	// 4. A dated license in a cache record the evaluator rejects or never consults leaks nothing.
+	outage := ReviewAdmissionDecision{Reason: "outage_no_cache", UsedOutageGrace: true}
+	for _, tc := range []struct {
+		name, connection, installation, attempt, account string
+		want                                             ReviewAdmissionDecision
+	}{
+		{"other installation", "connected", qaAccount, qaAttempt, qaAccount, outage},
+		{"other attempt", "connected", installation, installation, qaAccount, outage},
+		{"other account", "connected", installation, qaAttempt, installation, outage},
+		{"unlinked", "unlinked", installation, qaAttempt, qaAccount, ReviewAdmissionDecision{Reason: "never_connected"}},
+		{"disconnected", "disconnected", installation, qaAttempt, qaAccount, ReviewAdmissionDecision{Reason: "disconnected"}},
+	} {
+		store.records["licensing/state"] = Record{License: &licenseState{
+			Installation: installation, KeyAttempt: qaAttempt, AccountID: qaAccount, Connection: tc.connection,
+		}}
+		_ = store.DeleteLicenseCache(context.Background())
+		if err := store.PutLicenseCache(context.Background(), "", LicenseCache{
+			InstallationID: tc.installation, KeyAttempt: tc.attempt, Outcome: "license",
+			License: &licensing.License{AccountID: tc.account, Use: "commercial", Status: "subscription_expired", PaidThrough: "2026-11-01T00:00:00Z"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100}); err != nil || dec != tc.want {
+			t.Fatalf("%s = %+v, %v", tc.name, dec, err)
+		}
+	}
 }
 
 func TestEvaluateReviewPermanentRevocationsAndUseRequiredDenyOutageGrace(t *testing.T) {
@@ -1488,7 +1515,7 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 	mode = "trial_not_started_recover"
 	*now = now.Add(time.Hour)
 	dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
-	if err != nil || !dec.Allowed || dec.UsedOutageGrace || dec.Status != "trial_active" || trialStartCalls != 2 {
+	if err != nil || !dec.Allowed || dec.UsedOutageGrace || dec.Status != "trial_active" || dec.TrialEndsAt != "2026-12-13T01:00:00.123Z" || trialStartCalls != 2 {
 		t.Fatalf("recovery flush failed: %+v, err=%v, calls=%d", dec, err, trialStartCalls)
 	}
 	if trialStartOps[1] != savedOp || trialStartTimes[1] != savedStarted {
@@ -1499,9 +1526,17 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 		t.Fatalf("recovered cache not cleaned up: %+v", recoveredCache)
 	}
 
+	// A first activation without a saved pending start reports the new trial's end.
+	_ = store.DeleteLicenseCache(context.Background())
+	*now = now.Add(-30 * 24 * time.Hour) // The client refuses trial starts in the real future.
+	dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
+	if err != nil || !dec.Allowed || !dec.TrialStarted || dec.TrialEndsAt != "2026-12-13T02:00:00.123Z" {
+		t.Fatalf("first activation = %+v, %v", dec, err)
+	}
+
 	// 5. Paid & payment_recovery seat checks + genuine Dependabot + outage grace.
 	mode = "paid"
-	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 999}); err != nil || dec.Allowed || dec.Reason != "author_not_licensed" {
+	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 999}); err != nil || dec.Allowed || dec.Reason != "author_not_licensed" || dec.PaidThrough != "2026-12-31T00:00:00Z" {
 		t.Fatalf("unlicensed author allowed on paid: %+v, %v", dec, err)
 	}
 	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 583231}); err != nil || !dec.Allowed || dec.PaymentWarning {
@@ -1510,12 +1545,12 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 	mode = "payment_recovery"
 	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{
 		AuthorID: licensing.DependabotID, AuthorType: licensing.DependabotType, AuthorLogin: licensing.DependabotLogin,
-	}); err != nil || !dec.Allowed || !dec.PaymentWarning || !dec.GenuineDependabot {
+	}); err != nil || !dec.Allowed || !dec.PaymentWarning || !dec.GenuineDependabot || dec.RecoveryEndsAt != "2026-12-15T00:00:00Z" {
 		t.Fatalf("dependabot on payment_recovery = %+v, %v", dec, err)
 	}
 	// Outage preserves payment_recovery + seat check.
 	mode = "outage_503"
-	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 999}); err != nil || dec.Allowed || dec.Reason != "author_not_licensed" || !dec.PaymentWarning {
+	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 999}); err != nil || dec.Allowed || dec.Reason != "author_not_licensed" || !dec.PaymentWarning || dec.RecoveryEndsAt != "2026-12-15T00:00:00Z" {
 		t.Fatalf("unlicensed author during payment_recovery outage = %+v, %v", dec, err)
 	}
 
@@ -1523,7 +1558,7 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 	mode = "trial_expired"
 	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{
 		AuthorID: licensing.DependabotID, AuthorType: licensing.DependabotType, AuthorLogin: licensing.DependabotLogin,
-	}); err != nil || dec.Allowed || dec.Reason != "trial_expired" {
+	}); err != nil || dec.Allowed || dec.Reason != "trial_expired" || dec.TrialEndsAt != "2026-10-15T00:00:00Z" {
 		t.Fatalf("trial_expired allowed dependabot: %+v, %v", dec, err)
 	}
 	mode = "wrong_account"
