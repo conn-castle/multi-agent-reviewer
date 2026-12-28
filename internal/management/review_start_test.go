@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -103,19 +105,18 @@ type memoryMissing struct{}
 func (*memoryMissing) Error() string       { return "access denied" }
 func (*memoryMissing) HTTPStatusCode() int { return 403 }
 
-type deploymentParameter struct{ value string }
+// deploymentParameter serves the deployment snapshot; empty means missing.
+type deploymentParameter struct {
+	value string
+	reads int
+}
 
-func (p deploymentParameter) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if aws.ToString(in.Name) != deployment.Parameter {
+func (p *deploymentParameter) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	p.reads++
+	if p.value == "" || aws.ToString(in.Name) != deployment.Parameter {
 		return nil, &ssmtypes.ParameterNotFound{}
 	}
 	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Value: aws.String(p.value)}}, nil
-}
-func (deploymentParameter) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	return nil, errors.New("management never writes the deployment snapshot")
-}
-func (deploymentParameter) DeleteParameter(context.Context, *ssm.DeleteParameterInput, ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
-	return nil, errors.New("management never deletes the deployment snapshot")
 }
 
 const startFixtureEpoch = 7
@@ -141,7 +142,7 @@ func liveStartFixture(t *testing.T) (*fixture, *reviewCloud, *pullsFixture, *mem
 	}
 	body, _ := json.Marshal(snapshot)
 	f.h.Reviews.Artifacts = store
-	f.h.Reviews.Clients = hosted.Clients{Store: store, SSM: deploymentParameter{string(body)}}
+	f.h.Reviews.Parameters = &deploymentParameter{value: string(body)}
 	f.h.Reviews.Outputs = func(context.Context) (hosted.Outputs, error) {
 		return hosted.Outputs{StateMachineArn: f.h.Reviews.Machine, Bucket: f.h.Reviews.Bucket, DeploymentParameter: deployment.Parameter}, nil
 	}
@@ -217,9 +218,15 @@ func TestWorkspaceNewStartRequiresOpenPullRequestBeforeFreezing(t *testing.T) {
 func TestWorkspaceFrozenStartConfirmsAfterPullClosesOrGitHubFails(t *testing.T) {
 	_, cloud, pulls, _, form, post := liveStartFixture(t)
 	request := "32345678-1234-4234-8234-123456789abc"
+	logs := captureLogs(t)
 	cloud.loseStart = true
 	if code, _, _ := post(form(request)); code != 503 {
 		t.Fatal("lost start response claimed success")
+	}
+	if !slices.ContainsFunc(logs.all(), func(r map[string]any) bool {
+		return r["reason"] == "review_start_unconfirmed" && r["run_id"] == *cloud.starts[0].Name
+	}) {
+		t.Fatal("failed start was not logged with its run ID")
 	}
 	cloud.loseStart = false
 	frozen := *cloud.starts[0].Input
@@ -255,6 +262,42 @@ func TestWorkspaceNewStartReportsUnverifiedPullWithoutFreezing(t *testing.T) {
 	}
 	if len(cloud.starts) != 0 || len(store.objects) != 0 {
 		t.Fatal("unverified pull request froze or started a review")
+	}
+}
+
+// A start refused during preparation leaves maintenance nothing to drain, and
+// an over-limit roster is refused before the deployment is even read.
+func TestWorkspaceRefusedPreparationLeavesNoWorkOrWriter(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reviewers, reads int
+		detail           string
+	}{
+		"missing deployment": {1, 1, "deployment snapshot could not be read: "},
+		"over-limit roster":  {reviewsettings.MaxEnabledReviewers + 1, 0, "11 reviewers are enabled, but at most 10"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, _, _, store, form, post := liveStartFixture(t)
+			client, native, starts := nativeReentryClient(t, false, false)
+			parameter := &deploymentParameter{}
+			f.h.Lifecycle, f.h.Reviews.Executions, f.h.Reviews.Parameters = native, client, parameter
+			doc := reviewsettings.Empty()
+			doc.Defaults.Instances = nil
+			for i := range tc.reviewers {
+				doc.Defaults.Instances = append(doc.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("opus-%d", i), Label: "Opus", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high"}}})
+			}
+			f.h.Settings = &settingsMemory{doc: doc}
+			logs := captureLogs(t)
+			request := "62345678-1234-4234-8234-123456789abc"
+			code, _, body := post(form(request))
+			if code != 503 || !strings.Contains(logs.buf.String(), `"detail":"`+tc.detail) {
+				t.Fatalf("refusal: %d %s logs=%s", code, body, logs.buf)
+			}
+			_, saved := f.store.Get(t.Context(), "review-start:"+userKey(f.config.Owner.ID), request)
+			writers, err := native.Store.Barrier().Writers(t.Context())
+			if parameter.reads != tc.reads || len(store.objects) != 0 || starts.Load() != 0 || !errors.Is(saved, ErrMissing) || err != nil || len(writers) != 0 {
+				t.Fatalf("refused preparation left work: reads=%d objects=%d starts=%d saved=%v writers=%+v %v", parameter.reads, len(store.objects), starts.Load(), saved, writers, err)
+			}
+		})
 	}
 }
 

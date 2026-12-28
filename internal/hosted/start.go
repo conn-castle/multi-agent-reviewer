@@ -4,22 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"slices"
-	"strings"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -33,9 +24,9 @@ type StartOptions struct {
 	Bucket            string
 	Fixture           bool
 	UsageLimitFixture bool
-	// ResumeCanary starts the deployment's resume-canary workflow on its one
-	// configured repository: live preparation, Checks, recovery and
-	// publication, with fixture reviewers whose Codex review and normalization results
+	// ResumeCanary builds input for the deployment's resume-canary workflow:
+	// live preparation, Checks, recovery and publication on its one configured
+	// repository, with fixture reviewers whose Codex review and normalization results
 	// hit an injected usage limit on the original attempt only.
 	ResumeCanary bool
 	// ExpectUnreconciledFailure injects an uncommitted Grok branch. The
@@ -43,19 +34,6 @@ type StartOptions struct {
 	// with provider_reconciliation_failed before normalization.
 	ExpectUnreconciledFailure bool
 	LaunchFailedProvider      string
-	Stdout                    io.Writer
-}
-
-// Started identifies a started execution and the work it was given, so the
-// caller can verify committed artifacts after Wait.
-type Started struct {
-	ARN                    string
-	RunID                  string
-	Bucket                 string
-	ConsolidationAttemptID string
-	Providers              []cloudstage.ProviderWork
-	// Fixture reports injected provider outcomes, including a resume canary's.
-	Fixture bool
 }
 
 type ExecutionInput struct {
@@ -73,100 +51,6 @@ type ExecutionInput struct {
 	Bucket                 string                         `json:"bucket"`
 	ConsolidationAttemptID string                         `json:"normalization_attempt_id"`
 	Providers              []cloudstage.ProviderWork      `json:"providers"`
-}
-
-// Start stores the execution input and starts the hosted review or fixture
-// execution. A failure after the run ID is minted returns a Started with only
-// RunID set, so the caller's failure record is correlated with the run's
-// service failure records.
-func Start(ctx context.Context, opts StartOptions, clients Clients, outputs Outputs) (Started, error) {
-	if !opts.Fixture && outputs.SettingsTable != "" && opts.Settings == nil {
-		return Started{}, failure.New("resolve repository settings before starting a hosted review")
-	}
-	if opts.Bucket == "" {
-		opts.Bucket = outputs.Bucket
-	}
-	if opts.Fixture && opts.PullNumber < 1 {
-		opts.PullNumber = 1
-	}
-	if opts.Fixture && strings.TrimSpace(opts.Repository) == "" {
-		opts.Repository = "acme/widget"
-	}
-	if err := validateStart(opts, outputs); err != nil {
-		return Started{}, err
-	}
-	machine := outputs.StateMachineArn
-	if opts.Fixture {
-		machine = outputs.FixtureStateMachineArn
-	}
-	if opts.ResumeCanary {
-		machine = outputs.ResumeCanaryStateMachineArn
-	}
-	input, err := NewExecutionInput(opts)
-	if err != nil {
-		return Started{}, err
-	}
-	// Service failure records from here on carry the run's correlation, and
-	// every failure returns the run ID so the caller's record carries it too.
-	ctx = logctx.With(ctx, "run_id", input.RunID)
-	minted := Started{RunID: input.RunID}
-	api := clients.Barrier
-	if api == nil {
-		if raw, ok := clients.Dynamo.(maintenance.API); ok {
-			api = raw
-		}
-	}
-	if api == nil || outputs.LifecycleTable == "" {
-		return minted, failure.New("retained review admission is not configured")
-	}
-	barrier := maintenance.Store{API: api, Table: outputs.LifecycleTable}
-	epoch, e := barrier.Epoch(ctx)
-	if e != nil {
-		return minted, e
-	}
-	input.LifecycleEpoch = epoch
-	if !opts.Fixture && outputs.DeploymentParameter != "" {
-		snapshot, err := LoadDeployment(ctx, clients.SSM, outputs.DeploymentParameter)
-		if err != nil {
-			return minted, err
-		}
-		input.Deployment, err = deployment.Retain(ctx, clients.Store, input.Bucket, snapshot)
-		if err != nil {
-			return minted, err
-		}
-	} else if !opts.Fixture {
-		return minted, failure.New("hosted deployment snapshot parameter is missing")
-	}
-	raw, err := EncodeExecution(ctx, input, clients.Store)
-	if err != nil {
-		return minted, failure.Wrap("execution input could not be stored or encoded: "+reviewer.FailureMessage(err), err)
-	}
-	if opts.Stdout != nil {
-		if opts.Fixture {
-			fmt.Fprintln(opts.Stdout, "fixture execution input:")
-		} else {
-			fmt.Fprintln(opts.Stdout, "execution input:")
-		}
-		fmt.Fprintln(opts.Stdout, string(raw))
-	}
-	request := &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String(input.RunID), Input: aws.String(string(raw))}
-	out, err := barrier.StartExecution(ctx, clients.SFN, request)
-	if err != nil {
-		return minted, serviceFailure(ctx, "hosted execution could not be started", "StepFunctions", "StartExecution", machine, err)
-	}
-	arn := aws.ToString(out.ExecutionArn)
-	if opts.Stdout != nil {
-		fmt.Fprintln(opts.Stdout, "execution:", arn)
-		fmt.Fprintln(opts.Stdout, "run id:", input.RunID)
-	}
-	return Started{
-		ARN:                    arn,
-		RunID:                  input.RunID,
-		Bucket:                 input.Bucket,
-		ConsolidationAttemptID: input.ConsolidationAttemptID,
-		Providers:              input.Providers,
-		Fixture:                opts.Fixture || opts.ResumeCanary,
-	}, nil
 }
 
 // serviceFailure keeps a fixed MAR message and appends only the allowlisted
@@ -293,41 +177,6 @@ func fixtureOutcome(provider string, expectUnreconciledFailure bool, launchFaile
 		return "native_failed"
 	}
 	return "success"
-}
-
-func validateStart(opts StartOptions, outputs Outputs) error {
-	if _, _, err := prepare.ParseRepository(opts.Repository); err != nil {
-		return err
-	}
-	if opts.PullNumber < 1 {
-		return failure.New("pull request number is required")
-	}
-	bucket := opts.Bucket
-	if bucket == "" {
-		bucket = outputs.Bucket
-	}
-	if !artifacts.ValidBucket(bucket) {
-		return failure.New("S3 bucket name is invalid")
-	}
-	if opts.Fixture {
-		if outputs.FixtureStateMachineArn == "" {
-			return failure.New("fixture state machine is not configured")
-		}
-		return nil
-	}
-	if opts.ResumeCanary {
-		if outputs.ResumeCanaryStateMachineArn == "" {
-			return failure.New("this deployment has no resume canary; synthesize it with the resumeCanaryRepository context")
-		}
-		if !strings.EqualFold(opts.Repository, outputs.ResumeCanaryRepository) {
-			return failure.New("resume canary serves only " + outputs.ResumeCanaryRepository)
-		}
-		return nil
-	}
-	if outputs.StateMachineArn == "" {
-		return failure.New("live state machine is not configured")
-	}
-	return nil
 }
 
 func NewHandoffID() (string, error) {

@@ -1,23 +1,12 @@
 package hosted
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
-	"strings"
+	"maps"
+	"slices"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/aws/smithy-go"
-
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -69,178 +58,30 @@ func TestSettingsBoundProviderSelection(t *testing.T) {
 	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot}); err == nil {
 		t.Fatal("all-disabled started")
 	}
-	api := &fakeSFN{}
-	if _, err := startWithAdmission(context.Background(), StartOptions{}, Clients{SFN: api}, Outputs{SettingsTable: "configured"}); err == nil || api.started != 0 {
-		t.Fatal("missing snapshot accepted")
-	}
 }
 
-// startWithAdmission supplies the same open control record to unit tests that
-// focus on the requested execution rather than the DynamoDB transaction.
-func startWithAdmission(ctx context.Context, opts StartOptions, clients Clients, outputs Outputs) (Started, error) {
-	if outputs.LifecycleTable == "" {
-		outputs.LifecycleTable = "lifecycle"
-	}
-	if clients.Barrier == nil {
-		clients.Barrier = openAdmission{}
-	}
-	return Start(ctx, opts, clients, outputs)
-}
-
-type openAdmission struct{ maintenance.API }
-
-func (openAdmission) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
-	if key, _ := in.Key["sk"].(*dt.AttributeValueMemberS); key != nil && key.Value == maintenance.Control {
-		return &dynamodb.GetItemOutput{Item: map[string]dt.AttributeValue{"admission_epoch": maintenance.N(0)}}, nil
-	}
-	return &dynamodb.GetItemOutput{}, nil
-}
-
-func (openAdmission) TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
-	return &dynamodb.TransactWriteItemsOutput{}, nil
-}
-
-type fakeSFN struct {
-	running        int
-	started        int
-	input          string
-	machine        string
-	describeErr    error
-	describeStatus types.ExecutionStatus
-	startErr       error
-}
-
-func (f *fakeSFN) ListExecutions(_ context.Context, params *sfn.ListExecutionsInput, _ ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error) {
-	if params == nil || params.StateMachineArn == nil || strings.TrimSpace(*params.StateMachineArn) == "" {
-		return nil, errors.New("StateMachineArn is required")
-	}
-	out := &sfn.ListExecutionsOutput{}
-	if f.running > 0 {
-		out.Executions = []types.ExecutionListItem{{}}
-	}
-	return out, nil
-}
-
-func (f *fakeSFN) StartExecution(_ context.Context, params *sfn.StartExecutionInput, _ ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
-	f.started++
-	if f.startErr != nil {
-		return nil, f.startErr
-	}
-	if params.StateMachineArn != nil {
-		f.machine = *params.StateMachineArn
-	}
-	if params.Input != nil {
-		f.input = *params.Input
-	}
-	machine := strings.Replace(f.machine, ":stateMachine:", ":execution:", 1)
-	if machine == f.machine {
-		machine = ""
-	}
-	arn := machine + ":" + *params.Name
-	return &sfn.StartExecutionOutput{ExecutionArn: &arn}, nil
-}
-
-func (f *fakeSFN) DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
-	if f.describeErr != nil {
-		return nil, f.describeErr
-	}
-	status := types.ExecutionStatusSucceeded
-	if f.describeStatus != "" {
-		status = f.describeStatus
-	}
-	return &sfn.DescribeExecutionOutput{Status: status}, nil
-}
-
-func TestStartAllowsOverlappingExecutions(t *testing.T) {
-	sfnAPI := &fakeSFN{running: 1}
-	_, err := startWithAdmission(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 3, Bucket: "mar-dev-bucket"}, liveStartClients(sfnAPI), Outputs{DeploymentParameter: deployment.Parameter, FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", Bucket: "mar-dev-bucket"})
+func TestFixtureExecutionKeepsMintedAttemptsAndDefaultStageAgents(t *testing.T) {
+	input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 9, Providers: []string{reviewer.Codex, reviewer.Grok}, Bucket: "mar-dev-bucket", Fixture: true})
 	if err != nil {
-		t.Fatalf("overlap error=%v", err)
-	}
-	if sfnAPI.started != 1 {
-		t.Fatal("parallel execution was not started")
-	}
-}
-
-func TestStartMintsAttemptIDsAndExposesFixtureInput(t *testing.T) {
-	sfnAPI := &fakeSFN{}
-	var buf strings.Builder
-	started, err := startWithAdmission(context.Background(), StartOptions{
-		Repository: "acme/widget",
-		PullNumber: 9,
-		Providers:  []string{reviewer.Codex, reviewer.Grok},
-		Bucket:     "mar-dev-bucket",
-		Fixture:    true,
-		Stdout:     &buf,
-	}, Clients{SFN: sfnAPI}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", Bucket: "mar-dev-bucket"})
-	if err != nil || started.ARN == "" {
-		t.Fatalf("Start=%+v err=%v", started, err)
-	}
-	if !strings.Contains(buf.String(), "fixture execution input") {
-		t.Fatalf("fixture input missing: %s", buf.String())
-	}
-	var input ExecutionInput
-	if err := json.Unmarshal([]byte(sfnAPI.input), &input); err != nil {
 		t.Fatal(err)
 	}
-	if input.StageAgents == nil || input.StageAgents.Normalize != reviewer.Codex || input.StageAgents.Consolidate != reviewer.Codex {
-		t.Fatalf("fixture workflow did not receive explicit Codex stage agents: %+v", input.StageAgents)
-	}
-	if input.RunID == "" || len(input.Providers) != 2 {
-		t.Fatalf("%+v", input)
-	}
-	if input.Providers[0].ProviderAttemptID == input.Providers[1].ProviderAttemptID {
-		t.Fatal("attempt ids were reused")
-	}
-	if input.ConsolidationAttemptID == "" {
-		t.Fatal("normalization attempt id was not minted")
-	}
-	if input.Providers[0].ProviderAttemptID == input.ConsolidationAttemptID {
-		t.Fatal("normalization attempt id reused a provider attempt id")
-	}
-	// The caller verifies committed artifacts by the identities actually sent.
-	if !started.Fixture || started.RunID != input.RunID || started.Bucket != input.Bucket || started.ConsolidationAttemptID != input.ConsolidationAttemptID ||
-		len(started.Providers) != 2 || started.Providers[0] != input.Providers[0] || started.Providers[1] != input.Providers[1] {
-		t.Fatalf("started=%+v input=%+v", started, input)
-	}
-}
-
-func TestStartFixtureDoesNotListEmptyLiveStateMachine(t *testing.T) {
-	sfnAPI := &fakeSFN{}
-	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
-	started, err := startWithAdmission(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: sfnAPI}, Outputs{
-		FixtureStateMachineArn: fixture,
-		Bucket:                 "mar-dev-bucket",
-	})
-	if err != nil || started.ARN == "" {
-		t.Fatalf("Start=%+v err=%v", started, err)
-	}
-	if sfnAPI.machine != fixture {
-		t.Fatalf("machine=%q want %q", sfnAPI.machine, fixture)
-	}
-}
-
-func TestStartFixtureUsesFixtureStateMachine(t *testing.T) {
-	sfnAPI := &fakeSFN{}
-	live := "arn:aws:states:us-east-1:1:stateMachine:review"
-	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
-	started, err := startWithAdmission(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: sfnAPI}, Outputs{
-		StateMachineArn:        live,
-		FixtureStateMachineArn: fixture,
-		Bucket:                 "mar-dev-bucket",
-	})
-	if err != nil || started.ARN == "" {
-		t.Fatalf("Start=%+v err=%v", started, err)
-	}
-	if sfnAPI.machine != fixture {
-		t.Fatalf("machine=%q want %q", sfnAPI.machine, fixture)
-	}
-	var input ExecutionInput
-	if err := json.Unmarshal([]byte(sfnAPI.input), &input); err != nil {
+	raw, err := EncodeExecution(t.Context(), input, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if input.Repository != "acme/widget" || input.PullNumber != 1 {
-		t.Fatalf("%+v", input)
+	var wire ExecutionInput
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.StageAgents == nil || wire.StageAgents.Normalize != reviewer.Codex || wire.StageAgents.Consolidate != reviewer.Codex {
+		t.Fatalf("fixture workflow did not receive explicit Codex stage agents: %+v", wire.StageAgents)
+	}
+	if wire.RunID == "" || len(wire.Providers) != 2 || !slices.Equal(wire.Providers, input.Providers) {
+		t.Fatalf("encoded fixture lost its schedule: %+v", wire)
+	}
+	ids := []string{wire.Providers[0].ProviderAttemptID, wire.Providers[1].ProviderAttemptID, wire.ConsolidationAttemptID}
+	if slices.Contains(ids, "") || ids[0] == ids[1] || ids[0] == ids[2] || ids[1] == ids[2] {
+		t.Fatalf("attempt ids missing or reused: %q", ids)
 	}
 }
 
@@ -303,154 +144,6 @@ func TestLaunchFailedFixtureIsExplicitAndControlled(t *testing.T) {
 	}
 }
 
-func TestFailureFixtureRequiresGrokBeforeStarting(t *testing.T) {
-	api := &fakeSFN{}
-	_, err := startWithAdmission(context.Background(), StartOptions{
-		Providers: []string{reviewer.Codex}, ExpectUnreconciledFailure: true, Fixture: true,
-	}, Clients{SFN: api}, Outputs{
-		StateMachineArn: "arn:live", FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket",
-	})
-	if err == nil || !strings.Contains(err.Error(), "requires grok") || api.started != 0 {
-		t.Fatalf("err=%v started=%d", err, api.started)
-	}
-}
-
-func TestStartUsesDiscardWriterWithoutPanic(t *testing.T) {
-	_, err := startWithAdmission(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Fixture: true, Stdout: io.Discard}, Clients{SFN: &fakeSFN{}}, Outputs{FixtureStateMachineArn: "arn:fixture", StateMachineArn: "arn:state", Bucket: "mar-dev-bucket"})
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestStartExecutionFailureExposesCodeNotSDKText(t *testing.T) {
-	for _, code := range []string{"ExecutionAlreadyExists", "StateMachineDoesNotExist", "AccessDeniedException", "ThrottlingException"} {
-		cause := &smithy.GenericAPIError{Code: code, Message: "sensitive SDK text"}
-		_, err := startWithAdmission(context.Background(), StartOptions{Bucket: "mar-dev-bucket", Fixture: true}, Clients{SFN: &fakeSFN{startErr: cause}}, Outputs{FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket"})
-		detail, ok := artifacts.ServiceDetails(err)
-		if !ok || detail.Operation != "StartExecution" || detail.Code != code || !errors.Is(err, cause) {
-			t.Fatalf("%s: detail=%+v err=%v", code, detail, err)
-		}
-		if !strings.HasPrefix(err.Error(), "hosted execution could not be started: ") || !strings.Contains(err.Error(), "code="+code) || strings.Contains(err.Error(), "sensitive SDK text") {
-			t.Fatalf("%s: err=%v", code, err)
-		}
-	}
-}
-
-func TestStartLiveUsesLiveMachineWithoutProductOutcomes(t *testing.T) {
-	sfnAPI := &fakeSFN{}
-	live := "arn:aws:states:us-east-1:1:stateMachine:review"
-	fixture := "arn:aws:states:us-east-1:1:stateMachine:fixture"
-	var buf strings.Builder
-	started, err := startWithAdmission(context.Background(), StartOptions{
-		Repository: "conn-castle/example-service",
-		PullNumber: 79,
-		Providers:  []string{reviewer.Codex, reviewer.Grok},
-		Bucket:     "mar-dev-bucket",
-		Stdout:     &buf,
-	}, liveStartClients(sfnAPI), Outputs{
-		DeploymentParameter:    deployment.Parameter,
-		StateMachineArn:        live,
-		FixtureStateMachineArn: fixture,
-		Bucket:                 "mar-dev-bucket",
-	})
-	if err != nil || started.ARN == "" || started.Fixture {
-		t.Fatalf("Start=%+v err=%v", started, err)
-	}
-	if sfnAPI.machine != live {
-		t.Fatalf("machine=%q want %q", sfnAPI.machine, live)
-	}
-	if strings.Contains(buf.String(), "fixture execution input") {
-		t.Fatalf("live start printed fixture input: %s", buf.String())
-	}
-	var input ExecutionInput
-	if err := json.Unmarshal([]byte(sfnAPI.input), &input); err != nil {
-		t.Fatal(err)
-	}
-	if input.Repository != "conn-castle/example-service" || input.PullNumber != 79 {
-		t.Fatalf("%+v", input)
-	}
-	for _, item := range input.Providers {
-		if item.ProductOutcome != "" {
-			t.Fatalf("live input contained product_outcome: %+v", item)
-		}
-	}
-}
-
-func TestHostedStartRetainsIndependentStageSelections(t *testing.T) {
-	ctx := context.Background()
-	settings := reviewsettings.Defaults()
-	settings.Normalize = &reviewsettings.AgentSelection{Agent: reviewer.Claude, Selection: reviewsettings.Selection{Model: "haiku", Reasoning: "medium"}}
-	settings.Consolidate = &reviewsettings.AgentSelection{Agent: reviewer.Muse, Selection: reviewsettings.Selection{Model: "muse-spark-1.3", Reasoning: "high"}}
-	snapshot := reviewsettings.Snapshot{Revision: 7, RepositoryID: 42, Settings: settings}
-	api := &fakeSFN{}
-	clients := liveStartClients(api)
-	started, err := startWithAdmission(ctx, StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Grok}, Settings: &snapshot}, clients,
-		Outputs{DeploymentParameter: deployment.Parameter, SettingsTable: "settings", StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"})
-	if err != nil || api.started != 1 || api.machine != "arn:live" || started.Fixture {
-		t.Fatalf("hosted start failed: %+v %v", started, err)
-	}
-	var wire ExecutionInput
-	if err := json.Unmarshal([]byte(api.input), &wire); err != nil {
-		t.Fatal(err)
-	}
-	if wire.StageAgents == nil || wire.StageAgents.Normalize != reviewer.Claude || wire.StageAgents.Consolidate != reviewer.Muse || wire.Settings != nil || wire.StoredInput == nil || len(wire.Providers) != 1 || wire.Providers[0].Provider != reviewer.Grok || wire.Providers[0].ProductOutcome != "" {
-		t.Fatalf("hosted scheduling lost independent live selections: %+v", wire)
-	}
-	// A later caller edit cannot change the settings already retained for this run.
-	snapshot.Settings.Normalize.Model = "edited-later"
-	snapshot.Settings.Consolidate.Agent = reviewer.Grok
-	key, err := artifacts.RunKey(started.RunID, "execution-input.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var body bytes.Buffer
-	if err := clients.Store.GetVerified(ctx, started.Bucket, key, &body, wire.StoredInput.SizeBytes, wire.StoredInput.SHA256); err != nil {
-		t.Fatal(err)
-	}
-	var retained ExecutionInput
-	if err := json.Unmarshal(body.Bytes(), &retained); err != nil || retained.Settings == nil {
-		t.Fatal("hosted settings snapshot missing", err)
-	}
-	n, c := retained.Settings.Settings.NormalizeSelection(), retained.Settings.Settings.ConsolidateSelection()
-	if retained.Settings.Revision != 7 || n.Agent != reviewer.Claude || n.Model != "haiku" || n.Reasoning != "medium" || c.Agent != reviewer.Muse || c.Model != "muse-spark-1.3" || c.Reasoning != "high" {
-		t.Fatalf("retained stage settings changed: %+v %+v", n, c)
-	}
-}
-
-func liveStartClients(api *fakeSFN) Clients {
-	snapshot := deployment.Snapshot{
-		SchemaVersion: 1, ImageRepository: "123456789012.dkr.ecr.us-east-1.amazonaws.com/reviewer",
-		Images:    map[string]string{"trusted": "sha256:" + strings.Repeat("a", 64)},
-		Tasks:     map[string]deployment.Task{"prepare": {Definition: "arn:aws:ecs:us-east-1:123456789012:task-definition/prepare:1", Image: "trusted", CPU: 256, MemoryMiB: 512, TimeoutSeconds: 900}},
-		Functions: map[string]deployment.Function{"webhook": {MemoryMiB: 128, TimeoutSeconds: 8}},
-		Workflow:  deployment.Workflow{TimeoutSeconds: 10800, ProviderConcurrency: 40, PlatformVersion: "LATEST"},
-	}
-	body, _ := json.Marshal(snapshot)
-	value := string(body)
-	return Clients{SFN: api, SSM: &fakeSSM{val: &value}, Store: &recordingStore{objects: map[string][]byte{}}}
-}
-
-func TestStartLiveRequiresDeploymentSnapshot(t *testing.T) {
-	api := &fakeSFN{}
-	_, err := startWithAdmission(context.Background(), StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"}, Clients{SFN: api}, Outputs{StateMachineArn: "arn:live", Bucket: "mar-dev-bucket"})
-	if err == nil || !strings.Contains(err.Error(), "deployment snapshot parameter is missing") || api.started != 0 {
-		t.Fatalf("missing configuration accepted: %v starts=%d", err, api.started)
-	}
-}
-
-func TestStartLiveRequiresPullRequest(t *testing.T) {
-	api := &fakeSFN{}
-	_, err := startWithAdmission(context.Background(), StartOptions{
-		Repository: "conn-castle/example-service",
-		Bucket:     "mar-dev-bucket",
-	}, Clients{SFN: api}, Outputs{
-		StateMachineArn: "arn:live", FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket",
-	})
-	if err == nil || !strings.Contains(err.Error(), "pull request number is required") || api.started != 0 {
-		t.Fatalf("err=%v started=%d", err, api.started)
-	}
-}
-
 func TestNewExecutionInputRejectionsAreAuthored(t *testing.T) {
 	snapshot, err := reviewsettings.Empty().Resolve(42)
 	if err != nil {
@@ -498,9 +191,8 @@ func TestNewExecutionInputRejectionsAreAuthored(t *testing.T) {
 	}
 }
 
-// Configuration and start rejections must retain their specific MAR-authored
-// message at the developer runner error boundary.
-func TestHostedConfigurationAndStartRejectionsAreAuthored(t *testing.T) {
+// Configuration rejections must retain their specific MAR-authored message.
+func TestHostedConfigurationRejectionsAreAuthored(t *testing.T) {
 	valid := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket"}`
 	for value, want := range map[string]string{
 		"":         "hosted operational configuration could not be read",
@@ -518,27 +210,6 @@ func TestHostedConfigurationAndStartRejectionsAreAuthored(t *testing.T) {
 	}
 	if _, err := LoadOutputs(context.Background(), &fakeSSM{val: &valid}); err != nil {
 		t.Fatal(err)
-	}
-
-	live := StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"}
-	outputs := Outputs{StateMachineArn: "arn:live", FixtureStateMachineArn: "arn:fixture", Bucket: "mar-dev-bucket"}
-	for _, test := range []struct {
-		want    string
-		opts    StartOptions
-		outputs Outputs
-	}{
-		{"resolve repository settings before starting a hosted review", live, Outputs{StateMachineArn: "arn:live", Bucket: "mar-dev-bucket", SettingsTable: "settings"}},
-		{"hosted deployment snapshot parameter is missing", live, outputs},
-		{"pull request number is required", StartOptions{Repository: "acme/widget", Bucket: "mar-dev-bucket"}, outputs},
-		{"S3 bucket name is invalid", StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "Invalid_Bucket"}, outputs},
-		{"live state machine is not configured", live, Outputs{Bucket: "mar-dev-bucket"}},
-		{"fixture state machine is not configured", StartOptions{Fixture: true}, Outputs{Bucket: "mar-dev-bucket"}},
-	} {
-		api := &fakeSFN{}
-		_, err := startWithAdmission(context.Background(), test.opts, Clients{SFN: api}, test.outputs)
-		if got := reviewer.FailureMessage(err); got != test.want || api.started != 0 {
-			t.Errorf("Start FailureMessage = %q, want %q (starts=%d)", got, test.want, api.started)
-		}
 	}
 }
 
@@ -561,57 +232,45 @@ func TestUsageLimitFixturePreservesSelectedNativeSuccesses(t *testing.T) {
 	}
 }
 
-// The resume canary starts only its deployment's canary workflow, only for the
-// configured repository, from an operator start with repository settings. Its
-// original attempt injects the Codex usage limit that makes it recoverable.
-func TestResumeCanaryStartIsConfinedToItsWorkflowAndRepository(t *testing.T) {
+// Resume canary input requires a manual start with repository settings that
+// leave a sibling to reuse. The deployed workflow confines it to its repository.
+func TestResumeCanaryInputInjectsARecoverableFailure(t *testing.T) {
 	snapshot, err := reviewsettings.Empty().Resolve(42)
 	if err != nil {
 		t.Fatal(err)
 	}
-	outputs := Outputs{DeploymentParameter: deployment.Parameter, StateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:review", FixtureStateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:fixture",
-		ResumeCanaryStateMachineArn: "arn:aws:states:us-east-1:1:stateMachine:canary", ResumeCanaryRepository: "acme/canary", Bucket: "mar-dev-bucket"}
-	opts := StartOptions{Settings: &snapshot, Repository: "Acme/Canary", PullNumber: 5, Providers: []string{reviewer.Codex, reviewer.Grok}, ResumeCanary: true}
-	api := &fakeSFN{}
-	started, err := startWithAdmission(context.Background(), opts, liveStartClients(api), outputs)
-	if err != nil || api.machine != outputs.ResumeCanaryStateMachineArn || !started.Fixture {
-		t.Fatalf("started=%+v machine=%q err=%v", started, api.machine, err)
-	}
-	var input ExecutionInput
-	if err := json.Unmarshal([]byte(api.input), &input); err != nil {
-		t.Fatal(err)
-	}
-	outcomes := map[string]string{}
-	for _, p := range input.Providers {
-		outcomes[p.Provider] = p.ProductOutcome
-	}
-	if input.Automatic || input.StoredInput == nil || outcomes[reviewer.Codex] != "usage_limit" || outcomes[reviewer.Grok] != "extraction_usage_limit" {
-		t.Fatalf("input=%+v", input)
-	}
-	for name, change := range map[string]func(*StartOptions, *Outputs){
-		"other repository": func(o *StartOptions, _ *Outputs) { o.Repository = "acme/widget" },
-		"no canary deployed": func(_ *StartOptions, out *Outputs) {
-			out.ResumeCanaryStateMachineArn, out.ResumeCanaryRepository = "", ""
-		},
-		"automatic":             func(o *StartOptions, _ *Outputs) { o.Automatic = true },
-		"without Codex":         func(o *StartOptions, _ *Outputs) { o.Providers = []string{reviewer.Grok} },
-		"Codex without sibling": func(o *StartOptions, _ *Outputs) { o.Providers = []string{reviewer.Codex} },
-		"without settings":      func(o *StartOptions, _ *Outputs) { o.Settings = nil },
-		"with fixture":          func(o *StartOptions, _ *Outputs) { o.Fixture = true },
-	} {
-		o, out := opts, outputs
-		change(&o, &out)
-		api := &fakeSFN{}
-		if _, err := startWithAdmission(context.Background(), o, liveStartClients(api), out); err == nil || api.started != 0 {
-			t.Errorf("%s: started=%d err=%v", name, api.started, err)
+	opts := StartOptions{Settings: &snapshot, Repository: "acme/canary", PullNumber: 5, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex, reviewer.Grok}}
+	for _, canary := range []bool{true, false} {
+		opts.ResumeCanary = canary
+		input, err := NewExecutionInput(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An ordinary live input never carries injected outcomes.
+		want := map[string]string{reviewer.Codex: "", reviewer.Grok: ""}
+		if canary {
+			want = map[string]string{reviewer.Codex: "usage_limit", reviewer.Grok: "extraction_usage_limit"}
+		}
+		outcomes := map[string]string{}
+		for _, p := range input.Providers {
+			outcomes[p.Provider] = p.ProductOutcome
+		}
+		if input.Automatic || !maps.Equal(outcomes, want) {
+			t.Fatalf("canary=%t input=%+v", canary, input)
 		}
 	}
-	// An ordinary live start never carries injected outcomes.
-	live := opts
-	live.ResumeCanary = false
-	live.Repository = "acme/canary"
-	api = &fakeSFN{}
-	if _, err := startWithAdmission(context.Background(), live, liveStartClients(api), outputs); err != nil || api.machine != outputs.StateMachineArn || strings.Contains(api.input, "product_outcome") {
-		t.Fatalf("live start machine=%q err=%v input=%s", api.machine, err, api.input)
+	opts.ResumeCanary = true
+	for name, change := range map[string]func(*StartOptions){
+		"automatic":             func(o *StartOptions) { o.Automatic = true },
+		"without Codex":         func(o *StartOptions) { o.Providers = []string{reviewer.Grok} },
+		"Codex without sibling": func(o *StartOptions) { o.Providers = []string{reviewer.Codex} },
+		"without settings":      func(o *StartOptions) { o.Settings = nil },
+		"with fixture":          func(o *StartOptions) { o.Fixture = true },
+	} {
+		o := opts
+		change(&o)
+		if _, err := NewExecutionInput(o); err == nil {
+			t.Errorf("%s: canary input accepted", name)
+		}
 	}
 }

@@ -35,12 +35,19 @@ func TestEncodeExecutionRetainsCompactSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A later caller edit cannot change the settings already retained for this run.
+	want, _ := json.Marshal(first)
+	first.Settings.Settings.Normalize.Model = "edited-later"
 	var got ExecutionInput
 	if err := json.Unmarshal(raw1, &got); err != nil || got.StoredInput == nil || got.Settings != nil {
 		t.Fatalf("compact payload=%+v err=%v", got, err)
 	}
 	if got.StageAgents == nil || got.StageAgents.Normalize != "claude" || got.StageAgents.Consolidate != "codex" {
 		t.Fatal("compact execution lost independent agent routing")
+	}
+	var retained bytes.Buffer
+	if err := store.GetVerified(context.Background(), first.Bucket, "runs/abcdefghijklmnop/execution-input.json", &retained, got.StoredInput.SizeBytes, got.StoredInput.SHA256); err != nil || retained.String() != string(want) {
+		t.Fatalf("retained settings changed: %s err=%v", retained.String(), err)
 	}
 	if bytes.Contains(raw1, []byte(`"path"`)) {
 		t.Fatal("fixed-name input repeats its path")
@@ -120,8 +127,10 @@ func TestAdmittedRosterFitsWorkflowStateAfterWorstCaseResults(t *testing.T) {
 	// NewExecutionInput refuses an over-limit roster itself; EncodeExecution
 	// also refuses an input built another way, for example before the limit.
 	over := settings(reviewsettings.MaxEnabledReviewers + 1)
-	if _, err := NewExecutionInput(StartOptions{Automatic: true, Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Settings: &over}); !errors.Is(err, reviewsettings.ErrTooManyReviewers) {
-		t.Fatalf("over-limit roster created: %v", err)
+	for _, providers := range [][]string{nil, {"antigravity"}} { // an explicit selection does not bypass the limit
+		if _, err := NewExecutionInput(StartOptions{Automatic: true, Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket", Settings: &over, Providers: providers}); !errors.Is(err, reviewsettings.ErrTooManyReviewers) {
+			t.Fatalf("over-limit roster created: providers=%v err=%v", providers, err)
+		}
 	}
 	stale := roster(reviewsettings.MaxEnabledReviewers)
 	stale.Settings = &over

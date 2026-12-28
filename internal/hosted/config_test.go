@@ -59,14 +59,6 @@ func (f *fakeSSM) GetParameter(context.Context, *ssm.GetParameterInput, ...func(
 	}, nil
 }
 
-func (f *fakeSSM) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	return nil, errors.New("put not implemented")
-}
-
-func (f *fakeSSM) DeleteParameter(context.Context, *ssm.DeleteParameterInput, ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
-	return nil, errors.New("delete not implemented")
-}
-
 func TestLoadOutputsValid(t *testing.T) {
 	jsonVal := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","bucket":"test-bucket"}`
 	api := &fakeSSM{val: aws.String(jsonVal)}
@@ -148,49 +140,6 @@ func TestLoadOutputsAcceptsNumericOrStringGitHubIDs(t *testing.T) {
 	_, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","fixtureStateMachineArn":"arn:fix","bucket":"test-bucket","githubAppId":"not-a-number"}`)})
 	if err == nil || !strings.Contains(err.Error(), "invalid") {
 		t.Fatalf("invalid github id accepted: %v", err)
-	}
-}
-
-func TestLoadClientsWrapsConfigurationError(t *testing.T) {
-	t.Setenv("AWS_PROFILE", "nonexistent-profile-12345")
-	t.Setenv("AWS_CONFIG_FILE", "/dev/null")
-	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
-	_, err := LoadClients(context.Background())
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !strings.Contains(err.Error(), "AWS configuration could not be loaded") {
-		t.Fatalf("unexpected error message: %v", err)
-	}
-	// The SDK text names the profile; only the MAR message is rendered.
-	if detail := reviewer.FailureMessage(err); detail != err.Error() || strings.Contains(detail, "nonexistent-profile-12345") {
-		t.Fatalf("detail=%q", detail)
-	}
-}
-
-func TestLoadClientsValidatesRegion(t *testing.T) {
-	t.Setenv("AWS_PROFILE", "")
-	t.Setenv("AWS_REGION", "")
-	t.Setenv("AWS_DEFAULT_REGION", "")
-	t.Setenv("AWS_CONFIG_FILE", "/dev/null")
-	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
-	_, err := LoadClients(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "AWS region is not configured") {
-		t.Fatalf("expected 'AWS region is not configured', got %v", err)
-	}
-}
-
-func TestLoadClientsSucceedsWithConfiguredRegion(t *testing.T) {
-	t.Setenv("AWS_PROFILE", "")
-	t.Setenv("AWS_CONFIG_FILE", "/dev/null")
-	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
-	t.Setenv("AWS_REGION", "us-east-1")
-	clients, err := LoadClients(context.Background())
-	if err != nil {
-		t.Fatalf("expected success with region, got %v", err)
-	}
-	if clients.SSM == nil || clients.SFN == nil || clients.ECS == nil {
-		t.Fatal("expected non-nil SSM, SFN, and ECS clients")
 	}
 }
 

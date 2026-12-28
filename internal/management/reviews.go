@@ -63,17 +63,22 @@ type PullRequests interface {
 	// Current confirms the pull request with GitHub before an action.
 	Current(context.Context, string, int) (PullRequest, error)
 }
+type ReviewExecutions interface {
+	ConnectionExecutions
+	ListExecutions(context.Context, *sfn.ListExecutionsInput, ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error)
+}
+
 type ReviewService struct {
 	// Claims is bound to the application table independently of lifecycle
 	// control, so admitted reviews remain confirmable during metadata outages.
 	Claims          *reviewprogress.DynamoStore
 	History         ReviewHistory
-	Executions      hosted.SFNAPI
+	Executions      ReviewExecutions
 	Artifacts       artifacts.Store
 	Pulls           PullRequests
 	Bucket, Machine string
 	Outputs         func(context.Context) (hosted.Outputs, error)
-	Clients         hosted.Clients
+	Parameters      hosted.ParameterReader
 	counts          verifiedCounts
 	inputs          frozenInputs
 }

@@ -183,10 +183,7 @@ func join(in io.Reader, out io.Writer) error {
 }
 
 // parameterValue serves one SSM parameter value, as the deployed stack would.
-type parameterValue struct {
-	hosted.SSMAPI
-	name, value string
-}
+type parameterValue struct{ name, value string }
 
 func (p parameterValue) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	if aws.ToString(in.Name) != p.name {
