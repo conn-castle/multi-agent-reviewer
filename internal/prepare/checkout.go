@@ -22,7 +22,10 @@ import (
 const (
 	gitlinkMode           = "160000"
 	lfsPointerObjectLimit = 1024
-	configReadLimit       = 1 << 16
+	// lfsPointerBatch full-size candidates stay well under the 32 MiB command
+	// output limit.
+	lfsPointerBatch = 16 << 10
+	configReadLimit = 1 << 16
 )
 
 func materializeCheckout(ctx context.Context, deps Deps, req Request, resolved *resolvedPR, dest string) error {
@@ -127,10 +130,20 @@ const (
 
 var lfsPointer = regexp.MustCompile(`\A` + lfsExtensions +
 	`version (https://git-lfs\.github\.com/spec/v1|https://hawser\.github\.com/spec/v1|http://git-media\.io/v/2)` + lfsNewline + lfsExtensions +
-	`oid sha256:[0-9a-f]{64}` + lfsNewline + lfsExtensions + `size \+?[0-9]+\z`)
+	`oid sha256:[0-9a-f]{64}` + lfsNewline + lfsExtensions + `size (\S+)\z`)
+
+func isLFSPointer(blob []byte) bool {
+	match := lfsPointer.FindSubmatch(bytes.TrimSpace(blob))
+	if match == nil {
+		return false
+	}
+	size, err := strconv.ParseInt(string(match[len(match)-1]), 10, 64)
+	return err == nil && size >= 0
+}
 
 // Inspect both sides, including deleted pointers and files moved out of LFS.
-// With renames disabled each raw record names exactly one path.
+// With renames disabled each raw record names exactly one path. Paths are
+// returned quoted: Git allows names that are not UTF-8, which JSON cannot hold.
 func changedLFSPaths(ctx context.Context, deps Deps, dir, base, head string) ([]string, error) {
 	const message = "changed Git LFS pointers could not be inspected"
 	diff, err := deps.git(ctx, dir, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--end-of-options", base, head)
@@ -149,7 +162,7 @@ func changedLFSPaths(ctx context.Context, deps Deps, dir, base, head string) ([]
 		for side, mode := range fields[:2] {
 			if strings.HasPrefix(mode, "100") { // regular file
 				oid := fields[2+side]
-				pathsByBlob[oid] = append(pathsByBlob[oid], path)
+				pathsByBlob[oid] = append(pathsByBlob[oid], strconv.Quote(path))
 			}
 		}
 		diff = rest
@@ -157,9 +170,6 @@ func changedLFSPaths(ctx context.Context, deps Deps, dir, base, head string) ([]
 
 	// Check sizes first so large files never enter the command output buffer.
 	batch := func(flag string, ids []string) ([]byte, error) {
-		if len(ids) == 0 {
-			return nil, nil
-		}
 		return deps.Run(ctx, "git", []string{"cat-file", flag + "=%(objectsize)"}, RunOpts{
 			Dir: dir, Env: gitEnv(), Stdin: []byte(strings.Join(ids, "\n")),
 		})
@@ -183,21 +193,23 @@ func changedLFSPaths(ctx context.Context, deps Deps, dir, base, head string) ([]
 			small = append(small, blobs[i])
 		}
 	}
-	contents, err := batch("--batch", small)
-	if err != nil {
-		return nil, gitStepFailure(message, err)
-	}
 	var paths []string
-	for _, oid := range small {
-		line, rest, _ := bytes.Cut(contents, []byte("\n"))
-		size, err := strconv.Atoi(string(line))
-		if err != nil || size < 0 || size >= len(rest) || rest[size] != '\n' {
-			return nil, failure.New(message)
+	for ids := range slices.Chunk(small, lfsPointerBatch) {
+		contents, err := batch("--batch", ids)
+		if err != nil {
+			return nil, gitStepFailure(message, err)
 		}
-		if lfsPointer.Match(bytes.TrimSpace(rest[:size])) {
-			paths = append(paths, pathsByBlob[oid]...)
+		for _, oid := range ids {
+			line, rest, _ := bytes.Cut(contents, []byte("\n"))
+			size, err := strconv.Atoi(string(line))
+			if err != nil || size < 0 || size >= len(rest) || rest[size] != '\n' {
+				return nil, failure.New(message)
+			}
+			if isLFSPointer(rest[:size]) {
+				paths = append(paths, pathsByBlob[oid]...)
+			}
+			contents = rest[size+1:]
 		}
-		contents = rest[size+1:]
 	}
 	slices.Sort(paths)
 	return slices.Compact(paths), nil

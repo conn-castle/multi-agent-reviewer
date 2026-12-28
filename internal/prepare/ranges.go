@@ -25,8 +25,9 @@ func (m Manifest) ReviewBase() string {
 	return m.BaseCommit
 }
 
-// Quoted paths in an indented code block keep newlines and Markdown literal.
-const lfsPathLine = "    %q\n"
+// The manifest's quoted paths have no newlines, so an indented code block keeps
+// any Markdown in them literal.
+const lfsPathLine = "    %s\n"
 
 func fitLFSPaths(paths []string, limit int) []string {
 	for i, path := range paths {

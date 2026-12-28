@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -346,7 +347,7 @@ func TestPublishPublishesVerifiedZeroFindingNormalization(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.replaceConsolidated(canonical.Canonical)
-	fx.run.ChangedLFSPaths = []string{"assets/sound.wav", "a`\n" + MarkerLine("ponmlkjihgfedcba")}
+	fx.run.ChangedLFSPaths = []string{`"assets/sound.wav"`, strconv.Quote("a`\n" + MarkerLine("ponmlkjihgfedcba"))}
 	fx.putAll()
 	result, pub, _, err := runFixture(fx)
 	if err != nil {

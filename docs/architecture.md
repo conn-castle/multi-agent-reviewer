@@ -84,7 +84,8 @@ Git submodules. Large repositories are subject to task resource limits.
 
 Prepare keeps Git LFS pointers as committed and never downloads LFS objects.
 The manifest lists changed paths with a pointer on either side of the review
-range in `changed_lfs_paths`. Incremental reviews use the shared checkpoint.
+range in `changed_lfs_paths`, quoted so that names that are not UTF-8 stay
+distinct. Incremental reviews use the shared checkpoint.
 The review and Check name those assets and explain that only the pointers were
 available, even when there are no findings. The manifest counts paths beyond
 one review body's capacity in `changed_lfs_omitted`. A shortened list shows

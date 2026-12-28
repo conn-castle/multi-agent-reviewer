@@ -274,23 +274,29 @@ func TestPrepareLFSChangesInReviewRange(t *testing.T) {
 	mustGit(t, origin, "rm", "gone.wav")
 	assets := commit(map[string]string{
 		"edit.wav": strings.ReplaceAll(pointer, strings.Repeat("a", 64), strings.Repeat("b", 64)), "inlined.wav": "RIFF", "new\n1.wav": pointer,
-		"crlf.wav":   strings.ReplaceAll(pointer, "\n", "\r\n"),
-		"hawser.wav": strings.Replace(pointer, "git-lfs", "hawser", 1),
-		"media.wav":  strings.TrimSpace(strings.Replace(pointer, "https://git-lfs.github.com/spec/v1", "http://git-media.io/v/2", 1)),
-		"ext.wav":    strings.Replace(pointer, "oid", "ext-0-example sha256:"+strings.Repeat("8", 64)+"\noid", 1),
+		"crlf.wav":     strings.ReplaceAll(pointer, "\n", "\r\n"),
+		"hawser.wav":   strings.Replace(pointer, "git-lfs", "hawser", 1),
+		"media.wav":    strings.TrimSpace(strings.Replace(pointer, "https://git-lfs.github.com/spec/v1", "http://git-media.io/v/2", 1)),
+		"ext.wav":      strings.Replace(pointer, "oid", "ext-0-example sha256:"+strings.Repeat("8", 64)+"\noid", 1),
+		"song\xfe.wav": pointer, "song\xff.wav": pointer,
+		"toobig.wav": strings.Replace(pointer, "size 12", "size 9223372036854775808", 1),
 		"guide.md":   "Example pointer:\n" + pointer, "large.txt": pointer + strings.Repeat("x", 2048),
 	})
 	followup := commit(map[string]string{"app.conf": "a=2\n"})
 	mustGit(t, origin, "checkout", "--detach", base)
 	advanced := commit(map[string]string{"keep.wav": "changed on base only"})
-	changed := []string{"crlf.wav", "edit.wav", "ext.wav", "gone.wav", "hawser.wav", "inlined.wav", "media.wav", "new\n1.wav"}
+	changed := []string{`"crlf.wav"`, `"edit.wav"`, `"ext.wav"`, `"gone.wav"`, `"hawser.wav"`, `"inlined.wav"`, `"media.wav"`, `"new\n1.wav"`, `"song\xfe.wav"`, `"song\xff.wav"`}
 	check := func(base, head, checkpoint string, want []string) {
 		t.Helper()
 		result, err := prepareAt(t, origin, base, head, checkpoint)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := result.Manifest.ChangedLFSPaths; !slices.Equal(got, want) {
+		var stored Manifest
+		if err := json.Unmarshal(result.ManifestBytes, &stored); err != nil {
+			t.Fatal(err)
+		}
+		if got := stored.ChangedLFSPaths; !slices.Equal(got, want) {
 			t.Fatalf("changed LFS paths %q, want %q", got, want)
 		}
 		if kept, err := os.ReadFile(filepath.Join(result.CheckoutDir, "keep.wav")); err != nil || string(kept) != pointer {
@@ -390,6 +396,22 @@ func TestScanGitControlDoesNotTreatIndexPathsAsCredentials(t *testing.T) {
 	}
 	if err := scanGitControl(dir); err != nil {
 		t.Fatalf("safe Git index was rejected: %v", err)
+	}
+}
+
+func TestChangedLFSPathsReadsMoreThanOneCommandCanReturn(t *testing.T) {
+	dir, _, head := localRepo(t)
+	var files bytes.Buffer
+	files.WriteString("commit refs/heads/many\ncommitter T <t@example.test> 0 +0000\ndata 0\n")
+	for i := range 33500 {
+		fmt.Fprintf(&files, "M 100644 inline %d/%d.txt\ndata 1020\n%01020d\n", i%200, i, i)
+	}
+	deps := Deps{}.defaults()
+	if _, err := deps.Run(t.Context(), "git", []string{"fast-import", "--quiet"}, RunOpts{Dir: dir, Env: gitEnv(), Stdin: files.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+	if paths, err := changedLFSPaths(t.Context(), deps, dir, head, "many"); err != nil || len(paths) != 0 {
+		t.Fatalf("paths=%q err=%v", paths, err)
 	}
 }
 

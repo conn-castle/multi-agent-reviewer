@@ -380,7 +380,7 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 			run.Admission = &reviewprogress.Admission{RunID: run.RunID, Ordinal: 1, Head: run.HeadCommit, Base: run.BaseCommit}
 			if tc.wantNote {
 				run.Admission.Checkpoint = &reviewprogress.Checkpoint{Ordinal: 1, Head: strings.Repeat("d", 40), Base: run.BaseCommit}
-				run.ChangedLFSPaths = []string{"assets/sound.wav"}
+				run.ChangedLFSPaths = []string{`"assets/sound.wav"`}
 			}
 			run.ReviewRange = tc.ranges
 			h.putPrepare(run)

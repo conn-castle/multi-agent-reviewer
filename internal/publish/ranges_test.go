@@ -16,7 +16,7 @@ func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
 	m := prepare.Manifest{Admission: &reviewprogress.Admission{}, SelectedReviewers: []string{"codex", "claude", "antigravity", "grok"}, ReviewRange: &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful review"}}
 	m.Repository = prepare.RepositoryIdentity{Owner: strings.Repeat("o", 39), Name: strings.Repeat("r", 100)}
 	m.HeadCommit = strings.Repeat("b", 40)
-	m.ChangedLFSPaths, m.ChangedLFSOmitted = slices.Repeat([]string{"assets/sound.wav"}, 100), 7
+	m.ChangedLFSPaths, m.ChangedLFSOmitted = slices.Repeat([]string{`"assets/sound.wav"`}, 100), 7
 	body := strings.Repeat("x", findings.MaxOverallMarkdownBytes)
 	r, err := Render("abcdefghijklmnop", m.HeadCommit, findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
 	if err != nil {
