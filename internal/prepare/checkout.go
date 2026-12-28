@@ -117,9 +117,16 @@ func rejectGitlinks(ctx context.Context, deps Deps, dir, rev string) error {
 	return nil
 }
 
-// lfsPointer matches the canonical pointer Git LFS commits in place of an
-// asset's contents, including optional extension lines.
-var lfsPointer = regexp.MustCompile(`\Aversion https://git-lfs\.github\.com/spec/v1\n(ext-[0-9]-\S+ sha256:[0-9a-f]{64}\n)*oid sha256:[0-9a-f]{64}\nsize [0-9]+\n\z`)
+// lfsPointer matches the whitespace-trimmed pointers that Git LFS resolves, not
+// only the canonical form it writes: it also accepts its two earlier version
+// URLs, CRLF line endings, blank lines, and extension lines between the keys.
+var lfsPointer = func() *regexp.Regexp {
+	const newline = `(\r?\n)+`
+	const extensions = `(ext-[0-9]-\S+ sha256:[0-9a-f]{64}` + newline + `)*`
+	return regexp.MustCompile(`\A` + extensions +
+		`version (https://git-lfs\.github\.com/spec/v1|https://hawser\.github\.com/spec/v1|http://git-media\.io/v/2)` + newline + extensions +
+		`oid sha256:[0-9a-f]{64}` + newline + extensions + `size \+?[0-9]+\z`)
+}()
 
 // changedLFSPaths lists the paths that hold a Git LFS pointer on either side of
 // base...head, the range native reviewers read. MAR never downloads LFS objects,
@@ -200,7 +207,7 @@ func changedLFSPaths(ctx context.Context, deps Deps, dir, base, head string) ([]
 		if err != nil || size < 0 || size >= len(rest) {
 			return nil, failure.New(message)
 		}
-		pointers[blob] = lfsPointer.MatchString(rest[:size])
+		pointers[blob] = lfsPointer.MatchString(strings.TrimSpace(rest[:size]))
 		contents = rest[size+1:]
 	}
 	var paths []string

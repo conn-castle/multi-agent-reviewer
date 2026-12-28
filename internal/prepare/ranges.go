@@ -28,31 +28,34 @@ func (m Manifest) ReviewBase() string {
 
 // LFSNote tells a PR reader which changed Git LFS assets the review could not
 // open. It is empty when the review range changed none. Paths that do not fit in
-// limit bytes are counted instead of listed.
+// limit bytes are counted, with a way to find them in the pinned review range.
 func (m Manifest) LFSNote(limit int) string {
 	if len(m.ChangedLFSPaths) == 0 {
 		return ""
 	}
 	const end = "\n</details>\n\n"
+	total := len(m.ChangedLFSPaths) + m.ChangedLFSOmitted
+	// The PR's own diff can lack these files: an incremental range may undo them.
 	omitted := func(n int) string {
-		return fmt.Sprintf("- %d more not listed here to fit the size limit; see the PR's changed files\n", n)
+		if n == 0 {
+			return ""
+		}
+		commits := m.ReviewBase() + "..." + m.HeadCommit
+		return fmt.Sprintf("- %d more not listed here to fit the size limit. They changed in [this review's range](https://github.com/%s/%s/compare/%s); in a clone that has both commits, `git diff --name-only --no-renames --text -G'^oid sha256:' %s` finds changed pointers.\n",
+			n, m.Repository.Owner, m.Repository.Name, commits, commits)
 	}
-	total := len(m.ChangedLFSPaths)
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Git LFS contents were not reviewed.** MAR does not download Git LFS objects. For the LFS versions of the files below, which changed in this review's range, reviewers had only the Git pointer (object ID and size). The review covers that pointer metadata and the other Git changes; having no findings says nothing about the asset contents.\n\n<details open>\n<summary>Changed Git LFS files: %d</summary>\n\n", total)
-	for i, path := range m.ChangedLFSPaths {
+	left := total
+	for _, path := range m.ChangedLFSPaths {
 		item := "- " + findings.CodeSpan(path) + "\n"
-		reserve := len(end)
-		if left := total - i - 1; left > 0 {
-			reserve += len(omitted(left))
-		}
-		if b.Len()+len(item)+reserve > limit {
-			b.WriteString(omitted(total - i))
+		if b.Len()+len(item)+len(omitted(left-1))+len(end) > limit {
 			break
 		}
 		b.WriteString(item)
+		left--
 	}
-	return b.String() + end
+	return b.String() + omitted(left) + end
 }
 
 func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir string) (*ReviewRange, error) {

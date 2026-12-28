@@ -298,14 +298,16 @@ func TestPrepareNamesOnlyLFSAssetsChangedInTheReviewedRange(t *testing.T) {
 		"keep.wav": pointer("1"), "edit.wav": pointer("2"), "gone.wav": pointer("3"), "inlined.wav": pointer("4")})
 	config := commit(map[string]string{"app.conf": "a=2\n"})
 	assets := commit(map[string]string{"edit.wav": pointer("5"), "gone.wav": "", "inlined.wav": "RIFF", "new\n1.wav": pointer("6"),
-		"ext.wav":  strings.Replace(pointer("7"), "oid", "ext-0-example sha256:"+strings.Repeat("8", 64)+"\noid", 1),
-		"guide.md": "Example pointer:\n" + pointer("9"), "large.txt": pointer("9") + strings.Repeat("x", 2048)})
+		"crlf.wav": strings.ReplaceAll(pointer("b"), "\n", "\r\n"), "hawser.wav": strings.Replace(pointer("c"), "git-lfs", "hawser", 1),
+		"media.wav": strings.TrimSpace(strings.Replace(pointer("d"), "https://git-lfs.github.com/spec/v1", "http://git-media.io/v/2", 1)),
+		"ext.wav":   strings.Replace(pointer("7"), "oid", "ext-0-example sha256:"+strings.Repeat("8", 64)+"\noid", 1),
+		"guide.md":  "Example pointer:\n" + pointer("9"), "large.txt": pointer("9") + strings.Repeat("x", 2048)})
 	followup := commit(map[string]string{"app.conf": "a=3\n"})
 	if err := gitAt(origin, "checkout", "--quiet", "--detach", base); err != nil {
 		t.Fatal(err)
 	}
 	advanced := commit(map[string]string{"keep.wav": pointer("a")})
-	changed := []string{"edit.wav", "ext.wav", "gone.wav", "inlined.wav", "new\n1.wav"}
+	changed := []string{"crlf.wav", "edit.wav", "ext.wav", "gone.wav", "hawser.wav", "inlined.wav", "media.wav", "new\n1.wav"}
 	for _, tc := range []struct {
 		name, base, checkpoint, head string
 		want                         []string

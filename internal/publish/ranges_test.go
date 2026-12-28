@@ -13,9 +13,10 @@ import (
 )
 
 func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
-	m := prepare.Manifest{Admission: &reviewprogress.Admission{}, SelectedReviewers: []string{"codex", "claude", "antigravity", "grok"}, ReviewRange: &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful review"}, ChangedLFSPaths: slices.Repeat([]string{"assets/sound.wav"}, 5000)}
+	owner, name, head := strings.Repeat("o", 39), strings.Repeat("r", 100), strings.Repeat("b", 40)
+	m := prepare.Manifest{Repository: prepare.RepositoryIdentity{Owner: owner, Name: name}, HeadCommit: head, ChangedLFSOmitted: 7, Admission: &reviewprogress.Admission{}, SelectedReviewers: []string{"codex", "claude", "antigravity", "grok"}, ReviewRange: &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful review"}, ChangedLFSPaths: slices.Repeat([]string{"assets/sound.wav"}, 5000)}
 	body := strings.Repeat("x", findings.MaxOverallMarkdownBytes)
-	r, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
+	r, err := Render("abcdefghijklmnop", head, findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,8 +28,9 @@ func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
 		t.Fatal("scope violated publication envelope")
 	}
 	listed := strings.Count(r.Body, "- `assets/sound.wav`\n")
-	if listed == 0 || !strings.Contains(r.Body, fmt.Sprintf("- %d more not listed here", 5000-listed)) {
-		t.Fatalf("%d LFS assets listed without counting the rest", listed)
+	if listed == 0 || !strings.Contains(r.Body, fmt.Sprintf("- %d more not listed here", 5007-listed)) ||
+		!strings.Contains(r.Body, "https://github.com/"+owner+"/"+name+"/compare/"+m.ReviewRange.BaseCommit+"..."+head+")") {
+		t.Fatalf("%d LFS assets listed without locating the rest in the incremental range", listed)
 	}
 }
 

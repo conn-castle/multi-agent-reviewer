@@ -8,6 +8,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -50,6 +51,7 @@ type Manifest struct {
 	HeadCommit        string                    `json:"head_commit"`
 	MergeBaseCommit   string                    `json:"merge_base_commit"`
 	ChangedLFSPaths   []string                  `json:"changed_lfs_paths,omitempty"`
+	ChangedLFSOmitted int                       `json:"changed_lfs_omitted,omitempty"`
 	PreparedAt        string                    `json:"prepared_at"`
 	Artifacts         []Artifact                `json:"artifacts"`
 }
@@ -63,6 +65,15 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 		}
 		artifactsList = append(artifactsList, Artifact{Path: rel, SizeBytes: size, SHA256: sum})
 	}
+	// Keep only as many LFS paths as one published review could list, and count
+	// the rest, so a large change cannot exceed the manifest size limit.
+	lfsPaths, room := resolved.ChangedLFSPaths, findings.GitHubReviewBodyLimit
+	for i, path := range lfsPaths {
+		if room -= len(path) + len("- ``\n"); room < 0 {
+			lfsPaths = lfsPaths[:i]
+			break
+		}
+	}
 	manifest := Manifest{
 		SelectedReviewers: append([]string(nil), req.ReviewerIDs...),
 		Admission:         req.Admission,
@@ -75,7 +86,8 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 		BaseCommit:        resolved.BaseCommit,
 		HeadCommit:        resolved.HeadCommit,
 		MergeBaseCommit:   resolved.MergeBase,
-		ChangedLFSPaths:   resolved.ChangedLFSPaths,
+		ChangedLFSPaths:   lfsPaths,
+		ChangedLFSOmitted: len(resolved.ChangedLFSPaths) - len(lfsPaths),
 		PreparedAt:        observed.UTC().Format(time.RFC3339),
 		Artifacts:         artifactsList,
 	}

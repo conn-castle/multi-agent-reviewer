@@ -89,6 +89,9 @@ LFS pointer before or after the change. When the list is not empty, the publishe
 review and the Check name those assets and state that only their pointers were
 available, including when there are no findings. LFS assets that did not change in
 the range are not mentioned, so an incremental review lists only its own changes.
+The manifest keeps at most as many paths as one review body could list and counts
+the rest in `changed_lfs_omitted`. Text that cannot list every path gives the
+number left out and links to the comparison of the review range's pinned commits.
 
 Native reviewers receive the checkout and exact target range. MAR does not
 inject PR descriptions, previous findings, discussion history, a review rubric,
