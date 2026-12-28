@@ -237,7 +237,7 @@ qualification commands. Its dependency-free publisher builds and publishes the
 six digest-pinned ECR Public images using vendor AWS OIDC. The `package` job
 declares `environment: release-package-reader`,
 `permissions: { contents: write, id-token: write }`, and authenticates via
-`aws-actions/configure-aws-credentials` assuming `${{ vars.MAR_ECR_PUBLIC_READER_ROLE }}`
+`aws-actions/configure-aws-credentials` assuming `${{ secrets.MAR_ECR_PUBLIC_READER_ROLE }}`
 with `output-env-credentials: false` and `output-credentials: true`, passing
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` only to
 `node scripts/package-release.mjs` for ECR Public native-pin reads. Subsequent

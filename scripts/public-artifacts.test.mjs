@@ -794,6 +794,10 @@ test("workflow isolates the environment reader session and preserves immutable a
   );
   for (const job of [w.jobs.publish, w.jobs.package, w.jobs["publish-artifacts"]]) {
     const auth = job.steps.find(s => s.uses?.startsWith("aws-actions/configure-aws-credentials@"));
+    const expectedRole = job === w.jobs.package
+      ? "${{ secrets.MAR_ECR_PUBLIC_READER_ROLE }}"
+      : "${{ secrets.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}";
+    assert.equal(auth.with["role-to-assume"], expectedRole);
     assert.equal(auth.with["allowed-account-ids"], "${{ secrets.MAR_VENDOR_ACCOUNT_ID }}");
     for (const step of job.steps.filter(s => s.run?.includes("node scripts/publish-public-")))
       assert.equal(step.env.MAR_VENDOR_ACCOUNT_ID, auth.with["allowed-account-ids"]);
@@ -802,7 +806,7 @@ test("workflow isolates the environment reader session and preserves immutable a
   const reader = packageSteps.find(s => s.id === "package-reader");
   assert.equal(reader.uses, "aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739");
   assert.deepEqual(reader.with, {
-    "role-to-assume": "${{ vars.MAR_ECR_PUBLIC_READER_ROLE }}",
+    "role-to-assume": "${{ secrets.MAR_ECR_PUBLIC_READER_ROLE }}",
     "aws-region": "us-east-1", "allowed-account-ids": "${{ secrets.MAR_VENDOR_ACCOUNT_ID }}",
     "role-session-name": "mar-package-${{ github.run_id }}", "role-duration-seconds": 3600,
     "unset-current-credentials": true, "output-env-credentials": false, "output-credentials": true,

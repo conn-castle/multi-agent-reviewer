@@ -112,7 +112,7 @@
                 },
                 "StringLike": {
                   "token.actions.githubusercontent.com:sub": [
-                    "repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*"
+                    "repo:conn-castle@256624241/multi-agent-reviewer@1515310707:ref:refs/tags/v*"
                   ]
                 }
               }
@@ -235,7 +235,7 @@
               "Condition": {
                 "StringEquals": {
                   "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-                  "token.actions.githubusercontent.com:sub": "repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/heads/main"
+                  "token.actions.githubusercontent.com:sub": "repo:conn-castle@256624241/multi-agent-reviewer@1515310707:ref:refs/heads/main"
                 }
               }
             }
@@ -281,7 +281,7 @@
               "Condition": {
                 "StringEquals": {
                   "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-                  "token.actions.githubusercontent.com:sub": "repo:conn-castle@256624241/multi-agent-reviewer@1355324347:environment:release-package-reader"
+                  "token.actions.githubusercontent.com:sub": "repo:conn-castle@256624241/multi-agent-reviewer@1515310707:environment:release-package-reader"
                 }
               }
             }

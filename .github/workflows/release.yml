@@ -108,7 +108,7 @@ jobs:
       - name: Authenticate vendor ECR Public publisher with OIDC
         uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
         with:
-          role-to-assume: ${{ vars.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}
+          role-to-assume: ${{ secrets.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}
           aws-region: us-east-1
           allowed-account-ids: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
           role-session-name: mar-release-${{ github.run_id }}
@@ -175,7 +175,7 @@ jobs:
         id: package-reader
         uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
         with:
-          role-to-assume: ${{ vars.MAR_ECR_PUBLIC_READER_ROLE }}
+          role-to-assume: ${{ secrets.MAR_ECR_PUBLIC_READER_ROLE }}
           aws-region: us-east-1
           allowed-account-ids: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
           role-session-name: mar-package-${{ github.run_id }}
@@ -250,7 +250,7 @@ jobs:
       - name: Authenticate vendor artifact publisher with OIDC
         uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
         with:
-          role-to-assume: ${{ vars.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}
+          role-to-assume: ${{ secrets.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}
           aws-region: us-east-1
           allowed-account-ids: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
           role-session-name: mar-release-${{ github.run_id }}

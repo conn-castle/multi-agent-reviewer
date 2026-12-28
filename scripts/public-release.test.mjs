@@ -122,7 +122,7 @@ test('canonical infrastructure has observed immutable repository subject and onl
   assert.deepEqual(trust.Principal, { Federated: { Ref: 'GitHubOIDC' } });
   assert.equal(trust.Condition.StringEquals['token.actions.githubusercontent.com:aud'], 'sts.amazonaws.com');
   assert.deepEqual(trust.Condition.StringLike['token.actions.githubusercontent.com:sub'], [
-    'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*',
+    'repo:conn-castle@256624241/multi-agent-reviewer@1515310707:ref:refs/tags/v*',
   ]);
   const statements = role.Policies[0].PolicyDocument.Statement;
   assert.equal(statements.length, 3);
@@ -163,7 +163,7 @@ test('canonical infrastructure has observed immutable repository subject and onl
           Condition: {
             StringEquals: {
               'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-              'token.actions.githubusercontent.com:sub': 'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/heads/main',
+              'token.actions.githubusercontent.com:sub': 'repo:conn-castle@256624241/multi-agent-reviewer@1515310707:ref:refs/heads/main',
             },
           },
         }],
@@ -189,7 +189,7 @@ test('canonical infrastructure has observed immutable repository subject and onl
 
 test('package reader trusts only the immutable environment subject and grants read-only base and release artifact access', () => {
   const template = JSON.parse(fs.readFileSync('infrastructure/ecr-public-publisher.json', 'utf8'));
-  const subject = 'repo:conn-castle@256624241/multi-agent-reviewer@1355324347:environment:release-package-reader';
+  const subject = 'repo:conn-castle@256624241/multi-agent-reviewer@1515310707:environment:release-package-reader';
   assert.deepEqual(template.Resources.PackageReaderRole, {
     Type: 'AWS::IAM::Role',
     Properties: {
@@ -217,7 +217,7 @@ test('package reader trusts only the immutable environment subject and grants re
   const pattern = new RegExp('^' + publisherSubjects[0].replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*') + '$');
   assert.equal(pattern.test(subject), false, 'environment reader can assume publisher');
   assert.equal(pattern.test(template.Resources.ReleaseWithdrawalRole.Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals['token.actions.githubusercontent.com:sub']), false, 'main branch withdrawal role can assume publisher');
-  assert.equal(pattern.test('repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v1.2.3'), true);
+  assert.equal(pattern.test('repo:conn-castle@256624241/multi-agent-reviewer@1515310707:ref:refs/tags/v1.2.3'), true);
 });
 
 test('read-only publisher probe retains complete actual-role inventories and rejects unknown identity or incomplete reads', () => {
