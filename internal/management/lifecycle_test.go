@@ -128,7 +128,7 @@ func TestUnadmittedReplayRefreezesOnlyAfterEpochChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.h.Reviews.Parameters = &deploymentParameter{value: string(raw)}
+	f.h.Reviews.Parameters = &connectionCloud{values: map[string]string{deployment.Parameter: string(raw)}}
 
 	state.AdmissionEpoch++
 	f.h.Lifecycle.Store.API = lifecycleRead{state: state}

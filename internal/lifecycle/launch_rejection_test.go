@@ -5,10 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -50,40 +48,12 @@ func readWriter(t *testing.T, store Store, id string) map[string]string {
 	return row
 }
 
-// forwardDynamo relays a configured client's DynamoDB calls to the loopback
-// service, so the test server answers only the native launch.
-func forwardDynamo(t *testing.T, w http.ResponseWriter, r *http.Request) bool {
-	if !strings.HasPrefix(r.Header.Get("X-Amz-Target"), "DynamoDB_") {
-		return false
-	}
-	endpoint, _ := url.Parse(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT"))
-	forward := r.Clone(r.Context())
-	forward.RequestURI = ""
-	forward.URL.Scheme, forward.URL.Host = endpoint.Scheme, endpoint.Host
-	res, e := http.DefaultClient.Do(forward)
-	if e != nil {
-		t.Error(e)
-		w.WriteHeader(500)
-		return true
-	}
-	defer res.Body.Close()
-	for k, v := range res.Header {
-		w.Header()[k] = v
-	}
-	w.WriteHeader(res.StatusCode)
-	_, _ = io.Copy(w, res.Body)
-	return true
-}
-
 func TestConfiguredExecutionRejectionDoesNotBlockDrain(t *testing.T) {
 	for _, code := range []string{"AccessDeniedException", "InvalidExecutionInput"} {
 		t.Run(code, func(t *testing.T) {
 			store, _ := localStore(t)
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if forwardDynamo(t, w, r) {
-					return
-				}
 				calls.Add(1)
 				w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 				w.Header().Set("X-Amzn-Requestid", "authoritative-rejection")
@@ -92,7 +62,9 @@ func TestConfiguredExecutionRejectionDoesNotBlockDrain(t *testing.T) {
 			}))
 			defer server.Close()
 			machine := "arn:aws:states:us-east-1:111122223333:stateMachine:review"
-			client := sfn.NewFromConfig(maintenance.Configure(syntheticConfig(server.URL), store.Table))
+			cfg := maintenance.Configure(syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), store.Table)
+			cfg.BaseEndpoint = aws.String(server.URL)
+			client := sfn.NewFromConfig(cfg)
 			_, e := client.StartExecution(context.Background(), &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String("rejected"), Input: aws.String(`{"run_id":"exact-input"}`)})
 			if e == nil || calls.Load() != 1 {
 				t.Fatalf("real rejected native start not reached: %v calls=%d", e, calls.Load())
@@ -194,9 +166,6 @@ func TestConfiguredECSLaunchPersistsDefinitiveNoTaskRejectionAndKeepsPartialLaun
 			store, _ := localStore(t)
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if forwardDynamo(t, w, r) {
-					return
-				}
 				calls.Add(1)
 				w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 				switch scenario {
@@ -210,7 +179,9 @@ func TestConfiguredECSLaunchPersistsDefinitiveNoTaskRejectionAndKeepsPartialLaun
 				}
 			}))
 			defer server.Close()
-			client := ecs.NewFromConfig(maintenance.Configure(syntheticConfig(server.URL), store.Table))
+			cfg := maintenance.Configure(syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), store.Table)
+			cfg.BaseEndpoint = aws.String(server.URL)
+			client := ecs.NewFromConfig(cfg)
 			request := &ecs.RunTaskInput{Cluster: aws.String("cluster"), TaskDefinition: aws.String("auth:1"), ClientToken: aws.String(strings.Repeat("c", 64)), Overrides: &et.TaskOverride{ContainerOverrides: []et.ContainerOverride{{Name: aws.String("host")}}}}
 			if scenario == "invalid" {
 				request.NetworkConfiguration = &et.NetworkConfiguration{AwsvpcConfiguration: &et.AwsVpcConfiguration{}}

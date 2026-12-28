@@ -13,10 +13,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
@@ -105,20 +102,6 @@ type memoryMissing struct{}
 func (*memoryMissing) Error() string       { return "access denied" }
 func (*memoryMissing) HTTPStatusCode() int { return 403 }
 
-// deploymentParameter serves the deployment snapshot; empty means missing.
-type deploymentParameter struct {
-	value string
-	reads int
-}
-
-func (p *deploymentParameter) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	p.reads++
-	if p.value == "" || aws.ToString(in.Name) != deployment.Parameter {
-		return nil, &ssmtypes.ParameterNotFound{}
-	}
-	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Value: aws.String(p.value)}}, nil
-}
-
 const startFixtureEpoch = 7
 
 func allowFixtureReviewStarts(h *Handler) {
@@ -142,7 +125,7 @@ func liveStartFixture(t *testing.T) (*fixture, *reviewCloud, *pullsFixture, *mem
 	}
 	body, _ := json.Marshal(snapshot)
 	f.h.Reviews.Artifacts = store
-	f.h.Reviews.Parameters = &deploymentParameter{value: string(body)}
+	f.h.Reviews.Parameters = &connectionCloud{values: map[string]string{deployment.Parameter: string(body)}}
 	f.h.Reviews.Outputs = func(context.Context) (hosted.Outputs, error) {
 		return hosted.Outputs{StateMachineArn: f.h.Reviews.Machine, Bucket: f.h.Reviews.Bucket, DeploymentParameter: deployment.Parameter}, nil
 	}
@@ -265,8 +248,6 @@ func TestWorkspaceNewStartReportsUnverifiedPullWithoutFreezing(t *testing.T) {
 	}
 }
 
-// A start refused during preparation leaves maintenance nothing to drain, and
-// an over-limit roster is refused before the deployment is even read.
 func TestWorkspaceRefusedPreparationLeavesNoWorkOrWriter(t *testing.T) {
 	for name, tc := range map[string]struct {
 		reviewers, reads int
@@ -278,24 +259,25 @@ func TestWorkspaceRefusedPreparationLeavesNoWorkOrWriter(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f, _, _, store, form, post := liveStartFixture(t)
 			client, native, starts := nativeReentryClient(t, false, false)
-			parameter := &deploymentParameter{}
+			parameter := &fakeParameters{absent: true}
 			f.h.Lifecycle, f.h.Reviews.Executions, f.h.Reviews.Parameters = native, client, parameter
 			doc := reviewsettings.Empty()
-			doc.Defaults.Instances = nil
-			for i := range tc.reviewers {
-				doc.Defaults.Instances = append(doc.Defaults.Instances, reviewsettings.Instance{ID: fmt.Sprintf("opus-%d", i), Label: "Opus", Provider: "claude", Reviewer: reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "opus", Reasoning: "high"}}})
+			reviewer, _ := doc.Defaults.FindInstance("claude")
+			doc.Defaults.Instances = make([]reviewsettings.Instance, tc.reviewers)
+			for i := range doc.Defaults.Instances {
+				reviewer.ID = fmt.Sprintf("claude-%d", i)
+				doc.Defaults.Instances[i] = reviewer
 			}
 			f.h.Settings = &settingsMemory{doc: doc}
 			logs := captureLogs(t)
-			request := "62345678-1234-4234-8234-123456789abc"
-			code, _, body := post(form(request))
+			code, _, body := post(form("62345678-1234-4234-8234-123456789abc"))
 			if code != 503 || !strings.Contains(logs.buf.String(), `"detail":"`+tc.detail) {
 				t.Fatalf("refusal: %d %s logs=%s", code, body, logs.buf)
 			}
-			_, saved := f.store.Get(t.Context(), "review-start:"+userKey(f.config.Owner.ID), request)
+			saved := f.recordCount("review-start:")
 			writers, err := native.Store.Barrier().Writers(t.Context())
-			if parameter.reads != tc.reads || len(store.objects) != 0 || starts.Load() != 0 || !errors.Is(saved, ErrMissing) || err != nil || len(writers) != 0 {
-				t.Fatalf("refused preparation left work: reads=%d objects=%d starts=%d saved=%v writers=%+v %v", parameter.reads, len(store.objects), starts.Load(), saved, writers, err)
+			if parameter.gets != tc.reads || len(store.objects) != 0 || starts.Load() != 0 || saved != 0 || err != nil || len(writers) != 0 {
+				t.Fatalf("refused preparation left work: reads=%d objects=%d starts=%d saved=%v writers=%+v %v", parameter.gets, len(store.objects), starts.Load(), saved, writers, err)
 			}
 		})
 	}

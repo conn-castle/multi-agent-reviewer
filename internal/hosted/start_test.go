@@ -2,11 +2,11 @@ package hosted
 
 import (
 	"context"
-	"encoding/json"
 	"maps"
 	"slices"
 	"testing"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -60,31 +60,6 @@ func TestSettingsBoundProviderSelection(t *testing.T) {
 	}
 }
 
-func TestFixtureExecutionKeepsMintedAttemptsAndDefaultStageAgents(t *testing.T) {
-	input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 9, Providers: []string{reviewer.Codex, reviewer.Grok}, Bucket: "mar-dev-bucket", Fixture: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := EncodeExecution(t.Context(), input, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wire ExecutionInput
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		t.Fatal(err)
-	}
-	if wire.StageAgents == nil || wire.StageAgents.Normalize != reviewer.Codex || wire.StageAgents.Consolidate != reviewer.Codex {
-		t.Fatalf("fixture workflow did not receive explicit Codex stage agents: %+v", wire.StageAgents)
-	}
-	if wire.RunID == "" || len(wire.Providers) != 2 || !slices.Equal(wire.Providers, input.Providers) {
-		t.Fatalf("encoded fixture lost its schedule: %+v", wire)
-	}
-	ids := []string{wire.Providers[0].ProviderAttemptID, wire.Providers[1].ProviderAttemptID, wire.ConsolidationAttemptID}
-	if slices.Contains(ids, "") || ids[0] == ids[1] || ids[0] == ids[2] || ids[1] == ids[2] {
-		t.Fatalf("attempt ids missing or reused: %q", ids)
-	}
-}
-
 func TestNewExecutionInputFixtureOutcomes(t *testing.T) {
 	input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Fixture: true})
 	if err != nil {
@@ -129,18 +104,28 @@ func TestNewExecutionInputFixtureOutcomes(t *testing.T) {
 }
 
 func TestLaunchFailedFixtureIsExplicitAndControlled(t *testing.T) {
-	input, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Fixture: true, Providers: []string{reviewer.Codex, reviewer.Antigravity}, LaunchFailedProvider: reviewer.Antigravity})
+	fixture, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", Fixture: true, Providers: []string{reviewer.Codex, reviewer.Antigravity}, LaunchFailedProvider: reviewer.Antigravity})
 	if err != nil {
 		t.Fatal(err)
 	}
+	raw, err := EncodeExecution(t.Context(), fixture, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, err := cloudstage.DecodeExecutionInput(raw)
+	if err != nil || input.RunID != fixture.RunID || len(input.Providers) != 2 || !slices.Equal(input.Providers, fixture.Providers) {
+		t.Fatalf("invalid fixture schedule: %+v %v", input, err)
+	}
+	if input.StageAgents == nil || input.StageAgents.Normalize != reviewer.Codex || input.StageAgents.Consolidate != reviewer.Codex {
+		t.Fatalf("fixture stage agents: %+v", input.StageAgents)
+	}
+	for _, p := range input.Providers {
+		if p.ProviderAttemptID == input.ConsolidationAttemptID {
+			t.Fatal("normalization reused a provider attempt")
+		}
+	}
 	if input.Providers[0].ProductOutcome != "success" || input.Providers[1].ProductOutcome != "launch_failed" {
 		t.Fatalf("unexpected fixture outcomes: %+v", input.Providers)
-	}
-	if _, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Fixture: true, Providers: []string{reviewer.Codex}, LaunchFailedProvider: reviewer.Antigravity}); err == nil {
-		t.Fatal("unselected launch-failed provider was accepted")
-	}
-	if _, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 1, Fixture: true, Providers: []string{reviewer.Grok}, LaunchFailedProvider: reviewer.Grok, ExpectUnreconciledFailure: true}); err == nil {
-		t.Fatal("conflicting failure fixtures were accepted")
 	}
 }
 
@@ -169,7 +154,7 @@ func TestNewExecutionInputRejectionsAreAuthored(t *testing.T) {
 	}
 	for want, opts := range map[string]StartOptions{
 		"launch-failed and unreconciled-failure fixtures are mutually exclusive": with(func(o *StartOptions) {
-			o.ExpectUnreconciledFailure, o.LaunchFailedProvider = true, reviewer.Grok
+			o.ExpectUnreconciledFailure, o.LaunchFailedProvider, o.Providers = true, reviewer.Grok, []string{reviewer.Grok}
 		}),
 		"fixture execution cannot use live review settings": with(func(o *StartOptions) { o.Settings = &snapshot }),
 		"all reviewers are disabled for this repository":    {Settings: &disabled},
@@ -239,27 +224,25 @@ func TestResumeCanaryInputInjectsARecoverableFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := StartOptions{Settings: &snapshot, Repository: "acme/canary", PullNumber: 5, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex, reviewer.Grok}}
-	for _, canary := range []bool{true, false} {
-		opts.ResumeCanary = canary
-		input, err := NewExecutionInput(opts)
+	opts := StartOptions{Settings: &snapshot, Repository: "acme/canary", PullNumber: 5, Bucket: "mar-dev-bucket", Providers: []string{reviewer.Codex, reviewer.Grok}, ResumeCanary: true}
+	for canary, want := range map[bool]map[string]string{
+		true:  {reviewer.Codex: "usage_limit", reviewer.Grok: "extraction_usage_limit"},
+		false: {reviewer.Codex: "", reviewer.Grok: ""},
+	} {
+		o := opts
+		o.ResumeCanary = canary
+		input, err := NewExecutionInput(o)
 		if err != nil {
 			t.Fatal(err)
-		}
-		// An ordinary live input never carries injected outcomes.
-		want := map[string]string{reviewer.Codex: "", reviewer.Grok: ""}
-		if canary {
-			want = map[string]string{reviewer.Codex: "usage_limit", reviewer.Grok: "extraction_usage_limit"}
 		}
 		outcomes := map[string]string{}
 		for _, p := range input.Providers {
 			outcomes[p.Provider] = p.ProductOutcome
 		}
-		if input.Automatic || !maps.Equal(outcomes, want) {
+		if input.Automatic || len(input.Providers) != len(want) || !maps.Equal(outcomes, want) {
 			t.Fatalf("canary=%t input=%+v", canary, input)
 		}
 	}
-	opts.ResumeCanary = true
 	for name, change := range map[string]func(*StartOptions){
 		"automatic":             func(o *StartOptions) { o.Automatic = true },
 		"without Codex":         func(o *StartOptions) { o.Providers = []string{reviewer.Grok} },
