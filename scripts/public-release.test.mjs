@@ -7,6 +7,18 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { targets, parseImages, validPublicAlias } from './package-release.mjs';
 import { validatePublisher, refuseTagConflict, validatePublished, candidateTag, checkBaseInstructions } from './publish-public-release.mjs';
+const vendor = '555566667777';
+test('publishers reject missing and malformed vendor accounts before AWS access', () => {
+  for (const file of ['publish-public-artifacts', 'publish-public-release']) {
+    for (const value of [undefined, '12345678901', '12345678901x', '1234567890123']) {
+      const result = spawnSync(process.execPath, [`scripts/${file}.mjs`], {
+        encoding: 'utf8', env: { MAR_VENDOR_ACCOUNT_ID: value }, timeout: 10000,
+      });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /MAR_VENDOR_ACCOUNT_ID must be a 12-digit AWS account ID/);
+    }
+  }
+});
 const digest = 'sha256:' + 'a'.repeat(64);
 const hash = bytes => 'sha256:' + createHash('sha256').update(bytes).digest('hex');
 const source = fs.readFileSync('docker/Dockerfile', 'utf8');
@@ -22,15 +34,15 @@ test('canonical aliases use AWS RegistryAlias grammar across publisher and packa
     const identity = { Account: '555566667777' };
     const registries = { registries: [{ registryId: identity.Account, aliases: [{ name: alias, status: 'ACTIVE' }] }] };
     const repositories = { repositories: targets.map(t => ({ registryId: identity.Account, repositoryName: `mar/${t}`, repositoryUri: `public.ecr.aws/${alias}/mar/${t}`, repositoryArn: `arn:aws:ecr-public::${identity.Account}:repository/mar/${t}` })) };
-    validatePublisher(identity, registries, repositories, alias);
-    for (const account of ['111122223333', '333344445555', '']) assert.throws(() => validatePublisher({ Account: account }, registries, repositories, alias), /account/);
-    assert.throws(() => validatePublisher(identity, registries, repositories, 'guessedalias'), /alias/);
-    assert.throws(() => validatePublisher(identity, registries, { repositories: repositories.repositories.slice(1) }, alias), /repository/);
+    validatePublisher(identity, registries, repositories, alias, vendor);
+    for (const account of ['111122223333', '333344445555', '']) assert.throws(() => validatePublisher({ Account: account }, registries, repositories, alias, vendor), /account/);
+    assert.throws(() => validatePublisher(identity, registries, repositories, 'guessedalias', vendor), /alias/);
+    assert.throws(() => validatePublisher(identity, registries, { repositories: repositories.repositories.slice(1) }, alias, vendor), /repository/);
   }
   for (const alias of ['a', 'a'.repeat(51), '1alias', 'Alias', 'ab-', 'ab..cd', 'ab_-cd', 'a-b', 'ab:tag', 'ab@sha256:x', 'ab\n', 'ab\r', '']) {
     assert.equal(validPublicAlias(alias), false, alias);
     assert.throws(() => parseImages(JSON.stringify(Object.fromEntries(targets.map(t => [t, `public.ecr.aws/${alias}/mar/${t}@${digest}`])))), /invalid/);
-    assert.throws(() => validatePublisher({Account:'555566667777'}, {}, {}, alias), /account/);
+    assert.throws(() => validatePublisher({Account:'555566667777'}, {}, {}, alias, vendor), /account/);
   }
   const images = Object.fromEntries(targets.map(t => [t, `public.ecr.aws/verifiedalias/mar/${t}@${digest}`]));
   for (const ref of [`ghcr.io/vendor/mar/codex@${digest}`, `public.ecr.aws/other/mar/codex@${digest}`, `public.ecr.aws/verifiedalias/mar/trusted@${digest}`, `public.ecr.aws/verifiedalias/mar/codex:latest@${digest}`]) assert.throws(() => parseImages(JSON.stringify({ ...images, codex: ref })), /invalid/);
@@ -62,9 +74,14 @@ test('public bases retain ordinary notice inheritance and checksum-pinned remain
 test('canonical infrastructure has observed immutable repository subject and only exact push repositories', () => {
   const template = JSON.parse(fs.readFileSync('infrastructure/ecr-public-publisher.json', 'utf8'));
   assert.deepEqual(template.Parameters, {
+    VendorAccountId: {
+      Type: 'String',
+      AllowedPattern: '[0-9]{12}',
+      Description: 'AWS account authorized to publish MAR releases.',
+    },
     AccountsTableArn: {
       Type: 'String',
-      AllowedPattern: 'arn:aws:dynamodb:us-east-1:555566667777:table/[A-Za-z0-9_.-]+',
+      AllowedPattern: 'arn:aws:dynamodb:us-east-1:[0-9]{12}:table/[A-Za-z0-9_.-]+',
       Description: 'Existing website Accounts table, verified before deployment.',
     },
     StarterBucketName: {
@@ -126,7 +143,7 @@ test('canonical infrastructure has observed immutable repository subject and onl
       'ecr-public:BatchCheckLayerAvailability', 'ecr-public:InitiateLayerUpload',
       'ecr-public:UploadLayerPart', 'ecr-public:CompleteLayerUpload', 'ecr-public:PutImage',
     ],
-    Resource: targets.map(t => `arn:aws:ecr-public::555566667777:repository/mar/${t}`),
+    Resource: targets.map(t => ({ 'Fn::Sub': 'arn:aws:ecr-public::${VendorAccountId}:repository/mar/' + t })),
   });
   assert.doesNotMatch(JSON.stringify(role), /CreateRepository|Delete|SetRepositoryPolicy|job_workflow_ref/);
 
@@ -159,7 +176,7 @@ test('canonical infrastructure has observed immutable repository subject and onl
             Effect: 'Allow',
             Action: ['dynamodb:GetItem', 'dynamodb:PutItem'],
             Resource: { Ref: 'AccountsTableArn' },
-            Condition: { 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['release-catalog'] } },
+            Condition: { StringEquals: { 'aws:ResourceAccount': { Ref: 'VendorAccountId' } }, 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['release-catalog'] } },
           }],
         },
       }],
@@ -186,7 +203,7 @@ test('package reader trusts only the immutable environment subject and grants re
       }] },
       Policies: [{ PolicyName: 'ReadPublicBases', PolicyDocument: { Version: '2012-10-17', Statement: [
         { Effect: 'Allow', Action: ['ecr-public:GetAuthorizationToken', 'sts:GetServiceBearerToken'], Resource: '*' },
-        { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: 'arn:aws:cloudformation:us-east-1:555566667777:stack/mar-ecr-public-publisher/*' },
+        { Effect: 'Allow', Action: 'cloudformation:DescribeStacks', Resource: { 'Fn::Sub': 'arn:aws:cloudformation:us-east-1:${VendorAccountId}:stack/mar-ecr-public-publisher/*' } },
         { Effect: 'Allow', Action: 's3:GetObject', Resource: { 'Fn::Sub': '${ArtifactBucket.Arn}/releases/*' } },
         { Effect: 'Allow', Action: 's3:ListBucket', Resource: { 'Fn::GetAtt': ['ArtifactBucket', 'Arn'] } },
       ] } }],
@@ -223,7 +240,7 @@ if (args[0] === 'sts') {
   console.log(JSON.stringify(mode === 'missing-list' ? {} : {imageDetails:mode === 'existing' ? [{imageDigest:'${digest}'}] : [], ...(mode === 'incomplete' ? {nextToken:'unconsumed-page'} : {})}));
 } else { console.error('Unexpected or mutating command'); process.exit(90); }
 `, { mode: 0o755 });
-      const env = { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, RUNNER_TEMP: root, PROBE_TEST_MODE: mode, GITHUB_REF: 'refs/tags/v1.2.3', GITHUB_SHA: revision, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' };
+      const env = { ...process.env, MAR_VENDOR_ACCOUNT_ID: vendor, PATH: `${root}/bin:${process.env.PATH}`, RUNNER_TEMP: root, PROBE_TEST_MODE: mode, GITHUB_REF: 'refs/tags/v1.2.3', GITHUB_SHA: revision, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' };
       delete env.MAR_RELEASE_IMAGES_DIR;
       const result = spawnSync(process.execPath, [entry, '--probe'], { cwd: root, encoding: 'utf8', timeout: 180_000, env });
       const directory = `${root}/release-images/publisher-inventory`;
@@ -338,7 +355,7 @@ save();
 `;
   for (const name of ['aws', 'docker', 'timeout', 'go']) fs.writeFileSync(`${root}/bin/${name}`, driver, { mode: 0o755 });
   const invoke = () => {
-    const env = { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, RUNNER_TEMP: root, MAR_ECR_PUBLIC_ALIAS: 'test-alias', TAG: release, GITHUB_SHA: revision };
+    const env = { ...process.env, MAR_VENDOR_ACCOUNT_ID: vendor, PATH: `${root}/bin:${process.env.PATH}`, RUNNER_TEMP: root, MAR_ECR_PUBLIC_ALIAS: 'test-alias', TAG: release, GITHUB_SHA: revision };
     delete env.MAR_RELEASE_IMAGES_DIR;
     return spawnSync(process.execPath, [path.resolve('scripts/publish-public-release.mjs')], { cwd: root, encoding: 'utf8', timeout: 180_000, env });
   };
@@ -493,7 +510,7 @@ else if (args[0] === 'cloudformation') { console.log(JSON.stringify({ Stacks: [{
 else if (args[0] === 'ecr-public' && args[1] === 'describe-images') { console.log(JSON.stringify({ imageDetails: [] })); }
 else { process.exit(90); }
 `, { mode: 0o755 });
-  const env = { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, TMPDIR: fallbackTmp, RUNNER_TEMP: '', MAR_RELEASE_IMAGES_DIR: '', GITHUB_REF: 'refs/tags/v1.2.3', GITHUB_SHA: revision, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' };
+  const env = { ...process.env, MAR_VENDOR_ACCOUNT_ID: vendor, PATH: `${root}/bin:${process.env.PATH}`, TMPDIR: fallbackTmp, RUNNER_TEMP: '', MAR_RELEASE_IMAGES_DIR: '', GITHUB_REF: 'refs/tags/v1.2.3', GITHUB_SHA: revision, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' };
   const result = spawnSync(process.execPath, [entry, '--probe'], { cwd, encoding: 'utf8', timeout: 180_000, env });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fs.existsSync(path.join(fallbackTmp, 'release-images/publisher-inventory/context.json')), true);

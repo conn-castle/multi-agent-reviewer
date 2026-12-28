@@ -30,7 +30,12 @@ the GitHub OIDC provider, `MarECRPublicPublisher`, `MarECRPublicReader`,
 `MarReleaseWithdrawal`, and the retained versioned `ArtifactBucket` plus
 CloudFront OAC distribution. Repository Actions variables `MAR_ECR_PUBLIC_ALIAS`,
 `MAR_ECR_PUBLIC_PUBLISHER_ROLE`, and `MAR_ECR_PUBLIC_READER_ROLE` supply the
-active public alias and role ARNs.
+active public alias and role ARNs. Set the repository Actions secret
+`MAR_VENDOR_ACCOUNT_ID` to the 12-digit publisher account ID. Supply the same
+value for the stack's required `VendorAccountId` parameter and use an
+`AccountsTableArn` from that account in `us-east-1`. The release jobs validate
+the ID before assuming roles. Local publisher commands also require
+`MAR_VENDOR_ACCOUNT_ID` in their environment.
 
 Existing protected installations and accumulating review history are never
 disposable; never use protected accounts for destructive qualification, reset,

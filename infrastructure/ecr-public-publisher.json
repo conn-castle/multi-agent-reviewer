@@ -2,9 +2,14 @@
   "AWSTemplateFormatVersion": "2010-09-09",
   "Description": "MAR vendor publisher: retained repositories and private immutable artifacts behind CloudFront OAC. Contains no release images.",
   "Parameters": {
+    "VendorAccountId": {
+      "Type": "String",
+      "AllowedPattern": "[0-9]{12}",
+      "Description": "AWS account authorized to publish MAR releases."
+    },
     "AccountsTableArn": {
       "Type": "String",
-      "AllowedPattern": "arn:aws:dynamodb:us-east-1:555566667777:table/[A-Za-z0-9_.-]+",
+      "AllowedPattern": "arn:aws:dynamodb:us-east-1:[0-9]{12}:table/[A-Za-z0-9_.-]+",
       "Description": "Existing website Accounts table, verified before deployment."
     },
     "StarterBucketName": {
@@ -18,9 +23,12 @@
       "Assertions": [
         {
           "Assert": {
-            "Fn::Equals": [{ "Ref": "AWS::AccountId" }, "555566667777"]
+            "Fn::Equals": [
+              { "Ref": "AWS::AccountId" },
+              { "Ref": "VendorAccountId" }
+            ]
           },
-          "AssertDescription": "Use vendor account 555566667777 only"
+          "AssertDescription": "Deploy only in the specified vendor account"
         },
         {
           "Assert": { "Fn::Equals": [{ "Ref": "AWS::Region" }, "us-east-1"] },
@@ -142,12 +150,24 @@
                     "ecr-public:PutImage"
                   ],
                   "Resource": [
-                    "arn:aws:ecr-public::555566667777:repository/mar/trusted",
-                    "arn:aws:ecr-public::555566667777:repository/mar/codex",
-                    "arn:aws:ecr-public::555566667777:repository/mar/claude",
-                    "arn:aws:ecr-public::555566667777:repository/mar/antigravity",
-                    "arn:aws:ecr-public::555566667777:repository/mar/grok",
-                    "arn:aws:ecr-public::555566667777:repository/mar/muse"
+                    {
+                      "Fn::Sub": "arn:aws:ecr-public::${VendorAccountId}:repository/mar/trusted"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:ecr-public::${VendorAccountId}:repository/mar/codex"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:ecr-public::${VendorAccountId}:repository/mar/claude"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:ecr-public::${VendorAccountId}:repository/mar/antigravity"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:ecr-public::${VendorAccountId}:repository/mar/grok"
+                    },
+                    {
+                      "Fn::Sub": "arn:aws:ecr-public::${VendorAccountId}:repository/mar/muse"
+                    }
                   ]
                 }
               ]
@@ -161,7 +181,9 @@
                 {
                   "Effect": "Allow",
                   "Action": "cloudformation:DescribeStacks",
-                  "Resource": "arn:aws:cloudformation:us-east-1:555566667777:stack/mar-ecr-public-publisher/*"
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:cloudformation:us-east-1:${VendorAccountId}:stack/mar-ecr-public-publisher/*"
+                  }
                 },
                 {
                   "Effect": "Allow",
@@ -175,6 +197,9 @@
                   "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
                   "Resource": { "Ref": "AccountsTableArn" },
                   "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceAccount": { "Ref": "VendorAccountId" }
+                    },
                     "ForAllValues:StringEquals": {
                       "dynamodb:LeadingKeys": ["release-catalog"]
                     }
@@ -227,6 +252,9 @@
                   "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
                   "Resource": { "Ref": "AccountsTableArn" },
                   "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceAccount": { "Ref": "VendorAccountId" }
+                    },
                     "ForAllValues:StringEquals": {
                       "dynamodb:LeadingKeys": ["release-catalog"]
                     }
@@ -276,7 +304,9 @@
                 {
                   "Effect": "Allow",
                   "Action": "cloudformation:DescribeStacks",
-                  "Resource": "arn:aws:cloudformation:us-east-1:555566667777:stack/mar-ecr-public-publisher/*"
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:cloudformation:us-east-1:${VendorAccountId}:stack/mar-ecr-public-publisher/*"
+                  }
                 },
                 {
                   "Effect": "Allow",
@@ -388,9 +418,9 @@
               "Condition": {
                 "StringEquals": {
                   "AWS:SourceArn": {
-                    "Fn::Sub": "arn:aws:cloudfront::555566667777:distribution/${ArtifactDistribution}"
+                    "Fn::Sub": "arn:aws:cloudfront::${VendorAccountId}:distribution/${ArtifactDistribution}"
                   },
-                  "AWS:SourceAccount": "555566667777"
+                  "AWS:SourceAccount": { "Ref": "VendorAccountId" }
                 }
               }
             },
@@ -421,7 +451,7 @@
       "Value": { "Fn::GetAtt": ["ReleaseWithdrawalRole", "Arn"] }
     },
     "AliasVerification": {
-      "Value": "Read DescribeRegistries in account 555566667777; configure its actual ACTIVE alias as MAR_ECR_PUBLIC_ALIAS. No alias is asserted by this template."
+      "Value": "Read DescribeRegistries in the vendor account; configure its actual ACTIVE alias as MAR_ECR_PUBLIC_ALIAS. No alias is asserted by this template."
     },
     "ArtifactBucketName": { "Value": { "Ref": "ArtifactBucket" } },
     "ArtifactDistributionDomainName": {

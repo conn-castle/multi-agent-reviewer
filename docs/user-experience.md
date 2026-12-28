@@ -49,8 +49,7 @@ and customer-side licensing admission remain future work.
 ## Website account and payments
 
 Use **Clerk** for public-website account sign-in and **Stripe** for commercial
-checkout, recurring subscriptions, and the self-service billing portal. This
-matches the stack used by Example Service and Example Dashboard. A no-card trial does not
+checkout, recurring subscriptions, and the self-service billing portal. A no-card trial does not
 create an automatic charge; the user explicitly enters checkout to subscribe.
 
 Enable **GitHub and Google sign-in** in Clerk, with both choices visible on the
@@ -83,7 +82,7 @@ reviews. AI providers receive the material their agents process. Keep this copy
 brief and consistent with the shipped boundaries; this website work is deferred
 until after the flow is built.
 
-The contact page follows Example Service's experience: name, email, topic, and
+The contact form collects a name, email, topic, and
 message, with a GitHub issue link for reproducible bugs. The website source
 contains the form and request handler, with SES delivery and shared DynamoDB
 rate limits for the chosen Amplify host. Send contact messages to

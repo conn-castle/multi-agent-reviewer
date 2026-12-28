@@ -24,6 +24,7 @@ const scratch = fs.mkdtempSync(
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 const env = {
   ...process.env,
+  MAR_VENDOR_ACCOUNT_ID: "555566667777",
   TAG: "v1.2.3",
   GITHUB_REPOSITORY: "conn-castle/multi-agent-reviewer",
   GITHUB_REF: "refs/tags/v1.2.3",
@@ -229,7 +230,7 @@ test("retained template preserves original identity/trust/ECR scope and enforces
   assert.deepEqual(
     t.Rules.PublisherDestination.Assertions.map((assertion) => assertion.Assert),
     [
-      { "Fn::Equals": [{ Ref: "AWS::AccountId" }, "555566667777"] },
+      { "Fn::Equals": [{ Ref: "AWS::AccountId" }, { Ref: "VendorAccountId" }] },
       { "Fn::Equals": [{ Ref: "AWS::Region" }, "us-east-1"] },
     ],
   );
@@ -275,7 +276,7 @@ test("retained template preserves original identity/trust/ECR scope and enforces
       "antigravity",
       "grok",
       "muse",
-    ].map((t) => "arn:aws:ecr-public::555566667777:repository/mar/" + t),
+    ].map((t) => ({ "Fn::Sub": "arn:aws:ecr-public::${VendorAccountId}:repository/mar/" + t })),
   );
   for (const name of [
     "PublisherRole",
@@ -346,13 +347,13 @@ test("retained template preserves original identity/trust/ECR scope and enforces
   assert.deepEqual(allow.Resource, [
     { "Fn::Sub": "${ArtifactBucket.Arn}/releases/*" },
   ]);
-  assert.equal(
+  assert.deepEqual(
     allow.Condition.StringEquals["AWS:SourceAccount"],
-    "555566667777",
+    { Ref: "VendorAccountId" },
   );
   assert.deepEqual(allow.Condition.StringEquals["AWS:SourceArn"], {
     "Fn::Sub":
-      "arn:aws:cloudfront::555566667777:distribution/${ArtifactDistribution}",
+      "arn:aws:cloudfront::${VendorAccountId}:distribution/${ArtifactDistribution}",
   });
   assert.deepEqual(deny, {
     Effect: "Deny",
@@ -367,8 +368,7 @@ test("retained template preserves original identity/trust/ECR scope and enforces
     {
       Effect: "Allow",
       Action: "cloudformation:DescribeStacks",
-      Resource:
-        "arn:aws:cloudformation:us-east-1:555566667777:stack/mar-ecr-public-publisher/*",
+      Resource: { "Fn::Sub": "arn:aws:cloudformation:us-east-1:${VendorAccountId}:stack/mar-ecr-public-publisher/*" },
     },
     {
       Effect: "Allow",
@@ -380,6 +380,7 @@ test("retained template preserves original identity/trust/ECR scope and enforces
       Action: ["dynamodb:GetItem", "dynamodb:PutItem"],
       Resource: { Ref: "AccountsTableArn" },
       Condition: {
+        StringEquals: { "aws:ResourceAccount": { Ref: "VendorAccountId" } },
         "ForAllValues:StringEquals": {
           "dynamodb:LeadingKeys": ["release-catalog"],
         },
@@ -420,7 +421,7 @@ test("destination refuses unstable stacks, wrong account/region, duplicate/missi
   ]) {
     const s = stack();
     change(s);
-    assert.throws(() => validateArtifactDestination(s));
+    assert.throws(() => validateArtifactDestination(s, env.MAR_VENDOR_ACCOUNT_ID));
   }
 });
 test("actual publisher verifies conditional creation, exact reuse, races and committed lost responses through raw S3 then public GET", async () => {
@@ -791,12 +792,18 @@ test("workflow isolates the environment reader session and preserves immutable a
     w.jobs.package.outputs["package-artifact-id"],
     "${{ steps.package-artifact.outputs.artifact-id }}",
   );
+  for (const job of [w.jobs.publish, w.jobs.package, w.jobs["publish-artifacts"]]) {
+    const auth = job.steps.find(s => s.uses?.startsWith("aws-actions/configure-aws-credentials@"));
+    assert.equal(auth.with["allowed-account-ids"], "${{ secrets.MAR_VENDOR_ACCOUNT_ID }}");
+    for (const step of job.steps.filter(s => s.run?.includes("node scripts/publish-public-")))
+      assert.equal(step.env.MAR_VENDOR_ACCOUNT_ID, auth.with["allowed-account-ids"]);
+  }
   const packageSteps = w.jobs.package.steps;
   const reader = packageSteps.find(s => s.id === "package-reader");
   assert.equal(reader.uses, "aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739");
   assert.deepEqual(reader.with, {
     "role-to-assume": "${{ vars.MAR_ECR_PUBLIC_READER_ROLE }}",
-    "aws-region": "us-east-1", "allowed-account-ids": "555566667777",
+    "aws-region": "us-east-1", "allowed-account-ids": "${{ secrets.MAR_VENDOR_ACCOUNT_ID }}",
     "role-session-name": "mar-package-${{ github.run_id }}", "role-duration-seconds": 3600,
     "unset-current-credentials": true, "output-env-credentials": false, "output-credentials": true,
   });
@@ -817,10 +824,11 @@ test("workflow isolates the environment reader session and preserves immutable a
 
   const prepare = packageSteps.filter(s => s.run?.includes("node scripts/publish-public-artifacts.mjs --prepare"));
   assert.equal(prepare.length, 1);
-  assert.deepEqual(prepare[0].env, { TAG: "${{ github.ref_name }}" });
+  assert.deepEqual(prepare[0].env, { MAR_VENDOR_ACCOUNT_ID: "${{ secrets.MAR_VENDOR_ACCOUNT_ID }}", TAG: "${{ github.ref_name }}" });
   // Exercise the indirect releaseContext dependency with the workflow's TAG.
   const f = fixture();
   const prepareEnv = Object.fromEntries(["GITHUB_REPOSITORY", "GITHUB_REF", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"].map(key => [key, env[key]]));
+  prepareEnv.MAR_VENDOR_ACCOUNT_ID = env.MAR_VENDOR_ACCOUNT_ID;
   prepareEnv.TAG = prepare[0].env.TAG === "${{ github.ref_name }}" ? env.TAG : prepare[0].env.TAG;
   const prepareArgs = ["scripts/publish-public-artifacts.mjs", "--prepare", "--browser", path.join(f.directory, "browser"), "--checksums", path.join(f.directory, "checksums.txt"), "--notices", path.join(f.directory, "notices"), "--out", path.join(f.directory, "workflow-prepared")];
   const prepared = spawnSync(process.execPath, prepareArgs, { env: prepareEnv, encoding: "utf8", timeout: 30_000 });

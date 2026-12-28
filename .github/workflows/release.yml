@@ -99,18 +99,27 @@ jobs:
           go-version-file: go.mod
           cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - &check-vendor
+        name: Validate vendor account before assuming a role
+        env:
+          MAR_VENDOR_ACCOUNT_ID: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
+        run: |
+          [[ "$MAR_VENDOR_ACCOUNT_ID" =~ ^[0-9]{12}$ ]] || { echo "MAR_VENDOR_ACCOUNT_ID must be a 12-digit AWS account ID" >&2; exit 1; }
       - name: Authenticate vendor ECR Public publisher with OIDC
         uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
         with:
           role-to-assume: ${{ vars.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}
           aws-region: us-east-1
-          allowed-account-ids: "555566667777"
+          allowed-account-ids: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
           role-session-name: mar-release-${{ github.run_id }}
           unset-current-credentials: true
       - name: Record publisher identity and complete image inventories before any push
+        env:
+          MAR_VENDOR_ACCOUNT_ID: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
         run: timeout -k 30s 120s node scripts/publish-public-release.mjs --probe
       - name: Publish verified image candidates
         env:
+          MAR_VENDOR_ACCOUNT_ID: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
           TAG: ${{ github.ref_name }}
           MAR_ECR_PUBLIC_ALIAS: ${{ vars.MAR_ECR_PUBLIC_ALIAS }}
         # The publisher has no npm dependencies. Production image builds run
@@ -161,13 +170,14 @@ jobs:
           merge-multiple: true
       - name: Install packaging dependencies
         run: npm ci --prefix infrastructure
+      - *check-vendor
       - name: Authenticate ECR Public reader with OIDC
         id: package-reader
         uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
         with:
           role-to-assume: ${{ vars.MAR_ECR_PUBLIC_READER_ROLE }}
           aws-region: us-east-1
-          allowed-account-ids: "555566667777"
+          allowed-account-ids: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
           role-session-name: mar-package-${{ github.run_id }}
           role-duration-seconds: 3600
           unset-current-credentials: true
@@ -183,6 +193,7 @@ jobs:
           node scripts/package-release.mjs --version "$TAG" --images "$RUNNER_TEMP/release-images/images.json" --out "$RUNNER_TEMP/release"
       - name: Package original browser artifacts
         env:
+          MAR_VENDOR_ACCOUNT_ID: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
           TAG: ${{ github.ref_name }}
         run: |
           timeout -k 30s 240s go run ./cmd/package-browser-release --worker "$RUNNER_TEMP/release/worker" --release "$RUNNER_TEMP/release/release.json" --out "$RUNNER_TEMP/browser-release"
@@ -235,16 +246,18 @@ jobs:
           artifact-ids: ${{ needs.package.outputs.package-artifact-id }}
           path: ${{ runner.temp }}/public-release
           merge-multiple: true
+      - *check-vendor
       - name: Authenticate vendor artifact publisher with OIDC
         uses: aws-actions/configure-aws-credentials@8e892652a41b1e9ca2f311aa8742dfd36271f739
         with:
           role-to-assume: ${{ vars.MAR_ECR_PUBLIC_PUBLISHER_ROLE }}
           aws-region: us-east-1
-          allowed-account-ids: "555566667777"
+          allowed-account-ids: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
           role-session-name: mar-release-${{ github.run_id }}
           unset-current-credentials: true
       - name: Publish and verify original public HTTPS bytes
         env:
+          MAR_VENDOR_ACCOUNT_ID: ${{ secrets.MAR_VENDOR_ACCOUNT_ID }}
           TAG: ${{ github.ref_name }}
         run: timeout -k 30s 3510s node scripts/publish-public-artifacts.mjs --mode release --package "$RUNNER_TEMP/public-release" --receipts "$RUNNER_TEMP/artifact-publication"
       - name: Retain per-attempt publication receipts including partial failure

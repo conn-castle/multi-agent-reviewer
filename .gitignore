@@ -57,3 +57,6 @@ __pycache__/
 
 # Playwright default test output directory.
 test-results/
+
+# Local project memory
+/docs/agent-layer/

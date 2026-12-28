@@ -136,22 +136,14 @@ Packaging creates local artifacts only; uploading/updating requires publication
 authorization. Local browser/native qualification does not establish hosted
 Amplify IAM or customer deployment readiness.
 
-## Coming soon and preview
+## Website visibility
 
-The website shows a standalone coming-soon page by default. Open any page with
-`?preview=1` to enter preview; the flag is removed from the URL and remembered in
-an HTTP-only cookie for 30 days, including across browser restarts. Navigation
-and OAuth callbacks keep that cookie.
-Open `/?preview=0` to clear it and return to coming soon.
-
-This is a visibility toggle, not authentication. Preview responses are marked
-private, uncached, and unindexed. Static assets remain available, and the contact
-API rejects submissions from visitors outside preview.
-
-Hosting's `ComingSoon` parameter defaults to `true`. Set it to `false` and rebuild
-when launching publicly; local development uses `MAR_WEBSITE_COMING_SOON=false`
-for the same behavior. The build's runtime environment allowlist preserves this
-setting in the deployed server bundle.
+For public access, set the Hosting stack's `ComingSoon` parameter to `false`
+and rebuild. Use `MAR_WEBSITE_COMING_SOON=false` for the same behavior locally.
+The Hosting template and proxy default to the gated mode. In that mode the
+preview cookie permits navigation and OAuth callbacks for 30 days. Preview
+responses are private, uncached and unindexed. Static assets remain available.
+The visibility setting does not authenticate visitors.
 
 The customer documentation starts at `/docs`, linked from the homepage,
 navigation, and footer. It uses the same preview and public-launch visibility
@@ -271,86 +263,18 @@ readiness gate decrypts only the configured GitHub secret in memory. Secret rota
 redeployment to replace existing server processes; changing the public key also
 requires a rebuild.
 
-### Configured Clerk application
+### Configure Clerk
 
-The dedicated application is **Multi-Agent Reviewer**,
-`app_example`. The Clerk CLI links this repository to that
-application. Both instances have GitHub and Google enabled for sign-up and sign-in,
-with `/sign-in`, `/sign-up`, and `/` configured as their website paths. The
-website SDK sends successful sign-in and sign-up to `/account` by default.
+Use a dedicated Clerk application. Enable GitHub and Google for sign-up and
+sign-in. Configure `/sign-in`, `/sign-up` and the website root. The SDK sends
+users to `/account` after authentication by default.
 
-| Instance    | ID                                | AWS SSM parameter prefix   |
-| ----------- | --------------------------------- | -------------------------- |
-| Development | `ins_example` | `/mar/website/`            |
-| Production  | `ins_example` | `/mar/website/production/` |
-
-Each prefix contains `clerk-publishable-key` and a `clerk-secret-key`
-**SecureString** in account `555566667777`, region `us-east-1`. The default
-Hosting template parameter path still selects the development secret for
-temporary-URL qualification. For the production domain, supply the production
-publishable key and set `ClerkSecretParameter` to
-`/mar/website/production/clerk-secret-key` together.
-
-Production Clerk domain and provider credentials are configured. Qualify both
-actual sign-in flows on the deployed website before public launch. These CNAME
-records are managed in the Cloudflare Free zone; the Host column is relative to
-`multiagentreviewer.com`.
-Keep Clerk records **DNS only**, with proxying disabled. Preserve existing records.
-
-| Host              | Target                              |
-| ----------------- | ----------------------------------- |
-| `clerk`           | `frontend-api.clerk.services`       |
-| `accounts`        | `accounts.clerk.services`           |
-| `clkmail`         | `mail.psv4dkhck0qt.clerk.services`  |
-| `clk._domainkey`  | `dkim1.psv4dkhck0qt.clerk.services` |
-| `clk2._domainkey` | `dkim2.psv4dkhck0qt.clerk.services` |
-
-DNS is hosted in Cloudflare account `example-identifier`, the
-same account used by Example Service. MAR zone `example-identifier`
-has assigned nameservers `princess.ns.cloudflare.com` and
-`wells.ns.cloudflare.com`; all five records were checked on both servers.
-Spaceship remains the registrar; the website uses Amplify Hosting.
-
-The nameserver change was saved in Spaceship on October 8, 2026. Both checked
-`.com` registry servers and the Cloudflare and Google public resolvers now
-return the assigned Cloudflare nameservers. All five CNAME records were also
-verified directly on both assigned servers. Cloudflare is **active**. Clerk DNS,
-certificate, email DNS, and provider credential checks are complete. Actual
-website sign-in must be qualified separately from these configuration checks.
-
-DNSSEC was disabled for the migration. The old DS record is absent from the
-checked parent and public resolvers; the user explicitly chose to switch
-immediately rather than wait for all possible cached copies to expire. Restore
-DNSSEC through Cloudflare and publish its DS record through Spaceship after
-the new delegation has propagated. See
-[Cloudflare's migration guidance](https://developers.cloudflare.com/dns/zone-setups/full-setup/setup/).
-
-The separate MAR production OAuth providers are configured:
-
-- **GitHub:** the dedicated **Multi-Agent Reviewer** OAuth application is
-  registered under `conn-castle`, application ID `1000000`, with homepage
-  `https://multiagentreviewer.com` and authorization callback
-  `https://clerk.multiagentreviewer.com/v1/oauth_callback`. Its client ID is
-  `Ov23li0TX4SVLsZcnvo7`. Its dedicated client credentials are configured in
-  the production Clerk instance, and the saved connection is enabled for
-  sign-up and sign-in. CLI readback verifies the expected client ID and a
-  stored secret; only the GitHub credential fields changed. The approved MAR
-  logo is saved on the OAuth app and verified after reloading.
-  Website sign-in does not require repository permissions.
-- **Google:** the dedicated project `example-website-project` (number
-  `123456789012`) is owned by `operator@example.com`. Its consent configuration
-  is named Multi-Agent Reviewer with an external audience. A Web application
-  client named MAR Website Production was created with origin
-  `https://multiagentreviewer.com` and redirect URI
-  `https://clerk.multiagentreviewer.com/v1/oauth_callback`. Its client ID is
-  `123456789012-example.apps.googleusercontent.com`.
-  Its credentials are saved in production Clerk; native CLI readback verifies
-  the client ID and stored secret, with only the Google credential fields changed.
-  The Google client has one enabled secret. Retain only the basic `openid`, email,
-  and profile scopes. Before public launch, publish the
-  finished privacy policy, complete Google branding requirements, and set the
-  audience publishing status to **In production**. Add the `www` origin only
-  if Hosting also serves that hostname.
+Keep each instance's publishable key paired with its secret. Configure
+`ClerkSecretParameter` with the path to the matching SSM SecureString in the
+Hosting account and region. For production, use the production publishable key
+and `/mar/website/production/clerk-secret-key` together. Configure the DNS
+records shown by Clerk, complete provider branding and consent checks, and
+verify the callback URLs against the deployed domain.
 
 See Clerk's [GitHub](https://clerk.com/docs/guides/configure/auth-strategies/social-connections/github)
 and [Google](https://clerk.com/docs/guides/configure/auth-strategies/social-connections/google)
@@ -390,42 +314,24 @@ ID on the form. An SES timeout may mean the message was accepted without a
 response, so the UI reports an unconfirmed send rather than claiming that
 nothing was delivered.
 
-## Current implementation boundary
-
-The website is deployed at [multiagentreviewer.com](https://multiagentreviewer.com)
-from the `website-preview` branch, in the dedicated production account
-`555566667777`, region `us-east-1`. It shows coming soon by default; open
-[preview](https://multiagentreviewer.com/?preview=1) to see the approved marketing
-pages, sample reviews, installation with its use declaration, contact form,
-and Clerk account routes. [Close preview](https://multiagentreviewer.com/?preview=0)
-returns to coming soon.
-
-The deployed HTTP and native browser checks cover the gate, responsive layout,
-preview activation and clearing, cache isolation, request-time SSM credentials,
-contact origin/input validation, and production GitHub/Google sign-in screens.
-Both Clerk instances use dedicated MAR credentials stored separately in SSM.
-Complete actual OAuth flows and confirm contact-email delivery before public
-launch. In this account's SES sandbox, the configured contact recipient must be
-verified. Google public-launch configuration and DNSSEC restoration remain
-separate prerequisites described above.
+## Browser installation
 
 Browser installation is implemented through Clerk-authorized private downloads
 and customer-approved AWS infrastructure. The handoff stays unavailable until
 the operator configures a qualified release; see [browser installation](../docs/browser-installation.md)
 for the API boundary, distribution setup, recovery and required live qualification.
 The website receives no customer AWS role or provider/repository credentials.
-Download authorization does not begin a trial. Stripe checkout, licensing
-admission and the PR dashboard remain deferred.
+Download authorization does not begin a trial.
 
 ## Server-authenticated public GitHub profiles (interface5)
 
 The server uses HTTP Basic with the existing MAR OAuth application client
-`Ov23li0TX4SVLsZcnvo7` (app 1000000) for public profile selection and the scoped
+for public profile selection and the scoped
 installation profile endpoint. Google website sign-in remains supported. Never
 substitute Clerk user OAuth tokens, a personal token, customer App credentials or
 an unauthenticated fallback.
 
-`MAR_GITHUB_OAUTH_CLIENT_ID` is the public client ID above.
+`MAR_GITHUB_OAUTH_CLIENT_ID` must match the public client ID pinned in `lib/github-public.ts`.
 `MAR_GITHUB_OAUTH_SECRET_PARAMETER` names a vendor SSM **SecureString**, defaulting
 to `/mar/website/production/github-oauth-client-secret`. Hosting compute may read
 only that parameter in addition to the existing Clerk parameter. The runtime
@@ -450,9 +356,9 @@ Clerk consumers.
 From the `website` directory, set only the nonsecret expected stack configuration:
 
 ```sh
-export MAR_AWS_ACCOUNT_ID=555566667777
+export MAR_AWS_ACCOUNT_ID="${MAR_VENDOR_ACCOUNT_ID:?Set the 12-digit vendor account ID}"
 export MAR_AWS_REGION=us-east-1
-export MAR_GITHUB_OAUTH_CLIENT_ID=Ov23li0TX4SVLsZcnvo7
+export MAR_GITHUB_OAUTH_CLIENT_ID="${MAR_GITHUB_OAUTH_CLIENT_ID:?Set the pinned public client ID}"
 export MAR_GITHUB_OAUTH_SECRET_PARAMETER=/mar/website/production/github-oauth-client-secret
 ```
 
@@ -490,7 +396,8 @@ timeout -k 30s 90s npm run credentials:check
 Every invocation verifies the account and freshly decrypts SSM without the runtime
 cache. Returned ARN, parameter name, region/account binding, SecureString type,
 positive version and secret format must match. The real bounded, nonredirecting
-request to `https://api.github.com/user/350756` uses the same authenticated runtime
+request to `https://api.github.com/user/{id}` uses the configured probe ID
+(`MAR_GITHUB_PROBE_USER_ID`, default `583231`). It uses the same authenticated runtime
 transport and requires the exact public `User` ID plus a `core` rate-limit quota of
 at least 5000. An anonymous HTTP 200 with quota 60 fails. Rejected, revoked, denied,
 malformed, rate-limited or unavailable responses block deployment, with safe retry

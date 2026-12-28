@@ -21,7 +21,6 @@
 - [Data design](docs/data-design.md)
 - [Security policy](SECURITY.md)
 - [License](LICENSE)
-- [Historical reports](docs/history/README.md)
 - [North Star](NORTH_STAR.md) — user-owned product direction
 
 ## Application
@@ -60,10 +59,8 @@
 ## Development-agent configuration
 
 - [.agent-layer/instructions](.agent-layer/instructions/) — instruction sources;
-  repository conventions belong in `04_conventions.md`. `NORTH_STAR.md` and
-  `00_rules.md` are user-owned and must not be edited by agents.
+  repository conventions belong in `04_conventions.md`. Only the owner may edit `NORTH_STAR.md`.
 - [.agent-layer/skills](.agent-layer/skills/) — canonical workflow skills.
-- [docs/agent-layer](docs/agent-layer/) — durable development context and work lists.
 - `.agent-layer/tmp/` — ignored agent-only plans, prototypes and investigation artifacts.
 
 Run `al sync` to generate client instruction/skill projections. Generated client

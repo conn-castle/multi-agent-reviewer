@@ -1,0 +1,4 @@
+interface:
+  display_name: "Request Human HTML Review"
+  short_description: "Annotate local HTML or an authorized live application"
+  default_prompt: "Use $request-human-html-review to collect my comments on local HTML, a loopback app, or an authorized live application."

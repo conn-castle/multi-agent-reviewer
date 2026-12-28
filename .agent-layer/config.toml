@@ -1,0 +1,142 @@
+# Everyday setup:
+# - Use `al wizard` for most changes.
+# - Usually you only need to toggle agent/server `enabled` values.
+# - Leave advanced fields as-is unless you have a specific need.
+
+[approvals]
+mode = "yolo"
+
+[agents.antigravity]
+enabled = true
+model = "Gemini 4 Neon (High)"
+
+[agents.claude]
+disable_question_tool = true
+enabled = true
+local_config_dir = true
+model = "opus"
+reasoning_effort = "high" # low | medium | high | xhigh | max (custom values pass through with a warning)
+statusline = true
+
+[agents.claude_vscode]
+enabled = false
+
+[agents.codex]
+enabled = true
+local_config_dir = true
+model = "gpt-6.2-sol"
+reasoning_effort = "high" # codex only
+statusline = true
+
+[agents.codex.agent_specific]
+model_fallback = false
+
+[agents.codex.agent_specific.features]
+apps = false
+browser_use = false
+computer_use = false
+in_app_browser = false
+plugins = false
+prevent_idle_sleep = true
+
+[agents.codex.agent_specific.tui]
+whimsy = false
+
+[agents.vscode]
+enabled = false
+
+[agents.copilot_cli]
+enabled = false
+
+[agents.grok]
+local_config_dir = true
+disable_memory = true # force --no-memory / GROK_MEMORY=0
+enabled = true
+model = "grok-4.7"
+reasoning_effort = "xhigh" # none | minimal | low | medium | high | xhigh | max
+
+[agents.muse]
+enabled = true
+model = "muse-wonder-1.0"
+reasoning_effort = "high" # none | minimal | low | medium | high | xhigh | max | ultra
+
+[mcp]
+
+[warnings]
+instruction_token_threshold = 10000
+mcp_schema_tokens_server_threshold = 20000
+mcp_schema_tokens_total_threshold = 30000
+mcp_server_threshold = 15
+mcp_server_tools_threshold = 25
+mcp_tools_total_threshold = 60
+noise_mode = 'default'
+version_update_on_sync = true
+
+[dispatch]
+max_depth = 3
+mcp_tool_timeout_minutes = 40
+mcp_wait_timeout_minutes = 30
+
+[notifications]
+chime = true
+
+[skills]
+
+[agents]
+
+[agents.claude.agent_specific]
+autoMemoryEnabled = false
+cleanupPeriodDays = 3650
+outputStyle = 'Concise'
+
+[agents.claude.agent_specific.env]
+CLAUDE_CODE_AUTO_CONNECT_IDE = "false"
+ENABLE_CLAUDEAI_MCP_SERVERS = "false"
+
+[agents.claude.agent_specific.enabledPlugins]
+"cowork-plugin-management@synced" = false
+"design@synced" = false
+"engineering@synced" = false
+"enterprise-search@synced" = false
+"finance@synced" = false
+"legal@synced" = false
+"marketing@synced" = false
+"operations@synced" = false
+"product-management@synced" = false
+"productivity@synced" = false
+"sales@synced" = false
+
+[[instructions.imports]]
+repository = 'https://github.com/nicholasjconn/skills.git'
+selectors = [
+  'instructions/memory.md',
+]
+order = 10
+[[instructions.local]]
+selectors = ['02_release-policy.md']
+order = 20
+
+[[instructions.local]]
+selectors = ['03_dispatch-completion.md']
+order = 30
+
+[[instructions.local]]
+selectors = ['04_conventions.md']
+order = 40
+
+[[skills.imports]]
+repository = 'https://github.com/nicholasjconn/skills'
+selectors = ['skills/tools/request-human-html-review']
+
+[[skills.imports]]
+repository = 'https://github.com/nicholasjconn/skills.git'
+selectors = [
+  'skills/tools/find-docs',
+  'skills/development/implement',
+  'skills/development/ship-pr',
+  'skills/development/auto-skill-loop',
+  'skills/development/audit-documentation',
+  'skills/development/audit-memory',
+  'skills/development/audit-tests',
+  'skills/development/interface-audit',
+]

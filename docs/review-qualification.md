@@ -336,8 +336,7 @@ settings, coverage, and recovery cases. Use the production public boundaries
 and controlled external protocol responses. The retained normalization corpus and
 provenance are indexed in
 [retained-audit.md](../internal/findings/testdata/retained-audit.md); current
-admission/recovery cases live with their boundary tests. Historical run reports
-are [indexed separately](history/README.md), not qualification instructions.
+admission/recovery cases live with their boundary tests.
 
 ## Antigravity renderer stall containment
 

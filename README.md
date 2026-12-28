@@ -108,5 +108,4 @@ Start with the [online user guide](https://multiagentreviewer.com/docs) or the
 - [Terms of Service](https://multiagentreviewer.com/terms) · [Privacy Policy](https://multiagentreviewer.com/privacy) · [Contact](https://multiagentreviewer.com/contact)
 - [Repository map](TOC.md)
 
-The [North Star](NORTH_STAR.md) defines the product's direction. Dated run reports
-are indexed separately as [historical evidence](docs/history/README.md).
+The [North Star](NORTH_STAR.md) defines the product's direction.

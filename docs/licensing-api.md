@@ -149,7 +149,7 @@ own.
 The customer reports once a minute during installation, retries outages without
 blocking deployment, and stops after acknowledged AWS completion. Terminal AWS
 completion does not imply provider readiness or licensing connection. See
-[browser installation](browser-installation.md#automatic-status-and-one-installation-per-aws-account-interface5)
+[browser installation](browser-installation.md#automatic-status-and-one-installation-per-aws-account)
 for uniqueness, ordering, stale display and cleanup constraints.
 This is an explicitly approved exception to the earlier outbound boundary;
 periodic review telemetry remains outside it.

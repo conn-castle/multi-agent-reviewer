@@ -65,7 +65,7 @@ async function renderModule(entry: string, pathname = "/") {
 }
 
 const forbiddenPersonalOrPlaceholderPattern =
-  /not published yet|not available yet|being prepared|operator@example|350756|nicholasjconn|333344445555|111122223333|222233334444|555566667777/i;
+  /not published yet|not available yet|being prepared|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b\d{6,}\b|github\.com\/[\w-]+\/?(?:["\x27\s<]|$)/i;
 
 test("privacy page renders full customer-AWS boundary and vendor data disclosures without placeholders or personal literals", async () => {
   const mod = await renderModule("app/privacy/page.tsx");

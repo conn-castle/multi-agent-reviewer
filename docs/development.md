@@ -300,9 +300,3 @@ building that worker; without them it compiles but refuses to install or update.
 `scripts/package-release.mjs` does both and records the package hashes in
 `release.json`. The worker must stay within 128 MiB, which the publisher and
 the updater enforce.
-
-## Historical observations
-
-[Dated reports](history/README.md) preserve incident and live validation evidence.
-A report from a previous deployment is not current readiness. Canonical commands,
-contracts, and required release policy belong in these guides and source tooling.
