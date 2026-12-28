@@ -15,6 +15,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewhistory"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
 )
 
@@ -452,7 +453,7 @@ func DeriveExecutionEnd(ex *sfn.DescribeExecutionOutput, history *ExecutionHisto
 		case status == types.ExecutionStatusFailed && (code == "resume_canary_target_rejected" || code == "invalid_admission_result"):
 			record.Admission = &code
 		case status != types.ExecutionStatusSucceeded:
-			states := admissionStates(events[attempt:])
+			states := reviewhistory.TaskStates(events[attempt:], admissionStage)
 			admission := states["Admission"]
 			if states["Prepare"] == "" {
 				switch {
@@ -638,7 +639,7 @@ type controlHistoryEvent struct {
 }
 
 func projectControlHistory(history []types.HistoryEvent, providers []cloudstage.ProviderWork) []controlHistoryEvent {
-	iterations := mapIterations(history)
+	reviewers := reviewhistory.Reviewers(history, providers)
 	events := make([]controlHistoryEvent, 0, len(history))
 	for _, e := range history {
 		name := ""
@@ -648,7 +649,7 @@ func projectControlHistory(history []types.HistoryEvent, providers []cloudstage.
 			name = aws.ToString(e.StateExitedEventDetails.Name)
 		}
 		instance := ""
-		if p, ok := iterationReviewer(iterations, e, providers); ok {
+		if p := reviewers[e.Id]; p != nil {
 			instance = p.ReviewerKey()
 		}
 		events = append(events, controlHistoryEvent{e.Id, e.PreviousEventId, string(e.Type), e.Timestamp, name, instance})
@@ -656,88 +657,7 @@ func projectControlHistory(history []types.HistoryEvent, providers []cloudstage.
 	return events
 }
 
-// mapIterations attributes events to their Map iteration by ancestry rather
-// than interleaved event order. Parents always precede children in history.
-// Events after an iteration or the Map state ends belong to no iteration.
-func mapIterations(events []types.HistoryEvent) map[int64]int {
-	index := make(map[int64]int, len(events))
-	for _, event := range events {
-		switch event.Type {
-		case types.HistoryEventTypeMapIterationStarted:
-			if detail := event.MapIterationStartedEventDetails; detail != nil {
-				index[event.Id] = int(detail.Index)
-			}
-			continue
-		case types.HistoryEventTypeMapIterationSucceeded, types.HistoryEventTypeMapIterationFailed, types.HistoryEventTypeMapIterationAborted,
-			types.HistoryEventTypeMapStateExited, types.HistoryEventTypeMapStateSucceeded, types.HistoryEventTypeMapStateFailed, types.HistoryEventTypeMapStateAborted:
-			continue
-		}
-		if i, ok := index[event.PreviousEventId]; ok && event.PreviousEventId < event.Id {
-			index[event.Id] = i
-		}
-	}
-	return index
-}
-
-// iterationReviewer names the selected instance of an event inside a Map iteration.
-func iterationReviewer(iterations map[int64]int, event types.HistoryEvent, selected []cloudstage.ProviderWork) (cloudstage.ProviderWork, bool) {
-	i, ok := iterations[event.Id]
-	if !ok || i < 0 || i >= len(selected) {
-		return cloudstage.ProviderWork{}, false
-	}
-	return selected[i], true
-}
-
-// admissionStates follows ReviewStatus's task-state ancestry for the two
-// states that determine whether the execution ended before admission.
-func admissionStates(events []types.HistoryEvent) map[string]string {
-	byID := make(map[int64]types.HistoryEvent, len(events))
-	states := map[string]string{}
-	for _, event := range events {
-		byID[event.Id] = event
-		if (event.Type == types.HistoryEventTypeTaskStateEntered || event.Type == types.HistoryEventTypeWaitStateEntered) && event.StateEnteredEventDetails != nil {
-			if name := stageName(aws.ToString(event.StateEnteredEventDetails.Name)); name != "" {
-				states[name] = "running"
-			}
-		}
-		status := ""
-		switch event.Type {
-		case types.HistoryEventTypeTaskScheduled:
-			// An ASL retry schedules a new attempt without entering the task
-			// state again. Do not retain the previous attempt's failure while
-			// the retry is launching or running.
-			status = "running"
-		case types.HistoryEventTypeTaskSucceeded:
-			status = "success"
-		case types.HistoryEventTypeTaskFailed, types.HistoryEventTypeTaskStartFailed, types.HistoryEventTypeTaskSubmitFailed:
-			status = "failed"
-		case types.HistoryEventTypeTaskTimedOut:
-			status = "timed_out"
-		}
-		if status == "" {
-			continue
-		}
-		for prior := event.PreviousEventId; prior > 0; {
-			parent, ok := byID[prior]
-			if !ok {
-				break
-			}
-			if parent.Type == types.HistoryEventTypeTaskStateEntered && parent.StateEnteredEventDetails != nil {
-				if name := stageName(aws.ToString(parent.StateEnteredEventDetails.Name)); name != "" {
-					states[name] = status
-				}
-				break
-			}
-			if parent.PreviousEventId >= prior {
-				break
-			}
-			prior = parent.PreviousEventId
-		}
-	}
-	return states
-}
-
-func stageName(name string) string {
+func admissionStage(_ int64, name string) string {
 	switch {
 	case strings.HasSuffix(name, "Admission"):
 		return "Admission"

@@ -130,6 +130,7 @@ func TestDeriveExecutionEndRecordsAWSFacts(t *testing.T) {
 		{types.ExecutionStatusFailed, "provider_reconciliation_failed", "one or more provider outcomes could not be authoritatively reconciled", "", ""},
 		{types.ExecutionStatusTimedOut, "States.Timeout", "private timeout payload", "", ""},
 		{types.ExecutionStatusAborted, "States.TaskFailed", "private cancellation payload", "", ""},
+		{types.ExecutionStatusAborted, "", "", "", "admission_aborted"},
 		{types.ExecutionStatusSucceeded, "", "", `"duplicate_head"`, "duplicate_head"},
 		{types.ExecutionStatusSucceeded, "", "", `"no_changes"`, "no_changes"},
 		{types.ExecutionStatusSucceeded, "", "", `"review_limit_reached"`, "review_limit_reached"},
@@ -143,12 +144,17 @@ func TestDeriveExecutionEndRecordsAWSFacts(t *testing.T) {
 		t.Run(string(tc.status)+tc.admission, func(t *testing.T) {
 			d := endDescription(t, tc.status, executionARN, testInput())
 			history := endHistory(tc.status)
-			if tc.admission != "" {
+			if tc.admission == "admission_aborted" {
+				// Scheduling a retry makes Admission active again without another entry.
+				history = []types.HistoryEvent{history[0], entered(2, "Admission"),
+					ended(3, 2, types.HistoryEventTypeTaskSubmitFailed), ended(4, 3, types.HistoryEventTypeTaskScheduled),
+					{Id: 5, PreviousEventId: 4, Type: types.HistoryEventTypeExecutionAborted, Timestamp: &endStop}}
+			} else if tc.admission != "" {
 				history = []types.HistoryEvent{history[0], entered(2, "Admission"),
 					{Id: 3, PreviousEventId: 2, Type: history[len(history)-1].Type, Timestamp: &endStop}}
 			}
 			history = terminalFacts(history, tc.errorCode, tc.cause, tc.output)
-			record, err := deriveEnd(d, endPages(history, 6))
+			record, err := deriveEnd(d, endPages(history, 3))
 			if err != nil {
 				t.Fatal(err)
 			}
