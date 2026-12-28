@@ -477,21 +477,3 @@ func CheckEpoch(table string, epoch int64) types.TransactWriteItem {
 	check.ConditionCheck.ExpressionAttributeValues[":epoch"] = N(epoch)
 	return check
 }
-func (s Store) Epoch(ctx context.Context) (int64, error) {
-	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key(Control), ConsistentRead: aws.Bool(true)})
-	if e != nil {
-		return 0, e
-	}
-	if out == nil {
-		return 0, errors.New("retained admission epoch response is empty")
-	}
-	value, ok := out.Item["admission_epoch"].(*types.AttributeValueMemberN)
-	if !ok {
-		return 0, errors.New("retained admission epoch is uninitialized")
-	}
-	epoch, e := strconv.ParseInt(value.Value, 10, 64)
-	if e != nil || epoch < 0 {
-		return 0, errors.New("retained admission epoch is invalid")
-	}
-	return epoch, nil
-}

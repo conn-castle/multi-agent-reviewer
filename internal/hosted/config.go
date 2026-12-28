@@ -3,22 +3,13 @@ package hosted
 import (
 	"context"
 	"encoding/json"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"os"
 	"strconv"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	"github.com/aws/aws-sdk-go-v2/service/ecs"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 const OutputsParameter = "/multi-agent-reviewer/hosted/outputs"
@@ -49,57 +40,12 @@ type Outputs struct {
 	Auth                        map[string]AuthTask `json:"auth"`
 }
 
-type Clients struct {
-	Barrier maintenance.API
-	Store   artifacts.Store
-	Dynamo  reviewsettings.DynamoAPI
-	SSM     SSMAPI
-	SFN     SFNAPI
-	ECS     ECSAPI
-}
-
-type SSMAPI interface {
+// ParameterReader reads the deployed configuration parameters.
+type ParameterReader interface {
 	GetParameter(ctx context.Context, params *ssm.GetParameterInput, optFns ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
-	PutParameter(ctx context.Context, params *ssm.PutParameterInput, optFns ...func(*ssm.Options)) (*ssm.PutParameterOutput, error)
-	DeleteParameter(ctx context.Context, params *ssm.DeleteParameterInput, optFns ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error)
 }
 
-type SFNAPI interface {
-	ListExecutions(ctx context.Context, params *sfn.ListExecutionsInput, optFns ...func(*sfn.Options)) (*sfn.ListExecutionsOutput, error)
-	StartExecution(ctx context.Context, params *sfn.StartExecutionInput, optFns ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error)
-	DescribeExecution(ctx context.Context, params *sfn.DescribeExecutionInput, optFns ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error)
-}
-
-type ECSAPI interface {
-	RunTask(ctx context.Context, params *ecs.RunTaskInput, optFns ...func(*ecs.Options)) (*ecs.RunTaskOutput, error)
-	StopTask(ctx context.Context, params *ecs.StopTaskInput, optFns ...func(*ecs.Options)) (*ecs.StopTaskOutput, error)
-	ListTasks(ctx context.Context, params *ecs.ListTasksInput, optFns ...func(*ecs.Options)) (*ecs.ListTasksOutput, error)
-	DescribeTasks(ctx context.Context, params *ecs.DescribeTasksInput, optFns ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error)
-}
-
-func LoadClients(ctx context.Context) (Clients, error) {
-	cfg, err := awsbody.LoadConfig(ctx)
-	if err != nil {
-		// The SDK text can name profiles and file paths; only the MAR
-		// message is rendered, and the cause stays reachable.
-		return Clients{}, failure.Wrap("AWS configuration could not be loaded; check AWS_PROFILE and the shared AWS config and credentials files", err)
-	}
-	if strings.TrimSpace(cfg.Region) == "" {
-		return Clients{}, failure.New("AWS region is not configured; set AWS_REGION or the profile's region")
-	}
-	barrier := dynamodb.NewFromConfig(cfg)
-	cfg = maintenance.Configure(cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))
-	return Clients{
-		Barrier: barrier,
-		Store:   &artifacts.S3{Client: s3.NewFromConfig(cfg)},
-		Dynamo:  dynamodb.NewFromConfig(cfg),
-		SSM:     ssm.NewFromConfig(cfg),
-		SFN:     sfn.NewFromConfig(cfg),
-		ECS:     ecs.NewFromConfig(cfg),
-	}, nil
-}
-
-func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
+func LoadOutputs(ctx context.Context, api ParameterReader) (Outputs, error) {
 	out, err := api.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(OutputsParameter)})
 	if err != nil {
 		return Outputs{}, serviceFailure(ctx, "hosted operational configuration could not be read", "SSM", "GetParameter", OutputsParameter, err)
@@ -149,7 +95,7 @@ func LoadOutputs(ctx context.Context, api SSMAPI) (Outputs, error) {
 	}, nil
 }
 
-func LoadDeployment(ctx context.Context, api SSMAPI, parameter string) (deployment.Snapshot, error) {
+func LoadDeployment(ctx context.Context, api ParameterReader, parameter string) (deployment.Snapshot, error) {
 	if api == nil || parameter != deployment.Parameter {
 		return deployment.Snapshot{}, failure.New("deployment snapshot parameter configuration is invalid")
 	}

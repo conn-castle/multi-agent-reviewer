@@ -5,10 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -23,7 +21,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -51,12 +48,10 @@ func readWriter(t *testing.T, store Store, id string) map[string]string {
 	return row
 }
 
-// The explicit hosted path runs with ordinary operator SDK clients; no lifecycle
-// environment middleware is necessary to retain and resolve its launch request.
-func TestHostedDefinitiveStartRejectionDoesNotBlockDrain(t *testing.T) {
+func TestConfiguredExecutionRejectionDoesNotBlockDrain(t *testing.T) {
 	for _, code := range []string{"AccessDeniedException", "InvalidExecutionInput"} {
 		t.Run(code, func(t *testing.T) {
-			store, api := localStore(t)
+			store, _ := localStore(t)
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -67,15 +62,15 @@ func TestHostedDefinitiveStartRejectionDoesNotBlockDrain(t *testing.T) {
 			}))
 			defer server.Close()
 			machine := "arn:aws:states:us-east-1:111122223333:stateMachine:review"
-			started, e := hosted.Start(context.Background(), hosted.StartOptions{Fixture: true, Bucket: "fixture-bucket"}, hosted.Clients{Barrier: api, SFN: sfn.NewFromConfig(syntheticConfig(server.URL))}, hosted.Outputs{LifecycleTable: store.Table, FixtureStateMachineArn: machine})
-			if e == nil || started.RunID == "" || calls.Load() != 1 {
-				t.Fatalf("real rejected native start not reached: %+v %v calls=%d", started, e, calls.Load())
+			cfg := maintenance.Configure(syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), store.Table)
+			cfg.BaseEndpoint = aws.String(server.URL)
+			client := sfn.NewFromConfig(cfg)
+			_, e := client.StartExecution(context.Background(), &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String("rejected"), Input: aws.String(`{"run_id":"exact-input"}`)})
+			if e == nil || calls.Load() != 1 {
+				t.Fatalf("real rejected native start not reached: %v calls=%d", e, calls.Load())
 			}
-			arn := executionARNForTest(machine, started.RunID)
-			sum := sha256.Sum256([]byte(arn))
-			id := "sfn-" + hex.EncodeToString(sum[:])
-			row := readWriter(t, store, id)
-			if row["launch_state"] != "rejected" || row["rejection_code"] != code || !strings.Contains(row["launch_request"], started.RunID) || row["pin"] == "" {
+			row := readWriter(t, store, maintenance.ExecutionWriterID(executionARNForTest(machine, "rejected")))
+			if row["launch_state"] != "rejected" || row["rejection_code"] != code || !strings.Contains(row["launch_request"], "exact-input") || row["pin"] == "" {
 				t.Fatalf("no authoritative exact rejection receipt: %+v", row)
 			}
 			writers, e := store.Barrier().Writers(context.Background())
@@ -169,27 +164,8 @@ func TestConfiguredECSLaunchPersistsDefinitiveNoTaskRejectionAndKeepsPartialLaun
 	for _, scenario := range []string{"denied", "failures", "partial", "invalid"} {
 		t.Run(scenario, func(t *testing.T) {
 			store, _ := localStore(t)
-			endpoint, _ := url.Parse(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT"))
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasPrefix(r.Header.Get("X-Amz-Target"), "DynamoDB_") {
-					forward := r.Clone(r.Context())
-					forward.RequestURI = ""
-					forward.URL.Scheme, forward.URL.Host = endpoint.Scheme, endpoint.Host
-					res, e := http.DefaultClient.Do(forward)
-					if e != nil {
-						t.Error(e)
-						w.WriteHeader(500)
-						return
-					}
-					defer res.Body.Close()
-					for k, v := range res.Header {
-						w.Header()[k] = v
-					}
-					w.WriteHeader(res.StatusCode)
-					_, _ = io.Copy(w, res.Body)
-					return
-				}
 				calls.Add(1)
 				w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 				switch scenario {
@@ -203,7 +179,9 @@ func TestConfiguredECSLaunchPersistsDefinitiveNoTaskRejectionAndKeepsPartialLaun
 				}
 			}))
 			defer server.Close()
-			client := ecs.NewFromConfig(maintenance.Configure(syntheticConfig(server.URL), store.Table))
+			cfg := maintenance.Configure(syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), store.Table)
+			cfg.BaseEndpoint = aws.String(server.URL)
+			client := ecs.NewFromConfig(cfg)
 			request := &ecs.RunTaskInput{Cluster: aws.String("cluster"), TaskDefinition: aws.String("auth:1"), ClientToken: aws.String(strings.Repeat("c", 64)), Overrides: &et.TaskOverride{ContainerOverrides: []et.ContainerOverride{{Name: aws.String("host")}}}}
 			if scenario == "invalid" {
 				request.NetworkConfiguration = &et.NetworkConfiguration{AwsvpcConfiguration: &et.AwsVpcConfiguration{}}

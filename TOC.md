@@ -43,7 +43,7 @@
 | [internal/findings](internal/findings/)                     | Normalize and Consolidate, source validation, and deterministic rendering                        |
 | [internal/stage](internal/stage/)                           | Shared immutable handoffs for container stage execution                                          |
 | [internal/cloudstage](internal/cloudstage/)                 | Production stage entrypoints and native login tasks                                              |
-| [internal/hosted](internal/hosted/)                         | Execution input construction and hosted workflow start helpers                                   |
+| [internal/hosted](internal/hosted/)                         | Execution input construction and deployed configuration readers                                  |
 | [internal/authhandoff](internal/authhandoff/)               | Attempt-bound encrypted browser login handoff                                                    |
 | [internal/githubapp](internal/githubapp/)                   | GitHub App JWT and installation tokens                                                           |
 | [internal/githubcli](internal/githubcli/)                   | Credential-safe GitHub CLI calls                                                                 |

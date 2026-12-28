@@ -357,7 +357,7 @@ func (h Handler) freezeReviewMode(ctx context.Context, repo Repository, pull int
 		}
 		input.LifecycleEpoch = state.AdmissionEpoch
 	}
-	snapshot, err := hosted.LoadDeployment(ctx, h.Reviews.Clients.SSM, outputs.DeploymentParameter)
+	snapshot, err := hosted.LoadDeployment(ctx, h.Reviews.Parameters, outputs.DeploymentParameter)
 	if err != nil {
 		return Record{}, err
 	}

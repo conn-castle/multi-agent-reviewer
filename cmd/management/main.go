@@ -301,7 +301,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 			}
 			return *out.Parameter.Value, nil
 		}}
-		h.Reviews = &management.ReviewService{History: &postgres.History{API: rdsdata.NewFromConfig(cfg), Cluster: getenv("MAR_HISTORY_CLUSTER_ARN"), Secret: getenv("MAR_HISTORY_SECRET_ARN")}, Executions: executions, Artifacts: artifactsStore, Pulls: pulls, Bucket: getenv("MAR_REVIEW_BUCKET"), Machine: reviewMachine, Outputs: func(ctx context.Context) (hosted.Outputs, error) { return hosted.LoadOutputs(ctx, p) }, Clients: hosted.Clients{Store: artifactsStore, SSM: p, SFN: executions, Dynamo: store.API}}
+		h.Reviews = &management.ReviewService{History: &postgres.History{API: rdsdata.NewFromConfig(cfg), Cluster: getenv("MAR_HISTORY_CLUSTER_ARN"), Secret: getenv("MAR_HISTORY_SECRET_ARN")}, Executions: executions, Artifacts: artifactsStore, Pulls: pulls, Bucket: getenv("MAR_REVIEW_BUCKET"), Machine: reviewMachine, Outputs: func(ctx context.Context) (hosted.Outputs, error) { return hosted.LoadOutputs(ctx, p) }, Parameters: p}
 		h.Reviews.Claims = &reviewprogress.DynamoStore{API: appDynamo, Table: table}
 	}
 	if machine := getenv("MAR_CATALOG_MACHINE"); machine != "" {

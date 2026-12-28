@@ -22,8 +22,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/smithy-go/middleware"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
-	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
-	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
@@ -211,25 +209,6 @@ func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(
 	}
 }
 
-func TestHostedPreparationFailureDoesNotRegisterAnExecutionThatNeverLaunched(t *testing.T) {
-	store, api := localStore(t)
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-		w.WriteHeader(400)
-		fmt.Fprint(w, `{"__type":"ParameterNotFound","message":"synthetic deployment missing"}`)
-	}))
-	defer server.Close()
-	_, e := hosted.Start(context.Background(), hosted.StartOptions{Repository: "acme/widget", PullNumber: 1, Bucket: "fixture-bucket"}, hosted.Clients{Barrier: api, SSM: ssm.NewFromConfig(syntheticConfig(server.URL))}, hosted.Outputs{LifecycleTable: store.Table, StateMachineArn: "arn:aws:states:us-east-1:111122223333:stateMachine:review", DeploymentParameter: deployment.Parameter})
-	if e == nil || calls.Load() != 1 {
-		t.Fatalf("preparation failure boundary not reached: %v calls=%d", e, calls.Load())
-	}
-	writers, e := store.Barrier().Writers(context.Background())
-	if e != nil || len(writers) != 0 {
-		t.Fatalf("failed preparation registered a never-launched execution: %+v %v", writers, e)
-	}
-}
 func TestReplayResumesAfterTheLastAttemptWhenAnInvocationIsInterrupted(t *testing.T) {
 	store, _ := localStore(t)
 	for n := 1; n <= 3; n++ {
