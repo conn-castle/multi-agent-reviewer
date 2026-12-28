@@ -1843,6 +1843,9 @@ func TestStartTrialDirectDenialsAndIdempotencyConflict(t *testing.T) {
 		{"sync_403_disconnected", 403, "installation_disconnected", true, false, "disconnected", false, "denied", true},
 		{"sync_409_use_required", 409, "use_required", true, false, "use_required", false, "denied", false},
 		{"sync_409_idempotency_conflict", 409, "idempotency_conflict", true, false, "license_error", true, "license", false},
+		// A trial started on another account is refused and stays pending.
+		{"live_200_other_account", 200, "", false, false, "license_account_mismatch", true, "license", false},
+		{"sync_200_other_account", 200, "", true, false, "license_error", true, "license", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1852,6 +1855,15 @@ func TestStartTrialDirectDenialsAndIdempotencyConflict(t *testing.T) {
 				case "/api/license":
 					json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"})
 				case "/api/license/trial-start":
+					if tc.startStatus == 200 {
+						var body struct {
+							StartedAt time.Time `json:"started_at"`
+						}
+						_ = json.NewDecoder(r.Body).Decode(&body)
+						json.NewEncoder(w).Encode(licensing.License{AccountID: installation, Use: "commercial", Status: "trial_active",
+							TrialStartedAt: body.StartedAt.Format(time.RFC3339Nano), TrialEndsAt: body.StartedAt.Add(14 * 24 * time.Hour).Format(time.RFC3339Nano)})
+						return
+					}
 					w.WriteHeader(tc.startStatus)
 					json.NewEncoder(w).Encode(map[string]string{"error": tc.startCode, "message": "rejected"})
 				}
@@ -1875,8 +1887,8 @@ func TestStartTrialDirectDenialsAndIdempotencyConflict(t *testing.T) {
 				t.Fatalf("EvaluateReview = %+v, err=%v", dec, err)
 			}
 			cache, _, _ := store.GetLicenseCache(context.Background())
-			if cache.Outcome != tc.wantOutcome || cache.PendingTrialStart != nil {
-				t.Fatalf("cache = %+v, want outcome=%s and nil pending", cache, tc.wantOutcome)
+			if cache.Outcome != tc.wantOutcome || (cache.PendingTrialStart != nil) != (tc.startStatus == 200) {
+				t.Fatalf("cache = %+v, want outcome=%s and pending=%v", cache, tc.wantOutcome, tc.startStatus == 200)
 			}
 			stateRec, _ := store.Get(context.Background(), "licensing", "state")
 			wantConn := "connected"

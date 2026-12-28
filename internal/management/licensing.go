@@ -701,8 +701,10 @@ func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Re
 		}
 	}
 
-	_, activated, err = p.saveActivatedTrial(ctx, r, activated, now)
-	if err != nil {
+	if _, _, err := p.saveActivatedTrial(ctx, r, activated, now); err != nil {
+		if activated.AccountID != state.AccountID {
+			return ReviewAdmissionDecision{Allowed: false, Reason: "license_account_mismatch"}, err
+		}
 		return ReviewAdmissionDecision{}, err
 	}
 	decision, _ = req.evaluate(activated)
