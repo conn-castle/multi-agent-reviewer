@@ -718,6 +718,10 @@ func (s *checkSummary) add(label, class string) {
 	s.addText(label, class, reviewer.OutcomeText(class))
 }
 
+// checkLFSNoteLimit leaves most of the Check summary for reviewer outcomes. The
+// published review lists as many paths as fit in its own body.
+const checkLFSNoteLimit = 8 << 10
+
 func (s *checkSummary) writeHeader(req cloudstage.PrepareRequest, run prepare.Manifest, prepared bool, startedAt, head string) {
 	if prepared {
 		if scope := run.ReviewRange; scope != nil {
@@ -725,6 +729,9 @@ func (s *checkSummary) writeHeader(req cloudstage.PrepareRequest, run prepare.Ma
 		}
 		if run.ReviewRange != nil && run.ReviewRange.Scope == "incremental" {
 			s.WriteString("\nIncremental reviews cover only the listed changes; earlier findings are not reassessed or resolved. " + prepare.SharedCheckpointNote + "\n\n")
+		}
+		if note := run.LFSNote(checkLFSNoteLimit); note != "" {
+			s.WriteString("\n" + note)
 		}
 	}
 	fmt.Fprintf(s, "Run `%s` · PR #%d\n\n", req.RunID, req.PullNumber)

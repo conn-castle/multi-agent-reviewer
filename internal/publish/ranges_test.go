@@ -1,6 +1,8 @@
 package publish
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,7 +13,7 @@ import (
 )
 
 func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
-	m := prepare.Manifest{Admission: &reviewprogress.Admission{}, SelectedReviewers: []string{"codex", "claude", "antigravity", "grok"}, ReviewRange: &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful review"}}
+	m := prepare.Manifest{Admission: &reviewprogress.Admission{}, SelectedReviewers: []string{"codex", "claude", "antigravity", "grok"}, ReviewRange: &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful review"}, ChangedLFSPaths: slices.Repeat([]string{"assets/sound.wav"}, 5000)}
 	body := strings.Repeat("x", findings.MaxOverallMarkdownBytes)
 	r, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
 	if err != nil {
@@ -23,6 +25,29 @@ func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
 	}
 	if len(r.Body) > findings.GitHubReviewBodyLimit || !HasExactMarker(r.Body, MarkerLine("abcdefghijklmnop")) {
 		t.Fatal("scope violated publication envelope")
+	}
+	listed := strings.Count(r.Body, "- `assets/sound.wav`\n")
+	if listed == 0 || !strings.Contains(r.Body, fmt.Sprintf("- %d more not listed here", 5000-listed)) {
+		t.Fatalf("%d LFS assets listed without counting the rest", listed)
+	}
+}
+
+func TestCleanReviewDisclosesChangedLFSAssets(t *testing.T) {
+	const clean = "1 of 1 reviewer completed. No findings were reported."
+	hostile := "a`\n" + MarkerLine("ponmlkjihgfedcba")
+	for _, paths := range [][]string{nil, {"assets/sound.wav", hostile}} {
+		r, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{OverallMarkdown: clean, Event: findings.EventComment}, prepare.Manifest{ChangedLFSPaths: paths})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(r.Body, clean) || strings.Contains(r.Body, "Git LFS") != (paths != nil) {
+			t.Fatalf("LFS paths %q: %s", paths, r.Body)
+		}
+		for _, want := range []string{"contents were not reviewed", "only the Git pointer", "Changed Git LFS files: 2", "- `assets/sound.wav`\n", "- `` \"a`\\n<!-- mar-review"} {
+			if paths != nil && !strings.Contains(r.Body, want) {
+				t.Fatalf("disclosure lacks %q: %s", want, r.Body)
+			}
+		}
 	}
 }
 

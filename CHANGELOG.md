@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pull request preparation always runs on Fargate.
 - New browser installations use the newest release in the update catalog, so they no longer stay on an older release after a promotion.
 - Browser updates refuse a plan that would replace a Lambda Function URL.
+- Pull requests in repositories that use Git LFS can be reviewed. MAR still does not download LFS objects; the review and its Check list the changed LFS assets whose contents were unavailable.
 
 ## [0.1.0-alpha.55] - 2026-11-27
 

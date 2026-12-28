@@ -3,8 +3,11 @@ package prepare
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 )
 
 // SharedCheckpointNote explains incremental coverage wherever a range is shown.
@@ -21,6 +24,35 @@ func (m Manifest) ReviewBase() string {
 		return m.ReviewRange.BaseCommit
 	}
 	return m.BaseCommit
+}
+
+// LFSNote tells a PR reader which changed Git LFS assets the review could not
+// open. It is empty when the review range changed none. Paths that do not fit in
+// limit bytes are counted instead of listed.
+func (m Manifest) LFSNote(limit int) string {
+	if len(m.ChangedLFSPaths) == 0 {
+		return ""
+	}
+	const end = "\n</details>\n\n"
+	omitted := func(n int) string {
+		return fmt.Sprintf("- %d more not listed here to fit the size limit; see the PR's changed files\n", n)
+	}
+	total := len(m.ChangedLFSPaths)
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Git LFS contents were not reviewed.** MAR does not download Git LFS objects. For the LFS versions of the files below, which changed in this review's range, reviewers had only the Git pointer (object ID and size). The review covers that pointer metadata and the other Git changes; having no findings says nothing about the asset contents.\n\n<details open>\n<summary>Changed Git LFS files: %d</summary>\n\n", total)
+	for i, path := range m.ChangedLFSPaths {
+		item := "- " + findings.CodeSpan(path) + "\n"
+		reserve := len(end)
+		if left := total - i - 1; left > 0 {
+			reserve += len(omitted(left))
+		}
+		if b.Len()+len(item)+reserve > limit {
+			b.WriteString(omitted(total - i))
+			break
+		}
+		b.WriteString(item)
+	}
+	return b.String() + end
 }
 
 func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir string) (*ReviewRange, error) {

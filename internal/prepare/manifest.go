@@ -49,6 +49,7 @@ type Manifest struct {
 	BaseCommit        string                    `json:"base_commit"`
 	HeadCommit        string                    `json:"head_commit"`
 	MergeBaseCommit   string                    `json:"merge_base_commit"`
+	ChangedLFSPaths   []string                  `json:"changed_lfs_paths,omitempty"`
 	PreparedAt        string                    `json:"prepared_at"`
 	Artifacts         []Artifact                `json:"artifacts"`
 }
@@ -74,6 +75,7 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 		BaseCommit:        resolved.BaseCommit,
 		HeadCommit:        resolved.HeadCommit,
 		MergeBaseCommit:   resolved.MergeBase,
+		ChangedLFSPaths:   resolved.ChangedLFSPaths,
 		PreparedAt:        observed.UTC().Format(time.RFC3339),
 		Artifacts:         artifactsList,
 	}

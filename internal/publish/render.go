@@ -48,9 +48,9 @@ func RenderAttempt(runID, headCommit string, a findings.Attribution, review find
 	marker := MarkerLine(runID)
 	heading := "# Multi-agent review"
 	overall := strings.TrimRight(review.OverallMarkdown, "\n")
+	var scope strings.Builder
 	if len(manifests) > 0 && manifests[0].Admission != nil {
 		m := manifests[0]
-		var scope strings.Builder
 		if r := m.ReviewRange; r != nil {
 			fmt.Fprintf(&scope, "%s review `%s...%s` (range selected before this run: %s).\n", r.Scope, r.BaseCommit, headCommit, r.Reason)
 		}
@@ -59,9 +59,12 @@ func RenderAttempt(runID, headCommit string, a findings.Attribution, review find
 		} else if scope.Len() > 0 {
 			scope.WriteString("\n")
 		}
-		overall = scope.String() + overall
 	}
-	body := heading + "\n\n" + overall + "\n\n" + marker
+	before, after := heading+"\n\n"+scope.String(), overall+"\n\n"+marker
+	if len(manifests) > 0 {
+		before += manifests[0].LFSNote(findings.GitHubReviewBodyLimit - len(before) - len(after))
+	}
+	body := before + after
 	if len(body) > findings.GitHubReviewBodyLimit {
 		return ReviewRequest{}, fail("render", "rendered review exceeds the GitHub body limit")
 	}

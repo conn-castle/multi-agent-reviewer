@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -240,57 +241,99 @@ func TestPrepareRejectsMismatchedSettingsBeforeClone(t *testing.T) {
 	}
 }
 
-func TestPrepareFailsOnSubmoduleAndLFS(t *testing.T) {
-	t.Run("submodule", func(t *testing.T) {
-		origin, _, head := localRepo(t)
-		if err := gitAt(origin, "update-index", "--add", "--cacheinfo", "160000,"+head+",vendor/lib"); err != nil {
+func TestPrepareFailsOnSubmodule(t *testing.T) {
+	origin, _, head := localRepo(t)
+	if err := gitAt(origin, "update-index", "--add", "--cacheinfo", "160000,"+head+",vendor/lib"); err != nil {
+		t.Fatal(err)
+	}
+	if err := gitAt(origin, "commit", "--no-gpg-sign", "-m", "submodule"); err != nil {
+		t.Fatal(err)
+	}
+	head, err := gitOutput(origin, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := gitOutput(origin, "rev-parse", "HEAD~1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gitAt(origin, "update-ref", "refs/pull/1/head", head); err != nil {
+		t.Fatal(err)
+	}
+	_, err = prepareAt(t, origin, base, head)
+	// The stage outcome and stage_failure report MAR's specific reason,
+	// not the generic step-failed message.
+	if err == nil || reviewer.FailureMessage(err) != "git submodules are not supported" {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPrepareNamesOnlyLFSAssetsChangedInTheReviewedRange(t *testing.T) {
+	pointer := func(digit string) string {
+		return "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat(digit, 64) + "\nsize 12\n"
+	}
+	origin, _, _ := localRepo(t)
+	commit := func(files map[string]string) string {
+		t.Helper()
+		for name, body := range files {
+			path := filepath.Join(origin, name)
+			err := os.WriteFile(path, []byte(body), 0o644)
+			if body == "" {
+				err = os.Remove(path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := errors.Join(gitAt(origin, "add", "-A"), gitAt(origin, "commit", "--no-gpg-sign", "-m", "change")); err != nil {
 			t.Fatal(err)
 		}
-		if err := gitAt(origin, "commit", "--no-gpg-sign", "-m", "submodule"); err != nil {
-			t.Fatal(err)
-		}
-		head, err := gitOutput(origin, "rev-parse", "HEAD")
+		sha, err := gitOutput(origin, "rev-parse", "HEAD")
 		if err != nil {
 			t.Fatal(err)
 		}
-		base, err := gitOutput(origin, "rev-parse", "HEAD~1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := gitAt(origin, "update-ref", "refs/pull/1/head", head); err != nil {
-			t.Fatal(err)
-		}
-		_, err = prepareAt(t, origin, base, head)
-		// The stage outcome and stage_failure report MAR's specific reason,
-		// not the generic step-failed message.
-		if err == nil || reviewer.FailureMessage(err) != "git submodules are not supported" {
-			t.Fatalf("err=%v", err)
-		}
-	})
-	t.Run("lfs", func(t *testing.T) {
-		origin, base, _ := localRepo(t)
-		pointer := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("a", 64) + "\nsize 12\n"
-		if err := os.WriteFile(filepath.Join(origin, "blob.bin"), []byte(pointer), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := gitAt(origin, "add", "blob.bin"); err != nil {
-			t.Fatal(err)
-		}
-		if err := gitAt(origin, "commit", "--no-gpg-sign", "-m", "lfs"); err != nil {
-			t.Fatal(err)
-		}
-		head, err := gitOutput(origin, "rev-parse", "HEAD")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := gitAt(origin, "update-ref", "refs/pull/1/head", head); err != nil {
-			t.Fatal(err)
-		}
-		_, err = prepareAt(t, origin, base, head)
-		if err == nil || reviewer.FailureMessage(err) != "unresolved Git LFS pointers are not supported" {
-			t.Fatalf("err=%v", err)
-		}
-	})
+		return sha
+	}
+	base := commit(map[string]string{".gitattributes": "*.wav filter=lfs diff=lfs merge=lfs binary\n", "app.conf": "a=1\n",
+		"keep.wav": pointer("1"), "edit.wav": pointer("2"), "gone.wav": pointer("3"), "inlined.wav": pointer("4")})
+	config := commit(map[string]string{"app.conf": "a=2\n"})
+	assets := commit(map[string]string{"edit.wav": pointer("5"), "gone.wav": "", "inlined.wav": "RIFF", "new\n1.wav": pointer("6"),
+		"ext.wav":  strings.Replace(pointer("7"), "oid", "ext-0-example sha256:"+strings.Repeat("8", 64)+"\noid", 1),
+		"guide.md": "Example pointer:\n" + pointer("9"), "large.txt": pointer("9") + strings.Repeat("x", 2048)})
+	followup := commit(map[string]string{"app.conf": "a=3\n"})
+	if err := gitAt(origin, "checkout", "--quiet", "--detach", base); err != nil {
+		t.Fatal(err)
+	}
+	advanced := commit(map[string]string{"keep.wav": pointer("a")})
+	changed := []string{"edit.wav", "ext.wav", "gone.wav", "inlined.wav", "new\n1.wav"}
+	for _, tc := range []struct {
+		name, base, checkpoint, head string
+		want                         []string
+	}{
+		{"unrelated change", base, "", config, nil},
+		{"base branch changed an asset", advanced, "", config, nil},
+		{"full review", base, "", followup, changed},
+		{"incremental review of assets", base, config, assets, changed},
+		{"incremental review after assets", base, assets, followup, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &reviewprogress.Admission{RunID: "abcdefghijklmnop", Ordinal: 1, Head: tc.head, Base: tc.base}
+			if tc.checkpoint != "" {
+				a.Checkpoint = &reviewprogress.Checkpoint{Head: tc.checkpoint, Base: tc.base}
+			}
+			result, err := Prepare(context.Background(), Request{Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, RunID: a.RunID, Admission: a, WorkDir: t.TempDir()},
+				Deps{Run: githubStub(t, tc.base, tc.head), RemoteURL: func(string, string) string { return origin }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(result.Manifest.ChangedLFSPaths, tc.want) {
+				t.Fatalf("changed LFS paths %q, want %q", result.Manifest.ChangedLFSPaths, tc.want)
+			}
+			if kept, err := os.ReadFile(filepath.Join(result.CheckoutDir, "keep.wav")); err != nil || string(kept) != pointer("1") {
+				t.Fatalf("pointer metadata missing from the snapshot: %q %v", kept, err)
+			}
+		})
+	}
 }
 
 func TestArchiveDoesNotFollowLinksAndRejectsUnsafeExtract(t *testing.T) {
@@ -382,20 +425,16 @@ func TestScanGitControlDoesNotTreatIndexPathsAsCredentials(t *testing.T) {
 	}
 }
 
-func TestRejectLFSPointersRequiresGitExit1(t *testing.T) {
-	deps := Deps{
-		Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
-			return nil, &CommandError{Name: "git", ExitCode: 128}
-		},
-	}
-	if err := rejectLFSPointers(context.Background(), deps, t.TempDir(), strings.Repeat("a", 40)); err == nil {
-		t.Fatal("git exit 128 was treated as no LFS match")
-	}
-	deps.Run = func(context.Context, string, []string, RunOpts) ([]byte, error) {
-		return nil, &CommandError{Name: "git", ExitCode: 1}
-	}
-	if err := rejectLFSPointers(context.Background(), deps, t.TempDir(), strings.Repeat("a", 40)); err != nil {
-		t.Fatal(err)
+func TestChangedLFSPathsFailsOnMissingBlob(t *testing.T) {
+	blob := strings.Repeat("a", 40)
+	deps := Deps{Run: func(_ context.Context, _ string, args []string, _ RunOpts) ([]byte, error) {
+		if args[0] == "diff" {
+			return []byte(":100644 100644 " + blob + " " + blob + " M\x00a.wav\x00"), nil
+		}
+		return []byte(blob + " missing\n"), nil // git cat-file exits 0 here
+	}}
+	if paths, err := changedLFSPaths(context.Background(), deps, t.TempDir(), blob, blob); failure.Message(err) != "changed Git LFS pointers could not be inspected" {
+		t.Fatalf("paths=%q err=%v", paths, err)
 	}
 }
 

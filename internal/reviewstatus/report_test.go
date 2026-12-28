@@ -380,6 +380,7 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 			run.Admission = &reviewprogress.Admission{RunID: run.RunID, Ordinal: 1, Head: run.HeadCommit, Base: run.BaseCommit}
 			if tc.wantNote {
 				run.Admission.Checkpoint = &reviewprogress.Checkpoint{Ordinal: 1, Head: strings.Repeat("d", 40), Base: run.BaseCommit}
+				run.ChangedLFSPaths = []string{"assets/sound.wav"}
 			}
 			run.ReviewRange = tc.ranges
 			h.putPrepare(run)
@@ -388,6 +389,9 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 			if strings.Contains(check.Output.Summary, "earlier findings are not reassessed") != tc.wantNote ||
 				strings.Contains(check.Output.Summary, "a reviewer that failed or was added since then does not separately review the earlier changes") != tc.wantNote {
 				t.Fatalf("summary=%s", check.Output.Summary)
+			}
+			if strings.Contains(check.Output.Summary, "Git LFS contents were not reviewed") != tc.wantNote || strings.Contains(check.Output.Summary, "- `assets/sound.wav`") != tc.wantNote {
+				t.Fatalf("LFS disclosure: %s", check.Output.Summary)
 			}
 		})
 	}

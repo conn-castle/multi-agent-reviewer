@@ -3,6 +3,7 @@ package findings
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -109,6 +110,22 @@ func LiteralMarkdown(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// CodeSpan renders a repository path literally on one line. A path with
+// control or other nonprinting characters is shown as a quoted string.
+func CodeSpan(path string) string {
+	if quoted := strconv.Quote(path); quoted != `"`+path+`"` {
+		path = quoted
+	}
+	fence := "`"
+	for strings.Contains(path, fence) {
+		fence += "`"
+	}
+	if len(fence) > 1 {
+		path = " " + path + " "
+	}
+	return fence + path + fence
 }
 
 func EscapeMarkdown(s string) string {

@@ -130,7 +130,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 		}
 		if len(command) > 0 {
 			switch command[0] {
-			case "init", "fetch", "checkout", "diff", "rev-parse", "cat-file", "merge-base", "update-ref", "ls-tree", "grep", "status":
+			case "init", "fetch", "checkout", "diff", "rev-parse", "cat-file", "merge-base", "update-ref", "ls-tree", "status":
 				label += "_" + command[0]
 			}
 		}
@@ -181,6 +181,12 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 
 	diffPath := filepath.Join(req.WorkDir, "diff.patch")
 	if err := writeDiff(ctx, deps, checkout, resolved.MergeBase, resolved.HeadCommit, diffPath); err != nil {
+		return Result{}, err
+	}
+
+	reviewBase := Manifest{BaseCommit: resolved.BaseCommit, ReviewRange: req.ReviewRange}.ReviewBase()
+	resolved.ChangedLFSPaths, err = changedLFSPaths(ctx, deps, checkout, reviewBase, resolved.HeadCommit)
+	if err != nil {
 		return Result{}, err
 	}
 
