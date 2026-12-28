@@ -8,26 +8,34 @@ import {
   GetItemCommand,
   TransactWriteItemsCommand,
 } from "@aws-sdk/client-dynamodb";
-import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { LicenseStore } from "./license-store.ts";
 import { statusCredentialChange } from "./installation-status.ts";
 import { renewalVerifierChange } from "./download-renewal.ts";
-import { InstallationExistsError } from "./installation-downloads.ts";
+import {
+  InstallationExistsError,
+  validRelease,
+} from "./installation-downloads.ts";
 import { accountStore } from "./account-store.ts";
+import {
+  installationSettings,
+  latestCatalogEntry,
+  type CatalogArtifact,
+} from "./release-catalog.ts";
 import type {
   DownloadAuthorization,
   DownloadDependencies,
   InstallationRelease,
+  ReleaseArtifact,
 } from "./installation-downloads.ts";
 
 let awsClients:
   | {
       key: string;
       db: DynamoDBClient;
-      ssm: SSMClient;
       s3: S3Client;
+      artifactS3: S3Client;
     }
   | undefined;
 
@@ -43,7 +51,6 @@ function clients(region: string) {
     region,
     process.env.AWS_ENDPOINT_URL ?? "",
     process.env.AWS_ENDPOINT_URL_DYNAMODB ?? "",
-    process.env.AWS_ENDPOINT_URL_SSM ?? "",
     process.env.AWS_ENDPOINT_URL_S3 ?? "",
   ]);
   if (!awsClients || awsClients.key !== key) {
@@ -55,11 +62,20 @@ function clients(region: string) {
     awsClients = {
       key,
       db: new DynamoDBClient(options),
-      ssm: new SSMClient(options),
       s3: new S3Client(options),
+      // The publisher stack, and so its artifacts bucket, is only in us-east-1.
+      artifactS3: new S3Client({ ...options, region: "us-east-1" }),
     };
   }
   return awsClients;
+}
+
+function catalogArtifact({ url, sha256, bytes }: CatalogArtifact) {
+  const parsed = URL.parse(url);
+  // Reject credentials, query strings, fragments and normalized paths.
+  if (!parsed || url !== `https://${parsed.host}${parsed.pathname}`)
+    throw new Error("Invalid catalog artifact URL");
+  return { key: parsed.pathname.slice(1), sha256, bytes };
 }
 
 export function installationLicenseStore(): LicenseStore {
@@ -78,11 +94,15 @@ export function installationLicenseStore(): LicenseStore {
 export function installationDownloads(): DownloadDependencies {
   const region = process.env.MAR_AWS_REGION,
     table = process.env.MAR_ACCOUNT_TABLE,
-    bucket = process.env.MAR_INSTALLATION_BUCKET;
+    artifactBucket = process.env.MAR_ARTIFACT_BUCKET,
+    // Only for releases saved with an S3 VersionId, before the catalog.
+    installationBucket = process.env.MAR_INSTALLATION_BUCKET;
   if (!region || !table)
     throw new Error("Installation download storage is not configured.");
-  const { db, ssm, s3 } = clients(region);
+  const { db, s3, artifactS3 } = clients(region);
   const store = installationLicenseStore();
+  const bucketOf = (artifact: ReleaseArtifact) =>
+    artifact.version ? installationBucket : artifactBucket;
   return {
     profileReady: profileCredentials,
     async registerConnection(grant, proofHash, identity) {
@@ -136,15 +156,42 @@ export function installationDownloads(): DownloadDependencies {
     limit(owner) {
       return accountStore().limitLookup(owner);
     },
-    async release() {
-      const parameter = process.env.MAR_INSTALLATION_RELEASE_PARAMETER;
-      if (!parameter || !bucket) return null;
-      const result = await ssm.send(
-        new GetParameterCommand({ Name: parameter }),
-      );
-      if (!result.Parameter?.Value)
-        throw new Error("The installation release is missing.");
-      return JSON.parse(result.Parameter.Value) as InstallationRelease;
+    async release(saved) {
+      try {
+        if (saved && !Object.values(saved.artifacts).every(bucketOf))
+          throw new Error("The saved release's bucket is not configured");
+        for (const [name, pattern] of Object.entries(installationSettings))
+          if (!pattern.test(process.env[name] ?? ""))
+            throw new Error(`${name} is missing or invalid`);
+        const entry = latestCatalogEntry();
+        if (!entry) throw new Error("MAR_UPGRADE_CATALOG offers no release");
+        const release: InstallationRelease = {
+          installer_interface: 5,
+          version: entry.version,
+          release_id: entry.bundle_id,
+          template_url: process.env.MAR_INSTALLATION_TEMPLATE_URL!,
+          qualified: true,
+          artifacts: {
+            worker: catalogArtifact(entry.worker),
+            release: catalogArtifact(entry.release),
+          },
+        };
+        if (!validRelease(release))
+          throw new Error("Invalid catalog release metadata");
+        return release;
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            event: "installation_release_unavailable",
+            reason:
+              error instanceof SyntaxError
+                ? "Invalid MAR_UPGRADE_CATALOG JSON"
+                : (error as Error).message,
+          }),
+        );
+        return null;
+      }
     },
     async destination(account, awsAccount) {
       const index = await store.get<{ installation: string }>(
@@ -344,10 +391,11 @@ export function installationDownloads(): DownloadDependencies {
       return grant;
     },
     async sign(artifact) {
+      const bucket = bucketOf(artifact);
       if (!bucket)
         throw new Error("Private artifact storage is not configured.");
       return getSignedUrl(
-        s3,
+        artifact.version ? s3 : artifactS3,
         new GetObjectCommand({
           Bucket: bucket,
           Key: artifact.key,

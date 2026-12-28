@@ -231,7 +231,7 @@ export class DownloadRenewals {
       ]);
       return { status: "denied" };
     }
-    const available = await this.downloads.release();
+    const available = await this.downloads.release(installation.data.release);
     if (
       !available ||
       !validRelease(available) ||

@@ -364,6 +364,14 @@ finally:
       404,
     );
     assert.equal((await browser({ ...approval, revision: 44 })).status, 409);
+    // The current release is available, but the saved VersionId has no bucket.
+    deps.release = async (saved) =>
+      saved?.artifacts.worker.version ? null : release;
+    assert.equal(
+      (await (await browser(approval)).json()).error,
+      "installer_not_ready",
+    );
+    deps.release = async () => release;
     const concurrent = await Promise.all([
       browser(approval),
       browser(approval),

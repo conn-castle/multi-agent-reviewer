@@ -26,6 +26,9 @@ const config = {
   MAR_CLERK_SECRET_PARAMETER: "/mar/website/clerk-secret-key",
   MAR_CONTACT_RATE_LIMIT_TABLE: "website-contact",
   MAR_ACCOUNT_TABLE: "website-accounts",
+  MAR_ARTIFACT_BUCKET: "artifacts",
+  MAR_INSTALLATION_TEMPLATE_URL:
+    "https://starter.s3.us-east-1.amazonaws.com/bootstrap/v1/starter.json",
   MAR_LICENSE_DELIVERY_KEY: "arn:aws:kms:us-east-1:123456789012:key/example",
   MAR_CONTACT_FROM: "no-reply@example.com",
   MAR_CONTACT_TO: "contact@example.com",
@@ -144,7 +147,9 @@ test("Amplify rejects missing required configuration before writing its env file
   assert.equal(existsSync(directory + "/.env.production"), false);
 });
 
-test("Amplify rejects missing or invalid Stripe configuration before writing its env file", () => {
+test("Amplify rejects missing or invalid Stripe and installation configuration before writing its env file", () => {
+  const template = "MAR_INSTALLATION_TEMPLATE_URL",
+    url = config[template];
   for (const [name, value, expected] of [
     [
       "MAR_STRIPE_PRICE_ID",
@@ -167,6 +172,9 @@ test("Amplify rejects missing or invalid Stripe configuration before writing its
       "bad_portal",
       /Invalid.*MAR_STRIPE_PORTAL_CONFIGURATION_ID/,
     ],
+    ["MAR_ARTIFACT_BUCKET", "s3://artifacts", /Invalid.*MAR_ARTIFACT_BUCKET/],
+    [template, url.replace("v1", ".."), /Invalid.*TEMPLATE_URL/],
+    [template, url.replace("east-1", "east1"), /Invalid.*TEMPLATE_URL/],
   ] as const) {
     const { directory, result } = run({ [name]: value });
     assert.notEqual(result.status, 0);

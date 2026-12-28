@@ -1,4 +1,5 @@
 import { writeFileSync } from "node:fs";
+import { installationSettings } from "../lib/release-catalog.ts";
 
 // Only non-secret configuration may enter the deployment bundle. Clerk's
 // secret is fetched from SSM by the server using its branch's compute role.
@@ -24,8 +25,8 @@ const optional = [
   "MAR_UPGRADE_CATALOG",
   "MAR_GITHUB_OAUTH_CLIENT_ID",
   "MAR_GITHUB_OAUTH_SECRET_PARAMETER",
+  ...Object.keys(installationSettings),
   "MAR_INSTALLATION_BUCKET",
-  "MAR_INSTALLATION_RELEASE_PARAMETER",
   "MAR_STRIPE_PORTAL_CONFIGURATION_ID",
   ...flags,
   "NEXT_PUBLIC_CLERK_SIGN_IN_URL",
@@ -66,6 +67,9 @@ if (
   throw new Error(
     "Invalid Amplify configuration: MAR_STRIPE_PORTAL_CONFIGURATION_ID",
   );
+for (const [name, pattern] of Object.entries(installationSettings))
+  if (process.env[name] && !pattern.test(process.env[name]))
+    throw new Error(`Invalid Amplify configuration: ${name}`);
 const values = required.map((name) => {
   const value = process.env[name];
   if (!value || /[\r\n\0]/.test(value))

@@ -340,12 +340,18 @@ failure too.
 
 ## Publishing the update catalog
 
-Before setting the catalog, deploy the current approved website source to the
-production branch through the history-preserving deployment flow, keep the
-catalog empty, and read back the anonymous `/api/releases` JSON with an empty
-`entries` array. Then construct the `mar-lifecycle/2` CatalogDocument with the
+Never empty the catalog of a live site: that stops new installations, retries
+and download renewals. Start from its current `/api/releases` JSON. Only for a
+site that has never had a catalog, first deploy the current approved website
+source to the production branch through the history-preserving deployment flow
+with the catalog empty, and read back an empty `entries` array.
+
+Construct the `mar-lifecycle/2` CatalogDocument with the
 exact CDN release and worker refs and Bundle ID, newest first. Root sets compact
 `MAR_UPGRADE_CATALOG` through the existing Amplify environment mechanism, rebuilds
 the same commit (the value is copied at build time) and verifies the exact
-`/api/releases` readback. Installer `MAR_INSTALLATION_RELEASE_PARAMETER` remains
-unchanged.
+`/api/releases` readback. The same entry becomes the release for new browser
+installations, which read the worker and `release.json` from `ArtifactBucket`
+through signed S3 URLs. No other release setting or upload is needed unless
+`starter.json` differs; check it before promoting or withdrawing a release, as
+described in [release selection](browser-installation.md#release-selection-for-new-installations).

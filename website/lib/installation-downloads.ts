@@ -11,7 +11,8 @@ import { data, json, sameOrigin } from "./license-http.ts";
 
 export type ReleaseArtifact = {
   key: string;
-  version: string;
+  // Only legacy private objects need a VersionId. Catalog keys include the digest.
+  version?: string;
   sha256: string;
   bytes: number;
 };
@@ -47,7 +48,8 @@ export type DownloadDependencies = {
   owner(): Promise<string | null>;
   account(owner: string): Promise<AccountRecord>;
   limit(owner: string): Promise<void>;
-  release(): Promise<InstallationRelease | null>;
+  // Retries and renewals also require storage for the saved release.
+  release(saved?: InstallationRelease): Promise<InstallationRelease | null>;
   destination?(account: string, awsAccount: string): Promise<string | null>;
   installation(id: string): Promise<Saved<Installation> | null>;
   save(
@@ -101,19 +103,26 @@ export function validRelease(release: InstallationRelease): boolean {
     Object.keys(release.artifacts).sort().join(",") !== "release,worker"
   )
     return false;
-  return [release.artifacts.worker, release.artifacts.release].every(
-    (a) =>
+  return (["worker", "release"] as const).every((kind) => {
+    const a = release.artifacts[kind];
+    const file = kind === "release" ? "release.json" : "worker";
+    return (
       a &&
+      typeof a.sha256 === "string" &&
       typeof a.key === "string" &&
-      a.key.startsWith(`releases/${release.version}/`) &&
-      !a.key.includes("..") &&
-      typeof a.version === "string" &&
-      a.version.length > 0 &&
+      (a.version === undefined
+        ? a.key ===
+          `releases/${release.version}/${release.release_id}/${a.sha256}/${file}`
+        : typeof a.version === "string" &&
+          a.version.length > 0 &&
+          a.key.startsWith(`releases/${release.version}/`) &&
+          !a.key.includes("..")) &&
       /^[a-f\d]{64}$/.test(a.sha256) &&
       Number.isSafeInteger(a.bytes) &&
       a.bytes > 0 &&
-      a.bytes <= (a === release.artifacts.release ? 2 : 128) * 1024 ** 2,
-  );
+      a.bytes <= (kind === "release" ? 2 : 128) * 1024 ** 2
+    );
+  });
 }
 export async function handleInstallationDownload(
   request: Request,
@@ -219,13 +228,12 @@ export async function handleInstallationDownload(
         existing = saved;
       }
       await deps.limit(owner);
-      const available = await deps.release();
+      const available = await deps.release(existing?.data.release);
       const release = existing ? existing.data.release : available;
       if (
-        !available ||
-        !validRelease(available) ||
         !release ||
-        !validRelease(release)
+        !validRelease(release) ||
+        (existing && (!available || !validRelease(available)))
       )
         return json(503, {
           error: "installer_not_ready",

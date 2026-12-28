@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - All Lambda functions run from ZIP packages on `provided.al2023` instead of container images, so AWS no longer rejects their first request after weeks without use. A release now has six container images and four Lambda packages. **Existing installations need the one-time operator migration, which changes the dashboard, webhook and update page addresses.**
 - Pull request preparation always runs on Fargate.
+- New browser installations use the newest release in the update catalog, so they no longer stay on an older release after a promotion.
 - Browser updates refuse a plan that would replace a Lambda Function URL.
 
 ## [0.1.0-alpha.55] - 2026-11-27

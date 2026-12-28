@@ -1,13 +1,9 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: MAR interface5 worker and release metadata distribution; images come directly from ECR Public. Only the non-secret starter is public in this bucket.
+Description: Public MAR starter.json and private versioned artifacts for legacy installations.
 Parameters:
   WebsiteComputeRoleName:
     Type: String
     Description: Existing Amplify compute role; no new website or identity system.
-  ReleaseManifest:
-    Type: String
-    Default: '{"qualified":false}'
-    Description: Qualified release metadata with immutable S3 object version IDs and checksums. Keep unqualified until live installation checks pass.
 Resources:
   Downloads:
     Type: AWS::S3::Bucket
@@ -50,12 +46,6 @@ Resources:
             Principal: '*'
             Action: s3:GetObject
             Resource: !Sub '${Downloads.Arn}/bootstrap/*/starter.json'
-  CurrentRelease:
-    Type: AWS::SSM::Parameter
-    Properties:
-      Name: /multi-agent-reviewer/website/installation-release
-      Type: String
-      Value: !Ref ReleaseManifest
   WebsiteDownloadAccess:
     Type: AWS::IAM::Policy
     Properties:
@@ -65,13 +55,8 @@ Resources:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
-            Action: ssm:GetParameter
-            Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/multi-agent-reviewer/website/installation-release'
-          - Effect: Allow
             Action: s3:GetObjectVersion
             Resource: !Sub '${Downloads.Arn}/releases/*'
 Outputs:
   DownloadBucket:
     Value: !Ref Downloads
-  ReleaseParameter:
-    Value: !Ref CurrentRelease

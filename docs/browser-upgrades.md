@@ -387,7 +387,9 @@ and storage charges apply.
 ## Release publication and local verification
 
 The public catalog is configured by the website's non-secret
-`MAR_UPGRADE_CATALOG` JSON; an absent catalog offers no release. Entries point
+`MAR_UPGRADE_CATALOG` JSON, which also selects the release for
+[new installations](browser-installation.md#release-selection-for-new-installations);
+an absent catalog offers no release. Entries point
 at public CloudFront HTTPS artifact URLs; see
 [public artifact transport](ecr-public-distribution.md#public-original-release-artifacts).
 `cmd/package-browser-release` copies the exact worker used to compute the

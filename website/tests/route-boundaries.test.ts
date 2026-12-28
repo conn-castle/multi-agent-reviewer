@@ -872,7 +872,8 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
   assert.match(cfn, /Default:\s*\/mar\/website\/production\/clerk-secret-key/);
   for (const name of [
     "MAR_INSTALLATION_BUCKET",
-    "MAR_INSTALLATION_RELEASE_PARAMETER",
+    "MAR_ARTIFACT_BUCKET",
+    "MAR_INSTALLATION_TEMPLATE_URL",
     "MAR_UPGRADE_CATALOG",
     "MAR_CONTACT_FROM",
     "MAR_CONTACT_TO",
@@ -914,6 +915,11 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
   assert.doesNotMatch(workerRole, /ses:/i);
   assert.ok(computeRole);
   assert.match(computeRole, /Action: ses:SendEmail/);
+  assert.deepEqual(computeRole.match(/s3:.*/g), [
+    "s3:GetObject",
+    's3:::${ArtifactBucket}/releases/*/worker"',
+    's3:::${ArtifactBucket}/releases/*/release.json"',
+  ]);
   assert.match(computeRole, /ses:FromAddress: !Ref ContactFrom/);
   assert.match(computeRole, /ses:Recipients:\s+- !Ref ContactTo/);
   assert.match(cfn, /Prefix:\s*www/);

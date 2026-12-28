@@ -67,16 +67,21 @@ Parameters:
     Type: String
     Default: ""
     AllowedPattern: "(^$|[a-z0-9][a-z0-9.-]{1,61}[a-z0-9])"
-    Description: Optional private S3 bucket holding qualified installation artifacts
-  InstallationReleaseParameter:
+    Description: Private S3 bucket for saved installations with object version IDs
+  ArtifactBucket:
     Type: String
     Default: ""
-    AllowedPattern: "(^$|/[A-Za-z0-9_./-]+)"
-    Description: Optional SSM parameter path holding the active installation release manifest
+    AllowedPattern: "(^$|[a-z0-9][a-z0-9-]{1,61}[a-z0-9])"
+    Description: ArtifactBucketName output of the mar-ecr-public-publisher stack in this account
+  InstallationTemplateUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: '(^$|https://[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.s3(\.[a-z]{2}(-[a-z]+)+-[0-9]+)?\.amazonaws\.com/bootstrap/[A-Za-z0-9][A-Za-z0-9._-]*/starter\.json)'
+    Description: Public S3 URL for the current starter.json
   UpgradeCatalog:
     Type: String
     Default: ""
-    Description: Optional mar-lifecycle/2 JSON release catalog for /api/releases and /api/releases/latest
+    Description: Optional mar-lifecycle/2 JSON release catalog for /api/releases, /api/releases/latest and new installations; a stack update writes this value over the catalog set in Amplify
   StripePriceId:
     Type: String
     AllowedPattern: "price_[A-Za-z0-9]+"
@@ -109,6 +114,7 @@ Parameters:
 
 Conditions:
   HasWebsiteDomain: !Equals [!Ref ConnectDomain, "true"]
+  HasArtifactBucket: !Not [!Equals [!Ref ArtifactBucket, ""]]
 
 Resources:
   LicenseDeliveryKey:
@@ -464,6 +470,14 @@ Resources:
                   ForAllValues:StringEquals:
                     ses:Recipients:
                       - !Ref ContactTo
+              - !If
+                - HasArtifactBucket
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:s3:::${ArtifactBucket}/releases/*/worker"
+                    - !Sub "arn:${AWS::Partition}:s3:::${ArtifactBucket}/releases/*/release.json"
+                - !Ref "AWS::NoValue"
 
   WebsiteApp:
     Type: AWS::Amplify::App
@@ -510,8 +524,10 @@ Resources:
           Value: !Ref AnalyticsEnabled
         - Name: MAR_INSTALLATION_BUCKET
           Value: !Ref InstallationBucket
-        - Name: MAR_INSTALLATION_RELEASE_PARAMETER
-          Value: !Ref InstallationReleaseParameter
+        - Name: MAR_ARTIFACT_BUCKET
+          Value: !Ref ArtifactBucket
+        - Name: MAR_INSTALLATION_TEMPLATE_URL
+          Value: !Ref InstallationTemplateUrl
         - Name: MAR_UPGRADE_CATALOG
           Value: !Ref UpgradeCatalog
         - Name: MAR_STRIPE_PRICE_ID

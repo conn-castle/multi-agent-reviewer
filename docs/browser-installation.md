@@ -156,8 +156,8 @@ no separate identity service or lasting vendor download credential in customer A
 | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `POST /api/account/install/administrator`  | Signed-in same-origin request, `{login}`                                                                                                                        | Public numeric GitHub user ID and login; not stored or logged as an account association                                                                       |
 | `POST /api/account/install`                | Signed-in same-origin request, `{use, confirmed: true, admin_id, aws_account_id, region}`                                                                       | Installation ID, qualified release identity, public non-secret starter-template URL, worker/release-metadata checksums and eight-hour limited download bearer |
-| `GET /api/installation-downloads/worker`   | Temporary bearer in Authorization header                                                                                                                        | Five-minute private S3 object-version download URL, checksum and size                                                                                         |
-| `GET /api/installation-downloads/release`  | Same limited bearer                                                                                                                                             | Pinned original release.json object-version download URL, checksum and size                                                                                   |
+| `GET /api/installation-downloads/worker`   | Temporary bearer in Authorization header                                                                                                                        | Five-minute private S3 download URL, checksum and size                                                                                                        |
+| `GET /api/installation-downloads/release`  | Same limited bearer                                                                                                                                             | Pinned original release.json download URL, checksum and size                                                                                                  |
 | `POST /api/installation-downloads/profile` | Unexpired download bearer; original admin ID or public organization login. Initial preflight also supplies `connection_hash` and signed `aws_identity` headers. | Verified public profile and grant binding/expiry; optional private proof registration as described below.                                                     |
 | `POST /api/installation-downloads/connect` | Private AWS-generated setup secret and bound signed AWS identity; installation/release/private attempt IDs.                                                     | Initial-only approval for the canonical original MAR account; no credential returned.                                                                         |
 | `POST /api/installation-downloads/renewal` | Public request UUID, installation/release, private claim digest and the Create's renewal proof (`installer_interface: 5`); later private claim secret | Ten-minute pending request or privately delivered fresh grant; repeated claims return the same token until request expiry |
@@ -377,19 +377,9 @@ Do not publish or call a fresh installation qualified from local tests alone.
   <packaged-release.json> --out <output-directory>`.
   It produces only the worker, original release.json (at most 2 MiB), and
   installer interface 5 manifest/checksums; it performs no registry access or image export.
-- Generate the non-secret starter with `node scripts/browser-starter.mjs
-  <starter.json>`.
-- Deploy `infrastructure/installation-distribution.yaml` in the website account
-  with the existing Amplify compute role. Keep its manifest unqualified initially.
-  Only `bootstrap/*/starter.json` is publicly readable. Runtime object versions
-  under `releases/<version>/` remain private.
-- After authorized upload and object-access/checksum validation, supply a release
-  manifest with version/release_id/template_url, `installer_interface: 5`, distribution-qualified flag and
-  worker/release-metadata key, immutable S3 version, SHA-256 and byte count. Set Amplify's
-  non-secret `MAR_INSTALLATION_BUCKET` and `MAR_INSTALLATION_RELEASE_PARAMETER`.
-  A missing/unqualified manifest leaves the real handoff unavailable.
-  Copy the interface marker from the packaged `manifest.json`; read back the
-  deployed SSM release and verify that a new installation response reports
+- Publish the release files and add the release to the catalog as described in
+  [public artifact transport](ecr-public-distribution.md#publishing-the-update-catalog).
+- Verify that a new installation response reports the promoted version and
   `installer_interface: 5` before calling the new handoff deployed. Existing
   saved releases must retain their exact original records physically. Current
   installer actions support only `installer_interface: 5` and reject unsupported saved setup
@@ -409,6 +399,50 @@ The bootstrap qualification above covers native image import and fresh endpoint
 creation. Full completion, guarded updates and the remaining hosted Clerk/AWS
 flows still require their own live qualification. Do not weaken required CI/release gates
 or apply the human-only `bypass-cli-upgrade` label.
+
+### Release selection for new installations
+
+New installations pin the newest non-withdrawn entry in `MAR_UPGRADE_CATALOG`,
+the same one returned by `/api/releases/latest`. The website signs S3 URLs for
+the published worker and `release.json` using their catalog paths. If the catalog
+is empty, invalid or fully withdrawn, or required settings are missing, new
+installations, retries and renewals return HTTP 503 `installer_not_ready`.
+
+Configure two parameters in `website/hosting.cfn.yml`.
+
+- Set `ArtifactBucket` (`MAR_ARTIFACT_BUCKET`) to the publisher stack's
+  `ArtifactBucketName` output. This grants the compute role read access to
+  `releases/*/worker` and `releases/*/release.json`.
+- Set `InstallationTemplateUrl` (`MAR_INSTALLATION_TEMPLATE_URL`) to
+  `https://<bucket>.s3.<region>.amazonaws.com/bootstrap/<name>/starter.json`
+  in the `infrastructure/installation-distribution.yaml` bucket.
+
+The starter must match the release that new installations use. Before a promotion
+or withdrawal changes that release, run
+`node scripts/browser-starter.mjs starter.json` from its tag and compare the
+result with the deployed file. If they differ, change the URL in the same website
+build as the catalog. For a promotion,
+upload the new starter under a new `bootstrap/<name>/` prefix. For a withdrawal,
+switch back to the starter of the release that becomes newest. Keep every
+uploaded starter.
+
+A hosting stack update replaces `MAR_UPGRADE_CATALOG` in Amplify with the stack's
+`UpgradeCatalog` parameter. CloudFormation limits that parameter to 4,096 bytes,
+about five releases, so restore the catalog in Amplify after every update:
+
+1. Save the live catalog with
+   `curl -fsS https://multiagentreviewer.com/api/releases -o catalog.json`.
+2. Update the stack. The running website keeps its catalog until the next build,
+   so do not push to its branch or start a build yet.
+3. Set `MAR_UPGRADE_CATALOG` in Amplify to the saved JSON, including any promotion
+   or withdrawal.
+4. Build the website, then check `/api/releases` and a new installation response.
+
+When migrating, reuse the SSM manifest's template URL if unchanged. Keep
+`InstallationBucket` (`MAR_INSTALLATION_BUCKET`) and its object versions for
+saved installations with S3 VersionIds. Deploy the website and verify a fresh
+installation before updating the distribution stack, which deletes the old
+SSM parameter.
 
 AWS references for the control path: [optimized CodeBuild workflow integration](https://docs.aws.amazon.com/step-functions/latest/dg/connect-codebuild.html),
 [Standard execution idempotency](https://docs.aws.amazon.com/step-functions/latest/apireference/API_StartExecution.html),

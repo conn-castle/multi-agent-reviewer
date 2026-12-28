@@ -297,8 +297,8 @@ export async function downloadRenewals() {
     aws.key,
     table,
     keyId,
+    process.env.MAR_ARTIFACT_BUCKET ?? "",
     process.env.MAR_INSTALLATION_BUCKET ?? "",
-    process.env.AWS_ENDPOINT_URL_SSM ?? "",
     process.env.AWS_ENDPOINT_URL_S3 ?? "",
   ]);
   if (renewals && renewals.key === key) return renewals.value;

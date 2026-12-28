@@ -333,6 +333,8 @@ test("retained template preserves original identity/trust/ECR scope and enforces
   assert.deepEqual(d.Origins[0].DomainName, {
     "Fn::GetAtt": ["ArtifactBucket", "RegionalDomainName"],
   });
+  // Installations sign the catalog URL path directly as the S3 object key.
+  assert.equal(d.Origins[0].OriginPath, undefined);
   assert.equal(d.Origins[0].S3OriginConfig.OriginAccessIdentity, "");
   const bucketPolicy = r.ArtifactBucketPolicy.Properties;
   assert.deepEqual(bucketPolicy.Bucket, { Ref: "ArtifactBucket" });

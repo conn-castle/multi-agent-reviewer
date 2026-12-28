@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { installationDownloads } from "../lib/installation-downloads-aws.ts";
@@ -11,13 +11,14 @@ import {
   type DownloadAuthorization,
   type DownloadDependencies,
   type InstallationRelease,
+  type ReleaseArtifact,
 } from "../lib/installation-downloads.ts";
 
 function fixture() {
   let now = Date.parse("2026-10-16T12:00:00Z"),
     owner: string | null = "clerk-owner";
   const grants = new Map<string, DownloadAuthorization>(),
-    signed: string[] = [];
+    signed: (string | undefined)[] = [];
   const release: InstallationRelease = {
     installer_interface: 5,
     version: "v1.2.3",
@@ -555,8 +556,83 @@ test("selected administrator and AWS destination are validated display metadata,
   assert.equal("dashboard_url" in result.selection, false);
 });
 
-test("retry preserves the original destination, administrator and date instead of changing an existing installation", async () => {
+function catalogFixture(t: TestContext) {
   const f = fixture(),
+    original = process.env;
+  t.after(() => (process.env = original));
+  t.mock.method(console, "error", () => {});
+  const entry = (version: string, bundle_id: string) => {
+    const pin = (file: string, { sha256, bytes }: ReleaseArtifact) => ({
+      url: `https://cdn.example/releases/${version}/${bundle_id}/${sha256}/${file}`,
+      sha256,
+      bytes,
+    });
+    const worker = pin("worker", f.release.artifacts.worker);
+    const release = pin("release.json", f.release.artifacts.release);
+    return { version, bundle_id, worker, release };
+  };
+  const v1 = entry("v1.0.0", "d".repeat(64)),
+    v2 = entry("v2.0.0", "e".repeat(64));
+  const catalog = (...entries: unknown[]) =>
+    JSON.stringify({ protocol: "mar-lifecycle/2", entries });
+  process.env = {
+    ...original,
+    MAR_AWS_REGION: "us-west-2",
+    MAR_ACCOUNT_TABLE: "synthetic",
+    MAR_UPGRADE_CATALOG: catalog({ ...v2, withdrawn: true }, v1),
+    MAR_ARTIFACT_BUCKET: "artifacts",
+    MAR_INSTALLATION_BUCKET: "",
+    MAR_INSTALLATION_TEMPLATE_URL: f.release.template_url,
+    AWS_ACCESS_KEY_ID: "synthetic",
+    AWS_SECRET_ACCESS_KEY: "synthetic",
+  };
+  f.deps.release = (saved) => installationDownloads().release(saved);
+  f.deps.sign = (artifact) => installationDownloads().sign(artifact);
+  return { ...f, v1, v2, catalog };
+}
+
+test("promotion changes fresh installs and keeps issued downloads pinned", async (t) => {
+  const { start, download, v1, v2, catalog, grants } = catalogFixture(t);
+  const first = await (await start()).json();
+  assert.equal(first.version, v1.version);
+  assert.equal(first.release_id, v1.bundle_id);
+  process.env.MAR_UPGRADE_CATALOG = catalog(v2, v1);
+  assert.equal((await (await start()).json()).version, v2.version);
+  const origin = "https://artifacts.s3.us-east-1.amazonaws.com";
+  for (const kind of ["worker", "release"] as const) {
+    const response = await download(first.token, kind);
+    const { url, ...pin } = await response.json();
+    const { url: source, ...expected } = v1[kind];
+    assert.ok(url.startsWith(origin + new URL(source).pathname + "?"));
+    assert.deepEqual(pin, expected);
+  }
+
+  const { worker } = v1;
+  const valid = process.env;
+  const invalidCatalogs = [
+    "",
+    "{",
+    catalog({ ...v1, withdrawn: true }),
+    catalog({ ...v2, worker }, v1),
+    catalog({ ...v1, worker: { ...worker, sha256: [worker.sha256] } }),
+    catalog(v1).replace("https:", "http:"),
+    catalog(v1).replace("https://", "https://a:b@"),
+  ];
+  for (const override of [
+    { MAR_ARTIFACT_BUCKET: "" },
+    { MAR_INSTALLATION_TEMPLATE_URL: "https://s3.amazonaws.com/x" },
+    ...invalidCatalogs.map((MAR_UPGRADE_CATALOG) => ({ MAR_UPGRADE_CATALOG })),
+  ]) {
+    process.env = { ...valid, ...override };
+    const result = await start();
+    assert.equal(result.status, 503);
+    assert.equal((await result.json()).error, "installer_not_ready");
+  }
+  assert.equal(grants.size, 2);
+});
+
+test("retry preserves the original destination, administrator and date instead of changing an existing installation", async (t) => {
+  const f = catalogFixture(t),
     id = "c39b4041-1eb8-4811-9654-23ebd3e24a43";
   const selection = {
     administrator: { id: 77, login: "original-admin" },
@@ -592,6 +668,11 @@ test("retry preserves the original destination, administrator and date instead o
     region: "us-east-1",
     aws_account_id: "012345678901",
   };
+  assert.equal(
+    (await (await f.start(details)).json()).error,
+    "installer_not_ready",
+  );
+  process.env.MAR_INSTALLATION_BUCKET = "earlier";
   assert.equal((await f.start({ ...details, admin_id: 78 })).status, 409);
   assert.equal(
     (await f.start({ ...details, aws_account_id: "999999999999" })).status,
@@ -606,6 +687,12 @@ test("retry preserves the original destination, administrator and date instead o
   assert.deepEqual(result.selection, selection);
   assert.equal(result.created_at, "2026-10-01T12:00:00.000Z");
   assert.equal(result.installation_id, id);
+  assert.equal(result.version, f.release.version);
+  const { url } = await (await f.download(result.token, "worker")).json();
+  assert.match(
+    url,
+    /^https:\/\/earlier\.s3\.us-west-2\..*[?&]versionId=immutable-worker(&|$)/,
+  );
 });
 
 test("Release metadata has a size limit and retry leaves a saved interface-4 grant intact", async () => {
