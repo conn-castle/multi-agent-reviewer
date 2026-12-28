@@ -108,7 +108,8 @@ schemas. The main retained records are:
 
 - **Admission and Prepare.** Admission records the decision. The Prepare result
   embeds the run manifest and diff. The manifest records the pinned commits,
-  reviewers and settings. The temporary code snapshot has a separate key.
+  reviewers, settings and changed Git LFS paths. The temporary code snapshot has
+  a separate key.
 - **Review, Normalize and Consolidate results.** Each gzip result contains its
   manifest, measurements and output. Results retain the capture metadata and
   applicable diagnostics. Normalize and Consolidate embed their call logs.

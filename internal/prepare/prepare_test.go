@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -240,57 +241,73 @@ func TestPrepareRejectsMismatchedSettingsBeforeClone(t *testing.T) {
 	}
 }
 
-func TestPrepareFailsOnSubmoduleAndLFS(t *testing.T) {
-	t.Run("submodule", func(t *testing.T) {
-		origin, _, head := localRepo(t)
-		if err := gitAt(origin, "update-index", "--add", "--cacheinfo", "160000,"+head+",vendor/lib"); err != nil {
-			t.Fatal(err)
+func TestPrepareFailsOnSubmodule(t *testing.T) {
+	origin, _, base := localRepo(t)
+	mustGit(t, origin, "update-index", "--add", "--cacheinfo", "160000,"+base+",vendor/lib")
+	mustGit(t, origin, "commit", "-m", "submodule")
+	head := mustGit(t, origin, "rev-parse", "HEAD")
+	mustGit(t, origin, "update-ref", "refs/pull/1/head", head)
+	if _, err := prepareAt(t, origin, base, head, ""); err == nil || reviewer.FailureMessage(err) != "git submodules are not supported" {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPrepareLFSChangesInReviewRange(t *testing.T) {
+	origin, _, _ := localRepo(t)
+	commit := func(files map[string]string) string {
+		t.Helper()
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(origin, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if err := gitAt(origin, "commit", "--no-gpg-sign", "-m", "submodule"); err != nil {
-			t.Fatal(err)
-		}
-		head, err := gitOutput(origin, "rev-parse", "HEAD")
-		if err != nil {
-			t.Fatal(err)
-		}
-		base, err := gitOutput(origin, "rev-parse", "HEAD~1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := gitAt(origin, "update-ref", "refs/pull/1/head", head); err != nil {
-			t.Fatal(err)
-		}
-		_, err = prepareAt(t, origin, base, head)
-		// The stage outcome and stage_failure report MAR's specific reason,
-		// not the generic step-failed message.
-		if err == nil || reviewer.FailureMessage(err) != "git submodules are not supported" {
-			t.Fatalf("err=%v", err)
-		}
+		mustGit(t, origin, "add", "-A")
+		mustGit(t, origin, "commit", "-m", "change")
+		return mustGit(t, origin, "rev-parse", "HEAD")
+	}
+	pointer := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("a", 64) + "\nsize 12\n"
+	base := commit(map[string]string{
+		".gitattributes": "*.wav filter=lfs diff=lfs merge=lfs binary\n",
+		"keep.wav":       pointer, "edit.wav": pointer, "gone.wav": pointer, "inlined.wav": pointer,
 	})
-	t.Run("lfs", func(t *testing.T) {
-		origin, base, _ := localRepo(t)
-		pointer := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("a", 64) + "\nsize 12\n"
-		if err := os.WriteFile(filepath.Join(origin, "blob.bin"), []byte(pointer), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := gitAt(origin, "add", "blob.bin"); err != nil {
-			t.Fatal(err)
-		}
-		if err := gitAt(origin, "commit", "--no-gpg-sign", "-m", "lfs"); err != nil {
-			t.Fatal(err)
-		}
-		head, err := gitOutput(origin, "rev-parse", "HEAD")
+	config := commit(map[string]string{"app.conf": "a=1\n"})
+	mustGit(t, origin, "rm", "gone.wav")
+	assets := commit(map[string]string{
+		"edit.wav": strings.ReplaceAll(pointer, strings.Repeat("a", 64), strings.Repeat("b", 64)), "inlined.wav": "RIFF", "new\n1.wav": pointer,
+		"crlf.wav":     strings.ReplaceAll(pointer, "\n", "\r\n"),
+		"hawser.wav":   strings.Replace(pointer, "git-lfs", "hawser", 1),
+		"media.wav":    strings.TrimSpace(strings.Replace(pointer, "https://git-lfs.github.com/spec/v1", "http://git-media.io/v/2", 1)),
+		"ext.wav":      strings.Replace(pointer, "oid", "ext-0-example sha256:"+strings.Repeat("8", 64)+"\noid", 1),
+		"song\xfe.wav": pointer, "song\xff.wav": pointer,
+		"toobig.wav": strings.Replace(pointer, "size 12", "size 9223372036854775808", 1),
+		"guide.md":   "Example pointer:\n" + pointer, "large.txt": pointer + strings.Repeat("x", 2048),
+	})
+	followup := commit(map[string]string{"app.conf": "a=2\n"})
+	mustGit(t, origin, "checkout", "--detach", base)
+	advanced := commit(map[string]string{"keep.wav": "changed on base only"})
+	changed := []string{`"crlf.wav"`, `"edit.wav"`, `"ext.wav"`, `"gone.wav"`, `"hawser.wav"`, `"inlined.wav"`, `"media.wav"`, `"new\n1.wav"`, `"song\xfe.wav"`, `"song\xff.wav"`}
+	check := func(base, head, checkpoint string, want []string) {
+		t.Helper()
+		result, err := prepareAt(t, origin, base, head, checkpoint)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := gitAt(origin, "update-ref", "refs/pull/1/head", head); err != nil {
+		var stored Manifest
+		if err := json.Unmarshal(result.ManifestBytes, &stored); err != nil {
 			t.Fatal(err)
 		}
-		_, err = prepareAt(t, origin, base, head)
-		if err == nil || reviewer.FailureMessage(err) != "unresolved Git LFS pointers are not supported" {
-			t.Fatalf("err=%v", err)
+		if got := stored.ChangedLFSPaths; !slices.Equal(got, want) {
+			t.Fatalf("changed LFS paths %q, want %q", got, want)
 		}
-	})
+		if kept, err := os.ReadFile(filepath.Join(result.CheckoutDir, "keep.wav")); err != nil || string(kept) != pointer {
+			t.Fatalf("pointer missing from snapshot: %q %v", kept, err)
+		}
+	}
+	check(base, config, "", nil)
+	check(advanced, config, "", nil)
+	check(base, followup, "", changed)
+	check(base, assets, config, changed)
+	check(base, followup, assets, nil)
 }
 
 func TestArchiveDoesNotFollowLinksAndRejectsUnsafeExtract(t *testing.T) {
@@ -382,20 +399,29 @@ func TestScanGitControlDoesNotTreatIndexPathsAsCredentials(t *testing.T) {
 	}
 }
 
-func TestRejectLFSPointersRequiresGitExit1(t *testing.T) {
-	deps := Deps{
-		Run: func(context.Context, string, []string, RunOpts) ([]byte, error) {
-			return nil, &CommandError{Name: "git", ExitCode: 128}
-		},
+func TestChangedLFSPathsReadsMoreThanOneCommandCanReturn(t *testing.T) {
+	dir, _, head := localRepo(t)
+	var files bytes.Buffer
+	files.WriteString("commit refs/heads/many\ncommitter T <t@example.test> 0 +0000\ndata 0\n")
+	for i := range 33500 {
+		fmt.Fprintf(&files, "M 100644 inline %d/%d.txt\ndata 1020\n%01020d\n", i%200, i, i)
 	}
-	if err := rejectLFSPointers(context.Background(), deps, t.TempDir(), strings.Repeat("a", 40)); err == nil {
-		t.Fatal("git exit 128 was treated as no LFS match")
-	}
-	deps.Run = func(context.Context, string, []string, RunOpts) ([]byte, error) {
-		return nil, &CommandError{Name: "git", ExitCode: 1}
-	}
-	if err := rejectLFSPointers(context.Background(), deps, t.TempDir(), strings.Repeat("a", 40)); err != nil {
+	deps := Deps{}.defaults()
+	if _, err := deps.Run(t.Context(), "git", []string{"fast-import", "--quiet"}, RunOpts{Dir: dir, Env: gitEnv(), Stdin: files.Bytes()}); err != nil {
 		t.Fatal(err)
+	}
+	if paths, err := changedLFSPaths(t.Context(), deps, dir, head, "many"); err != nil || len(paths) != 0 {
+		t.Fatalf("paths=%q err=%v", paths, err)
+	}
+}
+
+func TestChangedLFSPathsFailsOnMissingBlob(t *testing.T) {
+	dir, _, head := localRepo(t)
+	// git cat-file --batch-check exits successfully even for a missing object.
+	mustGit(t, dir, "update-index", "--add", "--info-only", "--cacheinfo", "100644,"+strings.Repeat("a", 40)+",missing.wav")
+	tree := mustGit(t, dir, "write-tree", "--missing-ok")
+	if _, err := changedLFSPaths(t.Context(), Deps{}.defaults(), dir, head, tree); failure.Message(err) != "changed Git LFS pointers could not be inspected" {
+		t.Fatalf("err=%v", err)
 	}
 }
 
@@ -424,7 +450,7 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, "unrelated.json"), []byte("not an input"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	req := Request{RunID: "abcdefghijklmnop", PullNumber: 3, ReviewerIDs: []string{"codex", "grok"}}
+	req := Request{WorkDir: work, RunID: "abcdefghijklmnop", PullNumber: 3, ReviewerIDs: []string{"codex", "grok"}}
 	resolved := &resolvedPR{Owner: "acme", Name: "widget", RepositoryID: 9, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBase: strings.Repeat("a", 40)}
 	snapshot, err := reviewsettings.Empty().Resolve(9)
 	if err != nil {
@@ -432,13 +458,17 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	}
 	snapshot.Settings.Normalize = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "separate-synthesis", Reasoning: "high"}}
 	req.Settings = &snapshot
-	first, raw1, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), work)
+	paths := slices.Repeat([]string{strings.Repeat("a", 206) + ".wav"}, 5000)
+	first, raw1, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), paths)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var decoded Manifest
 	if err := json.Unmarshal(raw1, &decoded); err != nil {
 		t.Fatal(err)
+	}
+	if listed := len(decoded.ChangedLFSPaths); len(raw1) > artifacts.MaxManifestBytes || listed == 0 || listed+decoded.ChangedLFSOmitted != len(paths) {
+		t.Fatalf("manifest of %d bytes accounts for %d+%d LFS paths", len(raw1), listed, decoded.ChangedLFSOmitted)
 	}
 	if decoded.Settings == nil || decoded.Settings.RepositoryID != 9 || decoded.Settings.Settings.Normalize.Model != "separate-synthesis" {
 		t.Fatal("settings missing from serialized run manifest")
@@ -451,12 +481,12 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	disabled := snapshot.Settings.Instances[providerIndex("codex")].Reviewer
 	disabled.Enabled = false
 	snapshot.Settings.Instances[providerIndex("codex")].Reviewer = disabled
-	if _, _, err := buildManifest(req, resolved, time.Now(), work); err == nil {
+	if _, _, err := buildManifest(req, resolved, time.Now(), paths); err == nil {
 		t.Fatal("disabled provider accepted by preparation")
 	}
 	disabled.Enabled = true
 	snapshot.Settings.Instances[providerIndex("codex")].Reviewer = disabled
-	second, raw2, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), work)
+	second, raw2, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), paths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,11 +506,16 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	}
 }
 
-func prepareAt(t *testing.T, origin, base, head string) (Result, error) {
+func prepareAt(t *testing.T, origin, base, head, checkpoint string) (Result, error) {
 	t.Helper()
+	var admission *reviewprogress.Admission
+	if checkpoint != "" {
+		admission = &reviewprogress.Admission{RunID: "abcdefghijklmnop", Ordinal: 2, Head: head, Base: base,
+			Checkpoint: &reviewprogress.Checkpoint{Head: checkpoint, Base: base}}
+	}
 	work := t.TempDir()
 	return Prepare(context.Background(), Request{
-		Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work,
+		Owner: "acme", Name: "widget", PullNumber: 1, ReviewerIDs: []string{"codex"}, RunID: "abcdefghijklmnop", WorkDir: work, Admission: admission,
 	}, Deps{
 		Run:       githubStub(t, base, head),
 		Now:       func() time.Time { return time.Date(2026, 9, 4, 3, 0, 0, 0, time.UTC) },
@@ -561,6 +596,15 @@ func localRepo(t *testing.T) (dir, base, head string) {
 		t.Fatal(err)
 	}
 	return dir, base, head
+}
+
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := gitOutput(dir, args...)
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return out
 }
 
 func gitAt(dir string, args ...string) error {

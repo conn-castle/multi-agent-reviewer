@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,7 +22,10 @@ import (
 const (
 	gitlinkMode           = "160000"
 	lfsPointerObjectLimit = 1024
-	configReadLimit       = 1 << 16
+	// lfsPointerBatch full-size candidates stay well under the 32 MiB command
+	// output limit.
+	lfsPointerBatch = 16 << 10
+	configReadLimit = 1 << 16
 )
 
 func materializeCheckout(ctx context.Context, deps Deps, req Request, resolved *resolvedPR, dest string) error {
@@ -50,8 +56,10 @@ func materializeCheckout(ctx context.Context, deps Deps, req Request, resolved *
 	if _, err := deps.git(ctx, dest, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--force", "--detach", "--no-recurse-submodules", "--end-of-options", resolved.HeadCommit); err != nil {
 		return gitStepFailure("reviewed head could not be checked out", err)
 	}
-	if err := rejectUnsupportedFeatures(ctx, deps, dest, resolved.HeadCommit, resolved.BaseCommit); err != nil {
-		return err
+	for _, rev := range []string{resolved.HeadCommit, resolved.BaseCommit} {
+		if err := rejectGitlinks(ctx, deps, dest, rev); err != nil {
+			return err
+		}
 	}
 	if err := sanitizeGitDir(dest); err != nil {
 		return err
@@ -96,18 +104,6 @@ func updateRefIfPresent(ctx context.Context, deps Deps, dest, ref, sha string) e
 	return err
 }
 
-func rejectUnsupportedFeatures(ctx context.Context, deps Deps, dir, head, base string) error {
-	for _, rev := range []string{head, base} {
-		if err := rejectGitlinks(ctx, deps, dir, rev); err != nil {
-			return err
-		}
-		if err := rejectLFSPointers(ctx, deps, dir, rev); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func rejectGitlinks(ctx context.Context, deps Deps, dir, rev string) error {
 	out, err := deps.git(ctx, dir, "ls-tree", "-r", "--full-tree", "--end-of-options", rev)
 	if err != nil {
@@ -126,60 +122,97 @@ func rejectGitlinks(ctx context.Context, deps Deps, dir, rev string) error {
 	return nil
 }
 
-func rejectLFSPointers(ctx context.Context, deps Deps, dir, rev string) error {
-	out, err := deps.Run(ctx, "git", []string{"grep", "-z", "--name-only", "-I", "-e", `^version https://git-lfs\.github\.com/spec/v1$`, rev, "--"}, RunOpts{Dir: dir, Env: gitEnv()})
-	if err != nil {
-		var ce *CommandError
-		if errors.As(err, &ce) && ce.ExitCode == 1 {
-			return nil
-		}
-		return gitStepFailure("git LFS pointers could not be inspected", err)
-	}
-	paths := bytes.Split(bytes.TrimRight(out, "\x00"), []byte{0})
-	for _, raw := range paths {
-		if len(raw) == 0 {
-			continue
-		}
-		// git grep over a revision names each match "<rev>:<path>".
-		path, ok := strings.CutPrefix(string(raw), rev+":")
-		if !ok || path == "" {
-			return failure.New("git LFS pointers could not be inspected")
-		}
-		// Read the blob untrimmed: a pointer ends with its final newline.
-		blob, err := deps.Run(ctx, "git", []string{"cat-file", "blob", "--end-of-options", rev + ":" + path}, RunOpts{Dir: dir, Env: gitEnv()})
-		if err != nil {
-			return gitStepFailure("git LFS pointers could not be inspected", err)
-		}
-		if isLFSPointer(blob) {
-			return failure.New("unresolved Git LFS pointers are not supported")
-		}
-	}
-	return nil
-}
+// Git LFS also accepts legacy version URLs, CRLF, blank lines and extensions.
+const (
+	lfsNewline    = `(\r?\n)+`
+	lfsExtensions = `(ext-[0-9]-\S+ sha256:[0-9a-f]{64}` + lfsNewline + `)*`
+)
+
+var lfsPointer = regexp.MustCompile(`\A` + lfsExtensions +
+	`version (https://git-lfs\.github\.com/spec/v1|https://hawser\.github\.com/spec/v1|http://git-media\.io/v/2)` + lfsNewline + lfsExtensions +
+	`oid sha256:[0-9a-f]{64}` + lfsNewline + lfsExtensions + `size (\S+)\z`)
 
 func isLFSPointer(blob []byte) bool {
-	if len(blob) > lfsPointerObjectLimit {
+	match := lfsPointer.FindSubmatch(bytes.TrimSpace(blob))
+	if match == nil {
 		return false
 	}
-	lines := bytes.Split(blob, []byte{'\n'})
-	if len(lines) != 4 ||
-		!bytes.Equal(lines[0], []byte("version https://git-lfs.github.com/spec/v1")) ||
-		!bytes.HasPrefix(lines[1], []byte("oid sha256:")) || len(lines[1]) != len("oid sha256:")+64 ||
-		!bytes.HasPrefix(lines[2], []byte("size ")) || len(lines[2]) == len("size ") || len(lines[3]) != 0 {
-		return false
+	size, err := strconv.ParseInt(string(match[len(match)-1]), 10, 64)
+	return err == nil && size >= 0
+}
+
+// Inspect both sides, including deleted pointers and files moved out of LFS.
+// With renames disabled each raw record names exactly one path. Paths are
+// returned quoted: Git allows names that are not UTF-8, which JSON cannot hold.
+func changedLFSPaths(ctx context.Context, deps Deps, dir, base, head string) ([]string, error) {
+	const message = "changed Git LFS pointers could not be inspected"
+	diff, err := deps.git(ctx, dir, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--end-of-options", base, head)
+	if err != nil {
+		return nil, gitStepFailure(message, err)
 	}
-	for _, hex := range lines[1][len("oid sha256:"):] {
-		if !(hex >= '0' && hex <= '9' || hex >= 'a' && hex <= 'f') {
-			return false
+	pathsByBlob := map[string][]string{}
+	for diff != "" {
+		entry, rest, _ := strings.Cut(diff, "\x00")
+		path, rest, ok := strings.Cut(rest, "\x00")
+		// :oldmode newmode oldblob newblob status
+		fields := strings.Fields(strings.TrimPrefix(entry, ":"))
+		if !ok || len(fields) != 5 {
+			return nil, failure.New(message)
+		}
+		for side, mode := range fields[:2] {
+			if strings.HasPrefix(mode, "100") { // regular file
+				oid := fields[2+side]
+				pathsByBlob[oid] = append(pathsByBlob[oid], strconv.Quote(path))
+			}
+		}
+		diff = rest
+	}
+
+	// Check sizes first so large files never enter the command output buffer.
+	batch := func(flag string, ids []string) ([]byte, error) {
+		return deps.Run(ctx, "git", []string{"cat-file", flag + "=%(objectsize)"}, RunOpts{
+			Dir: dir, Env: gitEnv(), Stdin: []byte(strings.Join(ids, "\n")),
+		})
+	}
+	blobs := slices.Collect(maps.Keys(pathsByBlob))
+	sizes, err := batch("--batch-check", blobs)
+	if err != nil {
+		return nil, gitStepFailure(message, err)
+	}
+	lines := bytes.Fields(sizes)
+	if len(lines) != len(blobs) { // Missing objects produce "<id> missing" even on success.
+		return nil, failure.New(message)
+	}
+	var small []string
+	for i, line := range lines {
+		size, err := strconv.ParseUint(string(line), 10, 64)
+		if err != nil {
+			return nil, failure.Wrap(message, err)
+		}
+		if size <= lfsPointerObjectLimit {
+			small = append(small, blobs[i])
 		}
 	}
-	for _, digit := range lines[2][len("size "):] {
-		if digit < '0' || digit > '9' {
-			return false
+	var paths []string
+	for ids := range slices.Chunk(small, lfsPointerBatch) {
+		contents, err := batch("--batch", ids)
+		if err != nil {
+			return nil, gitStepFailure(message, err)
+		}
+		for _, oid := range ids {
+			line, rest, _ := bytes.Cut(contents, []byte("\n"))
+			size, err := strconv.Atoi(string(line))
+			if err != nil || size < 0 || size >= len(rest) || rest[size] != '\n' {
+				return nil, failure.New(message)
+			}
+			if isLFSPointer(rest[:size]) {
+				paths = append(paths, pathsByBlob[oid]...)
+			}
+			contents = rest[size+1:]
 		}
 	}
-	_, err := strconv.ParseInt(string(lines[2][len("size "):]), 10, 64)
-	return err == nil
+	slices.Sort(paths)
+	return slices.Compact(paths), nil
 }
 
 func verifyPinnedClean(ctx context.Context, deps Deps, dir, head string) error {

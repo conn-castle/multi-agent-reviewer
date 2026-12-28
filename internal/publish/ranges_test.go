@@ -1,6 +1,8 @@
 package publish
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,8 +14,11 @@ import (
 
 func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
 	m := prepare.Manifest{Admission: &reviewprogress.Admission{}, SelectedReviewers: []string{"codex", "claude", "antigravity", "grok"}, ReviewRange: &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful review"}}
+	m.Repository = prepare.RepositoryIdentity{Owner: strings.Repeat("o", 39), Name: strings.Repeat("r", 100)}
+	m.HeadCommit = strings.Repeat("b", 40)
+	m.ChangedLFSPaths, m.ChangedLFSOmitted = slices.Repeat([]string{`"assets/sound.wav"`}, 100), 7
 	body := strings.Repeat("x", findings.MaxOverallMarkdownBytes)
-	r, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
+	r, err := Render("abcdefghijklmnop", m.HeadCommit, findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,6 +28,11 @@ func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
 	}
 	if len(r.Body) > findings.GitHubReviewBodyLimit || !HasExactMarker(r.Body, MarkerLine("abcdefghijklmnop")) {
 		t.Fatal("scope violated publication envelope")
+	}
+	listed := strings.Count(r.Body, "    \"assets/sound.wav\"\n")
+	if listed == 0 || !strings.Contains(r.Body, fmt.Sprintf("\n%d omitted", 107-listed)) ||
+		!strings.Contains(r.Body, "https://github.com/"+m.Repository.Owner+"/"+m.Repository.Name+"/compare/"+m.ReviewRange.BaseCommit+"..."+m.HeadCommit+")") {
+		t.Fatalf("%d LFS assets listed without locating the rest in the incremental range", listed)
 	}
 }
 
@@ -38,7 +48,7 @@ func TestFullAdmittedReviewDoesNotClaimIncrementalScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(r.Body, "full review") || strings.Contains(r.Body, "Earlier findings are not reassessed") {
+	if !strings.Contains(r.Body, "full review") || strings.Contains(r.Body, "Earlier findings are not reassessed") || strings.Contains(r.Body, "Git LFS") {
 		t.Fatalf("full review mislabeled as incremental: %s", r.Body)
 	}
 	if !strings.Contains(r.Body, "range selected before this run: no successful review") || !strings.Contains(r.Body, "Looks good.") {

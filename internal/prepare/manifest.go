@@ -8,6 +8,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -49,19 +50,23 @@ type Manifest struct {
 	BaseCommit        string                    `json:"base_commit"`
 	HeadCommit        string                    `json:"head_commit"`
 	MergeBaseCommit   string                    `json:"merge_base_commit"`
+	ChangedLFSPaths   []string                  `json:"changed_lfs_paths,omitempty"`
+	ChangedLFSOmitted int                       `json:"changed_lfs_omitted,omitempty"`
 	PreparedAt        string                    `json:"prepared_at"`
 	Artifacts         []Artifact                `json:"artifacts"`
 }
 
-func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDir string) (Manifest, []byte, error) {
+func buildManifest(req Request, resolved *resolvedPR, observed time.Time, lfsPaths []string) (Manifest, []byte, error) {
 	artifactsList := make([]Artifact, 0, len(requiredInputObjects))
 	for _, rel := range requiredInputObjects {
-		size, sum, err := artifacts.HashRegularFile(filepath.Join(workDir, filepath.FromSlash(rel)))
+		size, sum, err := artifacts.HashRegularFile(filepath.Join(req.WorkDir, filepath.FromSlash(rel)))
 		if err != nil {
 			return Manifest{}, nil, failure.New("prepared input could not be hashed")
 		}
 		artifactsList = append(artifactsList, Artifact{Path: rel, SizeBytes: size, SHA256: sum})
 	}
+	// Bound the list by what a single review can display.
+	listed := fitLFSPaths(lfsPaths, findings.GitHubReviewBodyLimit)
 	manifest := Manifest{
 		SelectedReviewers: append([]string(nil), req.ReviewerIDs...),
 		Admission:         req.Admission,
@@ -74,6 +79,8 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 		BaseCommit:        resolved.BaseCommit,
 		HeadCommit:        resolved.HeadCommit,
 		MergeBaseCommit:   resolved.MergeBase,
+		ChangedLFSPaths:   listed,
+		ChangedLFSOmitted: len(lfsPaths) - len(listed),
 		PreparedAt:        observed.UTC().Format(time.RFC3339),
 		Artifacts:         artifactsList,
 	}

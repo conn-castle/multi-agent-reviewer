@@ -130,7 +130,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 		}
 		if len(command) > 0 {
 			switch command[0] {
-			case "init", "fetch", "checkout", "diff", "rev-parse", "cat-file", "merge-base", "update-ref", "ls-tree", "grep", "status":
+			case "init", "fetch", "checkout", "diff", "rev-parse", "cat-file", "merge-base", "update-ref", "ls-tree", "status":
 				label += "_" + command[0]
 			}
 		}
@@ -184,12 +184,21 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 		return Result{}, err
 	}
 
+	reviewBase := resolved.MergeBase
+	if r := req.ReviewRange; r != nil && r.Scope == "incremental" {
+		reviewBase = r.BaseCommit
+	}
+	lfsPaths, err := changedLFSPaths(ctx, deps, checkout, reviewBase, resolved.HeadCommit)
+	if err != nil {
+		return Result{}, err
+	}
+
 	archivePath := filepath.Join(req.WorkDir, "checkout.tar.gz")
 	if err := PackCheckoutContext(ctx, checkout, archivePath); err != nil {
 		return Result{}, err
 	}
 
-	manifest, raw, err := buildManifest(req, &resolved, observed, req.WorkDir)
+	manifest, raw, err := buildManifest(req, &resolved, observed, lfsPaths)
 	if err != nil {
 		return Result{}, err
 	}

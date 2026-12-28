@@ -726,6 +726,7 @@ func (s *checkSummary) writeHeader(req cloudstage.PrepareRequest, run prepare.Ma
 		if run.ReviewRange != nil && run.ReviewRange.Scope == "incremental" {
 			s.WriteString("\nIncremental reviews cover only the listed changes; earlier findings are not reassessed or resolved. " + prepare.SharedCheckpointNote + "\n\n")
 		}
+		s.WriteString(run.LFSNote(8 << 10)) // Leave room for reviewer outcomes.
 	}
 	fmt.Fprintf(s, "Run `%s` · PR #%d\n\n", req.RunID, req.PullNumber)
 	fmt.Fprintf(s, "[Other reviewed commits and their Checks](%s/commits) · each commit may have a separate run.\n\n", pullRequestURL(req.Repository, req.PullNumber))

@@ -3,6 +3,8 @@ package prepare
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
@@ -21,6 +23,47 @@ func (m Manifest) ReviewBase() string {
 		return m.ReviewRange.BaseCommit
 	}
 	return m.BaseCommit
+}
+
+// The manifest's quoted paths have no newlines, so an indented code block keeps
+// any Markdown in them literal.
+const lfsPathLine = "    %s\n"
+
+func fitLFSPaths(paths []string, limit int) []string {
+	for i, path := range paths {
+		if limit -= len(fmt.Sprintf(lfsPathLine, path)); limit < 0 {
+			return paths[:i]
+		}
+	}
+	return paths
+}
+
+// LFSNote lists only assets changed in this review, including incremental runs.
+func (m Manifest) LFSNote(limit int) string {
+	total := len(m.ChangedLFSPaths) + m.ChangedLFSOmitted
+	if total == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n**Git LFS contents were not reviewed.** MAR does not download LFS objects. For each changed LFS asset, reviewers could inspect only the Git pointer (object ID and size). The review also covers the other Git changes.\n\n<details open>\n<summary>Changed Git LFS files: %d</summary>\n\n", total)
+	const end = "\n</details>\n\n"
+	room := limit - b.Len() - len(end)
+	paths := fitLFSPaths(m.ChangedLFSPaths, room)
+	var omitted string
+	if len(paths) < total {
+		// An incremental review can undo changes absent from the PR's overall diff.
+		commits := m.ReviewBase() + "..." + m.HeadCommit
+		footer := func(n int) string {
+			return fmt.Sprintf("\n%d omitted for space. See [this review's range](https://github.com/%s/%s/compare/%s) or list files with changed object IDs using `git diff --name-only --no-renames --text -G'^oid sha256:' %s`.\n",
+				n, m.Repository.Owner, m.Repository.Name, commits, commits)
+		}
+		paths = fitLFSPaths(paths, room-len(footer(total)))
+		omitted = footer(total - len(paths))
+	}
+	for _, path := range paths {
+		fmt.Fprintf(&b, lfsPathLine, path)
+	}
+	return b.String() + omitted + end
 }
 
 func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir string) (*ReviewRange, error) {

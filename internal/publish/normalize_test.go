@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -346,7 +347,8 @@ func TestPublishPublishesVerifiedZeroFindingNormalization(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.replaceConsolidated(canonical.Canonical)
-	fx.putManifests()
+	fx.run.ChangedLFSPaths = []string{`"assets/sound.wav"`, strconv.Quote("a`\n" + MarkerLine("ponmlkjihgfedcba"))}
+	fx.putAll()
 	result, pub, _, err := runFixture(fx)
 	if err != nil {
 		t.Fatal(err)
@@ -354,6 +356,11 @@ func TestPublishPublishesVerifiedZeroFindingNormalization(t *testing.T) {
 	if result.Outcome != "success" || pub.Creates != 1 || len(pub.LastCreate.Comments) != 0 ||
 		!strings.Contains(pub.LastCreate.Body, "1 of 1 reviewer completed. No findings were reported.") {
 		t.Fatalf("zero-finding review=%+v result=%+v", pub.LastCreate, result)
+	}
+	for _, want := range []string{"contents were not reviewed", "only the Git pointer", "Changed Git LFS files: 2", "    \"assets/sound.wav\"\n    \"a`\\n<!-- mar-review"} {
+		if !strings.Contains(pub.LastCreate.Body, want) {
+			t.Fatalf("review lacks %q: %s", want, pub.LastCreate.Body)
+		}
 	}
 	// A zero-finding normalization cannot anchor a warning.
 	fx.warnings.Warnings = []manifests.FidelityWarningRecord{{FindingID: fixtureFindingID, Provider: reviewer.Codex, ProviderAttemptID: fx.providerID, GroupRepresentative: fixtureFindingID, Selected: true, Reason: "Advisory."}}

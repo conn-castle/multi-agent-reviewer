@@ -82,6 +82,9 @@ imply a published or deployed release.
 - Reviewers share one incremental coverage checkpoint: a verified successful
   native review advances it. A failed or newly added reviewer does not get a
   separate catch-up review of older changes.
+- Repositories that use Git LFS can be reviewed, but MAR does not download LFS
+  objects. When the reviewed changes include LFS assets, the review lists them
+  and says that only their Git pointers were available.
 - Saving settings does not trigger a review. New commits, merge, and closure do
   not cancel an admitted review; results stay attached to its pinned commit.
 - Agent failures remain visible. Successful siblings can contribute, but a
