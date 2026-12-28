@@ -126,7 +126,7 @@ func prepareNormalization(ctx context.Context, store artifacts.Store, bucket str
 		}
 		return work, normalizationFailure(ClassificationArtifactTransfer, "s3-download", "MAR could not verify this run's saved record")
 	}
-	if err := selectedReviewer(run.Manifest, id.Provider, id.ReviewerKey()); err != nil {
+	if err := ValidateReviewerSelection(run.Manifest, id.Provider, id.ReviewerKey()); err != nil {
 		return work, err
 	}
 	selection := NormalizeSelection(run.Manifest)
@@ -160,7 +160,8 @@ func prepareNormalization(ctx context.Context, store artifacts.Store, bucket str
 	return work, nil
 }
 
-func selectedReviewer(run prepare.Manifest, provider, key string) error {
+// ValidateReviewerSelection checks the reviewer key and provider against the frozen roster.
+func ValidateReviewerSelection(run prepare.Manifest, provider, key string) error {
 	if !slices.Contains(run.ReviewerIDs(), key) {
 		return normalizationFailure(reviewer.InvalidRequest, "request", "this reviewer was not selected for this run")
 	}

@@ -19,10 +19,8 @@ import (
 var ErrIneligible = failure.New("resume requires only usage-limit failures and no publication; investigate other failures or start a new review")
 
 type Evidence struct {
-	Run            stage.LoadedRun
-	Providers      []stage.LoadedProviderAttempt
-	LicenseBlocked *cloudstage.LicenseBlock
-	ReuseNative    []bool
+	LicenseBlocked bool
+	ReuseNative    []bool // One decision per reviewer in frozen roster order.
 }
 
 // Inspect rejects missing/corrupt success evidence rather than rerunning it. All
@@ -81,7 +79,6 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 	if err != nil {
 		return out, err
 	}
-	out.Run = run
 	if run.Manifest.SchemaVersion != manifests.RunManifestSchema || run.Manifest.Repository.Owner+"/"+run.Manifest.Repository.Name != req.Repository || run.Manifest.PullRequest != req.PullNumber || !reflect.DeepEqual(run.Manifest.Settings, req.Settings) || len(run.Manifest.ReviewerIDs()) != len(req.Providers) {
 		return out, failure.New("recovery input differs from original snapshot")
 	}
@@ -99,9 +96,9 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 	if err != nil {
 		return out, err
 	}
-	if blocked != nil {
-		out.LicenseBlocked = blocked
-		out.ReuseNative = make([]bool, len(req.Providers))
+	out.LicenseBlocked = blocked != nil
+	out.ReuseNative = make([]bool, len(req.Providers))
+	if out.LicenseBlocked {
 		for i, p := range req.Providers {
 			if !p.ReuseNative {
 				continue
@@ -111,20 +108,8 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 			if err != nil {
 				return out, err
 			}
-			m := loaded.Manifest
-			if !slices.Contains(run.Manifest.ReviewerIDs(), m.ReviewerKey()) {
-				return out, failure.New("native reviewer was not selected")
-			}
-			if run.Manifest.Settings != nil {
-				if selected, ok := run.Manifest.Settings.Settings.FindInstance(m.ReviewerKey()); ok && m.Outcome == "success" && (selected.Provider != m.Provider || selected.Model != m.Model || selected.Reasoning != m.Reasoning || selected.ReviewIntensity != m.ReviewIntensity) {
-					return out, failure.New("native model differs from frozen selection")
-				}
-			}
-			if m.SchemaVersion != manifests.ProviderAttemptSchema || m.Outcome != "success" {
-				return out, ErrIneligible
-			}
-			if m.Input.RunManifestSHA256 != run.SHA256 || m.Input.RunManifestSizeBytes != run.Size {
-				return out, failure.New("native attempt differs from pinned run")
+			if err := verifyNative(run, loaded.Manifest, out.LicenseBlocked); err != nil {
+				return out, err
 			}
 			out.ReuseNative[i] = true
 		}
@@ -134,37 +119,22 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 	for i, p := range req.Providers {
 		ids[i] = stage.ProviderAttemptIdentity{ReviewerID: p.ReviewerID, Provider: p.Provider, AttemptID: p.ProviderAttemptID}
 	}
-	out.Providers, err = stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, ids)
+	providers, err := stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, ids)
 	if err != nil {
 		return out, err
 	}
-	limited, successes := false, 0
-	for _, p := range out.Providers {
+	for i, p := range providers {
 		m := p.Manifest
-		if !slices.Contains(run.Manifest.ReviewerIDs(), m.ReviewerKey()) {
-			return out, failure.New("native reviewer was not selected")
-		}
-		if run.Manifest.Settings != nil {
-			if selected, ok := run.Manifest.Settings.Settings.FindInstance(m.ReviewerKey()); ok && m.Outcome == "success" && (selected.Provider != m.Provider || selected.Model != m.Model || selected.Reasoning != m.Reasoning || selected.ReviewIntensity != m.ReviewIntensity) {
-				return out, failure.New("native model differs from frozen selection")
-			}
-		}
-		if m.SchemaVersion != manifests.ProviderAttemptSchema {
-			return out, ErrIneligible
-		}
-		if m.Input.RunManifestSHA256 != run.SHA256 || m.Input.RunManifestSizeBytes != run.Size {
-			return out, failure.New("native attempt differs from pinned run")
+		if err := verifyNative(run, m, out.LicenseBlocked); err != nil {
+			return out, err
 		}
 		if m.Outcome != "success" {
 			if m.Classification != "usage_limit" {
 				return out, ErrIneligible
 			}
-			limited = true
 			continue
 		}
-		successes++
-		id := stage.NormalizationIdentity{RunID: req.RunID, ReviewerID: m.ReviewerID, Provider: m.Provider, ProviderAttemptID: m.ProviderAttemptID, ConsolidationAttemptID: req.ConsolidationAttemptID}
-		if _, err := stage.PrepareNormalization(ctx, store, req.Bucket, id); err != nil {
+		if err := stage.ValidateReviewerSelection(run.Manifest, m.Provider, m.ReviewerKey()); err != nil {
 			return out, err
 		}
 		_, err := stage.LoadNormalization(ctx, store, req.Bucket, run, p, req.ConsolidationAttemptID)
@@ -176,10 +146,11 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 			if e.Reason != stage.NormalizationNotOK || e.Classification != reviewer.UsageLimit {
 				return out, ErrIneligible
 			}
-			limited = true
 		}
+		out.ReuseNative[i] = true
 	}
-	if successes > 0 {
+	// Without a native success, every reviewer already hit a usage limit.
+	if slices.Contains(out.ReuseNative, true) {
 		commit, _, err := stage.LoadConsolidateResult(ctx, store, req.Bucket, req.RunID, req.ConsolidationAttemptID, nil)
 		if err != nil {
 			return out, failure.Wrap("Consolidate result could not be verified", err)
@@ -188,21 +159,35 @@ func Inspect(ctx context.Context, store artifacts.Store, req cloudstage.PrepareR
 		if m.SchemaVersion != manifests.ConsolidationAttemptSchema || m.RunID != req.RunID || m.ConsolidationAttemptID != req.ConsolidationAttemptID || m.Outcome != "failed" || m.Classification != "usage_limit" {
 			return out, ErrIneligible
 		}
-		if m.Input == nil || m.Input.RunManifest.Path != "run-manifest.json" || m.Input.RunManifest.SizeBytes != run.Size || m.Input.RunManifest.SHA256 != run.SHA256 || len(m.Input.Providers) != len(out.Providers) {
+		if m.Input == nil || m.Input.RunManifest.Path != "run-manifest.json" || m.Input.RunManifest.SizeBytes != run.Size || m.Input.RunManifest.SHA256 != run.SHA256 || len(m.Input.Providers) != len(providers) {
 			return out, failure.New("consolidation input does not match recovery lineage")
 		}
-		for i, p := range out.Providers {
+		for i, p := range providers {
 			linked := m.Input.Providers[i]
 			if linked.ReviewerKey() != p.Manifest.ReviewerKey() || linked.ProviderAttemptID != p.AttemptID || linked.AttemptManifest.Path != p.ManifestPath || linked.AttemptManifest.SHA256 != p.ManifestSHA256 || linked.AttemptManifest.SizeBytes != p.ManifestSize {
 				return out, failure.New("consolidation selected different native evidence")
 			}
 		}
-		limited = true
-	}
-	if !limited {
-		return out, ErrIneligible
 	}
 	return out, nil
+}
+
+func verifyNative(run stage.LoadedRun, m manifests.ProviderAttempt, licenseBlocked bool) error {
+	if !slices.Contains(run.Manifest.ReviewerIDs(), m.ReviewerKey()) {
+		return failure.New("native reviewer was not selected")
+	}
+	if m.Outcome == "success" && run.Manifest.Settings != nil {
+		if selected, ok := run.Manifest.Settings.Settings.FindInstance(m.ReviewerKey()); ok && (selected.Provider != m.Provider || selected.Model != m.Model || selected.Reasoning != m.Reasoning || selected.ReviewIntensity != m.ReviewIntensity) {
+			return failure.New("native model differs from frozen selection")
+		}
+	}
+	if m.SchemaVersion != manifests.ProviderAttemptSchema || licenseBlocked && m.Outcome != "success" {
+		return ErrIneligible
+	}
+	if m.Input.RunManifestSHA256 != run.SHA256 || m.Input.RunManifestSizeBytes != run.Size {
+		return failure.New("native attempt differs from pinned run")
+	}
+	return nil
 }
 
 func loadLicenseBlockEvidence(ctx context.Context, store artifacts.Store, bucket, runID string, gen int64) (*cloudstage.LicenseBlock, error) {

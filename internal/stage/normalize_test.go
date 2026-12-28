@@ -544,6 +544,15 @@ func TestConsolidationNamesEveryFailedNormalization(t *testing.T) {
 	}
 }
 
+func TestValidateReviewerSelectionRequiresRosterAndInstance(t *testing.T) {
+	run := prepare.Manifest{SelectedReviewers: []string{"missing"}, Settings: &reviewsettings.Snapshot{Settings: reviewsettings.Defaults()}}
+	for _, key := range []string{"missing", reviewer.Codex} {
+		if err := ValidateReviewerSelection(run, reviewer.Codex, key); reviewer.Classify(err) != reviewer.InvalidRequest {
+			t.Fatalf("reviewer %s: %v", key, err)
+		}
+	}
+}
+
 func TestInvalidNativeSourceIsNotAZeroFindingReview(t *testing.T) {
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview})

@@ -72,7 +72,7 @@ func (c Controller) Offer(ctx context.Context, req cloudstage.PrepareRequest, ar
 		}
 		return false, err
 	}
-	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, arn, req.RunID, StopEvidence{Store: c.Store, Bucket: c.Bucket, AllowNoECS: evidence.LicenseBlocked != nil}); err != nil {
+	if err := Stopped(ctx, c.SFN, c.Tasks, c.Cluster, arn, req.RunID, StopEvidence{Store: c.Store, Bucket: c.Bucket, AllowNoECS: evidence.LicenseBlocked}); err != nil {
 		return false, err
 	}
 	root, err := c.Progress.Recovery(ctx, req.RunID)
@@ -476,7 +476,7 @@ func (r *resume) launchNext(ctx context.Context, status st.ExecutionStatus) (str
 		}
 		return "", err
 	}
-	if err := Stopped(ctx, r.c.SFN, r.c.Tasks, r.c.Cluster, r.root.Execution, r.a.RunID, StopEvidence{Store: r.c.Store, Bucket: r.c.Bucket, AllowNoECS: evidence.LicenseBlocked != nil}); err != nil {
+	if err := Stopped(ctx, r.c.SFN, r.c.Tasks, r.c.Cluster, r.root.Execution, r.a.RunID, StopEvidence{Store: r.c.Store, Bucket: r.c.Bucket, AllowNoECS: evidence.LicenseBlocked}); err != nil {
 		return "", err
 	}
 	generation := r.root.Generation + 1
@@ -528,11 +528,7 @@ func (r *resume) nextRequest(ctx context.Context, req cloudstage.PrepareRequest,
 	req.ConsolidationAttemptID = attemptID(r.a.RunID, generation, "normalization")
 	for i := range req.Providers {
 		p := &req.Providers[i]
-		if evidence.LicenseBlocked != nil {
-			p.ReuseNative = len(evidence.ReuseNative) == len(req.Providers) && evidence.ReuseNative[i]
-		} else {
-			p.ReuseNative = evidence.Providers[i].Manifest.Outcome == "success"
-		}
+		p.ReuseNative = evidence.ReuseNative[i]
 		if !p.ReuseNative {
 			p.ProviderAttemptID = attemptID(r.a.RunID, generation, p.ReviewerKey())
 		}

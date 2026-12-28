@@ -100,7 +100,7 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 		return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(reviewer.InvalidRequest, "selection", "Consolidate was started for a provider that does not match the settings saved for this run"))
 	}
 	for _, p := range loaded {
-		if err := selectedReviewer(run.Manifest, p.Provider, p.Manifest.ReviewerKey()); err != nil {
+		if err := ValidateReviewerSelection(run.Manifest, p.Provider, p.Manifest.ReviewerKey()); err != nil {
 			return commitConsolidation(ctx, work, findings.PipelineResult{}, nil, aggregateFailure(reviewer.InvalidRequest, "request", "the reviewers sent to Consolidate do not match the settings saved for this run"))
 		}
 	}

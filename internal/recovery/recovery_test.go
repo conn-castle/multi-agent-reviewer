@@ -247,7 +247,7 @@ func newFixture(t *testing.T) *fixture {
 	settings := reviewsettings.Defaults()
 	settings.Instances = []reviewsettings.Instance{}
 	var work []cloudstage.ProviderWork
-	for i, provider := range []string{"antigravity", "antigravity", "claude", "claude", "grok", "codex"} {
+	for i, provider := range []string{"antigravity", "codex", "claude", "claude", "grok", "codex"} {
 		id := fmt.Sprintf("reviewer%d", i)
 		settings.Instances = append(settings.Instances, reviewsettings.Instance{ID: id, Label: id, Provider: provider, Reviewer: reviewsettings.DefaultReviewer(provider)})
 		work = append(work, cloudstage.ProviderWork{ReviewerID: id, Provider: provider, ProviderAttemptID: fmt.Sprintf("nativeattempt%03d", i)})
@@ -312,7 +312,7 @@ func newFixture(t *testing.T) *fixture {
 	f.action = reviewstatus.CheckActionRequest{Action: "requested_action", Identifier: reviewstatus.ResumeAction, Delivery: strings.Repeat("d", 64), SenderID: 1, InstallationID: 8, RepositoryID: 42, AppID: 9, CheckID: 7, RunID: runID, Repository: "acme/repo", Head: manifest.HeadCommit}
 	for _, p := range work {
 		outcome := "success"
-		if p.Provider == "codex" {
+		if p.ReviewerID == "reviewer5" { // The other Codex reviewer succeeds.
 			outcome = "usage_limit"
 		}
 		f.nativeReview(t, p, outcome)
@@ -1534,14 +1534,63 @@ func TestHandleGenerationTwoRelaunchChecksPredecessor(t *testing.T) {
 	}
 }
 
-func TestInspectRejectsCorruptFindingsResultPayloads(t *testing.T) {
-	for _, step := range []string{"normalize", "consolidate"} {
+func TestRecoveryEvidenceReads(t *testing.T) {
+	f := newFixture(t)
+	reads := map[string]int{}
+	var unavailable string
+	f.controller.Store = storeScript{Store: f.s, get: func(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
+		if unavailable != "" && strings.Contains(k, unavailable) {
+			return 0, "", snapshotReadFailure(http.StatusServiceUnavailable)
+		}
+		reads[k]++
+		return f.s.GetExact(ctx, b, k, w, max)
+	}}
+	got, err := Inspect(t.Context(), f.controller.Store, f.request)
+	if err != nil || got.LicenseBlocked || !slices.Equal(got.ReuseNative, []bool{true, true, true, true, true, false}) {
+		t.Fatalf("inspection=%+v err=%v", got, err)
+	}
+	if n := reads["runs/"+runID+"/"+artifacts.PrepareResultPath]; n != 1 {
+		t.Errorf("Prepare reads=%d, want 1", n)
+	}
+	for _, p := range f.request.Providers {
+		if n := reads["runs/"+runID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)]; n != 1 {
+			t.Errorf("%s reads=%d, want 1", p.ReviewerKey(), n)
+		}
+	}
+	for _, unavailable = range []string{artifacts.PrepareResultPath, "/review/", "/normalize/", "/consolidate/"} {
+		if ok, err := f.controller.Offer(t.Context(), f.request, originalARN); ok || !errors.Is(err, snapshotReadFailure(http.StatusServiceUnavailable)) {
+			t.Errorf("%s unavailable: offer=%v err=%v", unavailable, ok, err)
+		}
+	}
+}
+
+func TestOfferRejectsReviewFromAnotherSelection(t *testing.T) {
+	f := newFixture(t)
+	p := f.request.Providers[2]
+	key := "runs/" + runID + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+	result, err := manifests.DecodeReviewResult(f.s.objects[key])
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.Manifest.ReviewIntensity = "high"
+	if f.s.objects[key], err = manifests.EncodeReviewResult(result); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.controller.Offer(t.Context(), f.request, originalARN); ok || err == nil || !strings.Contains(err.Error(), "native model differs from frozen selection") {
+		t.Fatalf("offer=%v err=%v", ok, err)
+	}
+}
+
+func TestInspectRejectsCorruptResultPayloads(t *testing.T) {
+	for _, step := range []string{"review", "normalize", "consolidate"} {
 		t.Run(step, func(t *testing.T) {
 			f := newFixture(t)
 			p := f.request.Providers[0]
 			rel := manifests.NormalizeResultPath(p.ReviewerKey(), f.request.ConsolidationAttemptID)
 			if step == "consolidate" {
 				rel = manifests.ConsolidateResultPath(f.request.ConsolidationAttemptID)
+			} else if step == "review" {
+				rel = manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
 			}
 			key := "runs/" + runID + "/" + rel
 			if step == "normalize" {
@@ -1654,10 +1703,14 @@ func TestLicenseBlockedOfferHandleAndReusePreservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantReuse := []bool{true, true, true, true, true, false}
-	if len(loaded2.Providers) != len(wantReuse) {
-		t.Fatalf("gen2 Providers len = %d, want %d", len(loaded2.Providers), len(wantReuse))
+	if len(gen1Req2.Providers) != len(wantReuse) || len(loaded2.Providers) != len(wantReuse) {
+		t.Fatalf("provider counts: gen1=%d gen2=%d, want %d", len(gen1Req2.Providers), len(loaded2.Providers), len(wantReuse))
 	}
 	for i := range wantReuse {
+		old, launched := f2.request.Providers[i], gen1Req2.Providers[i]
+		if launched.ReviewerID != old.ReviewerID || launched.ReuseNative != wantReuse[i] || (launched.ProviderAttemptID == old.ProviderAttemptID) != wantReuse[i] {
+			t.Fatalf("gen1 reviewer %d = %+v, want reuse %v of %+v", i, launched, wantReuse[i], old)
+		}
 		if loaded2.Providers[i].ReuseNative != wantReuse[i] {
 			t.Fatalf("gen2 ReuseNative[%d] = %v, want %v (full=%+v)", i, loaded2.Providers[i].ReuseNative, wantReuse[i], loaded2.Providers)
 		}
