@@ -26,6 +26,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewhistory"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -1424,97 +1425,20 @@ func missingOutcome(state string, finished bool) string {
 // normalizeSuffix keys an instance's Normalize state separately from its Review state.
 const normalizeSuffix = "/normalize"
 
-// mapIterations attributes events to their Map iteration by ancestry rather
-// than interleaved event order. Parents always precede children in history.
-// Events after an iteration or the Map state ends belong to no iteration.
-func mapIterations(events []types.HistoryEvent) map[int64]int {
-	index := make(map[int64]int, len(events))
-	for _, event := range events {
-		switch event.Type {
-		case types.HistoryEventTypeMapIterationStarted:
-			if detail := event.MapIterationStartedEventDetails; detail != nil {
-				index[event.Id] = int(detail.Index)
+func taskStates(events []types.HistoryEvent, selected []cloudstage.ProviderWork) map[string]string {
+	reviewers := reviewhistory.Reviewers(events, selected)
+	return reviewhistory.TaskStates(events, func(id int64, state string) string {
+		name := stageName(state)
+		if p := reviewers[id]; p != nil {
+			switch name {
+			case "Normalize":
+				return p.ReviewerKey() + normalizeSuffix
+			case p.Provider:
+				return p.ReviewerKey()
 			}
-			continue
-		case types.HistoryEventTypeMapIterationSucceeded, types.HistoryEventTypeMapIterationFailed, types.HistoryEventTypeMapIterationAborted,
-			types.HistoryEventTypeMapStateExited, types.HistoryEventTypeMapStateSucceeded, types.HistoryEventTypeMapStateFailed, types.HistoryEventTypeMapStateAborted:
-			continue
-		}
-		if i, ok := index[event.PreviousEventId]; ok && event.PreviousEventId < event.Id {
-			index[event.Id] = i
-		}
-	}
-	return index
-}
-
-// iterationReviewer names the selected instance of an event inside a Map iteration.
-func iterationReviewer(iterations map[int64]int, event types.HistoryEvent, selected []cloudstage.ProviderWork) (cloudstage.ProviderWork, bool) {
-	i, ok := iterations[event.Id]
-	if !ok || i < 0 || i >= len(selected) {
-		return cloudstage.ProviderWork{}, false
-	}
-	return selected[i], true
-}
-
-func taskStates(events []types.HistoryEvent, selected ...[]cloudstage.ProviderWork) map[string]string {
-	byID := make(map[int64]types.HistoryEvent, len(events))
-	states := map[string]string{}
-	iterations := mapIterations(events)
-	instanceName := func(event types.HistoryEvent, name string) string {
-		if len(selected) == 0 {
-			return name
-		}
-		p, ok := iterationReviewer(iterations, event, selected[0])
-		switch {
-		case ok && name == "Normalize":
-			return p.ReviewerKey() + normalizeSuffix
-		case ok && p.Provider == name:
-			return p.ReviewerKey()
 		}
 		return name
-	}
-	for _, event := range events {
-		byID[event.Id] = event
-		if (event.Type == types.HistoryEventTypeTaskStateEntered || event.Type == types.HistoryEventTypeWaitStateEntered) && event.StateEnteredEventDetails != nil {
-			if name := stageName(aws.ToString(event.StateEnteredEventDetails.Name)); name != "" {
-				states[instanceName(event, name)] = "running"
-			}
-		}
-		status := ""
-		switch event.Type {
-		case types.HistoryEventTypeTaskScheduled:
-			// An ASL retry schedules a new attempt without entering the task
-			// state again. Do not retain the previous attempt's failure while
-			// the retry is launching or running.
-			status = "running"
-		case types.HistoryEventTypeTaskSucceeded:
-			status = "success"
-		case types.HistoryEventTypeTaskFailed, types.HistoryEventTypeTaskStartFailed, types.HistoryEventTypeTaskSubmitFailed:
-			status = "failed"
-		case types.HistoryEventTypeTaskTimedOut:
-			status = "timed_out"
-		}
-		if status == "" {
-			continue
-		}
-		for prior := event.PreviousEventId; prior > 0; {
-			parent, ok := byID[prior]
-			if !ok {
-				break
-			}
-			if parent.Type == types.HistoryEventTypeTaskStateEntered && parent.StateEnteredEventDetails != nil {
-				if name := stageName(aws.ToString(parent.StateEnteredEventDetails.Name)); name != "" {
-					states[instanceName(parent, name)] = status
-				}
-				break
-			}
-			if parent.PreviousEventId >= prior {
-				break
-			}
-			prior = parent.PreviousEventId
-		}
-	}
-	return states
+	})
 }
 
 func stageName(name string) string {
