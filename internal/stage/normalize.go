@@ -85,17 +85,35 @@ func normalizationFailure(class reviewer.Classification, phase, message string) 
 	return Classified(manifests.ScopeNormalize, class, phase, message)
 }
 
+// PrepareNormalizationTask skips a verified native failure without a write.
+// If the first read fails, preparation retries it before classifying the error.
+func PrepareNormalizationTask(ctx context.Context, store artifacts.Store, bucket string, id NormalizationIdentity) (work NormalizationWork, skipped bool, err error) {
+	phase := telemetry.StartStage(ctx, "check_native_outcome")
+	loaded, err := id.loadProvider(ctx, store, bucket)
+	phase(err)
+	if err == nil && AllProvidersFailed(loaded) {
+		return work, true, nil
+	}
+	phase = telemetry.StartStage(ctx, "prepare_normalize")
+	work, err = prepareNormalization(ctx, store, bucket, id, loaded)
+	phase(err)
+	return work, false, err
+}
+
+func (id NormalizationIdentity) loadProvider(ctx context.Context, store artifacts.Store, bucket string) ([]LoadedProviderAttempt, error) {
+	return LoadProviderAttempts(ctx, store, bucket, id.RunID, []ProviderAttemptIdentity{{
+		ReviewerID: id.ReviewerID, Provider: id.Provider, AttemptID: id.ProviderAttemptID,
+	}})
+}
+
 // PrepareNormalization verifies the run snapshot, reviewer selection, provider
 // completion and immutable native source. On failure it returns the partial
 // work with a classified error so the caller can commit a failed manifest.
 func PrepareNormalization(ctx context.Context, store artifacts.Store, bucket string, id NormalizationIdentity) (NormalizationWork, error) {
-	return PrepareLoadedNormalization(ctx, store, bucket, id, nil)
+	return prepareNormalization(ctx, store, bucket, id, nil)
 }
 
-// PrepareLoadedNormalization is PrepareNormalization for a caller that already
-// has LoadProviderAttempts' result for id's provider attempt. It reads the
-// attempt itself when loaded is empty.
-func PrepareLoadedNormalization(ctx context.Context, store artifacts.Store, bucket string, id NormalizationIdentity, loaded []LoadedProviderAttempt) (NormalizationWork, error) {
+func prepareNormalization(ctx context.Context, store artifacts.Store, bucket string, id NormalizationIdentity, loaded []LoadedProviderAttempt) (NormalizationWork, error) {
 	work := NormalizationWork{Identity: id, Bucket: bucket}
 	if id.Validate() != nil || !artifacts.ValidBucket(bucket) {
 		return work, normalizationFailure(reviewer.InvalidRequest, "request", invalidNormalizeRequest)
@@ -114,16 +132,16 @@ func PrepareLoadedNormalization(ctx context.Context, store artifacts.Store, buck
 	selection := NormalizeSelection(run.Manifest)
 	work.Agent, work.Model, work.Reasoning = selection.Agent, selection.Model, selection.Reasoning
 	if len(loaded) == 0 {
-		loaded, err = LoadProviderAttempts(ctx, store, bucket, id.RunID, []ProviderAttemptIdentity{{ReviewerID: id.ReviewerID, Provider: id.Provider, AttemptID: id.ProviderAttemptID}})
-		if err != nil {
-			// A missing provider manifest or native source is named; any other
-			// failure (denied, unreadable, corrupt) keeps the general sentence.
-			message := "MAR could not verify this reviewer's saved review"
-			if errors.Is(err, ErrMissing) {
-				message = failure.Message(err)
-			}
-			return work, normalizationFailure(ClassificationArtifactTransfer, "s3-download", message)
+		loaded, err = id.loadProvider(ctx, store, bucket)
+	}
+	if err != nil {
+		// A missing provider manifest or native source is named; any other
+		// failure (denied, unreadable, corrupt) keeps the general sentence.
+		message := "MAR could not verify this reviewer's saved review"
+		if errors.Is(err, ErrMissing) {
+			message = failure.Message(err)
 		}
+		return work, normalizationFailure(ClassificationArtifactTransfer, "s3-download", message)
 	}
 	provider := loaded[0]
 	// The request may name a provider-keyed reviewer by its provider-name

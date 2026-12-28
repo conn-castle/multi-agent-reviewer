@@ -51,18 +51,11 @@ func Normalize(ctx context.Context, raw []byte, host Host) (outcome Outcome, ret
 	telemetry.RecordTaskMetadata(ctx)
 	started := host.Now()
 	logctx.Phase(ctx, "hydrate_normalize_input")
-	phase = telemetry.StartStage(ctx, "check_native_outcome")
-	loaded, err := stage.LoadProviderAttempts(ctx, store, req.Bucket, req.RunID, []stage.ProviderAttemptIdentity{{Provider: req.Provider, AttemptID: req.ProviderAttemptID, ReviewerID: req.ReviewerID}})
-	phase(err)
-	// An unverifiable provider attempt is not a native failure: preparation
-	// below reads it again, and classifies and commits a repeated failure.
-	if err == nil && stage.AllProvidersFailed(loaded) {
+	work, skipped, err := stage.PrepareNormalizationTask(ctx, store, req.Bucket, id)
+	if skipped {
 		slog.InfoContext(ctx, "normalize_completion", "run_id", req.RunID, "reviewer_id", req.ReviewerID, "provider", req.Provider, logctx.ProviderAttemptID, req.ProviderAttemptID, "normalization_attempt_id", req.ConsolidationAttemptID, "status", "skipped", "skip_reason", manifests.NormalizationSkippedNativeFailure)
 		return Outcome{Status: StatusNoop, Provider: req.Provider, Classification: string(manifests.NormalizationSkippedNativeFailure)}, nil
 	}
-	phase = telemetry.StartStage(ctx, "prepare_normalize")
-	work, err := stage.PrepareLoadedNormalization(ctx, store, req.Bucket, id, loaded)
-	phase(err)
 	if err != nil {
 		return commitNormalize(ctx, host, store, req, work, started, findings.PipelineResult{}, nil, err)
 	}

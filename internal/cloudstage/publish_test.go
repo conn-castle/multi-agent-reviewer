@@ -553,6 +553,7 @@ type probingStore struct {
 	*memStore
 	probeErr        error
 	prepareProbeErr error
+	failFirstRead   string
 	reads           map[string]int
 }
 
@@ -575,7 +576,11 @@ func (s *probingStore) GetExact(ctx context.Context, bucket, key string, dest io
 		s.reads = map[string]int{}
 	}
 	s.reads[key]++
+	fail := key == s.failFirstRead && s.reads[key] == 1
 	s.mu.Unlock()
+	if fail {
+		return 0, "", errors.New("read interrupted")
+	}
 	return s.memStore.GetExact(ctx, bucket, key, dest, max)
 }
 
