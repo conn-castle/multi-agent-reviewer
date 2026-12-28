@@ -89,6 +89,13 @@ func normalizationFailure(class reviewer.Classification, phase, message string) 
 // completion and immutable native source. On failure it returns the partial
 // work with a classified error so the caller can commit a failed manifest.
 func PrepareNormalization(ctx context.Context, store artifacts.Store, bucket string, id NormalizationIdentity) (NormalizationWork, error) {
+	return PrepareLoadedNormalization(ctx, store, bucket, id, nil)
+}
+
+// PrepareLoadedNormalization is PrepareNormalization for a caller that already
+// has LoadProviderAttempts' result for id's provider attempt. It reads the
+// attempt itself when loaded is empty.
+func PrepareLoadedNormalization(ctx context.Context, store artifacts.Store, bucket string, id NormalizationIdentity, loaded []LoadedProviderAttempt) (NormalizationWork, error) {
 	work := NormalizationWork{Identity: id, Bucket: bucket}
 	if id.Validate() != nil || !artifacts.ValidBucket(bucket) {
 		return work, normalizationFailure(reviewer.InvalidRequest, "request", invalidNormalizeRequest)
@@ -106,15 +113,17 @@ func PrepareNormalization(ctx context.Context, store artifacts.Store, bucket str
 	}
 	selection := NormalizeSelection(run.Manifest)
 	work.Agent, work.Model, work.Reasoning = selection.Agent, selection.Model, selection.Reasoning
-	loaded, err := LoadProviderAttempts(ctx, store, bucket, id.RunID, []ProviderAttemptIdentity{{ReviewerID: id.ReviewerID, Provider: id.Provider, AttemptID: id.ProviderAttemptID}})
-	if err != nil {
-		// A missing provider manifest or native source is named; any other
-		// failure (denied, unreadable, corrupt) keeps the general sentence.
-		message := "MAR could not verify this reviewer's saved review"
-		if errors.Is(err, ErrMissing) {
-			message = failure.Message(err)
+	if len(loaded) == 0 {
+		loaded, err = LoadProviderAttempts(ctx, store, bucket, id.RunID, []ProviderAttemptIdentity{{ReviewerID: id.ReviewerID, Provider: id.Provider, AttemptID: id.ProviderAttemptID}})
+		if err != nil {
+			// A missing provider manifest or native source is named; any other
+			// failure (denied, unreadable, corrupt) keeps the general sentence.
+			message := "MAR could not verify this reviewer's saved review"
+			if errors.Is(err, ErrMissing) {
+				message = failure.Message(err)
+			}
+			return work, normalizationFailure(ClassificationArtifactTransfer, "s3-download", message)
 		}
-		return work, normalizationFailure(ClassificationArtifactTransfer, "s3-download", message)
 	}
 	provider := loaded[0]
 	// The request may name a provider-keyed reviewer by its provider-name

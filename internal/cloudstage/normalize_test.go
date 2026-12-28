@@ -296,6 +296,34 @@ func TestConsolidateFailsWhenSuccessfulNativeLacksNormalization(t *testing.T) {
 	}
 }
 
+func TestNormalizeReadsVerifiedSourceOnce(t *testing.T) {
+	for name, tc := range map[string]struct{ failedReads, wantReads int }{
+		"verified":                {0, 1},
+		"recovered after failure": {1, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, providers := fixtureRun(t, "codex")
+			reviewBranch(t, store, providers[0], "")
+			source := &sourceReadStore{memStore: store, onRead: func(read int) error {
+				if read <= tc.failedReads {
+					return errors.New("read interrupted")
+				}
+				return nil
+			}}
+			req := normalizeRequest(providers[0])
+			req.ReviewerID = "" // The provider name alone is an alias for this reviewer.
+			out, err := runStage(t, Normalize, source, req)
+			m, ok := normalizationManifest(t, store, "codex")
+			if err != nil || out.Classification != string(reviewer.Success) || !ok || m.Outcome != "success" || m.ReviewerID != providers[0].ReviewerID {
+				t.Fatalf("outcome=%+v err=%v manifest=%+v", out, err, m)
+			}
+			if source.reads != tc.wantReads {
+				t.Fatalf("native result reads = %d, want %d", source.reads, tc.wantReads)
+			}
+		})
+	}
+}
+
 func TestNormalizeCommitsFailedManifestForUnverifiableSource(t *testing.T) {
 	for name, corrupt := range map[string]func(*memStore, ProviderWork){
 		"corrupt embedded native source": func(store *memStore, p ProviderWork) {
@@ -310,7 +338,7 @@ func TestNormalizeCommitsFailedManifestForUnverifiableSource(t *testing.T) {
 			reviewBranch(t, store, providers[0], "")
 			corrupt(store, providers[0])
 			out, err := runStage(t, Normalize, store, normalizeRequest(providers[0]))
-			if err != nil || out.Status != StatusRecorded || out.Classification == string(reviewer.Success) {
+			if err != nil || out.Status != StatusRecorded || out.Classification != string(stage.ClassificationArtifactTransfer) {
 				t.Fatalf("outcome=%+v err=%v", out, err)
 			}
 			m, ok := normalizationManifest(t, store, "codex")
@@ -365,7 +393,7 @@ func TestCanceledNormalizationCommitsFailureAndNamesEndingDeadline(t *testing.T)
 	// Orchestration stopping the task cancels the stage context (SIGTERM).
 	ctx, cancel := context.WithCancel(context.Background())
 	raw, _ := json.Marshal(normalizeRequest(providers[0]))
-	out, err := Normalize(ctx, raw, Host{Store: cancelAfterSourceRead{store, cancel}})
+	out, err := Normalize(ctx, raw, Host{Store: &sourceReadStore{memStore: store, onRead: func(int) error { cancel(); return nil }}})
 	if err != nil || out.Status != StatusRecorded || out.Classification == string(reviewer.Success) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
@@ -380,17 +408,20 @@ func TestCanceledNormalizationCommitsFailureAndNamesEndingDeadline(t *testing.T)
 	}
 }
 
-// cancelAfterSourceRead cancels the stage once the native source is read,
-// as orchestration stopping the task would.
-type cancelAfterSourceRead struct {
+// sourceReadStore counts native result reads and runs onRead after each one.
+type sourceReadStore struct {
 	*memStore
-	cancel context.CancelFunc
+	reads  int
+	onRead func(read int) error
 }
 
-func (s cancelAfterSourceRead) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
+func (s *sourceReadStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
 	size, sum, err := s.memStore.GetExact(ctx, bucket, key, dest, max)
-	if strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
-		s.cancel()
+	if strings.Contains(key, "/review/") {
+		s.reads++
+		if s.onRead != nil {
+			err = errors.Join(err, s.onRead(s.reads))
+		}
 	}
 	return size, sum, err
 }
