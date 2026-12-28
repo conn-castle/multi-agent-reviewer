@@ -28,9 +28,15 @@ six current targets and the retired `webhook`, `review-status` and `management`,
 which keep the images of earlier releases and receive no more),
 the GitHub OIDC provider, `MarECRPublicPublisher`, `MarECRPublicReader`,
 `MarReleaseWithdrawal`, and the retained versioned `ArtifactBucket` plus
-CloudFront OAC distribution. Repository Actions variables `MAR_ECR_PUBLIC_ALIAS`,
-`MAR_ECR_PUBLIC_PUBLISHER_ROLE`, and `MAR_ECR_PUBLIC_READER_ROLE` supply the
-active public alias and role ARNs.
+CloudFront OAC distribution. Store the active public alias in the repository
+Actions variable `MAR_ECR_PUBLIC_ALIAS`. Store the role ARNs as repository
+Actions secrets `MAR_ECR_PUBLIC_PUBLISHER_ROLE` and `MAR_ECR_PUBLIC_READER_ROLE`.
+Set the repository Actions secret
+`MAR_VENDOR_ACCOUNT_ID` to the 12-digit publisher account ID. Supply the same
+value for the stack's required `VendorAccountId` parameter and use an
+`AccountsTableArn` from that account in `us-east-1`. The release jobs validate
+the ID before assuming roles. Local publisher commands also require
+`MAR_VENDOR_ACCOUNT_ID` in their environment.
 
 Existing protected installations and accumulating review history are never
 disposable; never use protected accounts for destructive qualification, reset,
@@ -45,7 +51,7 @@ repositories. Import or reconcile any preexisting provider rather than recreatin
 it or removing its retained ownership record. Import or reconcile existing
 repositories instead of replacing them. The publisher role trusts only audience
 `sts.amazonaws.com` and
-`repo:conn-castle@256624241/multi-agent-reviewer@1355324347:ref:refs/tags/v*`.
+`repo:conn-castle@256624241/multi-agent-reviewer@1515310707:ref:refs/tags/v*`.
 Recheck the actual repository OIDC subject customization before provisioning a
 new publisher environment. This is repository/tag scope,
 not workflow-only enforcement. The active `Owner release tags` ruleset restricts
@@ -71,13 +77,13 @@ grants four least-privilege statements:
 It cannot push images, write S3 artifacts, or mutate infrastructure. Its trust
 uses `StringEquals` for audience `sts.amazonaws.com` and the exact immutable
 environment subject
-`repo:conn-castle@256624241/multi-agent-reviewer@1355324347:environment:release-package-reader`.
+`repo:conn-castle@256624241/multi-agent-reviewer@1515310707:environment:release-package-reader`.
 That subject cannot match the publisher's tag-form trust; `MarECRPublicPublisher`
 and `MarReleaseWithdrawal` remain separate roles.
 
 When provisioning a new publisher environment from scratch, create the GitHub
 environment `release-package-reader` with deployment policy restricted to `v*`
-tags, deploy `infrastructure/ecr-public-publisher.json`, and configure
+tags, deploy `infrastructure/ecr-public-publisher.json`, and set the secret
 `MAR_ECR_PUBLIC_READER_ROLE` from `PackageReaderRoleArn` (`MarECRPublicReader`).
 Referencing an unconfigured environment may automatically create it without
 protections. On the reconciled vendor stack, these resources and environment
@@ -141,11 +147,9 @@ failure stops publication and must be investigated, including
 `ImageNotFoundException` on an untargeted inventory. Successful probe completion
 is a prerequisite to an authorized first push; it does not qualify native acquisition or upgrades.
 
-When provisioning another authorized publisher, configure
-`MAR_ECR_PUBLIC_PUBLISHER_ROLE` and the **observed ACTIVE** `MAR_ECR_PUBLIC_ALIAS`
-as repository Actions variables only after inspecting actual resource identities.
-The current vendor variables are already configured; actual OIDC verification
-remains a later, distinct workflow step. The publisher verifies STS account, alias,
+Verify the resource identities before setting the publisher role secret and
+alias variable. Use the **observed ACTIVE** alias. The publisher verifies the STS
+account, alias,
 repository ARNs and URIs before building. Alias validation follows the
 [AWS RegistryAlias rule](https://docs.aws.amazon.com/AmazonECRPublic/latest/APIReference/API_RegistryAlias.html):
 2–50 characters, `[a-z][a-z0-9]+(?:[._-][a-z0-9]+)*`.

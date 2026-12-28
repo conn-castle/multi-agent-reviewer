@@ -9,8 +9,13 @@ import { execFileSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 
-export const account = "555566667777",
-  region = "us-east-1",
+export function vendorAccount(env = process.env) {
+  const account = env.MAR_VENDOR_ACCOUNT_ID;
+  if (typeof account !== "string" || !/^\d{12}$/.test(account))
+    throw new Error("MAR_VENDOR_ACCOUNT_ID must be a 12-digit AWS account ID");
+  return account;
+}
+export const region = "us-east-1",
   stackName = "mar-ecr-public-publisher";
 const repository = "conn-castle/multi-agent-reviewer";
 const hashPattern = /^[a-f0-9]{64}$/,
@@ -133,7 +138,7 @@ export function releaseContext(env) {
     run_attempt: env.GITHUB_RUN_ATTEMPT,
   };
 }
-export function validateArtifactDestination(value) {
+export function validateArtifactDestination(value, account) {
   need(
     Array.isArray(value?.Stacks) && value.Stacks.length === 1,
     "Expected one actual publisher stack",
@@ -246,11 +251,12 @@ export function artifactPreflight(mode, env, profile, aws = awsCLI) {
   need(mode === "release", "Unknown publication mode");
   releaseContext(env);
   need(!profile, "Tagged release must not select a profile");
+  const account = vendorAccount(env);
   // An explicit region on every command wins over local AWS configuration.
   const identity = aws(["sts", "get-caller-identity"], { profile });
   need(
     identity.Account === account,
-    "Publication requires vendor account 555566667777",
+    "Publication requires the configured vendor account",
   );
   need(
     identity.Arn ===
@@ -261,6 +267,7 @@ export function artifactPreflight(mode, env, profile, aws = awsCLI) {
     aws(["cloudformation", "describe-stacks", "--stack-name", stackName], {
       profile,
     }),
+    account,
   );
   return { identity, destination };
 }
@@ -496,7 +503,7 @@ async function publishOne(item, destination, context) {
     "--key",
     item.key,
     "--expected-bucket-owner",
-    account,
+    receipt.identity.Account,
   ];
   let put;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -735,6 +742,7 @@ async function main() {
       receipts: { type: "string" },
     },
   });
+  vendorAccount();
   if (values.prepare) {
     need(
       !values.mode &&

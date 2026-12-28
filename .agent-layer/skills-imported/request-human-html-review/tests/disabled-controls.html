@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Disabled control annotation regression</title>
+<style>
+  body { font: 18px system-ui; padding: 70px 30px; }
+  button, input { padding: 16px; font: inherit; margin: 10px; }
+  iframe { width: 500px; height: 130px; }
+</style>
+<main onclick="window.pageActions++">
+  <button id="disabled-button" disabled>Continue</button>
+  <button disabled><span id="disabled-child">Nested disabled control</span></button>
+  <fieldset disabled><input id="disabled-input" aria-label="Disabled field" value="Read only during setup"></fieldset>
+  <div id="shadow-host"></div>
+  <iframe id="disabled-frame" srcdoc='<button id="frame-disabled" disabled style="padding:20px">Frame Continue</button>'></iframe>
+</main>
+<button id="ordinary-action" onclick="window.ordinaryActions++">Ordinary page action</button>
+<script>
+  window.pageActions = 0;
+  window.ordinaryActions = 0;
+  document.querySelector('#shadow-host').attachShadow({mode:'open'}).innerHTML = '<button id="shadow-disabled" disabled style="padding:20px">Shadow Continue</button>';
+</script>
+<script src="../scripts/review_geometry.js"></script>
+<script src="../scripts/review_overlay.js"></script>
+<script>window.reviewApi = createHtmlReview({saveDraft:async()=>{},onFinish:async()=>{}});</script>
+</html>

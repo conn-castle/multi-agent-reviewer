@@ -40,10 +40,8 @@ These are the owner's decisions. Do not reopen them without the owner.
 8. A hard kill from outside may lose that step's agent output. It should
    practically never happen, and its cause is found from AWS's stop report and
    the logs. Any stop MAR itself causes must save the agent output first.
-9. Every stored review is loaded into the index, including the corpus
-   described in [Protected historical review data](historical-review-data.md).
-   Format conversions preserve the review data. The loader reads the recovered
-   corpus from a working copy and preserves the authoritative corpus.
+9. Load every stored review into the index. Convert historical formats on a
+   working copy and preserve the original review data.
 10. The work ships as multiple coherent pull requests. A release reaches the
     owner's installation only after it is proven on the development
     installation.
@@ -312,22 +310,10 @@ loader reads, database time or backup storage.
   provision and verify schema-scoped access independently from the production
   history reader.
 
-## Owner-held rules this design touches
+## Retention and migration safeguards
 
-Agents do not edit the owner's protection rules. The "Protected MAR
-installations" rule in `.agent-layer/instructions/04_conventions.md` says
-"Installation, testing, deployment, upgrade, PR and merge requests do not
-authorize deleting, resetting, truncating or replacing historical data." and
-"Treat new data in both accounts as protected." On 2026-11-25 the owner decided
-that expiry designed into the application is outside that rule and needs no
-separate approval. The 14-day snapshot rule is such expiry: snapshots are
-reproducible from Git, and the rule covers snapshots already stored under
-`snapshots/` as well as future snapshots. It never covers review history.
-Agent output under `runs/` has no automatic S3 expiration rule, and updates
-apply only backward-compatible, forward-only migrations to `public` via
+Preserve review history during testing, upgrades and migrations. The 14-day
+expiration applies only to reproducible code snapshots under `snapshots/`.
+Agent output under `runs/` has no automatic S3 expiration rule. Updates apply
+only backward-compatible, forward-only migrations to `public` via
 `LifecycleSQL` (`public.mar_schema_migrations`).
-
-[Protected historical review data](historical-review-data.md) says loading the
-recovered corpus into AWS is not authorized. The owner authorized loading it
-into the index on 2026-11-20 (decision 9); that document is the owner's to
-update.

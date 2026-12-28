@@ -53,10 +53,3 @@ canonical licensing status contract.
 
 [Data design](data-design.md) describes what MAR retains, what it logs, and
 how it makes review history queryable.
-
-## Historical evidence
-
-[Run retrospectives and investigations](history/README.md) preserve dated timing
-tables, incident findings, and qualification observations. They are records of
-those runs, not current installation instructions or proof of today's deployment.
-Development-agent memory under `agent-layer/` is separate from software documentation.

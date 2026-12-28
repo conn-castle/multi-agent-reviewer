@@ -93,8 +93,6 @@ execution evidence before claiming a reviewer read a particular file.
   such as `AGENTS.md`; none exist in a fresh clone until someone runs `al sync`.
   Edit the sources, not the projections. There are no root `CLAUDE.md` or
   `GEMINI.md` files here.
-- `docs/agent-layer/CONTEXT.md`, `DECISIONS.md`, `COMMANDS.md`, `ISSUES.md`, and
-  `BACKLOG.md` provide development memory, not injected product review prompts.
 - `.agent-layer/skills/*/SKILL.md` contains the canonical development workflow
   skills. `al sync` copies them into gitignored client directories such as
   `.agents/skills/`; do not edit those copies. The direct

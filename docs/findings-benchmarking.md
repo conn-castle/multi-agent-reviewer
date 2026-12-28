@@ -8,7 +8,7 @@ not replace unavailable models or rewrite the earlier trials.
 ## Prepare and qualify
 
 1. Start from an identified repository candidate and run the complete required
-   local qualification in [COMMANDS.md](agent-layer/COMMANDS.md).
+   local qualification in the [development guide](development.md).
 2. Recover exact operation input, schema, instruction and outcome bytes from
    retained call logs/artifacts. Identify the run, PR, round and reviewer roster;
    hash originals and copied inputs. Preserve the recorded input shapes and
