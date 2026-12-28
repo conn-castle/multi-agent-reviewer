@@ -143,21 +143,29 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 	codex, claude := providers[0], providers[1]
 	reviewBranch(t, store, codex, "")
 	// Codex normalizes while Claude has not reviewed yet: no all-reviewer barrier.
-	out, err := runStage(t, Normalize, store, normalizeRequest(codex))
+	source := &probingStore{memStore: store}
+	req := normalizeRequest(codex)
+	req.ReviewerID = "" // Resolve the provider alias from the verified result.
+	out, err := runStage(t, Normalize, source, req)
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) {
 		t.Fatalf("normalize: %+v %v", out, err)
 	}
 	m, ok := normalizationManifest(t, store, "codex")
-	if !ok || m.Outcome != "success" || m.Model != "synthesis-model" || m.Reasoning != "medium" || m.ExecutionEvidence == nil {
+	if !ok || m.ReviewerID != codex.ReviewerID || m.Outcome != "success" || m.Model != "synthesis-model" || m.Reasoning != "medium" || m.ExecutionEvidence == nil {
 		t.Fatalf("Normalize manifest: %+v", m)
+	}
+	if reads := source.reads["runs/"+fixtureRunID+"/"+m.Input.ProviderAttempt.Path]; reads != 1 {
+		t.Fatalf("native result reads = %d, want 1", reads)
 	}
 	native := storedReviewResult(t, store, fixtureRunID, codex.Provider, codex.ProviderAttemptID, codex.ReviewerKey()).NativeOutput
 	if string(native) != fixtureNativeReview {
 		t.Fatalf("native fixture: %q", native)
 	}
 	reviewBranch(t, store, claude, "")
-	if out, err := runStage(t, Normalize, store, normalizeRequest(claude)); err != nil || out.Status != StatusRecorded {
-		t.Fatalf("normalize claude: %+v %v", out, err)
+	source.failFirstRead = "runs/" + fixtureRunID + "/" + manifests.ReviewResultPath(claude.Provider, claude.ReviewerKey(), claude.ProviderAttemptID)
+	out, err = runStage(t, Normalize, source, normalizeRequest(claude))
+	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) || source.reads[source.failFirstRead] != 2 {
+		t.Fatalf("normalize claude: %+v %v, reads=%v", out, err, source.reads)
 	}
 	records := captureStageLogs(t)
 	out, err = runStage(t, Consolidate, store, ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
@@ -310,7 +318,7 @@ func TestNormalizeCommitsFailedManifestForUnverifiableSource(t *testing.T) {
 			reviewBranch(t, store, providers[0], "")
 			corrupt(store, providers[0])
 			out, err := runStage(t, Normalize, store, normalizeRequest(providers[0]))
-			if err != nil || out.Status != StatusRecorded || out.Classification == string(reviewer.Success) {
+			if err != nil || out.Status != StatusRecorded || out.Classification != string(stage.ClassificationArtifactTransfer) {
 				t.Fatalf("outcome=%+v err=%v", out, err)
 			}
 			m, ok := normalizationManifest(t, store, "codex")
