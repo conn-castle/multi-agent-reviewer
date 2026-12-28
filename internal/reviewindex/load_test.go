@@ -226,18 +226,19 @@ func runKey(run, rel string) string { return "runs/" + run + "/" + rel }
 func start(t *testing.T, s fixtureStore, mode string, providers ...string) hosted.ExecutionInput {
 	t.Helper()
 	opts := hosted.StartOptions{Repository: "test-owner/sample", PullNumber: 42, Bucket: testBucket, Providers: providers}
-	switch mode {
-	case "fixture":
-		opts.Fixture = true
-	case "canary":
-		opts.ResumeCanary = true
-		opts.Settings = &reviewsettings.Snapshot{RepositoryID: 112, Settings: reviewsettings.Defaults()}
-	case "configured":
+	if mode == "canary" || mode == "configured" {
 		opts.Settings = &reviewsettings.Snapshot{RepositoryID: 112, Settings: reviewsettings.Defaults()}
 	}
 	i, err := hosted.NewExecutionInput(opts)
 	if err != nil {
 		t.Fatal(err)
+	}
+	switch mode {
+	case "fixture":
+		i.Providers[0].ProductOutcome = "success"
+	case "canary":
+		i.Providers[0].ProductOutcome = "usage_limit"
+		i.Providers[1].ProductOutcome = "extraction_usage_limit"
 	}
 	if mode != "fixture" {
 		i.Deployment = retainDeployment(t, s)
