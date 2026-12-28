@@ -390,7 +390,7 @@ func TestCheckSummaryQualifiesIncrementalScopeFromRanges(t *testing.T) {
 				strings.Contains(check.Output.Summary, "a reviewer that failed or was added since then does not separately review the earlier changes") != tc.wantNote {
 				t.Fatalf("summary=%s", check.Output.Summary)
 			}
-			if strings.Contains(check.Output.Summary, "Git LFS contents were not reviewed") != tc.wantNote || strings.Contains(check.Output.Summary, "- `assets/sound.wav`") != tc.wantNote {
+			if strings.Contains(check.Output.Summary, "Git LFS contents were not reviewed") != tc.wantNote || strings.Contains(check.Output.Summary, `"assets/sound.wav"`) != tc.wantNote {
 				t.Fatalf("LFS disclosure: %s", check.Output.Summary)
 			}
 		})

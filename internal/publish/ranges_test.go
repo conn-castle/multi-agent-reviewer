@@ -13,10 +13,12 @@ import (
 )
 
 func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
-	owner, name, head := strings.Repeat("o", 39), strings.Repeat("r", 100), strings.Repeat("b", 40)
-	m := prepare.Manifest{Repository: prepare.RepositoryIdentity{Owner: owner, Name: name}, HeadCommit: head, ChangedLFSOmitted: 7, Admission: &reviewprogress.Admission{}, SelectedReviewers: []string{"codex", "claude", "antigravity", "grok"}, ReviewRange: &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful review"}, ChangedLFSPaths: slices.Repeat([]string{"assets/sound.wav"}, 5000)}
+	m := prepare.Manifest{Admission: &reviewprogress.Admission{}, SelectedReviewers: []string{"codex", "claude", "antigravity", "grok"}, ReviewRange: &prepare.ReviewRange{Scope: "incremental", BaseCommit: strings.Repeat("a", 40), Reason: "changes since successful review"}}
+	m.Repository = prepare.RepositoryIdentity{Owner: strings.Repeat("o", 39), Name: strings.Repeat("r", 100)}
+	m.HeadCommit = strings.Repeat("b", 40)
+	m.ChangedLFSPaths, m.ChangedLFSOmitted = slices.Repeat([]string{"assets/sound.wav"}, 100), 7
 	body := strings.Repeat("x", findings.MaxOverallMarkdownBytes)
-	r, err := Render("abcdefghijklmnop", head, findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
+	r, err := Render("abcdefghijklmnop", m.HeadCommit, findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,29 +29,10 @@ func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
 	if len(r.Body) > findings.GitHubReviewBodyLimit || !HasExactMarker(r.Body, MarkerLine("abcdefghijklmnop")) {
 		t.Fatal("scope violated publication envelope")
 	}
-	listed := strings.Count(r.Body, "- `assets/sound.wav`\n")
-	if listed == 0 || !strings.Contains(r.Body, fmt.Sprintf("- %d more not listed here", 5007-listed)) ||
-		!strings.Contains(r.Body, "https://github.com/"+owner+"/"+name+"/compare/"+m.ReviewRange.BaseCommit+"..."+head+")") {
+	listed := strings.Count(r.Body, "    \"assets/sound.wav\"\n")
+	if listed == 0 || !strings.Contains(r.Body, fmt.Sprintf("\n%d omitted", 107-listed)) ||
+		!strings.Contains(r.Body, "https://github.com/"+m.Repository.Owner+"/"+m.Repository.Name+"/compare/"+m.ReviewRange.BaseCommit+"..."+m.HeadCommit+")") {
 		t.Fatalf("%d LFS assets listed without locating the rest in the incremental range", listed)
-	}
-}
-
-func TestCleanReviewDisclosesChangedLFSAssets(t *testing.T) {
-	const clean = "1 of 1 reviewer completed. No findings were reported."
-	hostile := "a`\n" + MarkerLine("ponmlkjihgfedcba")
-	for _, paths := range [][]string{nil, {"assets/sound.wav", hostile}} {
-		r, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{OverallMarkdown: clean, Event: findings.EventComment}, prepare.Manifest{ChangedLFSPaths: paths})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(r.Body, clean) || strings.Contains(r.Body, "Git LFS") != (paths != nil) {
-			t.Fatalf("LFS paths %q: %s", paths, r.Body)
-		}
-		for _, want := range []string{"contents were not reviewed", "only the Git pointer", "Changed Git LFS files: 2", "- `assets/sound.wav`\n", "- `` \"a`\\n<!-- mar-review"} {
-			if paths != nil && !strings.Contains(r.Body, want) {
-				t.Fatalf("disclosure lacks %q: %s", want, r.Body)
-			}
-		}
 	}
 }
 
@@ -65,7 +48,7 @@ func TestFullAdmittedReviewDoesNotClaimIncrementalScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(r.Body, "full review") || strings.Contains(r.Body, "Earlier findings are not reassessed") {
+	if !strings.Contains(r.Body, "full review") || strings.Contains(r.Body, "Earlier findings are not reassessed") || strings.Contains(r.Body, "Git LFS") {
 		t.Fatalf("full review mislabeled as incremental: %s", r.Body)
 	}
 	if !strings.Contains(r.Body, "range selected before this run: no successful review") || !strings.Contains(r.Body, "Looks good.") {

@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 )
 
 // SharedCheckpointNote explains incremental coverage wherever a range is shown.
@@ -26,36 +25,44 @@ func (m Manifest) ReviewBase() string {
 	return m.BaseCommit
 }
 
-// LFSNote tells a PR reader which changed Git LFS assets the review could not
-// open. It is empty when the review range changed none. Paths that do not fit in
-// limit bytes are counted, with a way to find them in the pinned review range.
+// Quoted paths in an indented code block keep newlines and Markdown literal.
+const lfsPathLine = "    %q\n"
+
+func fitLFSPaths(paths []string, limit int) []string {
+	for i, path := range paths {
+		if limit -= len(fmt.Sprintf(lfsPathLine, path)); limit < 0 {
+			return paths[:i]
+		}
+	}
+	return paths
+}
+
+// LFSNote lists only assets changed in this review, including incremental runs.
 func (m Manifest) LFSNote(limit int) string {
-	if len(m.ChangedLFSPaths) == 0 {
+	total := len(m.ChangedLFSPaths) + m.ChangedLFSOmitted
+	if total == 0 {
 		return ""
 	}
-	const end = "\n</details>\n\n"
-	total := len(m.ChangedLFSPaths) + m.ChangedLFSOmitted
-	// The PR's own diff can lack these files: an incremental range may undo them.
-	omitted := func(n int) string {
-		if n == 0 {
-			return ""
-		}
-		commits := m.ReviewBase() + "..." + m.HeadCommit
-		return fmt.Sprintf("- %d more not listed here to fit the size limit. They changed in [this review's range](https://github.com/%s/%s/compare/%s); in a clone that has both commits, `git diff --name-only --no-renames --text -G'^oid sha256:' %s` finds changed pointers.\n",
-			n, m.Repository.Owner, m.Repository.Name, commits, commits)
-	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "**Git LFS contents were not reviewed.** MAR does not download Git LFS objects. For the LFS versions of the files below, which changed in this review's range, reviewers had only the Git pointer (object ID and size). The review covers that pointer metadata and the other Git changes; having no findings says nothing about the asset contents.\n\n<details open>\n<summary>Changed Git LFS files: %d</summary>\n\n", total)
-	left := total
-	for _, path := range m.ChangedLFSPaths {
-		item := "- " + findings.CodeSpan(path) + "\n"
-		if b.Len()+len(item)+len(omitted(left-1))+len(end) > limit {
-			break
+	fmt.Fprintf(&b, "\n**Git LFS contents were not reviewed.** MAR does not download LFS objects. For each changed LFS asset, reviewers could inspect only the Git pointer (object ID and size). The review also covers the other Git changes.\n\n<details open>\n<summary>Changed Git LFS files: %d</summary>\n\n", total)
+	const end = "\n</details>\n\n"
+	room := limit - b.Len() - len(end)
+	paths := fitLFSPaths(m.ChangedLFSPaths, room)
+	var omitted string
+	if len(paths) < total {
+		// An incremental review can undo changes absent from the PR's overall diff.
+		commits := m.ReviewBase() + "..." + m.HeadCommit
+		footer := func(n int) string {
+			return fmt.Sprintf("\n%d omitted for space. See [this review's range](https://github.com/%s/%s/compare/%s) or list files with changed object IDs using `git diff --name-only --no-renames --text -G'^oid sha256:' %s`.\n",
+				n, m.Repository.Owner, m.Repository.Name, commits, commits)
 		}
-		b.WriteString(item)
-		left--
+		paths = fitLFSPaths(paths, room-len(footer(total)))
+		omitted = footer(total - len(paths))
 	}
-	return b.String() + omitted(left) + end
+	for _, path := range paths {
+		fmt.Fprintf(&b, lfsPathLine, path)
+	}
+	return b.String() + omitted + end
 }
 
 func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir string) (*ReviewRange, error) {

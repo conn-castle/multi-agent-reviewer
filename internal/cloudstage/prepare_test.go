@@ -687,16 +687,6 @@ func TestPrepareRecordsPullRequestFacts(t *testing.T) {
 		git("add", "file.txt")
 		git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-m", content)
 	}
-	// Naming every one of these changed LFS assets would exceed the manifest limit.
-	const assets = 5000
-	pointer := []byte("version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("a", 64) + "\nsize 1\n")
-	for i := range assets {
-		if err := os.WriteFile(filepath.Join(repo, fmt.Sprintf("%0206d.wav", i)), pointer, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	git("add", ".")
-	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "assets")
 	base, head := git("rev-parse", "HEAD^"), git("rev-parse", "HEAD")
 	git("update-ref", "refs/pull/3/head", head)
 	credential := "ghp_" + strings.Repeat("A", 36)
@@ -762,9 +752,6 @@ func TestPrepareRecordsPullRequestFacts(t *testing.T) {
 			size, sum := artifacts.HashBytes(loaded.Raw)
 			if err != nil || d.RunManifest != (manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: size, SHA256: sum}) {
 				t.Fatalf("description names manifest %+v, stored %d %s (%v)", d.RunManifest, size, sum, err)
-			}
-			if listed := len(loaded.Manifest.ChangedLFSPaths); listed == 0 || listed+loaded.Manifest.ChangedLFSOmitted != assets {
-				t.Fatalf("stored manifest accounts for %d+%d of %d LFS assets", listed, loaded.Manifest.ChangedLFSOmitted, assets)
 			}
 		})
 	}

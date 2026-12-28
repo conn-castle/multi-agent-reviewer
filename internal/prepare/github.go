@@ -19,8 +19,6 @@ type resolvedPR struct {
 	HeadCommit   string
 	MergeBase    string
 	Author       *PullAuthor
-
-	ChangedLFSPaths []string
 }
 
 // githubReadFailure authors message and appends the request's allowlisted

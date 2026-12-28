@@ -56,24 +56,17 @@ type Manifest struct {
 	Artifacts         []Artifact                `json:"artifacts"`
 }
 
-func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDir string) (Manifest, []byte, error) {
+func buildManifest(req Request, resolved *resolvedPR, observed time.Time, lfsPaths []string) (Manifest, []byte, error) {
 	artifactsList := make([]Artifact, 0, len(requiredInputObjects))
 	for _, rel := range requiredInputObjects {
-		size, sum, err := artifacts.HashRegularFile(filepath.Join(workDir, filepath.FromSlash(rel)))
+		size, sum, err := artifacts.HashRegularFile(filepath.Join(req.WorkDir, filepath.FromSlash(rel)))
 		if err != nil {
 			return Manifest{}, nil, failure.New("prepared input could not be hashed")
 		}
 		artifactsList = append(artifactsList, Artifact{Path: rel, SizeBytes: size, SHA256: sum})
 	}
-	// Keep only as many LFS paths as one published review could list, and count
-	// the rest, so a large change cannot exceed the manifest size limit.
-	lfsPaths, room := resolved.ChangedLFSPaths, findings.GitHubReviewBodyLimit
-	for i, path := range lfsPaths {
-		if room -= len(path) + len("- ``\n"); room < 0 {
-			lfsPaths = lfsPaths[:i]
-			break
-		}
-	}
+	// Bound the list by what a single review can display.
+	listed := fitLFSPaths(lfsPaths, findings.GitHubReviewBodyLimit)
 	manifest := Manifest{
 		SelectedReviewers: append([]string(nil), req.ReviewerIDs...),
 		Admission:         req.Admission,
@@ -86,8 +79,8 @@ func buildManifest(req Request, resolved *resolvedPR, observed time.Time, workDi
 		BaseCommit:        resolved.BaseCommit,
 		HeadCommit:        resolved.HeadCommit,
 		MergeBaseCommit:   resolved.MergeBase,
-		ChangedLFSPaths:   lfsPaths,
-		ChangedLFSOmitted: len(resolved.ChangedLFSPaths) - len(lfsPaths),
+		ChangedLFSPaths:   listed,
+		ChangedLFSOmitted: len(lfsPaths) - len(listed),
 		PreparedAt:        observed.UTC().Format(time.RFC3339),
 		Artifacts:         artifactsList,
 	}

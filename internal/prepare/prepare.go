@@ -184,8 +184,11 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 		return Result{}, err
 	}
 
-	reviewBase := Manifest{BaseCommit: resolved.BaseCommit, ReviewRange: req.ReviewRange}.ReviewBase()
-	resolved.ChangedLFSPaths, err = changedLFSPaths(ctx, deps, checkout, reviewBase, resolved.HeadCommit)
+	reviewBase := resolved.MergeBase
+	if r := req.ReviewRange; r != nil && r.Scope == "incremental" {
+		reviewBase = r.BaseCommit
+	}
+	lfsPaths, err := changedLFSPaths(ctx, deps, checkout, reviewBase, resolved.HeadCommit)
 	if err != nil {
 		return Result{}, err
 	}
@@ -195,7 +198,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 		return Result{}, err
 	}
 
-	manifest, raw, err := buildManifest(req, &resolved, observed, req.WorkDir)
+	manifest, raw, err := buildManifest(req, &resolved, observed, lfsPaths)
 	if err != nil {
 		return Result{}, err
 	}

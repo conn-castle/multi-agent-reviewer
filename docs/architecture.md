@@ -82,16 +82,13 @@ materializing an independent checkout. The native review range can be
 incremental, and placement is checked against the full PR diff. Prepare rejects
 Git submodules. Large repositories are subject to task resource limits.
 
-Prepare never downloads Git LFS objects. The snapshot keeps the pointer files as
-committed, and reviewers read them like any other Git content. The run manifest's
-`changed_lfs_paths` lists each path that changed in the review range and holds an
-LFS pointer before or after the change. When the list is not empty, the published
-review and the Check name those assets and state that only their pointers were
-available, including when there are no findings. LFS assets that did not change in
-the range are not mentioned, so an incremental review lists only its own changes.
-The manifest keeps at most as many paths as one review body could list and counts
-the rest in `changed_lfs_omitted`. Text that cannot list every path gives the
-number left out and links to the comparison of the review range's pinned commits.
+Prepare keeps Git LFS pointers as committed and never downloads LFS objects.
+The manifest lists changed paths with a pointer on either side of the review
+range in `changed_lfs_paths`. Incremental reviews use the shared checkpoint.
+The review and Check name those assets and explain that only the pointers were
+available, even when there are no findings. The manifest counts paths beyond
+one review body's capacity in `changed_lfs_omitted`. A shortened list shows
+the omitted count and links to the pinned comparison.
 
 Native reviewers receive the checkout and exact target range. MAR does not
 inject PR descriptions, previous findings, discussion history, a review rubric,

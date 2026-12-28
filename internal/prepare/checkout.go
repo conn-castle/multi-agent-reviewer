@@ -2,10 +2,12 @@ package prepare
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -117,75 +119,63 @@ func rejectGitlinks(ctx context.Context, deps Deps, dir, rev string) error {
 	return nil
 }
 
-// lfsPointer matches the whitespace-trimmed pointers that Git LFS resolves, not
-// only the canonical form it writes: it also accepts its two earlier version
-// URLs, CRLF line endings, blank lines, and extension lines between the keys.
-var lfsPointer = func() *regexp.Regexp {
-	const newline = `(\r?\n)+`
-	const extensions = `(ext-[0-9]-\S+ sha256:[0-9a-f]{64}` + newline + `)*`
-	return regexp.MustCompile(`\A` + extensions +
-		`version (https://git-lfs\.github\.com/spec/v1|https://hawser\.github\.com/spec/v1|http://git-media\.io/v/2)` + newline + extensions +
-		`oid sha256:[0-9a-f]{64}` + newline + extensions + `size \+?[0-9]+\z`)
-}()
+// Git LFS also accepts legacy version URLs, CRLF, blank lines and extensions.
+const (
+	lfsNewline    = `(\r?\n)+`
+	lfsExtensions = `(ext-[0-9]-\S+ sha256:[0-9a-f]{64}` + lfsNewline + `)*`
+)
 
-// changedLFSPaths lists the paths that hold a Git LFS pointer on either side of
-// base...head, the range native reviewers read. MAR never downloads LFS objects,
-// so the asset contents behind these pointers are missing from the review.
+var lfsPointer = regexp.MustCompile(`\A` + lfsExtensions +
+	`version (https://git-lfs\.github\.com/spec/v1|https://hawser\.github\.com/spec/v1|http://git-media\.io/v/2)` + lfsNewline + lfsExtensions +
+	`oid sha256:[0-9a-f]{64}` + lfsNewline + lfsExtensions + `size \+?[0-9]+\z`)
+
+// Inspect both sides, including deleted pointers and files moved out of LFS.
+// With renames disabled each raw record names exactly one path.
 func changedLFSPaths(ctx context.Context, deps Deps, dir, base, head string) ([]string, error) {
 	const message = "changed Git LFS pointers could not be inspected"
-	run := func(stdin []string, args ...string) (string, error) {
-		out, err := deps.Run(ctx, "git", args, RunOpts{Dir: dir, Env: gitEnv(), Stdin: []byte(strings.Join(stdin, "\n"))})
-		if err != nil {
-			return "", gitStepFailure(message, err)
-		}
-		return string(out), nil
-	}
-	// Without rename detection, each entry is one path and its two blobs.
-	diff, err := run(nil, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--end-of-options", base+"..."+head)
+	diff, err := deps.git(ctx, dir, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--end-of-options", base, head)
 	if err != nil {
-		return nil, err
+		return nil, gitStepFailure(message, err)
 	}
-	type change struct {
-		path  string
-		blobs []string
-	}
-	var changes []change
-	var blobs []string
+	pathsByBlob := map[string][]string{}
 	for diff != "" {
 		entry, rest, _ := strings.Cut(diff, "\x00")
 		path, rest, ok := strings.Cut(rest, "\x00")
-		// ":<old mode> <new mode> <old blob> <new blob> <status>"
+		// :oldmode newmode oldblob newblob status
 		fields := strings.Fields(strings.TrimPrefix(entry, ":"))
 		if !ok || len(fields) != 5 {
 			return nil, failure.New(message)
 		}
-		c := change{path: path}
 		for side, mode := range fields[:2] {
-			// Only regular files hold pointers; an absent side has mode 000000.
-			if strings.HasPrefix(mode, "100") {
-				c.blobs = append(c.blobs, fields[2+side])
+			if strings.HasPrefix(mode, "100") { // regular file
+				oid := fields[2+side]
+				pathsByBlob[oid] = append(pathsByBlob[oid], path)
 			}
 		}
-		changes, blobs = append(changes, c), append(blobs, c.blobs...)
 		diff = rest
 	}
-	slices.Sort(blobs)
-	blobs = slices.Compact(blobs)
-	if len(blobs) == 0 {
-		return nil, nil
+
+	// Check sizes first so large files never enter the command output buffer.
+	batch := func(flag string, ids []string) ([]byte, error) {
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		return deps.Run(ctx, "git", []string{"cat-file", flag + "=%(objectsize)"}, RunOpts{
+			Dir: dir, Env: gitEnv(), Stdin: []byte(strings.Join(ids, "\n")),
+		})
 	}
-	// Read sizes first so that large changed files are never loaded.
-	sizes, err := run(blobs, "cat-file", "--batch-check=%(objectsize)")
+	blobs := slices.Collect(maps.Keys(pathsByBlob))
+	sizes, err := batch("--batch-check", blobs)
 	if err != nil {
-		return nil, err
+		return nil, gitStepFailure(message, err)
 	}
-	lines := strings.Fields(sizes)
-	if len(lines) != len(blobs) {
+	lines := bytes.Fields(sizes)
+	if len(lines) != len(blobs) { // Missing objects produce "<id> missing" even on success.
 		return nil, failure.New(message)
 	}
 	var small []string
 	for i, line := range lines {
-		size, err := strconv.ParseInt(line, 10, 64)
+		size, err := strconv.ParseUint(string(line), 10, 64)
 		if err != nil {
 			return nil, failure.Wrap(message, err)
 		}
@@ -193,30 +183,24 @@ func changedLFSPaths(ctx context.Context, deps Deps, dir, base, head string) ([]
 			small = append(small, blobs[i])
 		}
 	}
-	if len(small) == 0 {
-		return nil, nil
-	}
-	contents, err := run(small, "cat-file", "--batch=%(objectsize)")
+	contents, err := batch("--batch", small)
 	if err != nil {
-		return nil, err
-	}
-	pointers := map[string]bool{}
-	for _, blob := range small {
-		line, rest, _ := strings.Cut(contents, "\n")
-		size, err := strconv.Atoi(line)
-		if err != nil || size < 0 || size >= len(rest) {
-			return nil, failure.New(message)
-		}
-		pointers[blob] = lfsPointer.MatchString(strings.TrimSpace(rest[:size]))
-		contents = rest[size+1:]
+		return nil, gitStepFailure(message, err)
 	}
 	var paths []string
-	for _, c := range changes {
-		if slices.ContainsFunc(c.blobs, func(blob string) bool { return pointers[blob] }) {
-			paths = append(paths, c.path)
+	for _, oid := range small {
+		line, rest, _ := bytes.Cut(contents, []byte("\n"))
+		size, err := strconv.Atoi(string(line))
+		if err != nil || size < 0 || size >= len(rest) || rest[size] != '\n' {
+			return nil, failure.New(message)
 		}
+		if lfsPointer.Match(bytes.TrimSpace(rest[:size])) {
+			paths = append(paths, pathsByBlob[oid]...)
+		}
+		contents = rest[size+1:]
 	}
-	return paths, nil
+	slices.Sort(paths)
+	return slices.Compact(paths), nil
 }
 
 func verifyPinnedClean(ctx context.Context, deps Deps, dir, head string) error {
