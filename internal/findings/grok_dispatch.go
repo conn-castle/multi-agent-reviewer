@@ -32,7 +32,7 @@ func prepareGrokDispatch(ctx context.Context, spec reviewer.ProcessSpec, home, a
 		return nil, classified(reviewer.LaunchFailed, "dispatch-project", "MAR could not prepare Grok's work folder; check the task's disk space and permissions")
 	}
 	// The fresh home has no legacy marketplace installs. Set the migration
-	// marker Grok 1.0.116 otherwise adds to config.toml during session setup.
+	// marker Grok 1.0.121 otherwise adds to config.toml during session setup.
 	const config = "[marketplace]\ndefault_skills_installs_purged = true\n"
 	if err := writeDispatchFile(filepath.Join(auth, "config.toml"), []byte(config), spec); err != nil {
 		return nil, classified(reviewer.LaunchFailed, "dispatch-project", "MAR could not prepare Grok's settings; check the task's disk space and permissions")

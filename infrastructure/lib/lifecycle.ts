@@ -892,7 +892,7 @@ export class LifecycleStack extends cdk.Stack {
     );
 
     // Pre-update backups: AWS Backup copies review history and settings into
-    // the retained vault and deletes each recovery point after 30 days.
+    // the retained vault and deletes each recovery point after 7 days.
     // AWS Backup requires AWSBackup in the name of a non-default role. The
     // generated name (stack, logical ID, suffix) fits IAM's 64 characters
     // unshortened, and an explicit name would need CAPABILITY_NAMED_IAM.

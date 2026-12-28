@@ -907,7 +907,7 @@ test("backups run with the configured backup role into the retained update vault
   expect(pass.Condition).toEqual({
     StringEquals: { "iam:PassedToService": "backup.amazonaws.com" },
   });
-  // AWS Backup deletes recovery points after 30 days; nothing else can.
+  // AWS Backup deletes recovery points after 7 days; nothing else can.
   const recoveryPoint =
     "arn:aws:backup:us-east-1:111122223333:recovery-point:copy";
   for (const action of [

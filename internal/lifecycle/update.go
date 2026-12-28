@@ -40,7 +40,7 @@ var StepLabels = []string{"Prepare", "Pause reviews", "Back up", "Update", "Chec
 const LifecycleStack = "MultiAgentReviewerLifecycle"
 
 const (
-	backupRetentionDays = 30
+	backupRetentionDays = 7
 	// waitLimit bounds Prepare, Pause and starting Back up, measured from the
 	// update's start; past it the update stops before anything changes. The
 	// CodeBuild job's timeout matches it.
@@ -606,7 +606,7 @@ func (u Updater) pause(ctx context.Context, st, next State) (StepOutput, error) 
 }
 
 // backup starts AWS Backup jobs for review history and the settings table
-// together; AWS deletes each recovery point after 30 days. Back up finishes
+// together; AWS deletes each recovery point after 7 days. Back up finishes
 // when both are complete and the review count is recorded. Plans that
 // CloudFormation finishes meanwhile are checked as they finish.
 func (u Updater) backup(ctx context.Context, st, next State) (StepOutput, error) {

@@ -1,12 +1,12 @@
 # Grok native host helper fixture
 
 `host.py` is the complete, unmodified `skills/shared/scripts/host.py` freshly
-materialized on 2026-12-26 (UTC) by the official Grok 1.0.116 binary, reporting
-`grok 1.0.116 (d45bc0d81417)`. Its 217,900,104-byte raw Linux x86-64 binary has
-SHA-256 `96b7d436d7405eb8b4da5ad5fd9f97c900b8d63175682aa41db119a5ec1c29c0`,
-computed from the [official download](https://x.ai/cli/grok-1.0.116-linux-x86_64).
+materialized on 2026-12-28 (UTC) by the official Grok 1.0.121 binary, reporting
+`grok 1.0.121 (29e2cd0dffd3)`. Its 239,836,552-byte raw Linux x86-64 binary has
+SHA-256 `b48a03c0a62215091e2088eaa7c4bb3d77ce56b6b6509d2d308edb936a839374`,
+computed from the [official download](https://x.ai/cli/grok-1.0.121-linux-x86_64).
 Grok publishes no checksum for this download. The [stable feed](https://x.ai/cli/stable)
-reported `1.0.116` at qualification.
+reported `1.0.121` at qualification.
 
 The candidate worker assembled the checksum-verified runtime from the reusable
 provider base. Capture ran as UID 1000 with a read-only root, dropped
@@ -29,17 +29,17 @@ unread. Docker reported the capture container exited with PID 0 before removal.
 
 The captured `bundled/manifest.json` reports version `public-2026-10-25-r1`.
 Its 54,959 bytes have SHA-256
-`f6d7555a1f43c38e98f02f244b9b53c2e5471ac7040e8fd0d78aca7df1beeffe`.
+`93bb88ea302540642496a6eb02c2a3d9cd2822812bbe051d83b9275766769357`.
 Its `checksums["skills/shared/scripts/host.py"]` entry matches the captured helper
 (4,139 bytes, mode 0644, SHA-256
 `409a87517f784d75c84d999869b68dbaf4b73d2da465f8626ec48bccf68f1505`).
 The helper is byte-for-byte identical to the
-[Grok 1.0.112 capture](https://github.com/conn-castle/multi-agent-reviewer/blob/c5fe66459deac1a5ac0cd64184c2c5e904bd1ea3/internal/cloudstage/testdata/grok-1.0.112/README.md).
+[Grok 1.0.116 capture](https://github.com/conn-castle/multi-agent-reviewer/blob/333356c5842b90ba189eb163e675e526dc5a2b9e/internal/cloudstage/testdata/grok-1.0.116/README.md).
 The manifest contains the same entries in a different key order. The new
 binary hash, fresh capture and manifest checksum establish provenance for
-1.0.116. The qualification worktree retained the manifest, safe protocol
+1.0.121. The qualification worktree retained the manifest, safe protocol
 projections, Docker arguments and termination evidence outside version
-control in `.agent-layer/working/grok-capture`.
+control in `.agent-layer/working/release-v0.1.1/grok-capture`.
 
 The runtime test loads this captured helper and checks the pinned version,
 Python prerequisite, scratch ownership and mode, writes, and cleanup as

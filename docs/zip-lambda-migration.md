@@ -155,5 +155,7 @@ the container-image release.
 
 If review history or settings are damaged, restore them from AWS Backup. Before
 any stack moves to the new release, the command completes a backup of the review
-database and one of the settings table, kept for 30 days in the update vault. Restore them only into new resources, as
-[Browser updates](browser-upgrades.md) describes; never over the installed ones.
+database and one of the settings table in the update vault. The v0.1.0 worker
+keeps them for 30 days; later workers keep them for 7. Restore them only into
+new resources, as [Browser updates](browser-upgrades.md) describes; never over
+the installed ones.

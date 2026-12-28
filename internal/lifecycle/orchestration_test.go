@@ -52,7 +52,7 @@ func TestPlansAreCheckedWhileTheBackupsRun(t *testing.T) {
 		t.Fatal(out, e)
 	}
 	st := h.state()
-	if !st.AdmissionOpen || !strings.HasPrefix(st.Operation.Failure, "Update failed: update refused") || !strings.Contains(st.Operation.Failure, "expire on their own after 30 days") {
+	if !st.AdmissionOpen || !strings.HasPrefix(st.Operation.Failure, "Update failed: update refused") || !strings.Contains(st.Operation.Failure, "expire on their own after 7 days") {
 		t.Fatalf("refusal during Back up: open=%v %q", st.AdmissionOpen, st.Operation.Failure)
 	}
 }
@@ -163,7 +163,7 @@ func TestImageJobFailureWhileBackingUpNamesPrepareAndTheBackups(t *testing.T) {
 		t.Fatal(out, e)
 	}
 	st = h.state()
-	if !strings.HasPrefix(st.Operation.Failure, "Prepare failed: the CodeBuild job") || !strings.Contains(st.Operation.Failure, "expire on their own after 30 days") || strings.Contains(st.Operation.Failure, "Nothing was changed") || !st.AdmissionOpen || len(h.cloud.changeSets) != 0 {
+	if !strings.HasPrefix(st.Operation.Failure, "Prepare failed: the CodeBuild job") || !strings.Contains(st.Operation.Failure, "expire on their own after 7 days") || strings.Contains(st.Operation.Failure, "Nothing was changed") || !st.AdmissionOpen || len(h.cloud.changeSets) != 0 {
 		t.Fatalf("image job failure during Back up: open=%v %q", st.AdmissionOpen, st.Operation.Failure)
 	}
 }
@@ -745,7 +745,7 @@ func TestAPrepareStepServiceErrorIsNotBlamedOnTheImageJob(t *testing.T) {
 // step shows the authored text for either shape, and for the image job's
 // failure says what the attempt left behind.
 func TestTheParallelStatesErrorShowsTheAuthoredReason(t *testing.T) {
-	lambda := `{"errorMessage":"Back up failed: the review history (Aurora) backup ended FAILED (AWS Backup job job-0). The installation was not changed; the backups AWS Backup already started expire on their own after 30 days.","errorType":"errorString"}`
+	lambda := `{"errorMessage":"Back up failed: the review history (Aurora) backup ended FAILED (AWS Backup job job-0). The installation was not changed; the backups AWS Backup already started expire on their own after 7 days.","errorType":"errorString"}`
 	job := `{"Build":{"BuildStatus":"FAILED","Phases":[{"PhaseType":"BUILD","PhaseStatus":"FAILED"}]}}`
 	wrap := func(name, cause string) string {
 		raw, _ := json.Marshal(map[string]string{"Error": name, "Cause": cause})
@@ -760,8 +760,8 @@ func TestTheParallelStatesErrorShowsTheAuthoredReason(t *testing.T) {
 		{"branch's own error", StepError{Error: "errorString", Cause: lambda}, []string{"Back up failed: the review history (Aurora) backup ended FAILED (AWS Backup job job-0)."}},
 		{"BranchFailed with the error in Cause", StepError{Error: "States.BranchFailed", Cause: wrap("errorString", lambda)}, []string{"Back up failed: the review history (Aurora) backup ended FAILED (AWS Backup job job-0)."}},
 		{"BranchFailed with an encoded Cause", StepError{Error: "States.BranchFailed", Cause: encoded(wrap("errorString", lambda))}, []string{"Back up failed: the review history (Aurora) backup ended FAILED (AWS Backup job job-0)."}},
-		{"image job's own error", StepError{Error: "States.TaskFailed", Cause: job}, []string{"Prepare failed: the CodeBuild job that prepares the new version's images did not succeed (States.TaskFailed).", "backups AWS Backup already started expire on their own after 30 days"}},
-		{"BranchFailed around the image job", StepError{Error: "States.BranchFailed", Cause: wrap("States.TaskFailed", job)}, []string{"Prepare failed: the CodeBuild job that prepares the new version's images did not succeed (States.TaskFailed).", "backups AWS Backup already started expire on their own after 30 days"}},
+		{"image job's own error", StepError{Error: "States.TaskFailed", Cause: job}, []string{"Prepare failed: the CodeBuild job that prepares the new version's images did not succeed (States.TaskFailed).", "backups AWS Backup already started expire on their own after 7 days"}},
+		{"BranchFailed around the image job", StepError{Error: "States.BranchFailed", Cause: wrap("States.TaskFailed", job)}, []string{"Prepare failed: the CodeBuild job that prepares the new version's images did not succeed (States.TaskFailed).", "backups AWS Backup already started expire on their own after 7 days"}},
 		// PR #170 review, round 3: a Lambda service error does not say which
 		// branch it came from, so it is not blamed on CodeBuild or a step.
 		{"a branch's Lambda service error", StepError{Error: "States.BranchFailed", Cause: wrap("Lambda.ServiceException", "Lambda is unavailable")}, []string{"The update failed: Lambda.ServiceException. Open this update's execution in Step Functions for details."}},

@@ -312,7 +312,7 @@ There is no automatic rollback or restore. See [browser updates](browser-upgrade
 
 Each update backs up the Aurora history cluster and the settings table with AWS
 Backup before changing anything; AWS Backup deletes these recovery points after
-30 days. The settings table also has point-in-time recovery, and saved CLI
+7 days, or 30 days for updates from v0.1.0 or earlier. The settings table also has point-in-time recovery, and saved CLI
 credentials on EFS are backed up daily and kept 30 days. AWS backup and storage
 charges apply.
 
