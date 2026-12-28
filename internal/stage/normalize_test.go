@@ -544,6 +544,33 @@ func TestConsolidationNamesEveryFailedNormalization(t *testing.T) {
 	}
 }
 
+func TestVerifyNormalizationSourceRejectsUnusableReviews(t *testing.T) {
+	store := newMemStore()
+	settings := reviewsettings.Defaults()
+	ids := seedRunWithSettings(t, store, &reviewsettings.Snapshot{Revision: 1, RepositoryID: 1, Settings: settings}, nativeFixture{reviewer.Codex, codexReview})
+	for want, change := range map[string]func(*LoadedRun, *LoadedProviderAttempt){
+		"":             func(_ *LoadedRun, p *LoadedProviderAttempt) { p.Manifest.ReviewerID = "" }, // provider-name alias
+		"not selected": func(r *LoadedRun, _ *LoadedProviderAttempt) { r.Manifest.SelectedReviewers = nil },
+		"does not match the settings saved for this run": func(r *LoadedRun, _ *LoadedProviderAttempt) { r.Manifest.Settings.Settings.Instances = nil },
+		"did not finish successfully":                    func(_ *LoadedRun, p *LoadedProviderAttempt) { p.NativeBody = nil },
+		"does not match this run":                        func(r *LoadedRun, _ *LoadedProviderAttempt) { r.Size++ },
+	} {
+		run, err := LoadRunManifest(t.Context(), store, testBucket, testRun)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := LoadProviderAttempts(t.Context(), store, testBucket, testRun, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change(&run, &loaded[0])
+		err = VerifyNormalizationSource(run, loaded[0])
+		if want == "" && err != nil || want != "" && (reviewer.Classify(err) != reviewer.InvalidRequest || !strings.Contains(err.Error(), want)) {
+			t.Fatalf("want %q, got %v", want, err)
+		}
+	}
+}
+
 func TestInvalidNativeSourceIsNotAZeroFindingReview(t *testing.T) {
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, codexReview})

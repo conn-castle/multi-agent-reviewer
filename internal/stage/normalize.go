@@ -148,16 +148,28 @@ func prepareNormalization(ctx context.Context, store artifacts.Store, bucket str
 	// alias. LoadProviderAttempts matched the reviewer key; from here on the
 	// verified provider manifest is the single source of the reviewer identity.
 	work.Identity.ReviewerID = provider.Manifest.ReviewerID
-	if provider.Manifest.Outcome != "success" || len(provider.NativeBody) == 0 {
-		return work, normalizationFailure(reviewer.InvalidRequest, "request", "the reviewer did not finish successfully, so there is no review to normalize")
-	}
-	if provider.Manifest.Input.RunManifestSHA256 != run.SHA256 || provider.Manifest.Input.RunManifestSizeBytes != run.Size {
-		return work, normalizationFailure(reviewer.InvalidRequest, "request", "this reviewer's saved result does not match this run")
+	if err := VerifyNormalizationSource(run, provider); err != nil {
+		return work, err
 	}
 	input := normalizationInput(run, provider)
 	work.Input = &input
 	work.Source = providerSource(run.Manifest, provider)
 	return work, nil
+}
+
+// VerifyNormalizationSource checks that an already loaded provider attempt is a
+// selected reviewer's successful review of run. It reads nothing from storage.
+func VerifyNormalizationSource(run LoadedRun, provider LoadedProviderAttempt) error {
+	if err := selectedReviewer(run.Manifest, provider.Provider, provider.Manifest.ReviewerKey()); err != nil {
+		return err
+	}
+	if provider.Manifest.Outcome != "success" || len(provider.NativeBody) == 0 {
+		return normalizationFailure(reviewer.InvalidRequest, "request", "the reviewer did not finish successfully, so there is no review to normalize")
+	}
+	if provider.Manifest.Input.RunManifestSHA256 != run.SHA256 || provider.Manifest.Input.RunManifestSizeBytes != run.Size {
+		return normalizationFailure(reviewer.InvalidRequest, "request", "this reviewer's saved result does not match this run")
+	}
+	return nil
 }
 
 func selectedReviewer(run prepare.Manifest, provider, key string) error {

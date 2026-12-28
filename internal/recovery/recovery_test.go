@@ -1534,13 +1534,96 @@ func TestHandleGenerationTwoRelaunchChecksPredecessor(t *testing.T) {
 	}
 }
 
-func TestInspectRejectsCorruptFindingsResultPayloads(t *testing.T) {
-	for _, step := range []string{"normalize", "consolidate"} {
+func TestInspectReadsEachStoredResultOnce(t *testing.T) {
+	f := newFixture(t)
+	reads := map[string]int{}
+	store := storeScript{Store: f.s, get: func(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
+		reads[k]++
+		return f.s.GetExact(ctx, b, k, w, max)
+	}}
+	got, err := Inspect(t.Context(), store, f.request)
+	if err != nil || got.LicenseBlocked || !slices.Equal(got.ReuseNative, []bool{true, true, true, true, true, false}) {
+		t.Fatalf("inspection=%+v err=%v", got, err)
+	}
+	if n := reads["runs/"+runID+"/"+artifacts.PrepareResultPath]; n != 1 {
+		t.Fatalf("Prepare reads=%d", n)
+	}
+	for _, p := range f.request.Providers {
+		if n := reads["runs/"+runID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)]; n != 1 {
+			t.Fatalf("%s reads=%d", p.ReviewerKey(), n)
+		}
+	}
+}
+
+func TestResumeRerunsOnlyTheLimitedReviewerOfOneProvider(t *testing.T) {
+	f := newFixture(t)
+	limited, norm := f.request.Providers[2], f.request.ConsolidationAttemptID // reviewer3 is also Claude.
+	for _, path := range []string{manifests.ReviewResultPath(limited.Provider, limited.ReviewerKey(), limited.ProviderAttemptID), manifests.NormalizeResultPath(limited.ReviewerKey(), norm), manifests.ConsolidateResultPath(norm)} {
+		delete(f.s.objects, "runs/"+runID+"/"+path)
+	}
+	f.nativeReview(t, limited, "usage_limit")
+	f.group(t, f.request.Providers, norm)
+	arn, err := f.controller.Handle(t.Context(), f.action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launched, err := cloudstage.DecodeExecutionInput([]byte(f.ex.input[arn]))
+	if err != nil || len(launched.Providers) != len(f.request.Providers) {
+		t.Fatalf("launched=%+v err=%v", launched, err)
+	}
+	for i, p := range launched.Providers {
+		old, reuse := f.request.Providers[i], i != 2 && i != 5
+		if p.ReviewerID != old.ReviewerID || p.ReuseNative != reuse || (p.ProviderAttemptID == old.ProviderAttemptID) != reuse {
+			t.Fatalf("launched reviewer %d = %+v, want reuse %v of %+v", i, p, reuse, old)
+		}
+	}
+}
+
+func TestOfferReturnsTransferFailuresForRetry(t *testing.T) {
+	for _, step := range []string{artifacts.PrepareResultPath, "/review/", "/normalize/", "/consolidate/"} {
+		t.Run(step, func(t *testing.T) {
+			f := newFixture(t)
+			f.controller.Store = storeScript{Store: f.s, get: func(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
+				if strings.Contains(k, step) {
+					return 0, "", snapshotReadFailure(http.StatusServiceUnavailable)
+				}
+				return f.s.GetExact(ctx, b, k, w, max)
+			}}
+			ok, err := f.controller.Offer(t.Context(), f.request, originalARN)
+			if ok || !errors.Is(err, snapshotReadFailure(http.StatusServiceUnavailable)) {
+				t.Fatalf("offer=%v err=%v", ok, err)
+			}
+		})
+	}
+}
+
+func TestOfferRejectsReviewFromAnotherSelection(t *testing.T) {
+	f := newFixture(t)
+	p := f.request.Providers[2]
+	key := "runs/" + runID + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+	result, err := manifests.DecodeReviewResult(f.s.objects[key])
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.Manifest.ReviewIntensity = "high"
+	if f.s.objects[key], err = manifests.EncodeReviewResult(result); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.controller.Offer(t.Context(), f.request, originalARN); ok || err == nil || !strings.Contains(err.Error(), "native model differs from frozen selection") {
+		t.Fatalf("offer=%v err=%v", ok, err)
+	}
+}
+
+func TestInspectRejectsCorruptResultPayloads(t *testing.T) {
+	for _, step := range []string{"review", "normalize", "consolidate"} {
 		t.Run(step, func(t *testing.T) {
 			f := newFixture(t)
 			p := f.request.Providers[0]
 			rel := manifests.NormalizeResultPath(p.ReviewerKey(), f.request.ConsolidationAttemptID)
-			if step == "consolidate" {
+			switch step {
+			case "review":
+				rel = manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
+			case "consolidate":
 				rel = manifests.ConsolidateResultPath(f.request.ConsolidationAttemptID)
 			}
 			key := "runs/" + runID + "/" + rel
