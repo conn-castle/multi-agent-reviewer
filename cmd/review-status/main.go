@@ -230,27 +230,7 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 	}, nil
 }
 
-// licenseEvaluator returns the admission license check backed by this
-// installation's MAR account connection.
-func licenseEvaluator(env func(string) string, c awsClients) func(context.Context, cloudstage.LicenseCheckRequest) (cloudstage.LicenseCheckResult, error) {
-	var licConn *management.LicenseConnection
-	licDB := c.LicenseDB
-	if licDB == nil {
-		licDB, _ = c.DynamoDB.(management.DynamoAPI)
-	}
-	if authTable := env("MAR_AUTH_TABLE"); authTable != "" && licDB != nil && c.SSM != nil {
-		licStore := management.DynamoStore{API: licDB, Table: authTable}
-		licClient := c.LicenseClient
-		if licClient == nil {
-			licClient = licensing.NewClient()
-		}
-		licConn = &management.LicenseConnection{
-			Store:      licStore,
-			CacheStore: licStore,
-			Parameters: readOnlyParameters{ssm: c.SSM},
-			Client:     licClient,
-		}
-	}
+func licenseEvaluator(licConn *management.LicenseConnection) func(context.Context, cloudstage.LicenseCheckRequest) (cloudstage.LicenseCheckResult, error) {
 	return func(ctx context.Context, req cloudstage.LicenseCheckRequest) (cloudstage.LicenseCheckResult, error) {
 		if licConn == nil {
 			return cloudstage.LicenseCheckResult{}, failure.New("the MAR account connection for license checks is not configured")
@@ -414,6 +394,24 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 	bucket := env("MAR_BUCKET")
 	progress := reviewprogress.DynamoStore{API: c.DynamoDB, Table: env("MAR_REVIEW_PROGRESS_TABLE"), LifecycleTable: env("MAR_LIFECYCLE_TABLE")}
 	if mode == "admission" {
+		var licConn *management.LicenseConnection
+		licDB := c.LicenseDB
+		if licDB == nil {
+			licDB, _ = c.DynamoDB.(management.DynamoAPI)
+		}
+		if authTable := env("MAR_AUTH_TABLE"); authTable != "" && licDB != nil && c.SSM != nil {
+			licStore := management.DynamoStore{API: licDB, Table: authTable}
+			licClient := c.LicenseClient
+			if licClient == nil {
+				licClient = licensing.NewClient()
+			}
+			licConn = &management.LicenseConnection{
+				Store:      licStore,
+				CacheStore: licStore,
+				Parameters: readOnlyParameters{ssm: c.SSM},
+				Client:     licClient,
+			}
+		}
 		host := cloudstage.Host{
 			Store:    &artifacts.S3{Client: c.S3},
 			Progress: progress,
@@ -425,7 +423,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 				client := githubapp.Client{Config: githubapp.Config{Owner: owner, AppID: appID, InstallationID: installation}}
 				return client.Mint(ctx, name, key)
 			},
-			EvaluateLicense: licenseEvaluator(env, c),
+			EvaluateLicense: licenseEvaluator(licConn),
 		}
 		return func(ctx context.Context, raw json.RawMessage) (cloudstage.AdmissionResult, error) {
 			ctx, raw, cancel, err := rawStageContext(ctx, raw, 60*time.Second)

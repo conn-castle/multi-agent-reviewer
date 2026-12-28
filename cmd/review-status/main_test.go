@@ -1397,76 +1397,75 @@ func TestClassifyLicenseEvaluationError(t *testing.T) {
 	}
 }
 
-// licenseTable holds the licensing records by sort key and counts cache reads.
+const licenseAccount = "f7240b7e-86f9-4c0e-b0f7-6dfe3edb8c87"
+
 type licenseTable struct {
 	management.DynamoAPI
-	items      map[string]map[string]dynamotypes.AttributeValue
+	state      string
 	cacheReads int
 }
 
 func (d *licenseTable) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
-	sk := in.Key["sk"].(*dynamotypes.AttributeValueMemberS).Value
-	if sk == "cache" {
+	data := d.state
+	if in.Key["sk"].(*dynamotypes.AttributeValueMemberS).Value == "cache" {
 		d.cacheReads++
+		data = `{"installation_id":"here","key_attempt":"current","outcome":"license","license":{"account_id":"` + licenseAccount + `","use":"commercial","status":"subscription_expired","paid_through":"2026-01-01T00:00:00Z"}}`
 	}
-	return &dynamodb.GetItemOutput{Item: d.items[sk]}, nil
+	return &dynamodb.GetItemOutput{Item: map[string]dynamotypes.AttributeValue{"data": &dynamotypes.AttributeValueMemberS{Value: data}}}, nil
 }
 
-func (d *licenseTable) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
-	d.items[in.Item["sk"].(*dynamotypes.AttributeValueMemberS).Value] = in.Item
+// Keep the stale snapshot so a second read cannot supply the live dates.
+func (*licenseTable) PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
 	return &dynamodb.PutItemOutput{}, nil
 }
 
-type roundTrip func(*http.Request) (*http.Response, error)
+type licenseResponse string
 
-func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func (live licenseResponse) RoundTrip(*http.Request) (*http.Response, error) {
+	if live == "" {
+		return nil, errors.New("offline")
+	}
+	body := `{"account_id":"` + licenseAccount + `","use":"commercial",` + string(live) + `}`
+	return &http.Response{StatusCode: 200, Header: http.Header{"Cache-Control": {"no-store"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
 
 func TestLicenseEvaluatorReportsOnlyEvaluatedLicenseDates(t *testing.T) {
-	const (
-		account = "f7240b7e-86f9-4c0e-b0f7-6dfe3edb8c87"
-		attempt = "0c1283e7-a4d2-4757-87fa-8936d7a48189"
-		stale   = `{"account_id":"` + account + `","use":"commercial","status":"subscription_expired","paid_through":"2026-01-01T00:00:00Z"}`
-	)
-	// cacheReads is what EvaluateReview itself needs for each outcome.
-	for _, tc := range []struct {
-		name, connection, cacheAttempt, live string
-		want                                 cloudstage.LicenseCheckResult
-		cacheReads                           int
-	}{
-		{"payment_recovery", "connected", attempt, `"status":"payment_recovery","recovery_ends_at":"2026-12-15T00:00:00Z","licensed_github_ids":[7]`,
-			cloudstage.LicenseCheckResult{Allowed: true, Reason: "allowed", Use: "commercial", Status: "payment_recovery", PaymentWarning: true, RecoveryEndsAt: "2026-12-15T00:00:00Z"}, 1},
-		{"trial_expired", "connected", attempt, `"status":"trial_expired","trial_started_at":"2026-10-01T00:00:00Z","trial_ends_at":"2026-10-15T00:00:00Z"`,
-			cloudstage.LicenseCheckResult{Reason: "trial_expired", Use: "commercial", Status: "trial_expired", TrialEndsAt: "2026-10-15T00:00:00Z"}, 1},
-		{"subscription_expired", "connected", attempt, `"status":"subscription_expired","paid_through":"2026-11-15T00:00:00Z"`,
-			cloudstage.LicenseCheckResult{Reason: "subscription_expired", Use: "commercial", Status: "subscription_expired", PaidThrough: "2026-11-15T00:00:00Z"}, 1},
-		{"outage_no_cache", "connected", account, "", cloudstage.LicenseCheckResult{Reason: "outage_no_cache", UsedOutageGrace: true}, 1},
-		{"never_connected", "unlinked", attempt, "", cloudstage.LicenseCheckResult{Reason: "never_connected"}, 0},
-		{"disconnected", "disconnected", attempt, "", cloudstage.LicenseCheckResult{Reason: "disconnected"}, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			previous := http.DefaultTransport
-			t.Cleanup(func() { http.DefaultTransport = previous })
-			http.DefaultTransport = roundTrip(func(*http.Request) (*http.Response, error) {
-				if tc.live == "" {
-					return nil, errors.New("offline")
-				}
-				return &http.Response{StatusCode: 200, Header: http.Header{"Cache-Control": {"no-store"}},
-					Body: io.NopCloser(strings.NewReader(`{"account_id":"` + account + `","use":"commercial",` + tc.live + `}`))}, nil
-			})
-			item := func(data string) map[string]dynamotypes.AttributeValue {
-				return map[string]dynamotypes.AttributeValue{"data": &dynamotypes.AttributeValueMemberS{Value: data}}
-			}
-			table := &licenseTable{items: map[string]map[string]dynamotypes.AttributeValue{
-				"state": item(`{"license":{"KeyAttempt":"` + attempt + `","AccountID":"` + account + `","Connection":"` + tc.connection + `"}}`),
-				"cache": item(`{"key_attempt":"` + tc.cacheAttempt + `","outcome":"license","license":` + stale + `}`),
-			}}
-			evaluate := licenseEvaluator(env(map[string]string{"MAR_AUTH_TABLE": "auth"}), awsClients{LicenseDB: table, SSM: ssmValueStub{value: "synthetic-installation-key"}})
-			got, err := evaluate(context.Background(), cloudstage.LicenseCheckRequest{AuthorID: 7, AuthorType: "User", AuthorLogin: "alice"})
-			if err != nil || got != tc.want || table.cacheReads != tc.cacheReads {
-				t.Fatalf("got %+v, err=%v, cache reads=%d; want %+v, %d", got, err, table.cacheReads, tc.want, tc.cacheReads)
-			}
-		})
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	state := func(connection, installation, attempt, account string) string {
+		return fmt.Sprintf(`{"license":{"Connection":%q,"Installation":%q,"KeyAttempt":%q,"AccountID":%q}}`, connection, installation, attempt, account)
 	}
+	check := func(record string, live licenseResponse, want cloudstage.LicenseCheckResult, reads int) {
+		t.Helper()
+		http.DefaultTransport = live
+		table := &licenseTable{state: record}
+		evaluate := licenseEvaluator(&management.LicenseConnection{
+			Store:      management.DynamoStore{API: table, Table: "auth"},
+			Parameters: readOnlyParameters{ssm: ssmValueStub{value: "synthetic-installation-key"}},
+			Client:     licensing.NewClient(),
+		})
+		got, err := evaluate(t.Context(), cloudstage.LicenseCheckRequest{AuthorID: 7, AuthorType: "User", AuthorLogin: "alice"})
+		if err != nil || got != want || table.cacheReads != reads {
+			t.Errorf("got %+v, err=%v, cache reads=%d; want %+v, %d", got, err, table.cacheReads, want, reads)
+		}
+	}
+
+	connected := state("connected", "here", "current", licenseAccount)
+	check(connected, `"status":"payment_recovery","recovery_ends_at":"2026-12-15T00:00:00Z","licensed_github_ids":[7]`,
+		cloudstage.LicenseCheckResult{Allowed: true, Reason: "allowed", Use: "commercial", Status: "payment_recovery", PaymentWarning: true, RecoveryEndsAt: "2026-12-15T00:00:00Z"}, 1)
+	check(connected, `"status":"payment_paused","recovery_ends_at":"2026-11-15T00:00:00Z"`,
+		cloudstage.LicenseCheckResult{Reason: "payment_paused", Use: "commercial", Status: "payment_paused", RecoveryEndsAt: "2026-11-15T00:00:00Z"}, 1)
+	check(connected, `"status":"trial_expired","trial_started_at":"2026-10-01T00:00:00Z","trial_ends_at":"2026-10-15T00:00:00Z"`,
+		cloudstage.LicenseCheckResult{Reason: "trial_expired", Use: "commercial", Status: "trial_expired", TrialEndsAt: "2026-10-15T00:00:00Z"}, 1)
+	check(connected, `"status":"subscription_expired","paid_through":"2026-11-15T00:00:00Z"`,
+		cloudstage.LicenseCheckResult{Reason: "subscription_expired", Use: "commercial", Status: "subscription_expired", PaidThrough: "2026-11-15T00:00:00Z"}, 1)
+
+	outage := cloudstage.LicenseCheckResult{Reason: "outage_no_cache", UsedOutageGrace: true}
+	check(state("connected", "elsewhere", "current", licenseAccount), "", outage, 1)
+	check(state("connected", "here", "other", licenseAccount), "", outage, 1)
+	check(state("connected", "here", "current", "0c1283e7-a4d2-4757-87fa-8936d7a48189"), "", outage, 2)
+	check(state("unlinked", "here", "current", licenseAccount), "", cloudstage.LicenseCheckResult{Reason: "never_connected"}, 0)
+	check(state("disconnected", "here", "current", licenseAccount), "", cloudstage.LicenseCheckResult{Reason: "disconnected"}, 1)
 }
 
 func TestAdmissionModeExtractionAndDispatch(t *testing.T) {
