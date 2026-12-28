@@ -1488,7 +1488,7 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 	mode = "trial_not_started_recover"
 	*now = now.Add(time.Hour)
 	dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
-	if err != nil || !dec.Allowed || dec.UsedOutageGrace || dec.Status != "trial_active" || trialStartCalls != 2 {
+	if err != nil || !dec.Allowed || dec.UsedOutageGrace || dec.Status != "trial_active" || dec.TrialEndsAt != "2026-12-13T01:00:00.123Z" || trialStartCalls != 2 {
 		t.Fatalf("recovery flush failed: %+v, err=%v, calls=%d", dec, err, trialStartCalls)
 	}
 	if trialStartOps[1] != savedOp || trialStartTimes[1] != savedStarted {
@@ -1499,9 +1499,15 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 		t.Fatalf("recovered cache not cleaned up: %+v", recoveredCache)
 	}
 
+	// A first activation without a saved pending start reports the new trial's end.
+	dec, err = conn.EvaluateReview(t.Context(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true, Now: now.Add(-30 * 24 * time.Hour)})
+	if err != nil || !dec.Allowed || !dec.TrialStarted || dec.TrialEndsAt != "2026-12-13T02:00:00.123Z" {
+		t.Fatalf("first activation = %+v, %v", dec, err)
+	}
+
 	// 5. Paid & payment_recovery seat checks + genuine Dependabot + outage grace.
 	mode = "paid"
-	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 999}); err != nil || dec.Allowed || dec.Reason != "author_not_licensed" {
+	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 999}); err != nil || dec.Allowed || dec.Reason != "author_not_licensed" || dec.PaidThrough != "2026-12-31T00:00:00Z" {
 		t.Fatalf("unlicensed author allowed on paid: %+v, %v", dec, err)
 	}
 	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 583231}); err != nil || !dec.Allowed || dec.PaymentWarning {
@@ -1510,12 +1516,12 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 	mode = "payment_recovery"
 	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{
 		AuthorID: licensing.DependabotID, AuthorType: licensing.DependabotType, AuthorLogin: licensing.DependabotLogin,
-	}); err != nil || !dec.Allowed || !dec.PaymentWarning || !dec.GenuineDependabot {
+	}); err != nil || !dec.Allowed || !dec.PaymentWarning || !dec.GenuineDependabot || dec.RecoveryEndsAt != "2026-12-15T00:00:00Z" {
 		t.Fatalf("dependabot on payment_recovery = %+v, %v", dec, err)
 	}
 	// Outage preserves payment_recovery + seat check.
 	mode = "outage_503"
-	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 999}); err != nil || dec.Allowed || dec.Reason != "author_not_licensed" || !dec.PaymentWarning {
+	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 999}); err != nil || dec.Allowed || dec.Reason != "author_not_licensed" || !dec.PaymentWarning || dec.RecoveryEndsAt != "2026-12-15T00:00:00Z" {
 		t.Fatalf("unlicensed author during payment_recovery outage = %+v, %v", dec, err)
 	}
 
@@ -1523,7 +1529,7 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 	mode = "trial_expired"
 	if dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{
 		AuthorID: licensing.DependabotID, AuthorType: licensing.DependabotType, AuthorLogin: licensing.DependabotLogin,
-	}); err != nil || dec.Allowed || dec.Reason != "trial_expired" {
+	}); err != nil || dec.Allowed || dec.Reason != "trial_expired" || dec.TrialEndsAt != "2026-10-15T00:00:00Z" {
 		t.Fatalf("trial_expired allowed dependabot: %+v, %v", dec, err)
 	}
 	mode = "wrong_account"
@@ -1808,6 +1814,9 @@ func TestStartTrialDirectDenialsAndIdempotencyConflict(t *testing.T) {
 		{"sync_403_disconnected", 403, "installation_disconnected", true, false, "disconnected", false, "denied", true},
 		{"sync_409_use_required", 409, "use_required", true, false, "use_required", false, "denied", false},
 		{"sync_409_idempotency_conflict", 409, "idempotency_conflict", true, false, "license_error", true, "license", false},
+		// A trial started on another account is refused and stays pending.
+		{"live_200_other_account", 200, "", false, false, "license_account_mismatch", true, "license", false},
+		{"sync_200_other_account", 200, "", true, false, "license_error", true, "license", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1817,6 +1826,11 @@ func TestStartTrialDirectDenialsAndIdempotencyConflict(t *testing.T) {
 				case "/api/license":
 					json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"})
 				case "/api/license/trial-start":
+					if tc.startStatus == 200 {
+						json.NewEncoder(w).Encode(licensing.License{AccountID: installation, Use: "commercial", Status: "trial_active",
+							TrialStartedAt: "2026-11-29T00:00:00Z", TrialEndsAt: "2026-12-13T00:00:00Z"})
+						return
+					}
 					w.WriteHeader(tc.startStatus)
 					json.NewEncoder(w).Encode(map[string]string{"error": tc.startCode, "message": "rejected"})
 				}
@@ -1840,8 +1854,8 @@ func TestStartTrialDirectDenialsAndIdempotencyConflict(t *testing.T) {
 				t.Fatalf("EvaluateReview = %+v, err=%v", dec, err)
 			}
 			cache, _, _ := store.GetLicenseCache(context.Background())
-			if cache.Outcome != tc.wantOutcome || cache.PendingTrialStart != nil {
-				t.Fatalf("cache = %+v, want outcome=%s and nil pending", cache, tc.wantOutcome)
+			if cache.Outcome != tc.wantOutcome || (cache.PendingTrialStart != nil) != (tc.startStatus == 200) {
+				t.Fatalf("cache = %+v, want outcome=%s and pending=%v", cache, tc.wantOutcome, tc.startStatus == 200)
 			}
 			stateRec, _ := store.Get(context.Background(), "licensing", "state")
 			wantConn := "connected"
