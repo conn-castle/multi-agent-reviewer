@@ -6,67 +6,30 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"time"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func beginLifecycleTx(ctx context.Context, databaseURL string, txOptions pgx.TxOptions) (*pgxpool.Pool, pgx.Tx, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, connectionError(err)
+	type transaction struct {
+		pool *pgxpool.Pool
+		tx   pgx.Tx
 	}
-	cfg, err := parseConfig(databaseURL)
-	if err != nil {
-		return nil, nil, err
-	}
-	started := time.Now()
-	deadline := started.Add(resumeBudget)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	var last error
-	attempts := 0
-	for time.Now().Before(deadline) {
-		attempts++
-		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
-		pool, err := pgxpool.NewWithConfig(attemptCtx, cfg)
-		var tx pgx.Tx
+	result, err := withResume(ctx, databaseURL, slog.New(slog.DiscardHandler), func(ctx context.Context, cfg *pgxpool.Config) (transaction, bool, error) {
+		pool, err := pgxpool.NewWithConfig(ctx, cfg)
 		if err == nil {
-			tx, err = pool.BeginTx(attemptCtx, txOptions)
-			if err != nil {
-				pool.Close()
+			var tx pgx.Tx
+			tx, err = pool.BeginTx(ctx, txOptions)
+			if err == nil {
+				return transaction{pool, tx}, false, nil
 			}
+			pool.Close()
 		}
-		cancel()
-		if err == nil {
-			return pool, tx, nil
-		}
-		last = err
-		if !isRetryableDatabaseError(err) || ctx.Err() != nil || !time.Now().Add(resumeRetry).Before(deadline) {
-			break
-		}
-		timer := time.NewTimer(resumeRetry)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, nil, resumeFailure(attempts, errors.Join(ctx.Err(), connectionError(last)))
-		case <-timer.C:
-		}
-	}
-	if last == nil {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, connectionError(err)
-		}
-		return nil, nil, &dbError{message: "database connection failed: no time remained to connect", reason: "timeout", cause: context.DeadlineExceeded}
-	}
-	connErr := connectionError(last)
-	if err := ctx.Err(); err != nil && !errors.Is(connErr, err) {
-		connErr = errors.Join(err, connErr)
-	} else if !time.Now().Before(deadline) && !errors.Is(connErr, context.DeadlineExceeded) {
-		connErr = errors.Join(context.DeadlineExceeded, connErr)
-	}
-	return nil, nil, resumeFailure(attempts, connErr)
+		return transaction{}, isRetryableDatabaseError(err), connectionError(err)
+	})
+	return result.pool, result.tx, err
 }
 
 // R1SchemaSourceID is the Bridge Release R1 schema.sql SHA-256 accepted for

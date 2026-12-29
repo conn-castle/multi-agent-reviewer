@@ -14,7 +14,7 @@ import (
 
 func TestSubmittedReviewIsRecoveredByMarker(t *testing.T) {
 	gh := newPublicationGitHub(t)
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, findings.Review{
 		OverallMarkdown: "Review", Event: findings.EventComment,
 		InlineComments: []findings.InlineComment{{Path: "README", Line: 1, Side: findings.SideRight, Body: "Finding"}},
 	})

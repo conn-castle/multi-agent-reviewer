@@ -7,6 +7,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 )
 
 func phaseOutputs(outputs map[string]string, bootstrap bool) error {
@@ -81,10 +82,5 @@ func (c *bootstrapCloud) validateCompletion(ctx context.Context, stack *cfntypes
 }
 
 func isBootstrap(stack *cfntypes.Stack) bool {
-	for _, output := range stack.Outputs {
-		if aws.ToString(output.OutputKey) == "InstallPhase" {
-			return aws.ToString(output.OutputValue) == "bootstrap"
-		}
-	}
-	return false
+	return cfnstack.Outputs(stack)["InstallPhase"] == "bootstrap"
 }

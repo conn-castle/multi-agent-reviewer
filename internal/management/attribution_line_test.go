@@ -10,6 +10,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 // unverifiedReview is the review detail response main returns for stored
@@ -35,7 +36,7 @@ func withStoredOutput(t *testing.T, store *memoryArtifacts, record postgres.Reco
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := manifests.DecodeConsolidateResult(store.objects[key])
+	result, err := testevidence.ReadGzip[manifests.ConsolidateResult](store.objects[key])
 	if err != nil {
 		t.Fatal(err)
 	}

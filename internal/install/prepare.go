@@ -124,7 +124,7 @@ func PrepareImages(ctx context.Context, cfg aws.Config, b Bundle, repository str
 	return prepareTargets(ctx, b, repository, func() (authn.Authenticator, error) {
 		if sourceAuth == nil {
 			var e error
-			if sourceAuth, e = publicECRAuthenticator(ctx, cfg); e != nil {
+			if sourceAuth, e = PublicECRAuthenticator(ctx, cfg); e != nil {
 				return nil, e
 			}
 		}

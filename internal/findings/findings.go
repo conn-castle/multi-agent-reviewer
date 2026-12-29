@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"slices"
 	"strings"
@@ -366,18 +365,6 @@ func consolidationModelInput(sources []ProviderSource, findings []SourceFinding)
 	}
 	input.WriteString("]}\n")
 	return input.Bytes(), nil
-}
-
-func strictFindingJSON(raw []byte, dest any) error {
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if err := d.Decode(dest); err != nil {
-		return classified(reviewer.InvalidOutput, "output", "finding contract is invalid")
-	}
-	if err := d.Decode(new(any)); err != io.EOF {
-		return classified(reviewer.InvalidOutput, "output", "trailing finding contract data")
-	}
-	return nil
 }
 
 // renderGroups publishes each group's selected normalized comment with its

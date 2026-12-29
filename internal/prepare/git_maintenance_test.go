@@ -58,7 +58,7 @@ func TestFetchedCheckoutDoesNotLaunchBackgroundMaintenance(t *testing.T) {
 		t.Fatal("trace did not capture the real fetch")
 	}
 	archive := filepath.Join(t.TempDir(), "checkout.tar.gz")
-	if err := PackCheckout(dest, archive); err != nil {
+	if err := PackCheckoutContext(t.Context(), dest, archive); err != nil {
 		t.Fatal(err)
 	}
 	restored := t.TempDir()
@@ -118,7 +118,7 @@ func TestPackCheckoutToleratesConcurrentMaintenance(t *testing.T) {
 			wg.Wait()
 		}
 		archive := filepath.Join(out, fmt.Sprintf("checkout-%d.tar.gz", i))
-		if err := PackCheckout(root, archive); err != nil {
+		if err := PackCheckoutContext(t.Context(), root, archive); err != nil {
 			chain := []string{err.Error()}
 			for e := errors.Unwrap(err); e != nil; e = errors.Unwrap(e) {
 				chain = append(chain, e.Error())
@@ -141,7 +141,7 @@ func TestPackCheckoutToleratesConcurrentMaintenance(t *testing.T) {
 // Packing a missing checkout root must fail, not publish an empty archive.
 func TestPackCheckoutMissingRootFails(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "checkout.tar.gz")
-	if err := PackCheckout(filepath.Join(t.TempDir(), "absent"), dest); err == nil {
+	if err := PackCheckoutContext(t.Context(), filepath.Join(t.TempDir(), "absent"), dest); err == nil {
 		t.Fatal("missing checkout packed successfully")
 	}
 	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {

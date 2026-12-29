@@ -357,6 +357,11 @@ func TestFindingToolRejectsInvalidSubmissionsAtomically(t *testing.T) {
 	issue := "The handler leaks `conn` on error."
 	s := newToolSession(t, "Intro.\n"+issue+"\n")
 	s.add(s.context("Intro.", "Introduction."))
+	for _, raw := range []string{`{"ki`, `{"kind":"finding","sta`} {
+		if got := s.fail("input", raw, "add")["error"]; got != "stdin must be one JSON object" {
+			t.Fatalf("truncated key in %q: %v", raw, got)
+		}
+	}
 	good := s.finding(issue, "### Close the connection\n\nThe handler leaks `conn` on error.")
 	start, end := s.span(issue)
 	credential := "sk-ant-api03-" + strings.Repeat("A", 24)

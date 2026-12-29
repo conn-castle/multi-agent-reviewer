@@ -342,10 +342,6 @@ func (s *pendingLicenseWriteFailure) PutLicenseCache(ctx context.Context, before
 	return s.ConnectionStore.(LicenseCacheStore).PutLicenseCache(ctx, beforeRaw, after)
 }
 
-func (s *pendingLicenseWriteFailure) DeleteLicenseCache(ctx context.Context) error {
-	return s.ConnectionStore.(LicenseCacheStore).DeleteLicenseCache(ctx)
-}
-
 func TestLicenseInterruptedMetadataWriteRetainsDurableSecretCleanup(t *testing.T) {
 	f := newLicenseFixture(t)
 	cookie := f.login(t)
@@ -502,9 +498,6 @@ func (s *licenseReleaseStore) PutLicenseCache(ctx context.Context, beforeRaw str
 	return s.ConnectionStore.(LicenseCacheStore).PutLicenseCache(ctx, beforeRaw, after)
 }
 
-func (s *licenseReleaseStore) DeleteLicenseCache(ctx context.Context) error {
-	return s.ConnectionStore.(LicenseCacheStore).DeleteLicenseCache(ctx)
-}
 func TestLicenseLockReleaseOutlivesCanceledClientRequest(t *testing.T) {
 	f := newLicenseFixture(t)
 	cookie := f.login(t)
@@ -1106,10 +1099,6 @@ func (s *lockObservingStore) PutLicenseCache(ctx context.Context, beforeRaw stri
 	return s.ConnectionStore.(LicenseCacheStore).PutLicenseCache(ctx, beforeRaw, after)
 }
 
-func (s *lockObservingStore) DeleteLicenseCache(ctx context.Context) error {
-	return s.ConnectionStore.(LicenseCacheStore).DeleteLicenseCache(ctx)
-}
-
 func TestActiveLicenseViewIsLocklessAndSeedsCacheOnReconnect(t *testing.T) {
 	f := newLicenseFixture(t)
 	owner := f.login(t)
@@ -1263,7 +1252,7 @@ func TestEvaluateReviewNeverConnectedAndOutageWithoutCache(t *testing.T) {
 	}
 
 	// 3. Connected without prior sk="cache" + 503 outage -> zero outage grace.
-	_ = store.DeleteLicenseCache(context.Background())
+	delete(store.records, "licensing/cache")
 	store.records["licensing/state"] = Record{License: &licenseState{
 		Installation: installation, KeyAttempt: qaAttempt, AccountID: qaAccount, Connection: "connected",
 	}}
@@ -1892,10 +1881,6 @@ func (s *raceDisconnectOnStateReplaceStore) GetLicenseCache(ctx context.Context)
 
 func (s *raceDisconnectOnStateReplaceStore) PutLicenseCache(ctx context.Context, beforeRaw string, after LicenseCache) error {
 	return s.ConnectionStore.(LicenseCacheStore).PutLicenseCache(ctx, beforeRaw, after)
-}
-
-func (s *raceDisconnectOnStateReplaceStore) DeleteLicenseCache(ctx context.Context) error {
-	return s.ConnectionStore.(LicenseCacheStore).DeleteLicenseCache(ctx)
 }
 
 func TestUpdateAttemptStateRejectsSameAttemptDisconnectedToConnectedResurrection(t *testing.T) {

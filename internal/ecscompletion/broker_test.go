@@ -386,6 +386,14 @@ func TestStoppedObserverRejectsUntrustedEvents(t *testing.T) {
 	if len(store.objects) != 0 {
 		t.Fatalf("observer wrote objects: %v", store.objects)
 	}
+	for _, revision := range []string{"01", "+1", "0", "-1"} {
+		detail["taskDefinitionArn"] = strings.TrimSuffix(aws.ToString(api.task.TaskDefinitionArn), ":1") + ":" + revision
+		raw, _ := json.Marshal(event)
+		if err := b.ObserveStopped(context.Background(), raw); err == nil {
+			t.Fatalf("accepted revision %q", revision)
+		}
+	}
+	detail["taskDefinitionArn"] = aws.ToString(api.task.TaskDefinitionArn)
 	for _, field := range []string{"clusterArn", "taskArn", "group", "taskDefinitionArn", "lastStatus", "desiredStatus"} {
 		old := detail[field]
 		detail[field] = "wrong"
@@ -429,6 +437,8 @@ func TestStoppedObserverLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 		{name: "pre-start", code: "TaskFailedToStart", taskStart: started, reason: "OutOfMemoryError", containers: host(`,"exitCode":137`)},
 		{name: "start absent", code: "UserInitiated", containers: host(`,"startedAt":null,"exitCode":false`)},
 		{name: "malformed optionals", code: "UserInitiated", taskStart: secret, containers: host(`,"startedAt":12,"exitCode":0.5`)},
+		{name: "malformed sidecar", code: "UserInitiated", containers: `[{"name":7},{"name":"host","lastStatus":"STOPPED","exitCode":143}]`, level: "ERROR", exit: float64(143)},
+		{name: "duplicate hosts around malformed sidecar", code: "UserInitiated", containers: `[{"name":"host","lastStatus":"STOPPED","exitCode":143},{"name":7},{"name":"host"}]`},
 		{name: "malformed containers", code: "UserInitiated", taskStart: started, containers: `{"name":"host"}`},
 		{name: "host running", code: "UserInitiated", taskStart: started, containers: `[{"name":"host","lastStatus":"RUNNING","exitCode":0}]`},
 		{name: "host missing", code: "UserInitiated", taskStart: started, containers: `[{"name":"sidecar","lastStatus":"STOPPED","exitCode":0}]`},

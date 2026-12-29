@@ -64,12 +64,12 @@ func publishRun(t *testing.T, store *memoryArtifacts, run string, prepared time.
 	})
 	runSize, runSum := artifacts.HashBytes(manifest)
 	p.put(t, run, artifacts.PrepareResultPath, testevidence.Preparation(t, manifest, diff))
-	canonical, err := findings.Canonicalize(mustJSON(t, review))
-	if err != nil {
-		t.Fatal(err)
+	if review.InlineComments == nil {
+		review.InlineComments = []findings.InlineComment{}
 	}
+	canonical := testevidence.IndentedJSON(t, review)
 	attempt := "normattempt" + run[:5]
-	outSize, outSum := artifacts.HashBytes(canonical.Canonical)
+	outSize, outSum := artifacts.HashBytes(canonical)
 	input := `{"findings":[{"id":"codex-entry-1","source":"The session survives revocation.","comment":"Expire revoked sessions."},{"id":"claude-entry-1","source":"Revoked administrators keep their session.","comment":"Recheck access for existing sessions."},{"id":"claude-entry-2","source":"The logout button is unlabeled.","comment":"Label the logout button."}]}`
 	_, outputSum := artifacts.HashBytes([]byte(groups))
 	_, inputSum := artifacts.HashBytes([]byte(input))
@@ -102,7 +102,7 @@ func publishRun(t *testing.T, store *memoryArtifacts, run string, prepared time.
 		Warnings:             &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: warningSize, SHA256: warningHash},
 	}
 	result := manifests.ConsolidateResult{Manifest: norm, Measurements: telemetry.UnstartedMeasurements(),
-		Instruction: instruction, OutputSchema: schema, Warnings: warnings, Output: canonical.Canonical, CallLog: calls}
+		Instruction: instruction, OutputSchema: schema, Warnings: warnings, Output: canonical, CallLog: calls}
 	body, err := manifests.EncodeConsolidateResult(result)
 	if err != nil {
 		t.Fatal(err)
@@ -113,15 +113,6 @@ func publishRun(t *testing.T, store *memoryArtifacts, run string, prepared time.
 			RunManifestPath: "run-manifest.json", RunManifestSize: runSize, RunManifestSHA256: runSum, ConsolidationAttemptID: attempt, ConsolidationOutcome: "success", GitHubReviewURL: "https://github.com/acme/widget/pull/7#pullrequestreview-1"},
 		Attempts: []postgres.AttemptRow{{RunID: run, Scope: "normalization", Stage: "normalization", AttemptID: attempt, Outcome: "success", Classification: "success", Model: "gpt-5", Reasoning: "low", ManifestPath: manifests.ConsolidateResultPath(attempt), ManifestSize: normSize, ManifestSHA256: normSum}},
 	}
-}
-
-func mustJSON(t *testing.T, value any) []byte {
-	t.Helper()
-	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
 }
 
 const twoGroups = `{"groups":[{"members":["codex-entry-1","claude-entry-1"],"representative":"codex-entry-1","rationale":"Same session-revocation defect"},{"members":["claude-entry-2"],"representative":"claude-entry-2","rationale":"Distinct"}],"warnings":[]}`
@@ -610,7 +601,7 @@ func TestReviewDetailStreamsNewConsolidationAttribution(t *testing.T) {
 	rec := publishRun(t, store, run, f.now, publishedReview, twoGroups, false)
 	i := &rec.Attempts[0]
 	prefix := artifacts.RunPrefix(run) + "/"
-	c, err := manifests.DecodeConsolidateResult(store.objects[prefix+i.ManifestPath])
+	c, err := testevidence.ReadGzip[manifests.ConsolidateResult](store.objects[prefix+i.ManifestPath])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,10 +626,7 @@ func TestReviewDetailStreamsNewConsolidationAttribution(t *testing.T) {
 		// the response after the visitor has received the record.
 		calls[0].Input = "incomplete attribution input"
 		_, calls[0].InputSHA256 = artifacts.HashBytes([]byte(calls[0].Input))
-		c.CallLog, err = findings.EncodeCallLog(calls)
-		if err != nil {
-			t.Fatal(err)
-		}
+		c.CallLog = testevidence.IndentedJSON(t, calls)
 		c.Manifest.CallLog.SizeBytes, c.Manifest.CallLog.SHA256 = artifacts.HashBytes(c.CallLog)
 		provisional, err := c.EncodeCommit(t.Context())
 		if err != nil {

@@ -174,7 +174,7 @@ func ValidStopReasonPrefix(s string) bool {
 
 func validCategory(s string) bool {
 	switch s {
-	case "out_of_memory", "essential_container_exited", "sign_in_ended", "workflow_ended", "task_state_aborted":
+	case ReasonOutOfMemory, ReasonEssentialContainerExited, ReasonSignInEnded, ReasonWorkflowEnded, ReasonTaskStateAborted:
 		return true
 	}
 	return ValidStopReasonPrefix(s)

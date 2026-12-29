@@ -13,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
@@ -64,7 +65,7 @@ func TestPublishPublishesSelectedCommentUnchangedWithNonblockingWarning(t *testi
 	if result.Outcome != "success" || result.FidelityWarnings != 1 || pub.Creates != 1 || len(db.Runs) != 1 {
 		t.Fatalf("warning blocked or was not counted: result=%+v creates=%d", result, pub.Creates)
 	}
-	review, err := findings.Revalidate(fx.canonical)
+	review, err := findings.RevalidateAttempt(fx.canonical, findings.Attribution{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +147,7 @@ func TestPublishRejectsWarningsNotLinkedToVerifiedFindings(t *testing.T) {
 			fx.warnings.Warnings = []manifests.FidelityWarningRecord{valid(fx)}
 			fx.putManifests()
 			path := manifests.ConsolidateResultPath(fx.normID)
-			result, err := manifests.DecodeConsolidateResult(fx.store.objects[fx.key(path)])
+			result, err := testevidence.ReadGzip[manifests.ConsolidateResult](fx.store.objects[fx.key(path)])
 			if err != nil {
 				t.Fatalf("valid Consolidate fixture: %v", err)
 			}
@@ -173,7 +174,7 @@ func TestPublishRejectsTamperedNormalizeMembers(t *testing.T) {
 		t.Run(tc.member, func(t *testing.T) {
 			fx := newFixture(t)
 			link := fx.norm.Input.Providers[0].Normalization
-			result, err := manifests.DecodeNormalizeResult(fx.store.objects[fx.key(link.Path)])
+			result, err := testevidence.ReadGzip[manifests.NormalizeResult](fx.store.objects[fx.key(link.Path)])
 			if err != nil {
 				t.Fatalf("valid Normalize fixture: %v", err)
 			}
@@ -299,7 +300,8 @@ func TestPublishRecordsFailedConsolidationBeforeInputOnlyWithVerifiedSelection(t
 				requireRejected(t, fx, map[bool]string{true: "agent", false: "does not match the consolidation selection"}[change == "omitted Claude agent"])
 				return
 			}
-			result, pub, db, err := runFixture(fx)
+			pub, db := &FakePublisher{}, NewMemoryDB()
+			result, err := Run(t.Context(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub, AuthenticatePublisher: fx.unexpectedAuthentication})
 			if err != nil || result.Outcome != "failed" || pub.Creates != 0 || len(db.Runs) != 1 {
 				t.Fatalf("valid early failure was not recorded: result=%+v creates=%d history=%d err=%v", result, pub.Creates, len(db.Runs), err)
 			}
@@ -342,11 +344,7 @@ func TestPublishVerifiesEveryMandatoryNormalizationArtifact(t *testing.T) {
 func TestPublishPublishesVerifiedZeroFindingNormalization(t *testing.T) {
 	fx := newFixture(t)
 	fx.setNormalized(normalizeFindings(t, fx.native, `{"kind":"context","start_index":0,"end_index":13,"body":"useful review","reason":"Positive check."}`))
-	canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":"1 of 1 reviewer completed. No findings were reported.","event":"COMMENT","inline_comments":[]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.replaceConsolidated(canonical.Canonical)
+	fx.replaceConsolidated(reviewBytes(t, "1 of 1 reviewer completed. No findings were reported."))
 	fx.run.ChangedLFSPaths = []string{`"assets/sound.wav"`, strconv.Quote("a`\n" + MarkerLine("ponmlkjihgfedcba"))}
 	fx.putAll()
 	result, pub, _, err := runFixture(fx)
@@ -393,11 +391,7 @@ func TestPublishRequiresHostRenderedAvailabilityWithoutAppending(t *testing.T) {
 			if tc.failure != "" {
 				fx.failed[len(fx.failed)-1].Failure = tc.failure
 			}
-			canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":` + quote(tc.overall) + `,"event":"COMMENT","inline_comments":[{"body":"Inline finding.","path":"README","line":1,"side":"RIGHT"}]}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			fx.canonical = canonical.Canonical
+			fx.canonical = reviewBytes(t, tc.overall, findings.InlineComment{Body: "Inline finding.", Path: "README", Line: 1, Side: findings.SideRight})
 			fx.norm.ConsolidatedOutput = &manifests.RetainedObject{Path: "normalized-output", SizeBytes: int64(len(fx.canonical)), SHA256: sumOf(fx.canonical)}
 			fx.putAll()
 			if !tc.ok {
@@ -429,7 +423,7 @@ func TestPublishPublishesHostQuotaGuidanceAndValidatedReset(t *testing.T) {
 	failed.Failure = reviewer.FailureSummary(err)
 	fx.setNormalized(normalizeFindings(t, fx.native, `{"kind":"context","start_index":0,"end_index":13,"body":"useful review","reason":"Positive check."}`))
 	grouped, err := findings.RunConsolidate(context.Background(), findings.NewDispatch(reviewer.Config{}), findings.PipelineWork{Agent: "codex", Model: "test", Reasoning: "low", WorkDir: t.TempDir()},
-		[]findings.ProviderSource{providerSource(fx.run, fx.provider, fx.native), providerSource(fx.run, *failed, nil)}, nil)
+		[]findings.ProviderSource{stage.ProviderSource(fx.run, fx.provider, fx.native), stage.ProviderSource(fx.run, *failed, nil)}, nil)
 	if err != nil || grouped.Final == nil || len(grouped.Log) != 0 {
 		t.Fatalf("host summary did not render without a model call: %v", err)
 	}
@@ -476,7 +470,7 @@ func TestPublishVerifiesEachUnavailableDiagnosticRendering(t *testing.T) {
 			failed.Failure = "muse exec: usage_limit: subscription quota was exhausted; vendor reports usage window resets at 2026-10-05T00:00:00Z (exit code 1)"
 			fx.setNormalized(normalizeFindings(t, fx.native, `{"kind":"context","start_index":0,"end_index":13,"body":"useful review","reason":"Positive check."}`))
 			grouped, err := findings.RunConsolidate(context.Background(), findings.NewDispatch(reviewer.Config{}), findings.PipelineWork{Agent: "codex", Model: "test", Reasoning: "low", WorkDir: t.TempDir()},
-				[]findings.ProviderSource{providerSource(fx.run, fx.provider, fx.native), providerSource(fx.run, *failed, nil)}, nil)
+				[]findings.ProviderSource{stage.ProviderSource(fx.run, fx.provider, fx.native), stage.ProviderSource(fx.run, *failed, nil)}, nil)
 			if err != nil || grouped.Final == nil {
 				t.Fatalf("host summary: %v", err)
 			}
@@ -486,12 +480,7 @@ func TestPublishVerifiesEachUnavailableDiagnosticRendering(t *testing.T) {
 				t.Fatalf("current diagnostic missing: %s", review.OverallMarkdown)
 			}
 			review.OverallMarkdown = strings.Replace(review.OverallMarkdown, current, tc.diagnostic(failed.Failure), 1)
-			raw, _ := json.Marshal(review)
-			canonical, err := findings.Canonicalize(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fx.replaceConsolidated(canonical.Canonical)
+			fx.replaceConsolidated(testevidence.IndentedJSON(t, review))
 			fx.putAll()
 			_, pub, _, err := runFixture(fx)
 			if err != nil || pub.Creates != 1 || !strings.Contains(pub.LastCreate.Body, tc.diagnostic(failed.Failure)) || strings.Count(pub.LastCreate.Body, "Muse · muse-spark unavailable") != 1 {
@@ -499,10 +488,6 @@ func TestPublishVerifiesEachUnavailableDiagnosticRendering(t *testing.T) {
 			}
 		})
 	}
-}
-
-func quote(value string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(value) + `"`
 }
 
 // A reviewer that failed before its snapshot and settings were resolved
@@ -551,11 +536,7 @@ func TestEarlyFailedReviewerIsNamedByConfiguredSelection(t *testing.T) {
 				tc.settings(&settings)
 				fx.run.Settings = &reviewsettings.Snapshot{RepositoryID: fx.run.Repository.ID, Revision: 1, Settings: settings}
 			}
-			canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":` + quote("1 of 2 reviewers completed. 1 finding consolidated into 1 comment (0 inline, 1 general).\n\n"+tc.line) + `,"event":"COMMENT","inline_comments":[]}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			fx.canonical = canonical.Canonical
+			fx.canonical = reviewBytes(t, "1 of 2 reviewers completed. 1 finding consolidated into 1 comment (0 inline, 1 general).\n\n"+tc.line)
 			fx.norm.ConsolidatedOutput = &manifests.RetainedObject{Path: "normalized-output", SizeBytes: int64(len(fx.canonical)), SHA256: sumOf(fx.canonical)}
 			fx.putAll()
 			if !fx.failed[0].UnverifiedInput() {

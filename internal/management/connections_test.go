@@ -393,3 +393,5 @@ func TestAbortedSignInWaitsForCleanupWithOrWithoutSavedCredentials(t *testing.T)
 		})
 	}
 }
+
+const codexApprovalURL = "https://auth.openai.com/codex/device"

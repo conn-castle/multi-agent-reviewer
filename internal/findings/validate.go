@@ -3,8 +3,6 @@ package findings
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"io"
 	"path"
 	"strings"
 	"unicode/utf8"
@@ -16,55 +14,6 @@ import (
 type CanonicalResult struct {
 	Review    Review
 	Canonical []byte
-}
-
-// Canonicalize decodes published-review JSON, validates the v3 contract, and
-// reserializes it without changing comment locations.
-func Canonicalize(raw []byte) (CanonicalResult, error) {
-	var decoded Review
-	if err := decodeExactlyOneJSON(raw, &decoded); err != nil {
-		return CanonicalResult{}, err
-	}
-	if err := validateReview(decoded); err != nil {
-		return CanonicalResult{}, err
-	}
-	result := decoded
-	if result.InlineComments == nil {
-		result.InlineComments = []InlineComment{}
-	}
-	if ContainsReservedText(result, Attribution{}) {
-		return CanonicalResult{}, classified(reviewer.InvalidOutput, "output", "consolidated output contains the publication marker sentinel")
-	}
-	canonical, err := encodeReview(result)
-	if err != nil {
-		return CanonicalResult{}, err
-	}
-	if reviewer.ContainsCredential(canonical) {
-		zero(canonical)
-		return CanonicalResult{}, classified(reviewer.CredentialDetected, "output", "normalized output contained a credential and was discarded")
-	}
-	return CanonicalResult{
-		Review:    result,
-		Canonical: canonical,
-	}, nil
-}
-
-func decodeExactlyOneJSON(data []byte, dest any) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(dest); err != nil {
-		return classified(reviewer.InvalidOutput, "output", "normalized output is not JSON")
-	}
-	var extra json.RawMessage
-	err := decoder.Decode(&extra)
-	switch {
-	case errors.Is(err, io.EOF):
-		return nil
-	case err == nil:
-		return classified(reviewer.InvalidOutput, "output", "normalized output is not exactly one JSON document")
-	default:
-		return classified(reviewer.InvalidOutput, "output", "normalized output is not exactly one JSON document")
-	}
 }
 
 func validateReview(review Review) error {
@@ -139,22 +88,18 @@ func validateMarkdown(value, field string) error {
 	return nil
 }
 
-// Revalidate validates a stored published review and requires canonical bytes
-// without changing the requested comment locations. It knows no attempt, so
-// it accepts no attribution line.
-func Revalidate(canonical []byte) (Review, error) {
-	return RevalidateAttempt(canonical, Attribution{})
-}
-
-// RevalidateAttempt is Revalidate for the output of the attempt a names: an
-// inline body may also begin with one attribution line that a accepts.
+// RevalidateAttempt requires canonical bytes and permits only the attribution
+// line accepted by a. An empty Attribution permits no attribution line.
 func RevalidateAttempt(canonical []byte, a Attribution) (Review, error) {
 	if reviewer.ContainsCredential(canonical) {
 		return Review{}, classified(reviewer.CredentialDetected, "output", "normalized output contained a credential and was discarded")
 	}
 	var decoded Review
 	if err := decodeExactlyOneJSON(canonical, &decoded); err != nil {
-		return Review{}, err
+		if err == errTrailingJSON {
+			return Review{}, classified(reviewer.InvalidOutput, "output", "normalized output is not exactly one JSON document")
+		}
+		return Review{}, classified(reviewer.InvalidOutput, "output", "normalized output is not JSON")
 	}
 	if err := validateReview(decoded); err != nil {
 		return Review{}, err

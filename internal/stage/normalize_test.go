@@ -316,7 +316,7 @@ func fixtureFindingsCapture(path string) *reviewer.StepCapture {
 
 func storedNormalizeResult(t *testing.T, store *memStore, path string) manifests.NormalizeResult {
 	t.Helper()
-	r, err := manifests.DecodeNormalizeResult(store.objects[store.key(path)])
+	r, err := testevidence.ReadGzip[manifests.NormalizeResult](store.objects[store.key(path)])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func storedNormalizeResult(t *testing.T, store *memStore, path string) manifests
 
 func storedConsolidateResult(t *testing.T, store *memStore) manifests.ConsolidateResult {
 	t.Helper()
-	r, err := manifests.DecodeConsolidateResult(store.objects[store.key(manifests.ConsolidateResultPath(testNorm))])
+	r, err := manifests.ReadConsolidateResult(bytes.NewReader(store.objects[store.key(manifests.ConsolidateResultPath(testNorm))]), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +391,7 @@ func TestIndependentNormalizationsFeedOneConsolidationPublication(t *testing.T) 
 		if m.Input == nil || m.Input.Source.Path != manifests.ReviewResultPath(m.Provider, m.ReviewerKey(), m.ProviderAttemptID) {
 			t.Fatalf("Normalize is not linked to its native source: %+v", m.Input)
 		}
-		if _, err := manifests.DecodeNormalizeResult(store.objects[store.key(r.ManifestPath)]); err != nil {
+		if _, err := manifests.ReadNormalizeResult(bytes.NewReader(store.objects[store.key(r.ManifestPath)])); err != nil {
 			t.Fatalf("stored Normalize manifest does not decode: %v", err)
 		}
 	}
@@ -561,7 +561,7 @@ func TestInvalidNativeSourceIsNotAZeroFindingReview(t *testing.T) {
 	if r.Status != manifests.NormalizationFailed || !NormalizationCommitted(r) || reviewer.Classify(r.Err) != ClassificationArtifactTransfer || r.Manifest.Input != nil || r.Findings != nil {
 		t.Fatalf("missing native source did not fail explicitly: status=%s err=%v manifest=%+v", r.Status, r.Err, r.Manifest)
 	}
-	if _, err := manifests.DecodeNormalizeResult(store.objects[store.key(r.ManifestPath)]); err != nil {
+	if _, err := manifests.ReadNormalizeResult(bytes.NewReader(store.objects[store.key(r.ManifestPath)])); err != nil {
 		t.Fatalf("failure manifest is not durable evidence: %v", err)
 	}
 }
@@ -1267,7 +1267,7 @@ func TestNormalizeCommitsHashForWithheldCredentialSource(t *testing.T) {
 			if !NormalizationCommitted(result) {
 				t.Fatalf("manifest=%+v err=%v", result.Manifest, result.Err)
 			}
-			committed, err := manifests.DecodeNormalizeResult(store.objects[store.key(result.ManifestPath)])
+			committed, err := manifests.ReadNormalizeResult(bytes.NewReader(store.objects[store.key(result.ManifestPath)]))
 			if err != nil {
 				t.Fatal(err)
 			}
