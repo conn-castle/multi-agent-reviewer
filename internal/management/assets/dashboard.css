@@ -4656,7 +4656,6 @@ body:has(.walkthrough) {
   height: 13px;
 }
 .walkthrough .rail-installed strong {
-  font-size: 14px;
   font-weight: 550;
   color: #53664b;
   margin: 0;
@@ -4676,6 +4675,12 @@ body:has(.walkthrough) {
   overflow: visible;
   min-width: 0;
   padding: 0;
+}
+.walkthrough .wizard-panel .text-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 14px;
 }
 .walkthrough .panel-content {
   padding: 34px 38px 32px;
@@ -5276,12 +5281,6 @@ body:has(.walkthrough) {
   color: var(--muted);
   line-height: 1.7;
   margin: 20px 0 11px;
-}
-.walkthrough .wizard-panel .text-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 14px;
 }
 .walkthrough .choice-option,
 .walkthrough .choice-copy strong {
