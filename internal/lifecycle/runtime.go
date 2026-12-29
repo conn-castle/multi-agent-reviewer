@@ -70,8 +70,8 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 	if o.Migrated {
 		return true, nil
 	}
-	var outputs hosted.Outputs
-	if e := a.parameter(ctx, hosted.OutputsParameter, &outputs.Migration); e != nil {
+	var outputs hosted.Migration
+	if e := a.parameter(ctx, hosted.OutputsParameter, &outputs); e != nil {
 		return false, e
 	}
 	task := outputs.LifecycleSQL
@@ -183,9 +183,9 @@ func (a *AWS) Controller(machine string) Controller {
 	return Controller{Store: a.Store, SFN: a.SFN, Stacks: a.CFN, Machine: machine, KickReplay: a.kickReplay}
 }
 
-func (a *AWS) history(ctx context.Context) (hosted.Outputs, error) {
-	var h hosted.Outputs
-	if e := a.parameter(ctx, hosted.OutputsParameter, &h.History); e != nil {
+func (a *AWS) history(ctx context.Context) (hosted.History, error) {
+	var h hosted.History
+	if e := a.parameter(ctx, hosted.OutputsParameter, &h); e != nil {
 		return h, e
 	}
 	if h.HistoryCluster == "" || h.HistoryReaderSecret == "" {
@@ -274,12 +274,12 @@ func (a *AWS) ReplayEvent(ctx context.Context, raw json.RawMessage) error {
 	if !st.AdmissionOpen || st.Binding.Setup {
 		return nil
 	}
-	var app hosted.Outputs
+	var app hosted.Replay
 	var appOnce sync.Once
 	var appErr error
 	loadApp := func() error {
 		appOnce.Do(func() {
-			appErr = a.parameter(ctx, hosted.OutputsParameter, &app.Replay)
+			appErr = a.parameter(ctx, hosted.OutputsParameter, &app)
 			if appErr == nil && (app.LifecycleReplayFunction == "" || app.SettingsTable == "") {
 				appErr = errors.New("starting saved review requests is not configured")
 			}
@@ -495,8 +495,8 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	var outputs hosted.Outputs
-	if e := a.parameter(ctx, hosted.OutputsParameter, &outputs.Status); e != nil {
+	var outputs hosted.Status
+	if e := a.parameter(ctx, hosted.OutputsParameter, &outputs); e != nil {
 		return e
 	}
 	if outputs.LifecycleStatusFunction == "" {
