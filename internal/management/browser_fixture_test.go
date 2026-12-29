@@ -63,7 +63,7 @@ func TestWriteBrowserFixtures(t *testing.T) {
 			f.user = User{ID: reviewIdentity.AdminID, Login: identity.Administrator, Type: "User"}
 			f.config.Owner = f.user
 		}
-		f.h.Installation = func(context.Context) (branding.Installation, error) { return identity, nil }
+		f.h.Installation = &fakeInstallation{identity: identity}
 	}
 	license := newLicenseFixture(t)
 	decorate(license.fixture)

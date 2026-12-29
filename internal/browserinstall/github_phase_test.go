@@ -28,7 +28,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 func TestGitHubPhaseResumesSameReleaseBeforeAndAfterCompletion(t *testing.T) {
@@ -76,7 +76,7 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 		"/multi-agent-reviewer/setup/selection": `{"id":9,"login":"approved-org","type":"Organization"}`,
 		githubonboarding.PrivateKeyParameter:    privateKey,
 		githubonboarding.WebhookSecretParameter: "synthetic-webhook-secret",
-		management.ConfigParameter:              `{"synthetic":"existing-connected-configuration"}`,
+		managementconfig.ConfigParameter:        `{"synthetic":"existing-connected-configuration"}`,
 	}
 
 	var store lifecycle.Store
@@ -110,10 +110,10 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 	}
 	controls, _ := json.Marshal(lifecycleOutput{URL: "https://lifecycle.example", Table: table, Cache: "cache", Key: "key", ControllerDigest: strings.Repeat("c", 64), Replay: "replay"})
 	values["/multi-agent-reviewer/lifecycle/outputs"] = string(controls)
-	values[management.ConfigParameter] = `{"client_id":"client","client_secret":"synthetic","owner":{"id":77,"login":"approved-admin","type":"User"},"generation":"` + strings.Repeat("g", 43) + `"}`
-	values[management.OutputsParameter] = `{"url":"https://dashboard.example"}`
+	values[managementconfig.ConfigParameter] = `{"client_id":"client","client_secret":"synthetic","owner":{"id":77,"login":"approved-admin","type":"User"},"generation":"` + strings.Repeat("g", 43) + `"}`
+	values[managementconfig.OutputsParameter] = `{"url":"https://dashboard.example"}`
 	if appApproval {
-		for _, name := range []string{githubonboarding.PrivateKeyParameter, githubonboarding.WebhookSecretParameter, management.ConfigParameter} {
+		for _, name := range []string{githubonboarding.PrivateKeyParameter, githubonboarding.WebhookSecretParameter, managementconfig.ConfigParameter} {
 			delete(values, name)
 		}
 	}

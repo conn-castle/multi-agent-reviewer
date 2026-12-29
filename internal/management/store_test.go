@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -15,7 +16,9 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 type fakeDynamo struct {
@@ -81,6 +84,41 @@ func TestConnectionPointerCASUsesStoredBytesAndHasNoTTL(t *testing.T) {
 	}
 	if err := s.Replace(ctx, "connection:codex", "current", before, after); !errors.Is(err, ErrExists) {
 		t.Fatal("stale replacement accepted")
+	}
+}
+
+// Builds saved by an earlier release must stay readable and replaceable.
+func TestInstallationBuildsKeepTheirStoredForm(t *testing.T) {
+	const saved = `{"installation_build":{"id":"arn:github-1","request":"r1","release":"rel","phase":"github","requested":1},"user":{"id":0,"login":"","type":""},"generation":"","grant":"","csrf":"","verifier":"","expires":0}`
+	d := &fakeDynamo{t: t}
+	s, ctx := DynamoStore{API: d, Table: "auth"}, context.Background()
+	first := InstallationBuild{ID: "arn:github-1", Request: "r1", Release: "rel", Phase: "github", Requested: 1}
+	if _, _, err := s.LoadBuild(ctx, "rel", "github"); !errors.Is(err, ErrMissing) {
+		t.Fatalf("absent build: %v", err)
+	}
+	if err := s.SaveBuild(ctx, "", first); err != nil {
+		t.Fatal(err)
+	}
+	want := key("installation-build:rel", "github")
+	want["data"] = &dbtypes.AttributeValueMemberS{Value: saved}
+	if !reflect.DeepEqual(d.item, want) {
+		t.Fatalf("stored build changed: %v", d.item)
+	}
+	if err := s.SaveBuild(ctx, "", first); !errors.Is(err, githubonboarding.ErrBuildExists) {
+		t.Fatalf("second create: %v", err)
+	}
+	d.item["data"] = &dbtypes.AttributeValueMemberS{Value: " " + saved}
+	build, before, err := s.LoadBuild(ctx, "rel", "github")
+	if err != nil || build == nil || *build != first || before != " "+saved {
+		t.Fatalf("load: %+v %q %v", build, before, err)
+	}
+	next := first
+	next.Request = "r2"
+	if err := s.SaveBuild(ctx, before, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveBuild(ctx, before, first); !errors.Is(err, githubonboarding.ErrBuildExists) {
+		t.Fatalf("stale replacement: %v", err)
 	}
 }
 
@@ -190,7 +228,7 @@ type fakeParameters struct {
 }
 
 func (p *fakeParameters) lookup(name string) (*ssmtypes.Parameter, error) {
-	if name == OutputsParameter {
+	if name == managementconfig.OutputsParameter {
 		return &ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(`{"url":"https://workspace.example/"}`)}, nil
 	}
 	if p.absent {
@@ -231,31 +269,31 @@ func (p *fakeParameters) PutParameter(_ context.Context, in *ssm.PutParameterInp
 func TestConfigureGeneratedOwnerSecureStorageAndPreservesIdentity(t *testing.T) {
 	p := &fakeParameters{}
 	ctx := context.Background()
-	err := ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
+	err := managementconfig.ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if aws.ToString(p.put.Name) != ConfigParameter || p.put.Type != ssmtypes.ParameterTypeSecureString || aws.ToBool(p.put.Overwrite) {
+	if aws.ToString(p.put.Name) != managementconfig.ConfigParameter || p.put.Type != ssmtypes.ParameterTypeSecureString || aws.ToBool(p.put.Overwrite) {
 		t.Fatal("unsafe config write")
 	}
 	getsBefore, batchesBefore := p.gets, p.batches
-	c, err := LoadConfig(ctx, p)
+	c, err := managementconfig.LoadConfig(ctx, p)
 	if err != nil || c.Owner.ID != 10 || c.Owner.Login != "owner" || c.Origin != "https://workspace.example" {
 		t.Fatal("owner not bound to stable ID")
 	}
 	if p.batches-batchesBefore != 1 || p.gets != getsBefore {
 		t.Fatalf("config load was not one GetParameters call: batches=%d gets=%d", p.batches-batchesBefore, p.gets-getsBefore)
 	}
-	if err = ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret"); err != nil {
+	if err = managementconfig.ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret"); err != nil {
 		t.Fatalf("same generated configuration did not resume: %v", err)
 	}
-	if err = ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "different"); err == nil {
+	if err = managementconfig.ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "different"); err == nil {
 		t.Fatal("generated configuration replaced a different secret")
 	}
-	if err = ConfigureGeneratedOwner(ctx, p, User{ID: 20, Login: "alice", Type: "User"}, "client", "secret"); err == nil {
+	if err = managementconfig.ConfigureGeneratedOwner(ctx, p, User{ID: 20, Login: "alice", Type: "User"}, "client", "secret"); err == nil {
 		t.Fatal("owner silently replaced")
 	}
-	next, err := LoadConfig(ctx, p)
+	next, err := managementconfig.LoadConfig(ctx, p)
 	if err != nil || next.Generation != c.Generation || next.Owner.ID != c.Owner.ID {
 		t.Fatal("refused owner change modified the saved generation or owner")
 	}
@@ -273,7 +311,7 @@ func TestConfigureGeneratedOwnerSecureStorageAndPreservesIdentity(t *testing.T) 
 		t.Fatal("deployment origin duplicated in secret")
 	}
 	p.absent = true
-	if _, err := LoadConfig(ctx, p); !errors.Is(err, ErrMissing) {
+	if _, err := managementconfig.LoadConfig(ctx, p); !errors.Is(err, ErrMissing) {
 		t.Fatal("missing config not distinguished")
 	}
 }
@@ -284,11 +322,11 @@ type generatedRaceParameters struct {
 }
 
 func (p *generatedRaceParameters) outputs() ssmtypes.Parameter {
-	return ssmtypes.Parameter{Name: aws.String(OutputsParameter), Value: aws.String(`{"url":"https://workspace.example/"}`)}
+	return ssmtypes.Parameter{Name: aws.String(managementconfig.OutputsParameter), Value: aws.String(`{"url":"https://workspace.example/"}`)}
 }
 
 func (p *generatedRaceParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if aws.ToString(in.Name) != OutputsParameter {
+	if aws.ToString(in.Name) != managementconfig.OutputsParameter {
 		return nil, &ssmtypes.ParameterNotFound{}
 	}
 	out := p.outputs()
@@ -299,10 +337,10 @@ func (p *generatedRaceParameters) GetParameters(_ context.Context, in *ssm.GetPa
 	p.configLoads++
 	out := &ssm.GetParametersOutput{Parameters: []ssmtypes.Parameter{p.outputs()}}
 	if p.configLoads > 1 {
-		out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(ConfigParameter), Value: aws.String(p.stored)})
+		out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(managementconfig.ConfigParameter), Value: aws.String(p.stored)})
 		return out, nil
 	}
-	out.InvalidParameters = append(out.InvalidParameters, ConfigParameter)
+	out.InvalidParameters = append(out.InvalidParameters, managementconfig.ConfigParameter)
 	return out, nil
 }
 
@@ -319,15 +357,15 @@ func TestConfigureGeneratedResumesMatchingConcurrentWrite(t *testing.T) {
 	}
 	ctx := context.Background()
 	p := &generatedRaceParameters{stored: string(raw)}
-	err = ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
+	err = managementconfig.ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	storedConfig, err := LoadConfig(ctx, p)
+	storedConfig, err := managementconfig.LoadConfig(ctx, p)
 	if err != nil || storedConfig.Owner.ID != 10 || storedConfig.Origin != "https://workspace.example" {
 		t.Fatalf("matching concurrent write: %+v %v", storedConfig, err)
 	}
-	if err = ConfigureGeneratedOwner(ctx, &generatedRaceParameters{stored: string(raw)}, User{ID: 10, Login: "owner", Type: "User"}, "client", "different"); err == nil {
+	if err = managementconfig.ConfigureGeneratedOwner(ctx, &generatedRaceParameters{stored: string(raw)}, User{ID: 10, Login: "owner", Type: "User"}, "client", "different"); err == nil {
 		t.Fatal("mismatched concurrent write accepted")
 	}
 }
@@ -361,7 +399,7 @@ func TestConfigureDistinguishesMissingFromUnreadableOutputs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &outputsParameters{err: tc.err}
-			err := ConfigureGeneratedOwner(context.Background(), p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
+			err := managementconfig.ConfigureGeneratedOwner(context.Background(), p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
 			if err == nil || !strings.Contains(err.Error(), tc.message) || strings.Contains(err.Error(), "raw-ssm-message") {
 				t.Fatalf("configure error: %v", err)
 			}
@@ -388,23 +426,23 @@ func TestGeneratedOwnerKeepsApprovedIDAfterUsernameReassignment(t *testing.T) {
 	// No GitHub lookup client is passed: a later owner of this handle must
 	// never become the installation's administrator.
 	approved := User{ID: 77, Login: "reassigned-handle", Type: "User"}
-	err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret")
+	err := managementconfig.ConfigureGeneratedOwner(ctx, p, approved, "client", "secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	storedConfig, err := LoadConfig(ctx, p)
+	storedConfig, err := managementconfig.LoadConfig(ctx, p)
 	if err != nil || storedConfig.Owner.ID != 77 {
 		t.Fatalf("approved administrator not stored: %+v %v", storedConfig, err)
 	}
 	approved.Login = "renamed-owner"
-	if err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err != nil {
+	if err := managementconfig.ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err != nil {
 		t.Fatalf("rename prevented idempotent recovery: %v", err)
 	}
 	approved.ID = 999
-	if err := ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err == nil {
+	if err := managementconfig.ConfigureGeneratedOwner(ctx, p, approved, "client", "secret"); err == nil {
 		t.Fatal("a different numeric identity replaced the administrator")
 	}
-	config, err := LoadConfig(ctx, p)
+	config, err := managementconfig.LoadConfig(ctx, p)
 	if err != nil || config.Owner.ID != 77 {
 		t.Fatalf("owner changed: %+v %v", config.Owner, err)
 	}

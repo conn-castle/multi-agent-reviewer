@@ -13,7 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 // All service requests terminate in this transport; no socket or live AWS call.
@@ -29,7 +29,7 @@ func bindingTestConfig(t *testing.T, b install.Bundle, ids map[string]string, de
 			body = `{"Parameter":{"Value":"{\"url\":\"https://controls.example\",\"table\":\"lifecycle\",\"cache\":\"cache\",\"key\":\"key\"}"}}`
 		case "AmazonSSM.GetParameters":
 			contentType = "application/x-amz-json-1.1"
-			body = `{"Parameters":[{"Name":"` + management.ConfigParameter + `","Value":"{\"client_id\":\"synthetic\",\"client_secret\":\"synthetic\",\"owner\":{\"id\":77,\"login\":\"owner\",\"type\":\"User\"},\"generation\":\"` + strings.Repeat("g", 43) + `\"}"},{"Name":"` + management.OutputsParameter + `","Value":"{\"url\":\"https://dashboard.example\"}"}]}`
+			body = `{"Parameters":[{"Name":"` + managementconfig.ConfigParameter + `","Value":"{\"client_id\":\"synthetic\",\"client_secret\":\"synthetic\",\"owner\":{\"id\":77,\"login\":\"owner\",\"type\":\"User\"},\"generation\":\"` + strings.Repeat("g", 43) + `\"}"},{"Name":"` + managementconfig.OutputsParameter + `","Value":"{\"url\":\"https://dashboard.example\"}"}]}`
 		default:
 			if strings.HasPrefix(r.Header.Get("X-Amz-Target"), "DynamoDB_") {
 				calls = append(calls, "unexpected-state-request")

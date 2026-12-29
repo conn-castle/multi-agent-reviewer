@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 type profileRoundTrip func(*http.Request) (*http.Response, error)
@@ -26,9 +26,9 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 	release := strings.Repeat("a", 64)
 	installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for k, v := range map[string]any{
-		"identity":               BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
+		"identity":               BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
 		"attempt":                BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
 		"progress":               BrowserProgress{Phase: "connect_github", Release: release},
 		"control":                map[string]any{"installation": installation, "release": release, "progress_url": "https://progress.lambda-url.us-east-1.on.aws/"},

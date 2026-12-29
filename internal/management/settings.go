@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -240,7 +241,7 @@ func (h Handler) loadSettingsRepositories(ctx context.Context, w http.ResponseWr
 	// the owner must fix in GitHub) leaves the service unable to
 	// verify access (503).
 	status := http.StatusServiceUnavailable
-	if _, _, _, githubCall := githubCallOf(err); githubCall {
+	if call, ok := errors.AsType[*githubonboarding.Error](err); ok && call.Operation != "" {
 		status = http.StatusBadGateway
 	}
 	readinessFailed(ctx, status, "repository_access_unverified", err)

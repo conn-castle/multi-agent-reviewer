@@ -156,7 +156,7 @@ func TestOpenLifecycleKeepsSynchronousValidatedManualStart(t *testing.T) {
 	if summary := original; code != 200 || summary.ID == "" || strings.Contains(body, `"queued"`) || len(cloud.starts) != 1 {
 		t.Fatalf("open admission did not start normal review: %d %s", code, body)
 	}
-	f.h.InstallationComplete = func(context.Context) (bool, string, error) { return false, "Finish installation first.", nil }
+	f.h.Installation = &fakeInstallation{complete: func(context.Context) (bool, string, error) { return false, "Finish installation first.", nil }}
 	if code, _, body := post(form("32345678-1234-4234-8234-123456789abc")); code != 409 || !strings.Contains(body, "review_not_ready") || len(cloud.starts) != 1 {
 		t.Fatalf("unready request acknowledged: %d %s", code, body)
 	}

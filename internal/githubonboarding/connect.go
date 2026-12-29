@@ -22,10 +22,10 @@ import (
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
-	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
 )
 
@@ -68,7 +68,7 @@ type ConnectClients struct {
 }
 
 type ConnectParameters interface {
-	management.Parameters
+	managementconfig.Parameters
 	GetParametersByPath(context.Context, *ssm.GetParametersByPathInput, ...func(*ssm.Options)) (*ssm.GetParametersByPathOutput, error)
 	DeleteParameter(context.Context, *ssm.DeleteParameterInput, ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error)
 }
@@ -91,7 +91,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 			err = withState(err, state)
 		}
 	}()
-	if opts.OwnerID < 0 || opts.AdminID < 0 || !validOwner(opts.Owner) || !validOwner(opts.Admin) || (opts.OwnerType != "User" && opts.OwnerType != "Organization") || opts.BundleID == "" {
+	if opts.OwnerID < 0 || opts.AdminID < 0 || !identifier.ValidGitHubLogin(opts.Owner) || !identifier.ValidGitHubLogin(opts.Admin) || (opts.OwnerType != "User" && opts.OwnerType != "Organization") || opts.BundleID == "" {
 		return fail("invalid_options", "valid GitHub owner, owner type, administrator, and release identity are required", nil)
 	}
 	if opts.AdminID == 0 {
@@ -117,7 +117,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	}
 	configuredIDs := connectionIDs(stack)
 	if len(configuredIDs) == 1 {
-		return fail("connection_partial", fmt.Sprintf("the MultiAgentReviewer stack sets only %s of its GitHub connection; do not create another App. Preserve the connected App and the parameters under %s and %s. Inspect browser setup diagnostics before repairing the connection", configuredIDs[0], AppParameterPrefix, management.ConfigParameter), nil)
+		return fail("connection_partial", fmt.Sprintf("the MultiAgentReviewer stack sets only %s of its GitHub connection; do not create another App. Preserve the connected App and the parameters under %s and %s. Inspect browser setup diagnostics before repairing the connection", configuredIDs[0], AppParameterPrefix, managementconfig.ConfigParameter), nil)
 	}
 	if len(configuredIDs) == 2 {
 		missing, privateKey, err := missingCanonical(ctx, clients.SSM)
@@ -216,11 +216,11 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	if err = putSameOrNew(ctx, clients.SSM, WebhookSecretParameter, WebhookSecretParameter, result.WebhookSecret, ssmtypes.ParameterTypeSecureString); err != nil {
 		return err
 	}
-	admin := management.User{ID: attempt.AdminID, Login: attempt.Admin, Type: "User"}
+	admin := managementconfig.User{ID: attempt.AdminID, Login: attempt.Admin, Type: "User"}
 	if admin.ID <= 0 {
 		return fail("admin_invalid", "The approved GitHub administrator identity is missing", nil)
 	}
-	if err = management.ConfigureGeneratedOwner(ctx, clients.SSM, admin, result.ClientID, result.ClientSecret); err != nil {
+	if err = managementconfig.ConfigureGeneratedOwner(ctx, clients.SSM, admin, result.ClientID, result.ClientSecret); err != nil {
 		return fail("management_config_failed", "configure management sign-in: "+err.Error(), err)
 	}
 	if err = putSameOrNew(ctx, clients.SSM, path(attempt.State, "ready"), "onboarding ready marker", result.Slug, ssmtypes.ParameterTypeString); err != nil {
@@ -291,7 +291,7 @@ func cleanupAttempt(ctx context.Context, p ConnectParameters, state, format stri
 func deleteAttemptParameters(ctx context.Context, p ConnectParameters, state string, names []string, format string) error {
 	for _, name := range names {
 		_, err := p.DeleteParameter(ctx, &ssm.DeleteParameterInput{Name: aws.String(path(state, name))})
-		if err != nil && !parameterNotFound(err) {
+		if err != nil && !managementconfig.ParameterNotFound(err) {
 			return awsFailure(ctx, "attempt_cleanup_failed", "SSM", "DeleteParameter", "onboarding "+name, err, format)
 		}
 	}
@@ -493,7 +493,7 @@ func resumeAttempt(ctx context.Context, p ConnectParameters, owner, ownerType, a
 
 func readConversionResult(ctx context.Context, p ConnectParameters, req Request, now time.Time) (Result, error) {
 	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path(req.State, "result")), WithDecryption: aws.Bool(true)})
-	if parameterNotFound(err) {
+	if managementconfig.ParameterNotFound(err) {
 		if !req.valid(now) && !req.inExpiryGrace(now) {
 			return Result{}, fail("attempt_result_missing", "the earlier GitHub onboarding attempt has no stored App result to resume; inspect the existing GitHub App and saved AWS state before abandoning it; "+failedAttemptRecovery(req.State, ""), nil)
 		}
@@ -522,7 +522,7 @@ func putSameOrNew(ctx context.Context, p ConnectParameters, name, label, value s
 		}
 		return fail("parameter_conflict", fmt.Sprintf("parameter %s already contains different configuration; refusing to overwrite it", label), nil)
 	}
-	if err != nil && !parameterNotFound(err) {
+	if err != nil && !managementconfig.ParameterNotFound(err) {
 		return awsFailure(ctx, "parameter_unreadable", "SSM", "GetParameter", label, err, "inspect "+label+" failed (%s); resume the saved browser setup")
 	}
 	_, err = p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(name), Type: kind, Value: aws.String(value), Overwrite: aws.Bool(false)})
@@ -532,17 +532,8 @@ func putSameOrNew(ctx context.Context, p ConnectParameters, name, label, value s
 	return nil
 }
 
-func parameterNotFound(err error) bool {
-	var missing *ssmtypes.ParameterNotFound
-	if errors.As(err, &missing) {
-		return true
-	}
-	var api smithy.APIError
-	return errors.As(err, &api) && api.ErrorCode() == "ParameterNotFound"
-}
-
 // canonicalParameters are the connection's credential parameters.
-var canonicalParameters = []string{PrivateKeyParameter, WebhookSecretParameter, management.ConfigParameter}
+var canonicalParameters = []string{PrivateKeyParameter, WebhookSecretParameter, managementconfig.ConfigParameter}
 
 // missingCanonical names the canonical credentials that are not stored and
 // returns the stored private key. Only ParameterNotFound means missing; any
@@ -550,7 +541,7 @@ var canonicalParameters = []string{PrivateKeyParameter, WebhookSecretParameter, 
 func missingCanonical(ctx context.Context, p ConnectParameters) (missing []string, privateKey string, err error) {
 	for _, name := range canonicalParameters {
 		out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name), WithDecryption: aws.Bool(true)})
-		if err != nil && !parameterNotFound(err) {
+		if err != nil && !managementconfig.ParameterNotFound(err) {
 			return nil, "", awsFailure(ctx, "credentials_unreadable", "SSM", "GetParameter", name, err, "GitHub credential parameters could not be read (%s); resume the saved browser setup")
 		}
 		if err != nil || out == nil || out.Parameter == nil || aws.ToString(out.Parameter.Value) == "" {
@@ -574,7 +565,7 @@ func repairSteps(missing []string) string {
 			steps = append(steps, "generate a private key in the App's GitHub settings and store it as SecureString "+name)
 		case WebhookSecretParameter:
 			steps = append(steps, "set a new webhook secret in the App's GitHub settings and store the same value as SecureString "+name)
-		case management.ConfigParameter:
+		case managementconfig.ConfigParameter:
 			steps = append(steps, "have the AWS operator repair the existing App's OAuth configuration in "+name)
 		}
 	}
@@ -587,7 +578,7 @@ func presentCanonical(ctx context.Context, p ConnectParameters) ([]string, error
 	var present []string
 	for _, name := range canonicalParameters {
 		out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name)})
-		if err != nil && !parameterNotFound(err) {
+		if err != nil && !managementconfig.ParameterNotFound(err) {
 			return nil, awsFailure(ctx, "credentials_uncheckable", "SSM", "GetParameter", name, err, "GitHub credential parameters could not be checked (%s); resume the saved browser setup")
 		}
 		if err == nil && out != nil && out.Parameter != nil {
@@ -600,8 +591,8 @@ func presentCanonical(ctx context.Context, p ConnectParameters) ([]string, error
 // credentialsWithoutAttempt refuses to create a second App while credentials
 // exist on an unconnected stack, naming them and the exact next step.
 func credentialsWithoutAttempt(present []string) error {
-	if len(present) == 1 && present[0] == management.ConfigParameter {
-		return fail("credentials_without_attempt", "management sign-in parameter "+management.ConfigParameter+" exists but no GitHub App is connected; management OAuth alone does not connect an App. Preserve it and inspect browser setup diagnostics before repairing the connection", nil)
+	if len(present) == 1 && present[0] == managementconfig.ConfigParameter {
+		return fail("credentials_without_attempt", "management sign-in parameter "+managementconfig.ConfigParameter+" exists but no GitHub App is connected; management OAuth alone does not connect an App. Preserve it and inspect browser setup diagnostics before repairing the connection", nil)
 	}
 	return fail("credentials_without_attempt", "GitHub credentials ("+strings.Join(present, ", ")+") exist but the MultiAgentReviewer stack is not connected and no onboarding attempt can resume; do not create another App. Preserve the App, stored credentials and stack; inspect browser setup diagnostics before repairing the connection", nil)
 }
