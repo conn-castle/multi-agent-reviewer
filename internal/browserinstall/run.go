@@ -8,13 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,10 +22,13 @@ import (
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
@@ -558,71 +559,51 @@ const (
 	installerRolePolicyName = "CustomerInstallation"
 )
 
-func iamEndpoint(cfg aws.Config) string {
-	for _, key := range []string{"AWS_ENDPOINT_URL_IAM", "AWS_ENDPOINT_URL"} {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			return strings.TrimRight(value, "/")
-		}
-	}
-	if cfg.BaseEndpoint != nil && strings.TrimSpace(*cfg.BaseEndpoint) != "" {
-		return strings.TrimRight(*cfg.BaseEndpoint, "/")
-	}
-	return "https://iam.amazonaws.com"
-}
-
 func cleanupInstallerRole(ctx context.Context, cfg aws.Config) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	form := url.Values{
-		"Action":     {"DeleteRolePolicy"},
-		"PolicyName": {installerRolePolicyName},
-		"RoleName":   {installerRoleName},
-		"Version":    {"2010-05-08"},
-	}.Encode()
-	request, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, iamEndpoint(cfg)+"/", strings.NewReader(form))
-	if err != nil {
-		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", "request_build_failed", "error_type", fmt.Sprintf("%T", err))
-		return
-	}
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
-	creds, err := cfg.Credentials.Retrieve(cleanupCtx)
-	if err != nil {
+	// The SDK reports a credential failure without a distinguishing type.
+	if _, err := cfg.Credentials.Retrieve(cleanupCtx); err != nil {
 		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", "credentials_unavailable", "error_type", fmt.Sprintf("%T", err))
 		return
 	}
-	sum := sha256.Sum256([]byte(form))
-	if err := v4.NewSigner().SignHTTP(cleanupCtx, creds, request, hex.EncodeToString(sum[:]), "iam", "us-east-1", time.Now()); err != nil {
-		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", "request_sign_failed", "error_type", fmt.Sprintf("%T", err))
-		return
-	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(request)
-	if err != nil {
-		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", "transport_failed", "error_type", fmt.Sprintf("%T", err))
-		return
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
-	if resp.StatusCode == http.StatusOK {
+	client := iam.NewFromConfig(cfg, func(o *iam.Options) {
+		// IAM is signed for us-east-1, including at a custom endpoint, where the
+		// SDK would otherwise sign for the installation's Region.
+		o.Region = "us-east-1"
+		o.RetryMaxAttempts = 1
+	})
+	_, err := client.DeleteRolePolicy(cleanupCtx, &iam.DeleteRolePolicyInput{RoleName: aws.String(installerRoleName), PolicyName: aws.String(installerRolePolicyName)})
+	if err == nil {
 		slog.InfoContext(ctx, "installer_role_policy_deleted", "role", installerRoleName, "policy", installerRolePolicyName)
 		return
 	}
-	var errResp struct {
-		Error struct {
-			Code string `xml:"Code"`
-		} `xml:"Error"`
-	}
-	_ = xml.Unmarshal(body, &errResp)
-	if errResp.Error.Code == "NoSuchEntity" {
+	var missing *iamtypes.NoSuchEntityException
+	if errors.As(err, &missing) {
 		slog.InfoContext(ctx, "installer_role_policy_deleted", "role", installerRoleName, "policy", installerRolePolicyName, "already_absent", true)
 		return
 	}
-	attrs := []any{"reason", "iam_rejected", "http_status", resp.StatusCode}
-	if code := logctx.Token(errResp.Error.Code); code != "" {
-		attrs = append(attrs, "error_code", code)
+	// The SDK also wraps failures without a response in ResponseError, so match
+	// transport failures first.
+	var attrs []any
+	var response *smithyhttp.ResponseError
+	var send *smithyhttp.RequestSendError
+	var canceled *smithy.CanceledError
+	switch {
+	case errors.As(err, &send):
+		attrs = []any{"reason", "transport_failed", "error_type", fmt.Sprintf("%T", send.Err)}
+	case errors.As(err, &canceled):
+		attrs = []any{"reason", "transport_failed", "error_type", fmt.Sprintf("%T", canceled.Err)}
+	case errors.As(err, &response):
+		attrs = []any{"reason", "iam_rejected", "http_status", response.HTTPStatusCode()}
+		var api smithy.APIError
+		if errors.As(err, &api) {
+			if code := logctx.Token(api.ErrorCode()); code != "" {
+				attrs = append(attrs, "error_code", code)
+			}
+		}
+	default:
+		attrs = []any{"reason", "request_build_failed", "error_type", fmt.Sprintf("%T", err)}
 	}
 	slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", attrs...)
 }
