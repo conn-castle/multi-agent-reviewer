@@ -15,12 +15,12 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -36,7 +36,7 @@ func (s *catalogMemory) Load(_ context.Context, p string) (modelcatalog.Catalog,
 	}
 	return c, nil
 }
-func (s *catalogMemory) Begin(_ context.Context, j modelcatalog.Job, _, _ string, _ ...types.TransactWriteItem) (modelcatalog.Catalog, bool, error) {
+func (s *catalogMemory) Begin(_ context.Context, j modelcatalog.Job, _ string, _ *maintenance.ExecutionFence) (modelcatalog.Catalog, bool, error) {
 	c := s.rows[j.Provider]
 	if c.Active(time.Unix(j.Started, 0)) && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
 		return c, false, nil
@@ -142,10 +142,10 @@ func TestModelRefreshAuthorizationDeduplicationAndFailureRetry(t *testing.T) {
 
 type racingCatalogStore struct{ *catalogMemory }
 
-func (s racingCatalogStore) Begin(ctx context.Context, job modelcatalog.Job, raw, unlaunched string, fence ...types.TransactWriteItem) (modelcatalog.Catalog, bool, error) {
+func (s racingCatalogStore) Begin(ctx context.Context, job modelcatalog.Job, raw string, fence *maintenance.ExecutionFence) (modelcatalog.Catalog, bool, error) {
 	// A competing request claimed the same binding and died before launch.
 	job.ID = strings.Repeat("e", 32)
-	if _, _, err := s.catalogMemory.Begin(ctx, job, raw, unlaunched, fence...); err != nil {
+	if _, _, err := s.catalogMemory.Begin(ctx, job, raw, fence); err != nil {
 		return modelcatalog.Catalog{}, false, err
 	}
 	return modelcatalog.Catalog{}, false, modelcatalog.ErrConflict

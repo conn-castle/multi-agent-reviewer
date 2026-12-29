@@ -378,19 +378,14 @@ and settings, then starts the latest eligible revision. Closed, inaccessible,
 disabled or already-claimed work is skipped. An execution admitted before the
 pause cannot cross the reopened admission epoch.
 
-The automatic model catalog refresh also waits. The application stack finishes
-updating while writes are still closed, so the refresh its deployment event
-starts, like a daily or sign-in refresh that arrives then, claims nothing and
-writes Info `catalog_refresh_decision` with `outcome=deferred` and
-`reason=update_in_progress` for each provider that needed one. Whenever an
-update reopens reviews, including after a failure, it wakes `Replay`, which
-starts one refresh of every connected provider whose choices are out of date.
-A refresh the pause caught between its claim and its launch, including a manual
-one, is then replaced by a new one with a full window. One that may already have
-launched keeps its claim and deadline.
-If that wake fails (`lifecycle_kick_replay_failed`), the daily refresh is the
-backstop. Any other refresh failure, during an update or not, still writes
-`model_catalog_request_failed` and fails the `Management` invocation.
+During a pause, deployment, daily and sign-in model refreshes log
+`catalog_refresh_decision` with `outcome=deferred` and `reason=update_in_progress`.
+Reopening reviews, including after a failed update, wakes `Replay` to refresh
+stale catalogs for connected providers. A claim that never launched, even a
+manual one, gets a fresh window. A possible launch keeps its ID and deadline.
+If the wake fails (`lifecycle_kick_replay_failed`), the daily schedule retries.
+Other refresh errors still log `model_catalog_request_failed` and fail the
+`Management` invocation.
 
 ## Other backups
 

@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -33,7 +33,7 @@ func (s *catalogFixtureStore) Load(context.Context, string) (modelcatalog.Catalo
 func (s *catalogFixtureStore) Connection(context.Context, string) (string, error) {
 	return s.connection, nil
 }
-func (s *catalogFixtureStore) Begin(context.Context, modelcatalog.Job, string, string, ...types.TransactWriteItem) (modelcatalog.Catalog, bool, error) {
+func (s *catalogFixtureStore) Begin(context.Context, modelcatalog.Job, string, *maintenance.ExecutionFence) (modelcatalog.Catalog, bool, error) {
 	panic("worker must not allocate a claim")
 }
 func (s *catalogFixtureStore) Complete(ctx context.Context, _ modelcatalog.Job, c *modelcatalog.Choices, reason string, _ time.Time) error {

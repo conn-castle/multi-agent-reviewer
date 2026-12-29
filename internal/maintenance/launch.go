@@ -349,12 +349,18 @@ func mayHaveLaunched(item map[string]dt.AttributeValue) bool {
 	return ok && (state.Value == "pending" || state.Value == "uncertain" || state.Value == "launched" || state.Value == "finished")
 }
 
-// FenceExecution returns transaction items that keep a workflow from ever
-// starting, or none if it may already have started. A start sent after the
-// transaction gets ExecutionAlreadyExists; one sent before it fails the
-// transaction's conditions. So does closed admission: from then on only Drain
-// settles a prepared launch.
-func (s Store) FenceExecution(ctx context.Context, in *sfn.StartExecutionInput) ([]dt.TransactWriteItem, error) {
+// ExecutionFence ties the transaction that retires an unsent launch to
+// the execution it protects. Commit it together with the replacement claim.
+type ExecutionFence struct {
+	Name  string
+	Items []dt.TransactWriteItem
+}
+
+// FenceExecution returns nil if the request may have reached Step Functions.
+// Otherwise the transaction races the transition to pending. A later start
+// sees a finished registration and returns ExecutionAlreadyExists. Once
+// admission closes, only Drain may settle a prepared launch.
+func (s Store) FenceExecution(ctx context.Context, in *sfn.StartExecutionInput) (*ExecutionFence, error) {
 	w, e := executionWriter(in)
 	if e != nil {
 		return nil, e
@@ -367,12 +373,24 @@ func (s Store) FenceExecution(ctx context.Context, in *sfn.StartExecutionInput) 
 	if e != nil {
 		return nil, e
 	}
-	return []dt.TransactWriteItem{
+	table := aws.String(s.Table)
+	return &ExecutionFence{Name: *in.Name, Items: []dt.TransactWriteItem{
 		Check(s.Table, "admission_open"),
-		{Update: &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET launch_state=:finished, launch_request=:request, pin=:pin, #native=:native, launch_owner=if_not_exists(launch_owner, :none), expires=:expires"), ConditionExpression: aws.String("attribute_not_exists(pk) OR launch_state=:prepared OR launch_state=:rejected"), ExpressionAttributeNames: map[string]string{"#native": "native"}, ExpressionAttributeValues: map[string]dt.AttributeValue{":finished": S("finished"), ":prepared": S("prepared"), ":rejected": S("rejected"), ":request": S(string(raw)), ":pin": S(w.Pin), ":native": S(w.Native), ":none": S(""), ":expires": N(time.Now().Add(rejectedWriterTTL).Unix())}}},
-		{ConditionCheck: &dt.ConditionCheck{TableName: aws.String(s.Table), Key: Key("finished/" + w.ID), ConditionExpression: aws.String("attribute_not_exists(pk)")}},
-	}, nil
+		{Update: &dt.Update{
+			TableName: table, Key: Key("writer/" + w.ID),
+			UpdateExpression:         aws.String("SET launch_state=:finished, launch_request=:request, pin=:pin, #native=:native, launch_owner=if_not_exists(launch_owner, :none), expires=:expires"),
+			ConditionExpression:      aws.String("attribute_not_exists(pk) OR (pin=:pin AND launch_state IN (:prepared, :rejected))"),
+			ExpressionAttributeNames: map[string]string{"#native": "native"},
+			ExpressionAttributeValues: map[string]dt.AttributeValue{
+				":finished": S("finished"), ":prepared": S("prepared"), ":rejected": S("rejected"),
+				":request": S(string(raw)), ":pin": S(w.Pin), ":native": S(w.Native),
+				":none": S(""), ":expires": N(time.Now().Add(rejectedWriterTTL).Unix()),
+			},
+		}},
+		{ConditionCheck: &dt.ConditionCheck{TableName: table, Key: Key("finished/" + w.ID), ConditionExpression: aws.String("attribute_not_exists(pk)")}},
+	}}, nil
 }
+
 func launchErrOrUnknown(e error) error {
 	if e != nil {
 		return e

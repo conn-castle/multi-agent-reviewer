@@ -53,7 +53,6 @@ func (a *AWS) Updater() Updater {
 	}
 }
 
-// kickReplay runs Replay after an update reopened reviews.
 func (a *AWS) kickReplay(ctx context.Context) error {
 	if a.ReplayFunction == "" || a.Lambda == nil {
 		return nil
@@ -259,7 +258,7 @@ var (
 // Replay runs requests that arrived while reviews were paused and retained
 // status updates.
 func (a *AWS) Replay(ctx context.Context) error {
-	return a.replay(ctx, 0, false)
+	return a.ReplayEvent(ctx, nil)
 }
 
 // ReplayEvent handles scheduled, kicked, and delayed self-requeue invocations
@@ -273,13 +272,7 @@ func (a *AWS) ReplayEvent(ctx context.Context, raw json.RawMessage) error {
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &ev)
 	}
-	if ev.Attempt < 0 {
-		ev.Attempt = 0
-	}
-	return a.replay(ctx, ev.Attempt, ev.Reopened)
-}
-
-func (a *AWS) replay(ctx context.Context, attempt int, reopened bool) error {
+	attempt := max(0, ev.Attempt)
 	st, e := a.Store.Read(ctx)
 	if e != nil {
 		return e
@@ -303,12 +296,13 @@ func (a *AWS) replay(ctx context.Context, attempt int, reopened bool) error {
 		return appErr
 	}
 	var catalogErr error
-	if reopened {
-		// Started first and asynchronously, so saved reviews cannot delay it.
-		// Repeating it is safe: it joins a running refresh and skips a current
-		// catalog.
+	if ev.Reopened {
+		// Dispatch before waiting on saved reviews. Management deduplicates retries.
 		if catalogErr = loadApp(); catalogErr == nil {
-			_, catalogErr = a.Lambda.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(app.ReplayFunction), InvocationType: lt.InvocationTypeEvent, Payload: []byte(`{"operation":"catalog_refresh"}`)})
+			_, catalogErr = a.Lambda.Invoke(ctx, &lambda.InvokeInput{
+				FunctionName: aws.String(app.ReplayFunction), InvocationType: lt.InvocationTypeEvent,
+				Payload: []byte(`{"operation":"catalog_refresh"}`),
+			})
 		}
 	}
 	hasPending := false
@@ -348,9 +342,8 @@ func (a *AWS) replay(ctx context.Context, attempt int, reopened bool) error {
 		}
 		return nil
 	})
-	// The catalog refresh, intents and retained status are independent.
-	// A permanent failure of one must not starve the others.
-	statusErr := a.replayStatus(ctx)
+	// A failure of one stage must not starve the others.
+	err := errors.Join(catalogErr, replayErr, a.replayStatus(ctx))
 	if hasPending {
 		if attempt >= maxPendingRequeueAttempts {
 			slog.WarnContext(ctx, "lifecycle_replay_pending_cap_reached", "attempt", attempt)
@@ -358,7 +351,7 @@ func (a *AWS) replay(ctx context.Context, attempt int, reopened bool) error {
 			if delay := pendingRequeueDelay(attempt); delay > 0 {
 				select {
 				case <-ctx.Done():
-					return errors.Join(catalogErr, replayErr, statusErr, ctx.Err())
+					return errors.Join(err, ctx.Err())
 				case <-time.After(delay):
 				}
 			}
@@ -379,7 +372,7 @@ func (a *AWS) replay(ctx context.Context, attempt int, reopened bool) error {
 			}
 		}
 	}
-	return errors.Join(catalogErr, replayErr, statusErr)
+	return err
 }
 
 func (a *AWS) waitForReplayClaim(ctx context.Context, table string, intent Intent, runID string) (bool, error) {

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -29,14 +28,9 @@ type ModelCatalog struct {
 	Executions  CatalogExecutions
 	Machine     string
 	Images      func(context.Context) (map[string]string, error)
-	// Open reports whether an update currently allows new workflows. Fence is
-	// maintenance.Store.FenceExecution. Both are nil when the installation has
-	// no update controls.
-	Open  func(context.Context) (bool, error)
-	Fence func(context.Context, *sfn.StartExecutionInput) ([]types.TransactWriteItem, error)
-	Now   func() time.Time
+	Barrier     maintenance.Store
+	Now         func() time.Time
 }
-
 type catalogView struct {
 	Provider   string   `json:"provider"`
 	Models     []string `json:"models"`
@@ -62,15 +56,16 @@ func (c *ModelCatalog) execution(job modelcatalog.Job) (*sfn.StartExecutionInput
 
 // admitted returns maintenance.ErrPaused while an update refuses new workflows.
 func (c *ModelCatalog) admitted(ctx context.Context) error {
-	if c.Open == nil {
+	if c.Barrier.Table == "" {
 		return nil
 	}
-	open, err := c.Open(ctx)
+	open, err := c.Barrier.Open(ctx, "admission_open")
 	if err == nil && !open {
 		err = maintenance.ErrPaused
 	}
 	return err
 }
+
 func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, trigger bool) (catalogView, error) {
 	view := catalogView{Provider: p}
 	now := c.now()
@@ -124,20 +119,18 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 	binding := modelcatalog.ConnectionHash(raw)
 	// An update can refuse a claim's launch and use up its time. Such a claim is
 	// replaced to get the full window, not joined or recorded as a failure.
-	unlaunched, fence := "", []types.TransactWriteItem(nil)
-	if c.Fence != nil && cached.Pending != nil {
+	var fence *maintenance.ExecutionFence
+	if c.Barrier.Table != "" && cached.Pending != nil {
 		start, err := c.execution(*cached.Pending)
 		if err != nil {
 			return view, err
 		}
-		if fence, err = c.Fence(ctx, start); err != nil {
+		fence, err = c.Barrier.FenceExecution(ctx, start)
+		if err != nil {
 			return view, err
 		}
-		if len(fence) > 0 {
-			unlaunched = cached.Pending.ID
-		}
 	}
-	if cached.Pending != nil && !cached.Active(now) && unlaunched == "" {
+	if cached.Pending != nil && !cached.Active(now) && fence == nil {
 		if err := c.Store.Complete(ctx, *cached.Pending, nil, "refresh_expired", now); err != nil && !errors.Is(err, modelcatalog.ErrConflict) {
 			return view, err
 		}
@@ -146,7 +139,7 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 			return view, err
 		}
 	}
-	if force || unlaunched != "" || cached.NeedsRefresh(image, binding, now) {
+	if force || fence != nil || cached.NeedsRefresh(image, binding, now) {
 		// A failed attempt is visible until a manual retry or the next daily run;
 		// settings-page polling must not continuously retry a failed provider.
 		recentFailure := cached.Error != "" && cached.Attempted >= now.Add(-modelcatalog.MaxAge).Unix() && cached.AttemptImage == image && cached.AttemptConnection == binding
@@ -164,7 +157,7 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		}
 		job := modelcatalog.Job{Provider: p, ID: hex.EncodeToString(token), Image: image, Connection: binding, Started: now.Unix(), Expires: now.Add(modelcatalog.RefreshWindow).Unix()}
 		logctx.Phase(logctx.With(ctx, logctx.Provider, p, "refresh_id", job.ID), "claim_catalog_refresh")
-		claimed, created, err := c.Store.Begin(ctx, job, raw, unlaunched, fence...)
+		claimed, created, err := c.Store.Begin(ctx, job, raw, fence)
 		if errors.Is(err, modelcatalog.ErrConflict) {
 			// The fence also conflicts if an update has just closed admission.
 			if err := c.admitted(ctx); err != nil {
@@ -194,9 +187,8 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		_, err = c.Executions.StartExecution(ctx, start)
 		var exists *sfntypes.ExecutionAlreadyExists
 		if err != nil && !errors.As(err, &exists) {
-			// A transport error can follow a successful start. Retrying the exact
-			// execution name/input safely joins that same launch; never mint a new
-			// job unless Fence shows this one never started.
+			// A transport error can follow a successful start. The retained
+			// registration ensures a retry uses the same execution name/input.
 			return view, fail("model_catalog_launch_failed", "Model refresh could not be confirmed. Retry safely to confirm the same refresh.", err)
 		}
 		cached = claimed
@@ -259,12 +251,9 @@ func (c *ModelCatalog) Views(ctx context.Context, force, trigger bool) ([]catalo
 	for _, p := range reviewsettings.Providers {
 		view, err := c.provider(ctx, p, images[p], force, trigger)
 		if !force && errors.Is(err, maintenance.ErrPaused) {
-			// Reopening after an update runs the automatic refresh again
-			// (lifecycle.AWS.ReplayEvent).
+			// ReplayEvent retries automatic refreshes when the update reopens MAR.
 			catalogDecision(ctx, p, "", "deferred", "update_in_progress")
-			err = nil
-		}
-		if err != nil {
+		} else if err != nil {
 			slog.ErrorContext(ctx, "model_catalog_request_failed", "provider", p, "reason", "catalog_unavailable", logctx.CauseOf(err).Attr())
 			view.Provider = p
 			view.Failed = true

@@ -310,9 +310,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 			return snapshot.Images, err
 		}}
 		if h.Lifecycle != nil {
-			barrier := h.Lifecycle.Store.Barrier()
-			h.Catalog.Open = func(ctx context.Context) (bool, error) { return barrier.Open(ctx, "admission_open") }
-			h.Catalog.Fence = barrier.FenceExecution
+			h.Catalog.Barrier = h.Lifecycle.Store.Barrier()
 		}
 	}
 	h.Licensing = &management.LicenseConnection{Store: store, Parameters: p, Client: licensing.NewClient()}
