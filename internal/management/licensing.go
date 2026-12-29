@@ -866,7 +866,7 @@ func (p *LicenseConnection) syncConnectedLicenseAttempt(ctx context.Context, r R
 		result, err := p.startPendingTrial(ctx, r, key, cache.PendingTrialStart.OperationID, startedAt, now)
 		if err != nil {
 			// A transient refresh after a commercial-use conflict must not grant outage grace.
-			if result.commercialErr != nil {
+			if result.commercialErr != nil && licensing.IsTransient(err) {
 				return r, lic, result.commercialErr
 			}
 			return r, lic, err
