@@ -2194,11 +2194,19 @@ test("controller version description hash changes when config, env overrides, or
   const desc = (res: Record<string, any>, id: string) =>
     JSON.stringify(res[`${id}InitialVersion`].Properties.Description);
 
-  // Sanity: PhaseWorker has MAR_LIFECYCLE_REPLAY, MAR_BACKUP_ROLE, MAR_DEPLOYMENT_ROLE,
-  // and ReplaySchedule runs once per day.
-  expect(
-    base.PhaseWorker.Properties.Environment.Variables.MAR_LIFECYCLE_REPLAY,
-  ).toBeDefined();
+  // Every function that can reopen reviews can run Replay, and ReplaySchedule
+  // runs once per day.
+  for (const id of ["PhaseWorker", "Failure", "ControlHTTP"]) {
+    const { Environment, Role } = base[id].Properties;
+    expect(Environment.Variables.MAR_LIFECYCLE_REPLAY).toBeDefined();
+    expect(
+      permits(
+        policiesFor(base, Role["Fn::GetAtt"][0]),
+        "lambda:InvokeFunction",
+        "reference:Replay:Arn:active",
+      ),
+    ).toBe(true);
+  }
   const replayRule = Object.values<any>(base).find(
     (r) => r.Type === "AWS::Events::Rule" && r.Properties.ScheduleExpression,
   );

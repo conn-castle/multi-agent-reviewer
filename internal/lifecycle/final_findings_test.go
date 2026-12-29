@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -452,7 +453,9 @@ func TestSDKCancellationImmediatelyBeforeTransportRetainsNoSendProof(t *testing.
 }
 
 func TestIdleReplayLogVolume(t *testing.T) {
-	var queries, checks, ssmGets, invokes atomic.Int32
+	var queries, checks, ssmGets atomic.Int32
+	var invoked []string
+	refused := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch target := r.Header.Get("X-Amz-Target"); {
 		case strings.HasSuffix(target, ".GetItem"):
@@ -473,9 +476,11 @@ func TestIdleReplayLogVolume(t *testing.T) {
 			ssmGets.Add(1)
 			fmt.Fprint(w, `{"Parameter":{"Value":"{\"lifecycleReplayFunction\":\"replay\",\"lifecycleStatusFunction\":\"status\",\"settingsTable\":\"app\"}"}}`)
 		default:
-			invokes.Add(1)
-			t.Errorf("unexpected idle invocation: %s", target)
-			w.WriteHeader(http.StatusBadRequest)
+			body, _ := io.ReadAll(r.Body)
+			invoked = append(invoked, fmt.Sprintf("%s %s %s", strings.Split(r.URL.Path, "/")[3], r.Header.Get("X-Amz-Invocation-Type"), body))
+			if refused {
+				w.WriteHeader(http.StatusBadRequest)
+			}
 		}
 	}))
 	defer server.Close()
@@ -483,11 +488,25 @@ func TestIdleReplayLogVolume(t *testing.T) {
 	a := &AWS{Store: Store{API: dynamodb.NewFromConfig(cfg), Table: "fixture"}, SSM: ssm.NewFromConfig(cfg), Lambda: lambda.NewFromConfig(cfg)}
 	logs := logbudgettest.Capture(t, "lifecycle-replay")
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
-	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(a.Replay), nil); err != nil || queries.Load() != 2 || checks.Load() < 2 || ssmGets.Load() != 0 || invokes.Load() != 0 {
-		t.Fatalf("Replay: intent and status queries=%d gate reads=%d ssm=%d invokes=%d err=%v", queries.Load(), checks.Load(), ssmGets.Load(), invokes.Load(), err)
+	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(a.Replay), nil); err != nil || queries.Load() != 2 || checks.Load() < 2 || ssmGets.Load() != 0 || len(invoked) != 0 {
+		t.Fatalf("Replay: intent and status queries=%d gate reads=%d ssm=%d invokes=%d err=%v", queries.Load(), checks.Load(), ssmGets.Load(), len(invoked), err)
 	}
 	// ReplaySchedule runs once per day and idle Replay makes zero SSM or Lambda calls.
 	logbudgettest.Shared(t, "idle Replay timer", 1, 1, logs.Bytes())
+
+	// Reopening after an update wakes Replay, which starts the application's
+	// catalog refresh. A refused start is an error, so Lambda runs it again.
+	refused, a.ReplayFunction = false, "wake"
+	if err := a.Updater().KickReplay(ctx); err != nil || len(invoked) != 1 {
+		t.Fatalf("wake: %v %v", invoked, err)
+	}
+	wake, _ := strings.CutPrefix(invoked[0], "wake Event ")
+	for _, refused = range []bool{true, false} {
+		invoked = nil
+		if err := a.ReplayEvent(ctx, []byte(wake)); (err != nil) != refused || len(invoked) != 1 || invoked[0] != `replay Event {"operation":"catalog_refresh"}` {
+			t.Fatalf("reopened, refused=%v: %v %v", refused, invoked, err)
+		}
+	}
 }
 
 func TestDeliveryReceiptSetsThirtyDayTTLWithoutExpiringIntents(t *testing.T) {

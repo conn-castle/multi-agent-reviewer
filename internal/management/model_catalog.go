@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -27,7 +28,10 @@ type ModelCatalog struct {
 	Executions  CatalogExecutions
 	Machine     string
 	Images      func(context.Context) (map[string]string, error)
-	Now         func() time.Time
+	// Open reports whether an update currently allows new workflows; nil
+	// when the installation has no update controls.
+	Open func(context.Context) (bool, error)
+	Now  func() time.Time
 }
 type catalogView struct {
 	Provider   string   `json:"provider"`
@@ -111,6 +115,17 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		recentFailure := cached.Error != "" && cached.Attempted >= now.Add(-modelcatalog.MaxAge).Unix() && cached.AttemptImage == image && cached.AttemptConnection == binding
 		if !force && recentFailure {
 			return catalogStatus(p, cached, now), nil
+		}
+		// While an update waits for running work, a claim could be saved but
+		// its workflow could not start, and the claim would expire as failed.
+		if c.Open != nil {
+			open, err := c.Open(ctx)
+			if err != nil {
+				return view, err
+			}
+			if !open {
+				return view, maintenance.ErrPaused
+			}
 		}
 		token := make([]byte, 16)
 		if _, err := rand.Read(token); err != nil {
@@ -207,6 +222,12 @@ func (c *ModelCatalog) Views(ctx context.Context, force, trigger bool) ([]catalo
 	var failures []error
 	for _, p := range reviewsettings.Providers {
 		view, err := c.provider(ctx, p, images[p], force, trigger)
+		if !force && errors.Is(err, maintenance.ErrPaused) {
+			// Reopening after an update runs the automatic refresh again
+			// (lifecycle.AWS.ReplayEvent).
+			catalogDecision(ctx, p, "", "deferred", "update_in_progress")
+			err = nil
+		}
 		if err != nil {
 			slog.ErrorContext(ctx, "model_catalog_request_failed", "provider", p, "reason", "catalog_unavailable", logctx.CauseOf(err).Attr())
 			view.Provider = p

@@ -334,27 +334,32 @@ func TestProviderStartAndDisconnectReenterThroughConfiguredNativeSDK(t *testing.
 	}
 }
 
+func connectCodex(t *testing.T, f *fixture) ConnectionAttempt {
+	t.Helper()
+	if e := f.h.Connections.Start(t.Context(), "", f.now); e != nil {
+		t.Fatal(e)
+	}
+	attempt := currentAttempt(t, f)
+	handoff, e := f.h.Connections.handoff(attempt)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = handoff.PublishConnected(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	return attempt
+}
+
 func TestModelCatalogReentersMatchingNativeJobThroughConfiguredSDK(t *testing.T) {
 	for _, lost := range []bool{false, true} {
 		t.Run(fmt.Sprint(lost), func(t *testing.T) {
 			f, cloud := connectionFixture(t)
 			catalog := addCatalog(f, cloud)
 			ctx := context.Background()
-			if e := f.h.Connections.Start(ctx, "", f.now); e != nil {
-				t.Fatal(e)
-			}
-			attempt := currentAttempt(t, f)
-			handoff, e := f.h.Connections.handoff(attempt)
-			if e != nil {
-				t.Fatal(e)
-			}
-			if e = handoff.PublishConnected(ctx); e != nil {
-				t.Fatal(e)
-			}
-			cloud.states[attempt.arn()] = "SUCCEEDED"
+			cloud.states[connectCodex(t, f).arn()] = "SUCCEEDED"
 			client, _, starts := nativeReentryClient(t, lost, false)
 			f.h.Catalog.Executions = client
-			_, e = f.h.Catalog.provider(ctx, "codex", "image", true, true)
+			_, e := f.h.Catalog.provider(ctx, "codex", "image", true, true)
 			if (e != nil) != lost {
 				t.Fatalf("initial catalog %v", e)
 			}
@@ -373,6 +378,54 @@ func TestModelCatalogReentersMatchingNativeJobThroughConfiguredSDK(t *testing.T)
 				t.Fatalf("native starts=%d want=%d", starts.Load(), want)
 			}
 		})
+	}
+}
+
+// Early and duplicate automatic refreshes neither fail nor launch while an
+// update holds the real admission gate, even when it closes after the check;
+// the first one after reopening launches once. Other failures stay failures.
+func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	catalog := addCatalog(f, cloud)
+	connectCodex(t, f)
+	client, native, starts := nativeReentryClient(t, false, false)
+	f.h.Catalog.Executions = client
+	gate := func(ctx context.Context) (bool, error) { return native.Store.Barrier().Open(ctx, "admission_open") }
+	unreadable := errors.New("gate unreadable")
+	for _, step := range []struct {
+		name          string
+		reopened      bool
+		open          func(context.Context) (bool, error)
+		failure       error
+		claims, start int
+	}{
+		{"paused", false, gate, nil, 0, 0},
+		{"gate unreadable", false, func(context.Context) (bool, error) { return false, unreadable }, unreadable, 0, 0},
+		{"paused after the check", false, func(context.Context) (bool, error) { return true, nil }, nil, 1, 0},
+		{"reopened", true, gate, nil, 1, 1},
+	} {
+		before, e := native.Store.Read(t.Context())
+		if e != nil {
+			t.Fatal(e)
+		}
+		after := before
+		after.AdmissionOpen = step.reopened
+		if e = native.Store.Save(t.Context(), before, after); e != nil {
+			t.Fatal(e)
+		}
+		f.h.Catalog.Open = step.open
+		logs := captureLogs(t)
+		for range 2 {
+			if _, e = Invocation(f.h)(t.Context(), []byte(`{"operation":"catalog_refresh"}`)); !errors.Is(e, step.failure) {
+				t.Fatalf("%s: %v", step.name, e)
+			}
+		}
+		if step.failure == nil {
+			logs.none("model_catalog_request_failed")
+		}
+		if len(catalog.rows) != step.claims || int(starts.Load()) != step.start {
+			t.Fatalf("%s: claims=%d starts=%d", step.name, len(catalog.rows), starts.Load())
+		}
 	}
 }
 
