@@ -458,7 +458,7 @@ func TestPlanRequiresInstalledAssetsRole(t *testing.T) {
 }
 
 func (h *harness) controller() Controller {
-	return Controller{Store: h.store, SFN: h.sfn, Stacks: h.cloud, Machine: machineARN, Now: h.updater.Now}
+	return Controller{Store: h.store, SFN: h.sfn, Stacks: h.cloud, Machine: machineARN, Now: h.updater.Now, KickReplay: h.updater.KickReplay}
 }
 
 func (h *harness) start(t *testing.T) {

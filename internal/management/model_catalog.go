@@ -100,7 +100,7 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		raw = string(encoded)
 	}
 	binding := modelcatalog.ConnectionHash(raw)
-	if cached.Pending != nil && !cached.Active(now) {
+	if cached.Pending != nil && !cached.Active(now) && !cached.Deferred() {
 		if err := c.Store.Complete(ctx, *cached.Pending, nil, "refresh_expired", now); err != nil && !errors.Is(err, modelcatalog.ErrConflict) {
 			return view, err
 		}
@@ -112,12 +112,12 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 	if force || cached.NeedsRefresh(image, binding, now) {
 		// A failed attempt is visible until a manual retry or the next daily run;
 		// settings-page polling must not continuously retry a failed provider.
-		recentFailure := cached.Error != "" && cached.Attempted >= now.Add(-modelcatalog.MaxAge).Unix() && cached.AttemptImage == image && cached.AttemptConnection == binding
+		recentFailure := cached.Error != "" && !cached.Deferred() && cached.Attempted >= now.Add(-modelcatalog.MaxAge).Unix() && cached.AttemptImage == image && cached.AttemptConnection == binding
 		if !force && recentFailure {
 			return catalogStatus(p, cached, now), nil
 		}
 		// While an update waits for running work, a claim could be saved but
-		// its workflow could not start, and the claim would expire as failed.
+		// its workflow could not start.
 		if c.Open != nil {
 			open, err := c.Open(ctx)
 			if err != nil {
@@ -159,6 +159,14 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(job.ID), Input: aws.String(string(input))})
 		var exists *sfntypes.ExecutionAlreadyExists
 		if err != nil && !errors.As(err, &exists) {
+			if errors.Is(err, maintenance.ErrPaused) {
+				// Admission closed after the check above. Without this mark the
+				// claim would expire as a failed attempt and block the refresh
+				// after reopening. A conflict means the claim is already settled.
+				if e := c.Store.Defer(ctx, job, raw); e != nil && !errors.Is(e, modelcatalog.ErrConflict) {
+					err = e
+				}
+			}
 			// A transport error can follow a successful start. Retrying the exact
 			// execution name/input safely joins that same launch; never mint a new job.
 			return view, fail("model_catalog_launch_failed", "Model refresh could not be confirmed. Retry safely to confirm the same refresh.", err)

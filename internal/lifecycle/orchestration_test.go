@@ -1092,4 +1092,21 @@ func TestCheckRunsMigrateAndResumeFailKickReplay(t *testing.T) {
 			t.Fatalf("KickReplay not called on pre-apply reopen: kicked=%d open=%v", kicked, h.state().AdmissionOpen)
 		}
 	})
+
+	t.Run("kick-replay-on-update-page-reopen", func(t *testing.T) {
+		h := newHarness(t)
+		kicked := 0
+		h.updater.KickReplay = func(context.Context) error { kicked++; return nil }
+		h.start(t)
+		h.through(t, "prepare")
+		h.drained = false // stopped while Pause waits for a review
+		if _, e := h.updater.Worker(context.Background(), h.input("pause")); e != nil || h.state().AdmissionOpen {
+			t.Fatalf("pause: %v open=%v", e, h.state().AdmissionOpen)
+		}
+		h.sfn.status = sfnt.ExecutionStatusAborted
+		h.clock = h.clock.Add(2 * time.Minute)
+		if _, e := h.controller().Launched(context.Background(), h.state()); e != nil || kicked != 1 || !h.state().AdmissionOpen {
+			t.Fatalf("page: %v kicked=%d open=%v", e, kicked, h.state().AdmissionOpen)
+		}
+	})
 }

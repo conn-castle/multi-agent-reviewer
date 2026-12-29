@@ -25,6 +25,7 @@ import (
 )
 
 type catalogMemory struct {
+	modelcatalog.Store
 	rows map[string]modelcatalog.Catalog
 }
 

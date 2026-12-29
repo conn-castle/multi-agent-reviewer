@@ -18,6 +18,7 @@ import (
 )
 
 type catalogFixtureStore struct {
+	modelcatalog.Store
 	current     modelcatalog.Catalog
 	connection  string
 	completions int

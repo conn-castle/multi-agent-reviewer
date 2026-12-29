@@ -497,8 +497,10 @@ func TestIdleReplayLogVolume(t *testing.T) {
 	// Reopening after an update wakes Replay, which starts the application's
 	// catalog refresh. A refused start is an error, so Lambda runs it again.
 	refused, a.ReplayFunction = false, "wake"
-	if err := a.Updater().KickReplay(ctx); err != nil || len(invoked) != 1 {
-		t.Fatalf("wake: %v %v", invoked, err)
+	for _, kick := range []func(context.Context) error{a.Updater().KickReplay, a.Controller("").KickReplay} {
+		if invoked = nil; kick(ctx) != nil || len(invoked) != 1 {
+			t.Fatalf("wake: %v", invoked)
+		}
 	}
 	wake, _ := strings.CutPrefix(invoked[0], "wake Event ")
 	for _, refused = range []bool{true, false} {

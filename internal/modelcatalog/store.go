@@ -20,6 +20,7 @@ type API interface {
 type Store interface {
 	Load(context.Context, string) (Catalog, error)
 	Begin(context.Context, Job, string) (Catalog, bool, error)
+	Defer(context.Context, Job, string) error
 	Complete(context.Context, Job, *Choices, string, time.Time) error
 }
 type DynamoStore struct {
@@ -120,7 +121,7 @@ func (s DynamoStore) Begin(ctx context.Context, j Job, connection string) (Catal
 	if err != nil && !errors.Is(err, ErrMissing) {
 		return c, false, err
 	}
-	if c.Active(time.Unix(j.Started, 0)) && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
+	if c.Active(time.Unix(j.Started, 0)) && !c.Deferred() && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
 		return c, false, nil
 	}
 	c.Pending = &j
@@ -131,6 +132,21 @@ func (s DynamoStore) Begin(ctx context.Context, j Job, connection string) (Catal
 		return c, false, err
 	}
 	return c, true, nil
+}
+
+// Defer records that an update refused the claim's launch. The claim stays
+// pending, because another request may have launched it before the update
+// closed admission; that workflow can still complete it.
+func (s DynamoStore) Defer(ctx context.Context, j Job, connection string) error {
+	c, raw, err := s.load(ctx, j.Provider)
+	if err != nil {
+		return err
+	}
+	if c.Pending == nil || *c.Pending != j {
+		return ErrConflict
+	}
+	c.Error = launchDeferred
+	return s.write(ctx, j.Provider, raw, connection, c)
 }
 func (s DynamoStore) Complete(ctx context.Context, j Job, choices *Choices, reason string, now time.Time) error {
 	if err := j.Validate(); err != nil {

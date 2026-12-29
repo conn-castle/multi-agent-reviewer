@@ -217,6 +217,31 @@ func TestRefreshDeduplicatesAndExpiresWithoutAcceptingLateSuccess(t *testing.T) 
 		t.Fatalf("late success accepted: %+v", cached)
 	}
 }
+func TestDeferredClaimYieldsToItsWorkflowOrTheNextRefresh(t *testing.T) {
+	for _, launched := range []bool{true, false} {
+		s, d, j := fixture()
+		ctx, connection := context.Background(), d.rows["connection:claude"]
+		if _, _, err := s.Begin(ctx, j, connection); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Defer(ctx, j, connection); err != nil {
+			t.Fatal(err)
+		}
+		if launched {
+			if err := s.Complete(ctx, j, &Choices{Models: []string{"haiku"}, Efforts: []string{"high"}}, "", time.Unix(1100, 0)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			j.ID = strings.Repeat("d", 32)
+			if _, claimed, err := s.Begin(ctx, j, connection); err != nil || !claimed {
+				t.Fatal(claimed, err)
+			}
+		}
+		if c, err := s.Load(ctx, "claude"); err != nil || c.Error != "" || (c.Updated == 1100) != launched {
+			t.Fatalf("launched=%v: %+v %v", launched, c, err)
+		}
+	}
+}
 func TestMalformedCatalogAndIdentifiersFailExplicitly(t *testing.T) {
 	for _, id := range []string{"gpt-6.1-sol", "claude-haiku-5-5", "opus[1m]", "Gemini Space"} {
 		err := (Choices{Models: []string{id}, Efforts: []string{"xhigh"}}).Validate()

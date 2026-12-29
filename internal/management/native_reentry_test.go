@@ -27,6 +27,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
@@ -383,27 +384,34 @@ func TestModelCatalogReentersMatchingNativeJobThroughConfiguredSDK(t *testing.T)
 
 // Early and duplicate automatic refreshes neither fail nor launch while an
 // update holds the real admission gate, even when it closes after the check;
-// the first one after reopening launches once. Other failures stay failures.
+// the first one after reopening launches once, however old the refused claim.
+// A launched refresh that never reports is still a failure, not retried.
 func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 	f, cloud := connectionFixture(t)
-	catalog := addCatalog(f, cloud)
-	connectCodex(t, f)
+	addCatalog(f, cloud)
 	client, native, starts := nativeReentryClient(t, false, false)
-	f.h.Catalog.Executions = client
+	catalog := modelcatalog.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+	f.h.Connections.Store = DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+	f.h.Catalog.Store, f.h.Catalog.Executions = catalog, client
+	connectCodex(t, f)
 	gate := func(ctx context.Context) (bool, error) { return native.Store.Barrier().Open(ctx, "admission_open") }
 	unreadable := errors.New("gate unreadable")
 	for _, step := range []struct {
-		name          string
-		reopened      bool
-		open          func(context.Context) (bool, error)
-		failure       error
-		claims, start int
+		name     string
+		reopened bool
+		open     func(context.Context) (bool, error)
+		failure  error
+		claimed  bool
+		starts   int32
 	}{
-		{"paused", false, gate, nil, 0, 0},
-		{"gate unreadable", false, func(context.Context) (bool, error) { return false, unreadable }, unreadable, 0, 0},
-		{"paused after the check", false, func(context.Context) (bool, error) { return true, nil }, nil, 1, 0},
-		{"reopened", true, gate, nil, 1, 1},
+		{"paused", false, gate, nil, false, 0},
+		{"gate unreadable", false, func(context.Context) (bool, error) { return false, unreadable }, unreadable, false, 0},
+		{"paused after the check", false, func(context.Context) (bool, error) { return true, nil }, nil, true, 0},
+		{"still paused", false, gate, nil, true, 0},
+		{"reopened", true, gate, nil, true, 1},
+		{"never reported", true, gate, nil, false, 1},
 	} {
+		f.now = f.now.Add(modelcatalog.RefreshWindow)
 		before, e := native.Store.Read(t.Context())
 		if e != nil {
 			t.Fatal(e)
@@ -423,8 +431,9 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 		if step.failure == nil {
 			logs.none("model_catalog_request_failed")
 		}
-		if len(catalog.rows) != step.claims || int(starts.Load()) != step.start {
-			t.Fatalf("%s: claims=%d starts=%d", step.name, len(catalog.rows), starts.Load())
+		current, e := catalog.Load(t.Context(), "codex")
+		if (current.Pending != nil) != step.claimed || starts.Load() != step.starts {
+			t.Fatalf("%s: starts=%d catalog=%+v %v", step.name, starts.Load(), current, e)
 		}
 	}
 }

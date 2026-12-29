@@ -182,7 +182,7 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 
 // Controller starts update executions of machine.
 func (a *AWS) Controller(machine string) Controller {
-	return Controller{Store: a.Store, SFN: a.SFN, Stacks: a.CFN, Machine: machine}
+	return Controller{Store: a.Store, SFN: a.SFN, Stacks: a.CFN, Machine: machine, KickReplay: a.kickReplay}
 }
 
 type historyOutputs struct {
