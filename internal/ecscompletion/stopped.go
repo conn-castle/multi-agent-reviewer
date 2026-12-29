@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 // ObserveStopped runs only as an EventBridge-targeted handler. Its role has no
@@ -18,44 +18,34 @@ import (
 // ECS event overrides are never decoded or logged.
 func (b Broker) ObserveStopped(ctx context.Context, raw json.RawMessage) error {
 	var event struct {
-		Source string `json:"source"`
-		ID     string `json:"id"`
-		Type   string `json:"detail-type"`
-		Detail struct {
-			Cluster    string    `json:"clusterArn"`
-			Task       string    `json:"taskArn"`
-			Group      string    `json:"group"`
-			Definition string    `json:"taskDefinitionArn"`
-			Last       string    `json:"lastStatus"`
-			Desired    string    `json:"desiredStatus"`
-			StoppedAt  time.Time `json:"stoppedAt"`
-			StopCode   string    `json:"stopCode"`
-		} `json:"detail"`
+		Source string                  `json:"source"`
+		ID     string                  `json:"id"`
+		Type   string                  `json:"detail-type"`
+		Detail taskproof.StoppedDetail `json:"detail"`
 	}
 	if len(raw) > 256<<10 || json.Unmarshal(raw, &event) != nil {
 		return errors.New("ECS stop event invalid")
 	}
 	e := event.Detail
-	if event.Source != "aws.ecs" || event.Type != "ECS Task State Change" || e.Cluster != b.Cluster || !canonicalTask(b.Cluster, e.Task) || e.Last != "STOPPED" || e.Desired != "STOPPED" || e.StoppedAt.IsZero() {
+	var code string
+	if len(e.StopCode) > 0 && json.Unmarshal(e.StopCode, &code) != nil {
+		return errors.New("ECS stop event invalid")
+	}
+	if event.Source != "aws.ecs" || event.Type != "ECS Task State Change" || !e.ValidFor(b.Cluster) {
 		return errors.New("ECS stop event outside trusted namespace")
 	}
-	stopped := stoppedTask{Task: e.Task, Group: e.Group, StopCode: e.StopCode}
-	split := strings.LastIndexByte(e.Definition, ':')
-	if split >= 0 {
-		if task, ok := b.StopOnlyTasks[e.Definition[:split]]; ok {
-			workflow := trustedGroup(e.Group, task.executions)
-			directAuth := task.directAuth && e.Group == "family:"+task.family
-			if !workflow && !directAuth && (task.stack == "" || e.Group != task.stack) {
-				return errors.New("ECS stop event outside trusted namespace")
-			}
-			revisionText := e.Definition[split+1:]
-			revision, err := strconv.Atoi(revisionText)
-			if err != nil || revision <= 0 || strconv.Itoa(revision) != revisionText {
-				return errors.New("ECS stop event task definition unrecognized")
-			}
-			observeStopped(ctx, raw, stopped, task.family, workflow, directAuth, event.ID, false)
-			return nil
+	familyARN, ok := taskproof.DefinitionFamily(e.Definition)
+	if !ok {
+		return errors.New("ECS stop event task definition unrecognized")
+	}
+	if task, ok := b.StopOnlyTasks[familyARN]; ok {
+		workflow := trustedGroup(e.Group, task.executions)
+		directAuth := task.directAuth && e.Group == "family:"+task.family
+		if !workflow && !directAuth && (task.stack == "" || e.Group != task.stack) {
+			return errors.New("ECS stop event outside trusted namespace")
 		}
+		observeStopped(ctx, e, code, task.family, workflow, directAuth, event.ID, false)
+		return nil
 	}
 	if !trustedGroup(e.Group, b.ExecutionPrefixes) {
 		return errors.New("ECS stop event outside trusted namespace")
@@ -63,30 +53,18 @@ func (b Broker) ObserveStopped(ctx context.Context, raw json.RawMessage) error {
 	// STOPPED is a fact about the exact event task, not callback ownership.
 	// Keep delayed events across ordinary task-definition revision updates.
 	// Families are derived from configured native definitions, never the caller.
-	known := false
-	if split >= 0 {
-		if revision, err := strconv.Atoi(e.Definition[split+1:]); err == nil && revision > 0 {
-			for definition := range b.Definitions {
-				at := strings.LastIndexByte(definition, ':')
-				if at >= 0 && definition[:at] == e.Definition[:split] {
-					known = true
-					break
-				}
-			}
+	for definition := range b.Definitions {
+		if configured, ok := taskproof.DefinitionFamily(definition); ok && configured == familyARN {
+			ctx = maintenance.WithParent(ctx, e.Group)
+			family := familyARN[strings.LastIndexByte(familyARN, '/')+1:]
+			observeStopped(ctx, e, code, family, true, false, event.ID, true)
+			return nil
 		}
 	}
-	if !known {
-		return errors.New("ECS stop event task definition unrecognized")
-	}
-	ctx = maintenance.WithParent(ctx, e.Group)
-	family := e.Definition[strings.LastIndexByte(e.Definition[:split], '/')+1 : split]
-	observeStopped(ctx, raw, stopped, family, true, false, event.ID, true)
-	return nil
+	return errors.New("ECS stop event task definition unrecognized")
 }
 
-type stoppedTask struct{ Task, Group, StopCode string }
-
-func stoppedContext(ctx context.Context, stopped stoppedTask, family string, workflow, nativeReview bool, eventID string) context.Context {
+func stoppedContext(ctx context.Context, stopped taskproof.StoppedDetail, family string, workflow, nativeReview bool, eventID string) context.Context {
 	if workflow {
 		ctx = logctx.With(ctx, "execution_arn", logctx.ExecutionARN(stopped.Group))
 		if nativeReview || logctx.IsReviewWorkflow(stopped.Group) {
@@ -99,84 +77,53 @@ func stoppedContext(ctx context.Context, stopped stoppedTask, family string, wor
 		"task_definition_family", logctx.Token(family), "event_id", logctx.Token(eventID))
 }
 
-func observeStopped(ctx context.Context, raw json.RawMessage, stopped stoppedTask, family string, workflow, directAuth bool, eventID string, nativeReview bool) {
-	if stopped.StopCode == "TaskFailedToStart" {
+func observeStopped(ctx context.Context, stopped taskproof.StoppedDetail, code, family string, workflow, directAuth bool, eventID string, nativeReview bool) {
+	if code == "TaskFailedToStart" {
 		return
 	}
-	type container struct {
-		Name      string          `json:"name"`
-		Last      string          `json:"lastStatus"`
-		StartedAt json.RawMessage `json:"startedAt"`
-		ExitCode  json.RawMessage `json:"exitCode"`
-		Reason    string          `json:"reason"`
-	}
-	var event struct {
-		Detail struct {
-			StartedAt     json.RawMessage `json:"startedAt"`
-			StoppedReason string          `json:"stoppedReason"`
-			Containers    []container     `json:"containers"`
-		} `json:"detail"`
-	}
-	// The task identity is already verified. A malformed optional field only
-	// removes that fact from the diagnosis.
-	_ = json.Unmarshal(raw, &event)
-	detail := event.Detail
-	var host *container
-	for i := range detail.Containers {
-		if detail.Containers[i].Name == "host" {
-			if host != nil {
-				return
-			}
-			host = &detail.Containers[i]
-		}
-	}
-	if host == nil || host.Last != "STOPPED" {
+	host, _ := stopped.Host()
+	var last string
+	if host == nil || json.Unmarshal(host.Last, &last) != nil || last != "STOPPED" {
 		return
 	}
-	var exitCode *int
-	if json.Unmarshal(host.ExitCode, &exitCode) != nil {
-		exitCode = nil
-	}
-	if exitCode == nil && !validStart(host.StartedAt) && !validStart(detail.StartedAt) {
+	exitCode, _ := host.Exit()
+	if exitCode == nil && !validStart(host.StartedAt) && !validStart(stopped.StartedAt) {
 		return
 	}
 
-	name := stopped.Group[strings.LastIndexByte(stopped.Group, ':')+1:]
-	marStop := workflow && (detail.StoppedReason == "MAR: workflow "+name+" has ended" ||
-		detail.StoppedReason == "The Task state in AWS Step Functions execution ["+stopped.Group+"] which was managing this resource was aborted") ||
-		directAuth && detail.StoppedReason == logctx.HostedAuthECSStopReason
-	if exitCode != nil && *exitCode == 137 && !marStop && !outOfMemory(detail.StoppedReason) && !outOfMemory(host.Reason) {
-		switch stopped.StopCode {
+	taskReason, taskMissing := taskproof.StopReason(stopped.StoppedReason, stopped.Group)
+	hostReason, hostMissing := taskproof.StopReason(host.Reason, stopped.Group)
+	intentional := workflow && taskReason == taskproof.ReasonWorkflowEnded || directAuth && taskReason == taskproof.ReasonSignInEnded
+	marStop := intentional || workflow && taskReason == taskproof.ReasonTaskStateAborted
+	if exitCode != nil && *exitCode == 137 && !marStop && taskReason != taskproof.ReasonOutOfMemory && hostReason != taskproof.ReasonOutOfMemory {
+		switch code {
 		case "", "EssentialContainerExited":
 			category := "not_reported"
-			if detail.StoppedReason == "Essential container in task exited" {
-				category = "essential_container_exited"
-			} else if detail.StoppedReason != "" || host.Reason != "" {
+			if taskReason == taskproof.ReasonEssentialContainerExited {
+				category = taskReason
+			} else if taskReason != "" || hostReason != "" || taskMissing == "not_categorised" || hostMissing == "not_categorised" {
 				category = "uncategorized"
 			}
 			slog.WarnContext(stoppedContext(ctx, stopped, family, workflow, nativeReview, eventID), "task_kill_unexplained",
-				"operation", "observe_stopped_task", "exit_code", *exitCode, "stop_code", logctx.Token(stopped.StopCode), "reason", category)
+				"operation", "observe_stopped_task", "exit_code", *exitCode, "stop_code", logctx.Token(code), "reason", category)
 		}
 	}
 
 	level := slog.LevelError
 	var stoppedReason, containerReason string
-	switch stopped.StopCode {
+	switch code {
 	case "UserInitiated":
-		name := stopped.Group[strings.LastIndexByte(stopped.Group, ':')+1:]
-		if workflow && detail.StoppedReason == "MAR: workflow "+name+" has ended" {
-			level, stoppedReason = slog.LevelWarn, "workflow_ended"
-		} else if directAuth && detail.StoppedReason == logctx.HostedAuthECSStopReason {
-			level, stoppedReason = slog.LevelWarn, "sign_in_ended"
+		if intentional {
+			level, stoppedReason = slog.LevelWarn, taskReason
 		}
 	case "ServiceSchedulerInitiated", "SpotInterruption", "TerminationNotice":
 		// The stop code provides independent evidence of an external stop.
 	case "EssentialContainerExited":
-		if outOfMemory(detail.StoppedReason) {
-			stoppedReason = "out_of_memory"
+		if taskReason == taskproof.ReasonOutOfMemory {
+			stoppedReason = taskReason
 		}
-		if outOfMemory(host.Reason) {
-			containerReason = "out_of_memory"
+		if hostReason == taskproof.ReasonOutOfMemory {
+			containerReason = hostReason
 		}
 		if stoppedReason == "" && containerReason == "" {
 			return
@@ -185,7 +132,7 @@ func observeStopped(ctx context.Context, raw json.RawMessage, stopped stoppedTas
 		return
 	}
 	var attrs []slog.Attr
-	if code := logctx.Token(stopped.StopCode); code != "" {
+	if code := logctx.Token(code); code != "" {
 		attrs = append(attrs, slog.String("stop_code", code))
 	}
 	if task := logctx.ECSTaskARN(stopped.Task); task != "" {
@@ -209,9 +156,4 @@ func observeStopped(ctx context.Context, raw json.RawMessage, stopped stoppedTas
 func validStart(raw json.RawMessage) bool {
 	var started time.Time
 	return json.Unmarshal(raw, &started) == nil && !started.IsZero()
-}
-
-func outOfMemory(reason string) bool {
-	return reason == "OutOfMemoryError" || strings.HasPrefix(reason, "OutOfMemoryError:") ||
-		reason == "container killed due to memory usage"
 }

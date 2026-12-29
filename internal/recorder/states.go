@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -54,7 +55,7 @@ func (r *recorder) executionEnd(ctx context.Context, id item, detail json.RawMes
 		r.machines[e.Machine] == 0 || !ExecutionEndStatus(e.Status) || e.StopMillis <= 0 {
 		return id, refused("validate_event", "execution terminal identity is invalid")
 	}
-	_, name, _ := cutLast(e.Execution, ':')
+	name := e.Execution[strings.LastIndexByte(e.Execution, ':')+1:]
 	if logctx.Token(name) != "" {
 		id.execution = e.Execution
 	}
