@@ -287,6 +287,43 @@ func TestCreateThenRequirePublicationFailureKeepsPublication(t *testing.T) {
 	}
 }
 
+func TestPublishAuthenticatesBeforeIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		authErr   error
+		wantCalls int
+	}{
+		{"authenticated", nil, 1},
+		{"rejected", errors.New("token unavailable"), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			db, pub := NewMemoryDB(), &FakePublisher{Login: "publisher"}
+			authCalled := false
+			_, err := Run(t.Context(), fx.request(true), Deps{
+				Store: fx.store, DB: db, Publisher: pub,
+				AuthenticatePublisher: func(_ context.Context, owner, repo string) error {
+					if owner != fx.run.Repository.Owner || repo != fx.run.Repository.Name || pub.Identities != 0 {
+						t.Fatalf("authentication for %s/%s after %d identity calls", owner, repo, pub.Identities)
+					}
+					authCalled = true
+					return tc.authErr
+				},
+			})
+			var failed *Error
+			if tc.authErr == nil && err != nil {
+				t.Fatal(err)
+			}
+			if tc.authErr != nil && (!errors.As(err, &failed) || failed.Phase != "prepare_publisher" || !errors.Is(err, tc.authErr)) {
+				t.Fatalf("authentication failure: %v", err)
+			}
+			if !authCalled || pub.Identities != tc.wantCalls || pub.Creates != tc.wantCalls || db.RecordCalls != tc.wantCalls {
+				t.Fatalf("authCalled=%t identity=%d creates=%d records=%d", authCalled, pub.Identities, pub.Creates, db.RecordCalls)
+			}
+		})
+	}
+}
+
 func TestPublishPublishesOnceAndRetryReusesMarker(t *testing.T) {
 	fx := newFixture(t)
 	db := NewMemoryDB()

@@ -15,6 +15,7 @@ type MemoryDB struct {
 	Runs        map[string]postgres.RunRow
 	Attempts    map[string]postgres.AttemptRow
 	FailCommit  bool
+	RecordCalls int
 }
 
 // NewMemoryDB returns an empty in-memory history store.
@@ -49,6 +50,7 @@ func (db *MemoryDB) ExistingPublication(_ context.Context, runID string) (*postg
 func (db *MemoryDB) Record(ctx context.Context, rec postgres.Record, beforeCommit func(context.Context) error) (postgres.RecordedPublication, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	db.RecordCalls++
 	// Nothing is applied until every check passes, as with a rolled-back COMMIT.
 	if beforeCommit != nil {
 		if err := beforeCommit(ctx); err != nil {
@@ -118,6 +120,7 @@ type FakePublisher struct {
 	mu           sync.Mutex
 	Login        string
 	Reviews      []storedReview
+	Identities   int
 	Creates      int
 	LastCreate   ReviewRequest
 	CreateErr    error
@@ -138,6 +141,9 @@ type storedReview struct {
 
 // Identity implements Publisher.
 func (p *FakePublisher) Identity(context.Context) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.Identities++
 	if p.Login == "" {
 		return "", fail("github", "GitHub publisher identity could not be verified")
 	}
