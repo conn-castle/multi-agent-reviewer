@@ -1,7 +1,8 @@
-import { memoizeDynamo, secureStringLoader } from "../lib/aws-clients.ts";
+import { memoizeDynamo } from "../lib/aws-clients.ts";
 import { licenseFailureDetails } from "../lib/license-errors.ts";
 import { LicenseStore, change, type Saved } from "../lib/license-store.ts";
 import { licensing } from "../lib/licensing-aws.ts";
+import { secureStringLoader } from "../lib/secure-string.ts";
 import { reconcileBillingAccounts } from "../lib/stripe-aws.ts";
 import type { ReconcileSummary } from "../lib/stripe-types.ts";
 

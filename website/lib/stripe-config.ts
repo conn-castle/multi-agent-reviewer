@@ -1,4 +1,4 @@
-import { awsFailureDetails, secureStringLoader } from "./aws-clients.ts";
+import { awsFailureDetails, secureStringLoader } from "./secure-string.ts";
 import Stripe from "stripe";
 import { AccountError } from "./account.ts";
 import { STRIPE_API_VERSION, type StripeGateway } from "./stripe-types.ts";

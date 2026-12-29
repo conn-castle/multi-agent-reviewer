@@ -1,8 +1,8 @@
 // Server-only OAuth application credentials. Never use a website user's tokens.
 import { randomUUID } from "node:crypto";
 import { AccountError } from "./account.ts";
-import { secureStringLoader } from "./aws-clients.ts";
 import { isGitHubUsername } from "./identifiers.ts";
+import { secureStringLoader } from "./secure-string.ts";
 
 export const githubOAuthClientID = "Ov23li0TX4SVLsZcnvo7";
 export const validGitHubOAuthSecret = (value: unknown): value is string =>

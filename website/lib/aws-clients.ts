@@ -1,9 +1,9 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { awsOptions } from "./secure-string.ts";
 
-// The proxy imports the SSM loader directly to avoid loading DynamoDB.
+// The SSM loader stays in secure-string.ts so that using it, notably from the
+// proxy, does not load DynamoDB.
 export { awsOptions };
-export { awsFailureDetails, secureStringLoader } from "./secure-string.ts";
 
 // Each consumer keeps only its own latest client group. Changing a companion
 // service endpoint (or the billing table) replaces the entire group.
