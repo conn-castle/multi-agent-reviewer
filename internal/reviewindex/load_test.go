@@ -233,12 +233,15 @@ func start(t *testing.T, s fixtureStore, mode string, providers ...string) hoste
 	if err != nil {
 		t.Fatal(err)
 	}
-	switch mode {
-	case "fixture":
-		i.Providers[0].ProductOutcome = "success"
-	case "canary":
-		i.Providers[0].ProductOutcome = "usage_limit"
-		i.Providers[1].ProductOutcome = "extraction_usage_limit"
+	for n, work := range i.Providers {
+		switch {
+		case mode == "fixture":
+			i.Providers[n].ProductOutcome = "success"
+		case mode == "canary" && work.Provider == reviewer.Codex:
+			i.Providers[n].ProductOutcome = "usage_limit"
+		case mode == "canary":
+			i.Providers[n].ProductOutcome = "extraction_usage_limit"
+		}
 	}
 	if mode != "fixture" {
 		i.Deployment = retainDeployment(t, s)
