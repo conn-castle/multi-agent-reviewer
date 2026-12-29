@@ -98,7 +98,12 @@ func (r *PrepareRequest) hydrate(ctx context.Context, store artifacts.Store) err
 	*r = input
 	return nil
 }
+
 func (r *ConsolidateRequest) hydrate(ctx context.Context, store artifacts.Store) error {
+	return r.hydrateProviders(ctx, store, "consolidation")
+}
+
+func (r *ConsolidateRequest) hydrateProviders(ctx context.Context, store artifacts.Store, stage string) error {
 	if r.StoredInput == nil {
 		return nil
 	}
@@ -107,24 +112,25 @@ func (r *ConsolidateRequest) hydrate(ctx context.Context, store artifacts.Store)
 		return err
 	}
 	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.ConsolidationAttemptID != input.ConsolidationAttemptID {
-		return failure.New("stored consolidation identity differs from request")
+		return failure.New("stored " + stage + " identity differs from request")
 	}
 	r.Providers, r.Recovery, r.StoredInput = input.Providers, input.Recovery, nil
 	return validateConsolidate(*r)
 }
+
 func (r *PublishRequest) hydrate(ctx context.Context, store artifacts.Store) error {
 	if r.StoredInput == nil {
 		return nil
 	}
-	input, err := loadStoredInput(ctx, store, r.RunID, r.Bucket, r.StoredInput, r.StoredInputPath)
-	if err != nil {
+	if err := r.validateRedrive(); err != nil {
 		return err
 	}
-	if r.Repository != input.Repository || r.PullNumber != input.PullNumber || r.ConsolidationAttemptID != input.ConsolidationAttemptID {
-		return failure.New("stored publication identity differs from request")
+	input := r.consolidationRequest()
+	if err := input.hydrateProviders(ctx, store, "publication"); err != nil {
+		return err
 	}
 	r.Providers, r.Recovery, r.StoredInput = input.Providers, input.Recovery, nil
-	return validatePublish(*r)
+	return nil
 }
 
 func RecoveryInputPath(generation int64) string {

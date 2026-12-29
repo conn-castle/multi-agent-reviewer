@@ -16,7 +16,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
-	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -155,45 +154,22 @@ func Publish(ctx context.Context, raw []byte, host Host) (outcome Outcome, retEr
 	if err != nil {
 		return publisherFailed("database_connect_resume", err)
 	}
-	var publisher publish.Publisher
+	deps := publish.Deps{Store: store, DB: db, FixturePublication: req.SkipGitHub, Now: host.Now}
 	if req.SkipGitHub {
-		publisher = skipPublisher{runID: req.RunID}
+		deps.Publisher = skipPublisher{runID: req.RunID}
 	} else {
-		publisherReady := telemetry.LogPhase(ctx, "prepare_publisher")
-		defer func() {
-			if publisherReady != nil {
-				err := retErr
-				if err == nil {
-					err = failure.New("publisher preparation was interrupted")
-				}
-				publisherReady(err)
-			}
-		}()
-		phase = telemetry.StartStage(ctx, "read_run_manifest")
-		run, runErr := readRunManifest(ctx, store, req.Bucket, finalReq)
-		phase(runErr)
-		if runErr != nil {
-			return publisherFailed("read_run_manifest", runErr)
-		}
-		var mintErr error
-		phase = telemetry.StartStage(ctx, "prepare_publisher")
-		publisher, mintErr = publicationPublisher(ctx, host, store, req.Bucket, run, finalReq)
-		phase(mintErr)
-		if mintErr != nil {
-			return publisherFailed("prepare_publisher", mintErr)
-		}
-		publisherReady(nil)
-		publisherReady = nil
+		deps.Publisher = publish.NewGitHubPublisher(githubcli.Run)
+		deps.AuthenticatePublisher = host.authenticatePublisher
 	}
 	phase = telemetry.StartStagePhase(ctx, "lifecycle_write_check_client")
-	authorize, err := host.writeCheck(ctx)
+	deps.AuthorizeWrite, err = host.writeCheck(ctx)
 	phase(err)
 	if err != nil {
 		return publisherFailed("lifecycle_write_check_client", err)
 	}
 	result, err := func() (publish.Result, error) {
 		defer telemetry.MarkPart(ctx, "finalize")()
-		return publish.Run(ctx, finalReq, publish.Deps{Store: store, DB: db, Publisher: publisher, FixturePublication: req.SkipGitHub, Now: host.Now, AuthorizeWrite: authorize})
+		return publish.Run(ctx, finalReq, deps)
 	}()
 	if result.HistoryRunID != "" {
 		record.FinalizedAt = &result.Recorded.FinalizedAt
@@ -230,19 +206,6 @@ func (req PublishRequest) generation() (int64, error) {
 		return generation, nil
 	}
 	return 0, nil
-}
-
-// readRunManifest re-reads the run manifest by the identity resolved earlier,
-// so the publisher is chosen from exactly the bytes publish.Run verifies.
-func readRunManifest(ctx context.Context, store artifacts.Store, bucket string, req publish.Request) (prepare.Manifest, error) {
-	loaded, err := stage.LoadRunManifest(ctx, store, bucket, req.RunID)
-	if err != nil {
-		return prepare.Manifest{}, failure.Wrap("MAR could not verify this run's saved record", err)
-	}
-	if req.RunManifest.SizeBytes != loaded.Size || req.RunManifest.SHA256 != loaded.SHA256 {
-		return prepare.Manifest{}, failure.Wrap("MAR could not verify this run's saved record", artifacts.ErrIntegrity)
-	}
-	return loaded.Manifest, nil
 }
 
 // publicationOutcome maps a publish.Run result onto the stage outcome. A
@@ -334,31 +297,17 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Publis
 	return out, nil
 }
 
-func publicationPublisher(ctx context.Context, host Host, store artifacts.Store, bucket string, run prepare.Manifest, req publish.Request) (publish.Publisher, error) {
-	if req.ConsolidationAttempt == nil {
-		return nil, nil
-	}
-	_, attemptID, _ := strings.Cut(req.ConsolidationAttempt.Path, "/")
-	attemptID, _, _ = strings.Cut(attemptID, "/")
-	commit, ref, err := stage.LoadConsolidateManifest(ctx, store, bucket, req.RunID, attemptID)
-	if err != nil {
-		return nil, failure.Wrap("the saved Consolidate result is damaged or does not match this run", err)
-	}
-	if ref != *req.ConsolidationAttempt {
-		return nil, failure.Wrap("the saved Consolidate result changed after it was verified", artifacts.ErrIntegrity)
-	}
-	if commit.Manifest.Outcome != "success" {
-		return nil, nil
-	}
+func (host Host) authenticatePublisher(ctx context.Context, owner, repo string) error {
+	finish := telemetry.StartStagePhase(ctx, "prepare_publisher")
+	var err error = failure.New("publisher preparation was interrupted")
+	defer func() { finish(err) }()
 	logctx.Phase(ctx, "mint_github_token")
-	token, err := host.mintToken(ctx, run.Repository.Owner, run.Repository.Name, true)
-	if err != nil {
-		return nil, err
+	var token string
+	token, err = host.mintToken(ctx, owner, repo, true)
+	if err == nil {
+		err = writeGHToken(token)
 	}
-	if err := writeGHToken(token); err != nil {
-		return nil, err
-	}
-	return publish.NewGitHubPublisher(githubcli.Run), nil
+	return err
 }
 
 // publisherFailed records the telemetry phase that failed; describeStage

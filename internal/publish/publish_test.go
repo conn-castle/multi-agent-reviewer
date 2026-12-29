@@ -31,24 +31,13 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-func TestDecodeRequestRejectsBodiesAndUnknownFields(t *testing.T) {
-	valid := `{"bucket":"mar-dev-bucket","run_id":"abcdefghijklmnop","run_manifest":{"path":"run-manifest.json","size_bytes":1,"sha256":"` + strings.Repeat("a", 64) + `"},"provider_attempts":[{"provider":"codex","attempt":{"path":"review/codex/codex/codexattempt0001/result.json.gz","size_bytes":1,"sha256":"` + strings.Repeat("b", 64) + `"}}]}`
-	if _, err := DecodeRequest([]byte(valid)); err != nil {
-		t.Fatalf("valid request rejected: %v", err)
-	}
-	withBody := strings.TrimSuffix(valid, "}") + `,"body":"nope"}`
-	if _, err := DecodeRequest([]byte(withBody)); err == nil {
-		t.Fatal("request with a body field was accepted")
-	}
-}
-
 func TestRenderRejectsMarkerSentinelAndSharesPreviewBody(t *testing.T) {
 	review := findings.Review{OverallMarkdown: "Looks good.\n" + MarkerLine("abcdefghijklmnop"), Event: findings.EventComment}
-	if _, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review); err == nil {
+	if _, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review); err == nil {
 		t.Fatal("sentinel in overall markdown was rendered")
 	}
 	review.OverallMarkdown = "Looks good."
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +92,7 @@ func TestFindMarkerIgnoresPendingDraftBeforeSubmittedReview(t *testing.T) {
 
 func TestCreatePostsExactRenderedPayload(t *testing.T) {
 	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment, InlineComments: []findings.InlineComment{{Path: "src/components/human/ReviewDetail.tsx", Line: 149, Side: findings.SideRight, Body: "Check navigation."}}}
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +123,11 @@ func TestCreatePostsExactRenderedPayload(t *testing.T) {
 	}
 }
 
+func (fx *fixture) unexpectedAuthentication(context.Context, string, string) error {
+	fx.t.Fatal("authenticated without a verified review")
+	return nil
+}
+
 func TestPublishRecordsFailureWithoutGitHub(t *testing.T) {
 	fx := newFixture(t)
 	fx.provider.Outcome = "failed"
@@ -142,7 +136,7 @@ func TestPublishRecordsFailureWithoutGitHub(t *testing.T) {
 	fx.putReview(fx.provider, fx.native)
 	req := fx.request(false)
 	pub := &FakePublisher{}
-	result, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub})
+	result, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub, AuthenticatePublisher: fx.unexpectedAuthentication})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +342,7 @@ func TestVerifyFailureDoesNotWrite(t *testing.T) {
 	fx.store.objects[fx.key(artifacts.PrepareResultPath)] = []byte("{")
 	db := NewMemoryDB()
 	pub := &FakePublisher{Login: "publisher"}
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub}); err == nil {
+	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub, AuthenticatePublisher: fx.unexpectedAuthentication}); err == nil {
 		t.Fatal("invalid run manifest was accepted")
 	}
 	if pub.Creates != 0 || len(db.Runs) != 0 {
@@ -410,7 +404,7 @@ func TestProviderManifestStorageDiagnosisAndCorruptionRemainDistinct(t *testing.
 
 func TestCreateRejectsDifferentCommit(t *testing.T) {
 	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment}
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,7 +436,7 @@ func TestPublishRejectsCreatedDifferentCommit(t *testing.T) {
 
 func TestPublishRejectsMarkerOnDifferentCommitWithoutDuplicate(t *testing.T) {
 	fx := newFixture(t)
-	rendered, err := Render(fx.runID, strings.Repeat("b", 40), findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
+	rendered, err := RenderAttempt(fx.runID, strings.Repeat("b", 40), findings.Attribution{}, findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
 	if err != nil {
 		t.Fatal(err)
 	}

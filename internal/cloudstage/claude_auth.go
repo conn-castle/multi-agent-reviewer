@@ -3,25 +3,22 @@ package cloudstage
 import (
 	"context"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"io"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
-	"github.com/creack/pty"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -68,49 +65,13 @@ func storeClaudeToken(ctx context.Context, api authhandoff.SSMClient, h *authhan
 // Native output is private to this process. Only the approval URL is published;
 // the long-lived token goes directly from memory to its canonical SSM parameter.
 func runClaudeAuth(ctx context.Context, path string, env []string, work string, credential *syscall.Credential, h *authhandoff.Handoff, save func(context.Context, string) error) error {
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	cmd := exec.CommandContext(runCtx, path, "setup-token")
-	// Request the full sign-in URL with the OAuth state and PKCE parameters
-	// required by the browser approval handoff.
-	cmd.Env, cmd.Dir = append(slices.Clip(env), "CLAUDE_CODE_FULL_SIGN_IN_LINK=1"), work
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: credential}
-	cmd.WaitDelay = authWaitHangDelay
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		logctx.StopRequested(ctx, "sign_in_ended", "native_process")
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		return err
-	}
-	terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 4096})
+	// Request the full sign-in URL with OAuth state and PKCE parameters.
+	env = append(slices.Clip(env), "CLAUDE_CODE_FULL_SIGN_IN_LINK=1")
+	session, err := startAuthPTY(ctx, h, path, env, work, credential, 4096, syscall.SIGKILL, "setup-token")
 	if err != nil {
 		return authClass(reviewer.Claude, reviewer.LaunchFailed, "auth", "Claude sign-in could not start; check the MAR worker image", err)
 	}
-	defer terminal.Close()
-	h.Progress(ctx, "native_started")
-	reads := make(chan ptyRead, 1)
-	go readPTY(runCtx, terminal, reads)
-	waited := make(chan error, 1)
-	go func(out chan<- error) { out <- cmd.Wait() }(waited)
-	defer func() {
-		cancel()
-		if waited != nil {
-			select {
-			case <-waited:
-			case <-time.After(5 * time.Second):
-			}
-		}
-	}()
-	responses := make(chan authResponse, 1)
-	go func(out chan<- authResponse) {
-		value, err := h.WaitResponse(runCtx)
-		out <- authResponse{value: value, err: err}
-	}(responses)
+	defer session.close()
 	var output []byte
 	defer func() { clear(output) }()
 	published, submitted, ended := false, false, false
@@ -130,19 +91,13 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 				if ended && processErr != nil {
 					return nativeAuthExit(reviewer.Claude, "Claude sign-in did not complete; reconnect to retry", processErr)
 				}
-				cancel()
-				if waited != nil {
-					select {
-					case <-waited:
-						waited = nil
-					case <-time.After(5 * time.Second):
-						return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "the Claude sign-in process did not stop; reconnect to try again")
-					}
+				if !session.stop() {
+					return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "the Claude sign-in process did not stop; reconnect to try again")
 				}
 				return save(ctx, token)
 			}
 		}
-		if ended && reads == nil {
+		if ended && session.reads == nil {
 			if processErr != nil {
 				return nativeAuthExit(reviewer.Claude, "Claude sign-in did not complete; reconnect to retry", processErr)
 			}
@@ -155,16 +110,16 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 		case <-ctx.Done():
 			h.Progress(ctx, "native_wait_timed_out_or_cancelled")
 			return ctx.Err()
-		case processErr = <-waited:
+		case processErr = <-session.waited:
 			h.Progress(ctx, "native_exited", nativeExitAttrs(processErr)...)
 			ended = true
-			waited = nil
-		case item := <-reads:
+			session.waited = nil
+		case item := <-session.reads:
 			if item.err != nil {
 				if !errors.Is(item.err, io.EOF) && !errors.Is(item.err, syscall.EIO) {
 					return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "MAR could not read the Claude sign-in screen; reconnect to try again")
 				}
-				reads = nil
+				session.reads = nil
 				continue
 			}
 			if len(output)+len(item.body) > 1<<20 {
@@ -192,8 +147,8 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 					published = true
 				}
 			}
-		case response := <-responses:
-			responses = nil
+		case response := <-session.responses:
+			session.responses = nil
 			if response.err != nil {
 				return response.err
 			}
@@ -202,7 +157,7 @@ func runClaudeAuth(ctx context.Context, path string, env []string, work string, 
 			}
 			// Ink treats long unframed input as a paste, including trailing Enter.
 			// Bracketed paste separates the code from the submit key.
-			if _, err := io.WriteString(terminal, "\x1b[200~"+response.value+"\x1b[201~\r"); err != nil {
+			if _, err := io.WriteString(session.terminal, "\x1b[200~"+response.value+"\x1b[201~\r"); err != nil {
 				return reviewerClass(reviewer.Claude, reviewer.NativeFailed, "auth", "MAR could not send the sign-in code to Claude; reconnect to try again")
 			}
 			submitted = true

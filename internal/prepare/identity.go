@@ -13,7 +13,6 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
-	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -30,12 +29,6 @@ type PullAuthor struct {
 // Valid reports whether the author carries a positive safe-integer GitHub ID.
 func (a PullAuthor) Valid() bool {
 	return a.ID >= 1 && a.ID <= maxSafeGitHubID
-}
-
-// IsGenuineDependabot reports whether a GitHub PR author matches GitHub's
-// canonical Dependabot bot account.
-func IsGenuineDependabot(authorID int64, authorType, authorLogin string) bool {
-	return licensing.IsGenuineDependabot(authorID, authorType, authorLogin)
 }
 
 // PullIdentity is the small canonical GitHub identity needed before allocating

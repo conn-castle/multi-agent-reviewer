@@ -132,7 +132,7 @@ func ExecuteConsolidate(ctx context.Context, req ConsolidateRequest) Consolidate
 	normalizations := map[string]LoadedNormalization{}
 	var normalizationErr error
 	for i, p := range loaded {
-		sources = append(sources, providerSource(run.Manifest, p))
+		sources = append(sources, ProviderSource(run.Manifest, p.Manifest, p.NativeBody))
 		if p.Manifest.Outcome != "success" {
 			continue
 		}
@@ -390,22 +390,9 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 			result.Warnings = warnings.Warnings
 		}
 	}
-	class := reviewer.Classify(runErr)
-	var classified *reviewer.Error
-	if errors.As(runErr, &classified) {
-		manifest.NativeExitCode = classified.ExitCode
-		manifest.NativeSignal = classified.Signal
-		if class == reviewer.CredentialDetected && classified.DiscardedSHA256 != "" {
-			manifest.DiscardedConsolidatedOutput = &DiscardedObject{SHA256: classified.DiscardedSHA256, Reason: string(class)}
-		}
-	}
-	if class == reviewer.CredentialDetected && manifest.DiscardedConsolidatedOutput == nil && piped.Inspected != nil && artifacts.ValidSHA256(piped.Inspected.SHA256) {
-		manifest.DiscardedConsolidatedOutput = &DiscardedObject{SHA256: piped.Inspected.SHA256, Reason: string(class)}
-	}
-	if class == reviewer.CredentialDetected && manifest.DiscardedConsolidatedOutput == nil {
-		class = reviewer.InvalidOutput
-		runErr = reviewer.WithSecondary(aggregateFailure(class, "output", "MAR discarded the Consolidate output because it appeared to contain a credential, but could not record which output it discarded"), runErr)
-	}
+	outcome := classifyFindings(manifests.ScopeAggregate, piped.Inspected, runErr)
+	manifest.NativeExitCode, manifest.NativeSignal, manifest.DiscardedConsolidatedOutput = outcome.exitCode, outcome.signal, outcome.discarded
+	class, runErr := outcome.class, outcome.err
 	if class != reviewer.Success {
 		manifest.ConsolidatedOutput, manifest.Warnings = nil, nil
 		doc.Output, doc.Warnings = nil, nil
@@ -417,14 +404,10 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 	manifest.Classification = string(class)
 	manifest.Outcome = outcomeOf(class)
 	manifest.Failure = reviewer.FailureMessage(runErr)
-	result.Manifest = manifest
-	result.Err = runErr
 	doc.Manifest, doc.Measurements = manifest, telemetry.FinishMeasurements(ctx)
-	raw, err := doc.EncodeCommit(uploadCtx)
-	result.Manifest = doc.Manifest
-	if err == nil {
-		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(uploadCtx, work.Store, work.Bucket, work.RunID, path, raw)
-	}
+	var err error
+	result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(uploadCtx, work.Store, work.Bucket, work.RunID, path, doc.EncodeCommit)
+	result.Manifest, result.Err = doc.Manifest, runErr
 	if err != nil {
 		result.Review, result.Warnings = nil, nil
 		result.Manifest.ConsolidatedOutput, result.Manifest.Warnings = nil, nil

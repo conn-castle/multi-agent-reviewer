@@ -77,7 +77,7 @@ func TestFlaggedUnfaithfulRewritesPublishNormallyAndAuditCatchesThem(t *testing.
 	if review.Event != findings.EventComment || !strings.HasPrefix(review.OverallMarkdown, "3 of 3 reviewers completed. 9 findings consolidated into 8 comments (0 inline, 8 general).\n\n") {
 		t.Fatalf("warnings changed the review outcome: %.160s", review.OverallMarkdown)
 	}
-	payload, err := publish.Render("semanticwarn0001", strings.Repeat("b", 40), review)
+	payload, err := publish.RenderAttempt("semanticwarn0001", strings.Repeat("b", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestReviewTextThatLooksLikeInstructionsIsTreatedAsData(t *testing.T) {
 		t.Fatal("instruction-like text did not reach Consolidate as finding data")
 	}
 	review := result.Final.Review
-	payload, err := publish.Render("semanticdata0001", strings.Repeat("c", 40), review)
+	payload, err := publish.RenderAttempt("semanticdata0001", strings.Repeat("c", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}

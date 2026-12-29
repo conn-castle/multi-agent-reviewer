@@ -156,7 +156,7 @@ func prepareNormalization(ctx context.Context, store artifacts.Store, bucket str
 	}
 	input := normalizationInput(run, provider)
 	work.Input = &input
-	work.Source = providerSource(run.Manifest, provider)
+	work.Source = ProviderSource(run.Manifest, provider.Manifest, provider.NativeBody)
 	return work, nil
 }
 
@@ -189,22 +189,22 @@ func nativeIdentity(provider LoadedProviderAttempt) LinkedObject {
 	}
 }
 
-// providerSource describes one provider attempt for composition. Its model
+// ProviderSource describes one provider attempt for composition. Its model
 // selection comes from run.AttemptSelection, so an attempt that failed before
 // resolving its settings shows the run's configured selection, not a guess.
-func providerSource(run prepare.Manifest, item LoadedProviderAttempt) findings.ProviderSource {
-	model, reasoning, intensity := run.AttemptSelection(item.Manifest)
+func ProviderSource(run prepare.Manifest, provider manifests.ProviderAttempt, body []byte) findings.ProviderSource {
+	model, reasoning, intensity := run.AttemptSelection(provider)
 	return findings.ProviderSource{
-		ReviewerID:      item.Manifest.ReviewerID,
-		Label:           run.AttemptLabel(item.Manifest),
+		ReviewerID:      provider.ReviewerID,
+		Label:           run.AttemptLabel(provider),
 		Reasoning:       reasoning,
 		ReviewIntensity: intensity,
 		Model:           model,
-		Attempt:         item.Manifest.ProviderAttemptID,
-		Provider:        item.Provider,
-		Classification:  item.Manifest.Classification,
-		Failure:         item.Manifest.Failure,
-		Body:            item.NativeBody,
+		Attempt:         provider.ProviderAttemptID,
+		Provider:        provider.Provider,
+		Classification:  provider.Classification,
+		Failure:         provider.Failure,
+		Body:            body,
 	}
 }
 
@@ -294,22 +294,9 @@ func CommitNormalization(ctx context.Context, req NormalizationCommit) Normaliza
 			}
 		}
 	}
-	class := reviewer.Classify(runErr)
-	var classified *reviewer.Error
-	if errors.As(runErr, &classified) {
-		manifest.NativeExitCode = classified.ExitCode
-		manifest.NativeSignal = classified.Signal
-		if class == reviewer.CredentialDetected && classified.DiscardedSHA256 != "" {
-			manifest.DiscardedNormalization = &DiscardedObject{SHA256: classified.DiscardedSHA256, Reason: string(class)}
-		}
-	}
-	if class == reviewer.CredentialDetected && manifest.DiscardedNormalization == nil && piped.Inspected != nil && artifacts.ValidSHA256(piped.Inspected.SHA256) {
-		manifest.DiscardedNormalization = &DiscardedObject{SHA256: piped.Inspected.SHA256, Reason: string(class)}
-	}
-	if class == reviewer.CredentialDetected && manifest.DiscardedNormalization == nil {
-		class = reviewer.InvalidOutput
-		runErr = reviewer.WithSecondary(normalizationFailure(class, "output", "MAR discarded the Normalize result because it appeared to contain a credential, but could not record which output it discarded"), runErr)
-	}
+	outcome := classifyFindings(manifests.ScopeNormalize, piped.Inspected, runErr)
+	manifest.NativeExitCode, manifest.NativeSignal, manifest.DiscardedNormalization = outcome.exitCode, outcome.signal, outcome.discarded
+	class, runErr := outcome.class, outcome.err
 	if class != reviewer.Success {
 		manifest.NormalizationOutput, doc.Findings = nil, nil
 		result.Findings = nil
@@ -353,11 +340,9 @@ func versionedObject(name, version string, body []byte) *VersionedObject {
 }
 
 func writeNormalizationResult(ctx context.Context, store artifacts.Store, bucket string, result NormalizationResult, doc manifests.NormalizeResult, runErr error) NormalizationResult {
-	raw, err := doc.EncodeCommit(ctx)
+	var err error
+	result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(ctx, store, bucket, result.Identity.RunID, result.ManifestPath, doc.EncodeCommit)
 	result.Manifest, result.Err = doc.Manifest, runErr
-	if err == nil {
-		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(ctx, store, bucket, result.Identity.RunID, result.ManifestPath, raw)
-	}
 	if err != nil {
 		result.Findings = nil
 		result.Manifest.Outcome, result.Manifest.Classification = "failed", string(ClassificationArtifactTransfer)
@@ -369,18 +354,6 @@ func writeNormalizationResult(ctx context.Context, store artifacts.Store, bucket
 		result.Status = manifests.NormalizationRecorded
 	}
 	return result
-}
-
-func putFindingsResult(ctx context.Context, store artifacts.Store, bucket, runID, path string, raw []byte) (int64, string, error) {
-	key, err := artifacts.RunKey(runID, path)
-	if err != nil {
-		return 0, "", err
-	}
-	size, sum := artifacts.HashBytes(raw)
-	if err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(raw), size, sum, "application/gzip"); err != nil {
-		return 0, "", err
-	}
-	return size, sum, nil
 }
 
 // NormalizationLaunchFailure is a caught orchestration failure of a normalization
@@ -681,7 +654,7 @@ func loadNormalization(ctx context.Context, store artifacts.Store, bucket string
 	if reviewer.ContainsCredential(doc) {
 		return invalid(fmt.Errorf("the saved Normalize result appears to contain a credential"))
 	}
-	findings, err := findings.ValidateNormalizationForInstruction(providerSource(run.Manifest, provider), doc, m.Instruction.Version)
+	findings, err := findings.ValidateNormalizationForInstruction(ProviderSource(run.Manifest, provider.Manifest, provider.NativeBody), doc, m.Instruction.Version)
 	if err != nil {
 		// A rejected native source has its own discarded-content identity.
 		// Preserve both the invalid-record envelope used by status reporting

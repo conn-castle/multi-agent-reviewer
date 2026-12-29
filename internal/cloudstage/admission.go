@@ -131,66 +131,74 @@ func admissionInputHash(req PrepareRequest) string {
 	return sum
 }
 
-// Admit runs in Lambda for both webhook and manual live workflow starts.
-func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, retErr error) {
-	validatedRunID := StageRunID(raw)
-	ctx = logctx.With(ctx, logctx.RunID, validatedRunID)
+func admissionContext(ctx context.Context, runID string) (context.Context, context.CancelFunc) {
+	ctx = logctx.With(ctx, logctx.RunID, runID)
 	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadlineCause(ctx, deadline.Add(-admissionDeadlineReserve), errStageDeadline)
-		defer cancel()
+		return context.WithDeadlineCause(ctx, deadline.Add(-admissionDeadlineReserve), errStageDeadline)
 	}
-	operation := "decode_input"
-	var identity prepare.PullIdentity
-	var a reviewprogress.Admission
+	return ctx, func() {}
+}
+
+func loadAdmissionInput(ctx context.Context, host Host, runID string, raw []byte) (PrepareRequest, artifacts.Store, string, error) {
 	req, err := DecodeExecutionInput(raw)
 	if err != nil {
-		// DecodeExecutionInput may return partially decoded, unvalidated JSON.
-		req = PrepareRequest{RunID: validatedRunID}
+		// Never log partially decoded, unvalidated request fields.
+		return PrepareRequest{RunID: runID}, nil, "decode_input", err
 	}
+	store, err := host.loadStore(ctx)
+	if err != nil {
+		return req, nil, "load_store", err
+	}
+	logctx.Phase(ctx, "hydrate_pinned_input")
+	err = req.hydrate(ctx, store)
+	return req, store, "hydrate_input", err
+}
+
+func admissionError(ctx context.Context, req PrepareRequest, operation, name string, err error, extra ...any) error {
+	stageDeadline := errors.Is(context.Cause(ctx), errStageDeadline)
+	if stageDeadline {
+		err = failure.Wrap(name+" did not finish before its deadline", err)
+	}
+	attrs := []any{"run_id", req.RunID, "repository", req.Repository, "pull_number", req.PullNumber, "automatic", req.Automatic, "decision", "failed", "operation", operation}
+	attrs = append(attrs, extra...)
+	cause := logctx.CauseOf(err)
+	cause.Detail = reviewer.FailureMessage(err)
+	attrs = append(attrs, "reason", operation+"_failed", "error_type", fmt.Sprintf("%T", err), cause.Attr(),
+		"deadline_exceeded", errors.Is(err, context.DeadlineExceeded), "cancelled", errors.Is(err, context.Canceled))
+	if stageDeadline {
+		attrs = append(attrs, "deadline", "stage_deadline")
+	}
+	if detail, ok := artifacts.ServiceMessage(err); ok {
+		attrs = append(attrs, "service_failure", detail)
+	}
+	var request *githubcli.RequestError
+	if errors.As(err, &request) {
+		attrs = append(attrs, "github_failure", request.Error())
+	}
+	slog.ErrorContext(ctx, "admission_decision", attrs...)
+	return &AdmissionFailure{Reason: operation + "_failed", Cause: err}
+}
+
+// Admit runs in Lambda for both webhook and manual live workflow starts.
+func Admit(ctx context.Context, raw []byte, host Host) (result AdmissionResult, retErr error) {
+	runID := StageRunID(raw)
+	ctx, cancel := admissionContext(ctx, runID)
+	defer cancel()
+	host = host.defaults()
+	req, store, operation, err := loadAdmissionInput(ctx, host, runID, raw)
+	var identity prepare.PullIdentity
+	var a reviewprogress.Admission
 	defer func() {
-		// Work ended by admission's own deadline is named, not reported as an
-		// opaque context error; the record's operation names the stalled step.
-		stageDeadline := retErr != nil && errors.Is(context.Cause(ctx), errStageDeadline)
-		if stageDeadline {
-			retErr = failure.Wrap("admission did not finish before its deadline", retErr)
-		}
 		if retErr == nil {
 			return
 		}
-		attrs := []any{"run_id", req.RunID, "repository", req.Repository, "repository_id", identity.RepositoryID, "pull_number", req.PullNumber, "automatic", req.Automatic, "decision", "failed", "operation", operation, "resolved_head", identity.Head, "resolved_base", identity.Base, "admitted_head", a.Head, "admitted_base", a.Base, "ordinal", a.Ordinal, "followups", a.Followups}
+		attrs := []any{"repository_id", identity.RepositoryID, "resolved_head", identity.Head, "resolved_base", identity.Base, "admitted_head", a.Head, "admitted_base", a.Base, "ordinal", a.Ordinal, "followups", a.Followups}
 		if result.Handoff.SHA256 != "" {
 			attrs = append(attrs, "handoff_sha256", result.Handoff.SHA256, "handoff_bytes", result.Handoff.SizeBytes)
 		}
-		cause := logctx.CauseOf(retErr)
-		cause.Detail = reviewer.FailureMessage(retErr)
-		attrs = append(attrs, "reason", operation+"_failed", "error_type", fmt.Sprintf("%T", retErr), cause.Attr(),
-			"deadline_exceeded", errors.Is(retErr, context.DeadlineExceeded), "cancelled", errors.Is(retErr, context.Canceled))
-		if stageDeadline {
-			attrs = append(attrs, "deadline", "stage_deadline")
-		}
-		if detail, ok := artifacts.ServiceMessage(retErr); ok {
-			attrs = append(attrs, "service_failure", detail)
-		}
-		var request *githubcli.RequestError
-		if errors.As(retErr, &request) {
-			attrs = append(attrs, "github_failure", request.Error())
-		}
-		slog.ErrorContext(ctx, "admission_decision", attrs...)
-		retErr = &AdmissionFailure{Reason: operation + "_failed", Cause: retErr}
+		retErr = admissionError(ctx, req, operation, "admission", retErr, attrs...)
 	}()
 	if err != nil {
-		return result, err
-	}
-	host = host.defaults()
-	operation = "load_store"
-	store, err := host.loadStore(ctx)
-	if err != nil {
-		return result, err
-	}
-	logctx.Phase(ctx, "hydrate_pinned_input")
-	operation = "hydrate_input"
-	if err := req.hydrate(ctx, store); err != nil {
 		return result, err
 	}
 	operation = "validate_repository"
@@ -399,57 +407,18 @@ func DecodeLicenseStatus(raw []byte, runID string) (LicenseStatus, error) {
 // RecoveryMode, enforcing the empty-diff guard, licensing eligibility, and
 // commercial trial activation before agent work starts.
 func AdmitPreAgent(ctx context.Context, raw []byte, host Host) (result AdmissionResult, retErr error) {
-	validatedRunID := StageRunID(raw)
-	ctx = logctx.With(ctx, logctx.RunID, validatedRunID)
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadlineCause(ctx, deadline.Add(-admissionDeadlineReserve), errStageDeadline)
-		defer cancel()
-	}
-	operation := "decode_input"
+	runID := StageRunID(raw)
+	ctx, cancel := admissionContext(ctx, runID)
+	defer cancel()
+	host = host.defaults()
+	req, store, operation, err := loadAdmissionInput(ctx, host, runID, raw)
 	var gen int64
-	req, err := DecodeExecutionInput(raw)
-	if err != nil {
-		req = PrepareRequest{RunID: validatedRunID}
-	}
 	defer func() {
-		stageDeadline := retErr != nil && errors.Is(context.Cause(ctx), errStageDeadline)
-		if stageDeadline {
-			retErr = failure.Wrap("pre-agent admission did not finish before its deadline", retErr)
+		if retErr != nil {
+			retErr = admissionError(ctx, req, operation, "pre-agent admission", retErr, "mode", "pre_agent", "generation", gen)
 		}
-		if retErr == nil {
-			return
-		}
-		attrs := []any{"mode", "pre_agent", "run_id", req.RunID, "generation", gen, "repository", req.Repository, "pull_number", req.PullNumber, "automatic", req.Automatic, "decision", "failed", "operation", operation}
-		cause := logctx.CauseOf(retErr)
-		cause.Detail = reviewer.FailureMessage(retErr)
-		attrs = append(attrs, "reason", operation+"_failed", "error_type", fmt.Sprintf("%T", retErr), cause.Attr(),
-			"deadline_exceeded", errors.Is(retErr, context.DeadlineExceeded), "cancelled", errors.Is(retErr, context.Canceled))
-		if stageDeadline {
-			attrs = append(attrs, "deadline", "stage_deadline")
-		}
-		if detail, ok := artifacts.ServiceMessage(retErr); ok {
-			attrs = append(attrs, "service_failure", detail)
-		}
-		var request *githubcli.RequestError
-		if errors.As(retErr, &request) {
-			attrs = append(attrs, "github_failure", request.Error())
-		}
-		slog.ErrorContext(ctx, "admission_decision", attrs...)
-		retErr = &AdmissionFailure{Reason: operation + "_failed", Cause: retErr}
 	}()
 	if err != nil {
-		return result, err
-	}
-	host = host.defaults()
-	operation = "load_store"
-	store, err := host.loadStore(ctx)
-	if err != nil {
-		return result, err
-	}
-	logctx.Phase(ctx, "hydrate_pinned_input")
-	operation = "hydrate_input"
-	if err := req.hydrate(ctx, store); err != nil {
 		return result, err
 	}
 	if req.Recovery != nil {
