@@ -34,8 +34,6 @@ function busy(): never {
 function extraAttributes({ pk, sk, data }: Change): Item {
   if (!data || typeof data !== "object") return {};
   const attributes: Item = {};
-  if (pk.startsWith("license-lock/") && "until" in data)
-    attributes.leaseUntil = { N: String(data.until) };
   if (pk.startsWith("installation-download/") && "expiresAt" in data)
     attributes.expiresAt = { N: String(data.expiresAt) };
   if (sk.startsWith("download/")) {

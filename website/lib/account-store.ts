@@ -66,22 +66,17 @@ export function accountFrom(
 export async function readWorkspace(
   client: DynamoDBClient,
   table: string,
+  source: Source,
+  load: () => Promise<AccountRecord>,
   byId: (id: string) => Promise<AccountRecord>,
-  target:
-    { accountId: string } | { ownerAccount: () => Promise<AccountRecord> },
 ): Promise<AccountWorkspace> {
-  const source = "accountId" in target ? "billing" : "account";
   // Each page is consistent individually. Check the revision across all pages.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const account =
-      "accountId" in target
-        ? await byId(target.accountId)
-        : await target.ownerAccount();
-    const id = "accountId" in target ? target.accountId : account.id;
+    const account = await load();
     const github = await queryItems(
       client,
       table,
-      `account/${id}`,
+      `account/${account.id}`,
       { prefix: "github/" },
       (item) => ({
         id: number(item, "id", source),
@@ -90,7 +85,7 @@ export async function readWorkspace(
         email: item.email?.S ?? null,
       }),
     );
-    const latest = await byId(id);
+    const latest = await byId(account.id);
     if (latest.revision === account.revision) {
       github.sort((a, b) => a.login.localeCompare(b.login));
       return { account, github };
@@ -303,9 +298,13 @@ export class DynamoAccountStore implements AccountStore {
     }
   }
   workspace(owner: string) {
-    return readWorkspace(this.client, this.table, (id) => this.account(id), {
-      ownerAccount: () => this.ownerAccount(owner),
-    });
+    return readWorkspace(
+      this.client,
+      this.table,
+      "account",
+      () => this.ownerAccount(owner),
+      (id) => this.account(id),
+    );
   }
   async account(id: string): Promise<AccountRecord> {
     const item = await this.get(`account/${id}`, "account");

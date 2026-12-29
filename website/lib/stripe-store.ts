@@ -89,9 +89,8 @@ export class StripeBillingStore extends VersionedStore {
   }
 
   getWorkspaceByAccountId(accountId: string) {
-    return readWorkspace(this.client, this.table, (id) => this.getAccount(id), {
-      accountId,
-    });
+    const load = () => this.getAccount(accountId);
+    return readWorkspace(this.client, this.table, "billing", load, load);
   }
 
   async getTrial(accountId: string): Promise<AccountTrial> {

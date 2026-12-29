@@ -1,4 +1,4 @@
-import { apiOwner } from "../../../../../lib/api-auth";
+import { requestOwner } from "../../../../../lib/api-auth";
 import { accountStore } from "../../../../../lib/account-store";
 import { publicGitHubAccount } from "../../../../../lib/account-http";
 import { AccountError } from "../../../../../lib/account";
@@ -8,11 +8,11 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   try {
     sameOrigin(request);
-    const owner = await apiOwner(
-      "Sign in before choosing your installation administrator.",
-      "message_only",
-    );
-    if (owner instanceof Response) return owner;
+    const owner = await requestOwner();
+    if (!owner)
+      return json(401, {
+        message: "Sign in before choosing your installation administrator.",
+      });
     const input = await data(request, ["login"]);
     if (
       typeof input.login !== "string" ||
