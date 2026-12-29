@@ -10,19 +10,20 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
-var ErrMissing = errors.New("record not found")
-var ErrExists = errors.New("record already exists")
+type (
+	InstallationBuild = githubonboarding.InstallationBuild
+	User              = managementconfig.User
+	Config            = managementconfig.Config
+	Parameters        = managementconfig.Parameters
+)
 
-type InstallationBuild struct {
-	ID        string `json:"id"`
-	Request   string `json:"request"`
-	Release   string `json:"release"`
-	Phase     string `json:"phase"`
-	Requested int64  `json:"requested"`
-}
+var ErrMissing = managementconfig.ErrMissing
+var ErrExists = errors.New("record already exists")
 
 type Record struct {
 	ReviewStart       *ReviewStart       `json:"review_start,omitempty"`
@@ -134,6 +135,29 @@ func (s DynamoStore) Create(ctx context.Context, pk, sk string, r Record) error 
 		return failure.Wrap("auth record write failed", err)
 	}
 	return nil
+}
+
+func installationBuildKey(release string) string { return "installation-build:" + release }
+
+// LoadBuild implements githubonboarding.BuildStore.
+func (s DynamoStore) LoadBuild(ctx context.Context, release, phase string) (*InstallationBuild, string, error) {
+	r, err := s.Get(ctx, installationBuildKey(release), phase)
+	return r.InstallationBuild, r.stored, err
+}
+
+// SaveBuild implements githubonboarding.BuildStore.
+func (s DynamoStore) SaveBuild(ctx context.Context, before string, next InstallationBuild) error {
+	pk, after := installationBuildKey(next.Release), Record{InstallationBuild: &next}
+	var err error
+	if before == "" {
+		err = s.Create(ctx, pk, next.Phase, after)
+	} else {
+		err = s.Replace(ctx, pk, next.Phase, Record{stored: before}, after)
+	}
+	if errors.Is(err, ErrExists) {
+		return githubonboarding.ErrBuildExists
+	}
+	return err
 }
 
 // Take consumes a record atomically, so concurrent callbacks cannot both use it.

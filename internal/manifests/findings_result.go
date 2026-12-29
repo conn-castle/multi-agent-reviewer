@@ -18,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/resultframe"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -100,16 +101,13 @@ func (f resultField) checkSize(size int64) error {
 }
 
 func encodeFindingsResult(schema string, fields []resultField, callLog []byte, validate func() error) ([]byte, error) {
-	var out bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&out, gzip.BestSpeed)
+	out, err := resultframe.Compress(gzip.BestSpeed, func(zw *gzip.Writer) error {
+		return writeFindingsResult(zw, schema, fields, callLog)
+	})
 	if err != nil {
 		return nil, err
 	}
-	err = writeFindingsResult(zw, schema, fields, callLog)
-	if err := errors.Join(err, zw.Close()); err != nil {
-		return nil, err
-	}
-	if out.Len() > MaxFindingsResultBytes {
+	if len(out) > MaxFindingsResultBytes {
 		return nil, fmt.Errorf("compressed: %w", errFindingsResultEncodingSize)
 	}
 	// Check call references after the capture size, so EncodeCommit can
@@ -117,7 +115,7 @@ func encodeFindingsResult(schema string, fields []resultField, callLog []byte, v
 	if err := validate(); err != nil {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	return out, nil
 }
 
 func writeFindingsResult(zw *gzip.Writer, schema string, fields []resultField, callLog []byte) error {
@@ -188,13 +186,12 @@ func readFindingsPrefix(body io.Reader, schema string, fields ...resultField) er
 	for _, f := range fields {
 		limit += f.limit + resultFieldReadAhead
 	}
-	z, err := gzip.NewReader(&prefixReader{Reader: io.LimitReader(body, 2*limit)})
+	z, err := resultframe.OpenStream(&prefixReader{Reader: io.LimitReader(body, 2*limit)}, resultFieldReadAhead, true)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", schema, err)
 	}
 	defer z.Close()
-	member := &io.LimitedReader{R: z}
-	_, err = readResultFields(member, schema, fields)
+	_, err = readResultFields(&z.LimitedReader, schema, fields)
 	return err
 }
 
@@ -448,9 +445,7 @@ func (m structuredResultMember) UnmarshalJSON(raw []byte) error {
 	if err := checkResultKeys(keys); err != nil {
 		return err
 	}
-	value := json.NewDecoder(bytes.NewReader(raw))
-	value.DisallowUnknownFields()
-	return value.Decode(m.dest)
+	return resultframe.NewDecoder(bytes.NewReader(raw)).Decode(m.dest)
 }
 
 // Check decoded names per object, including objects inside arrays. The typed
@@ -485,17 +480,13 @@ func checkResultKeys(d *json.Decoder) error {
 }
 
 func readResultFields(member *io.LimitedReader, schema string, fields []resultField) (*json.Decoder, error) {
-	member.N = resultFieldReadAhead
-	d := json.NewDecoder(member)
-	d.DisallowUnknownFields()
-	for _, want := range []json.Token{json.Delim('{'), "schema_version", schema} {
-		if tok, err := d.Token(); err != nil || tok != want {
-			return nil, fmt.Errorf("%s header is invalid", schema)
-		}
+	d := resultframe.NewDecoder(member)
+	if err := resultframe.Expect(d, json.Delim('{'), "schema_version", schema); err != nil {
+		return nil, fmt.Errorf("%s header is invalid", schema)
 	}
 	for _, f := range fields {
 		member.N = f.limit + resultFieldReadAhead
-		if tok, err := d.Token(); err != nil || tok != f.name {
+		if err := resultframe.Expect(d, f.name); err != nil {
 			return nil, fmt.Errorf("expected result field %q", f.name)
 		}
 		start := d.InputOffset()
@@ -519,36 +510,32 @@ func readResultFields(member *io.LimitedReader, schema string, fields []resultFi
 
 func readFindingsResult(body io.Reader, schema string, fields []resultField, visit func(findings.CallRecord) error,
 	verify func(func(resultCalls) error) error) error {
-	bounded := &io.LimitedReader{R: body, N: MaxFindingsResultBytes + 1}
-	err := decodeFindingsResult(bounded, schema, fields, visit, verify)
-	if bounded.N == 0 {
+	frame, err := resultframe.Open(body, MaxFindingsResultBytes, maxExpandedFindingsResultBytes)
+	if err != nil {
+		return err
+	}
+	defer frame.Close()
+	err = decodeFindingsResult(frame, schema, fields, visit, verify)
+	if frame.CompressedExceeded() {
 		return errFindingsResultCompressedSize
 	}
 	return err
 }
 
-func decodeFindingsResult(body io.Reader, schema string, fields []resultField, visit func(findings.CallRecord) error,
+func decodeFindingsResult(frame *resultframe.Reader, schema string, fields []resultField, visit func(findings.CallRecord) error,
 	verify func(func(resultCalls) error) error) error {
-	compressed := bufio.NewReader(body)
-	gz, err := gzip.NewReader(compressed)
-	if err != nil {
-		return err
-	}
-	defer gz.Close()
-	gz.Multistream(false)
-	expanded := &io.LimitedReader{R: gz, N: maxExpandedFindingsResultBytes + 1}
-	member := &io.LimitedReader{R: expanded}
+	member := &io.LimitedReader{R: frame, N: resultFieldReadAhead}
 	d, err := readResultFields(member, schema, fields)
 	if err != nil {
 		return err
 	}
 	member.N = resultFieldReadAhead
-	if tok, err := d.Token(); err != nil || tok != "call_log" {
+	if err := resultframe.Expect(d, "call_log"); err != nil {
 		return fmt.Errorf("expected final call_log field")
 	}
 	// JSON's decoder buffers a string as a single token. Continue from its
 	// short read-ahead buffer and decode this final base64 member incrementally.
-	tail := bufio.NewReader(io.MultiReader(d.Buffered(), expanded))
+	tail := bufio.NewReader(io.MultiReader(d.Buffered(), frame))
 	if err := resultDelimiter(tail, ':'); err != nil {
 		return err
 	}
@@ -561,10 +548,10 @@ func decodeFindingsResult(body io.Reader, schema string, fields []resultField, v
 	if _, err := resultNonSpace(tail); err != io.EOF {
 		return fmt.Errorf("findings result contains trailing or corrupt gzip data")
 	}
-	if expanded.N == 0 {
+	if frame.ExpandedExceeded() {
 		return fmt.Errorf("expanded: %w", errFindingsResultEncodingSize)
 	}
-	if _, err := compressed.Peek(1); err != io.EOF {
+	if err := frame.End(); err != nil {
 		return fmt.Errorf("findings result contains trailing compressed data")
 	}
 	return nil

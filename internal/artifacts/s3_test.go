@@ -465,6 +465,48 @@ func TestReadExactReturnsIdentityAfterConsumerStops(t *testing.T) {
 	}
 }
 
+func TestPutObjectOverwritesOnlyLicenseStatus(t *testing.T) {
+	const bucket, contentType = "mar-dev-bucket", "application/json"
+	const run = "runs/abcdefghijklmnop/"
+	const key = run + "license-status.json"
+	fake := &memoryS3{}
+	store := &S3{Client: fake}
+	for _, body := range []string{"first", "second"} {
+		if err := store.PutObject(t.Context(), bucket, key, []byte(body), contentType); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := fake.puts[1]
+	if string(fake.objects[key]) != "second" || put.IfNoneMatch != nil || put.ServerSideEncryption != types.ServerSideEncryptionAes256 ||
+		aws.ToString(put.ContentType) != contentType || aws.ToInt64(put.ContentLength) != 6 {
+		t.Fatalf("license status write: %+v", put)
+	}
+	for _, tc := range []struct{ bucket, key, contentType string }{
+		{bucket, run + PrepareResultPath, contentType},
+		{bucket, run + "nested/" + LicenseStatusPath, contentType},
+		{bucket, LicenseStatusPath, contentType},
+		{bucket, "abcdefghijklmnop/license-status.json", contentType},
+		{bucket, "runs//license-status.json", contentType},
+		{bucket, "runs/../license-status.json", contentType},
+		{bucket, "runs/abcdefghijklmno\n/license-status.json", contentType},
+		{bucket, "runs/not-a-run-id/license-status.json", contentType},
+		{"Invalid_Bucket", key, contentType},
+		{bucket, key, " "},
+	} {
+		if err := store.PutObject(t.Context(), tc.bucket, tc.key, []byte("second"), tc.contentType); err == nil {
+			t.Errorf("overwrite was accepted: %+v", tc)
+		}
+	}
+	if len(fake.puts) != 2 {
+		t.Fatalf("rejected writes reached S3: %d puts", len(fake.puts))
+	}
+	logs := captureLogs(t)
+	err := (&S3{Client: conflictClient{}}).PutObject(t.Context(), bucket, key, nil, contentType)
+	if record := decodeServiceFailure(t, logs()); err == nil || record["aws_operation"] != "PutObject" || record["s3_phases"] == nil {
+		t.Fatalf("failed write lost its transport diagnosis: err=%v record=%v", err, record)
+	}
+}
+
 func TestExactObjectExistsUsesOneExactPrefixResult(t *testing.T) {
 	key := "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
 	fake := &memoryS3{t: t, objects: map[string][]byte{key + ".old": []byte("stale")}}

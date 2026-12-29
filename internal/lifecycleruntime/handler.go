@@ -18,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -223,7 +224,7 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 				unavailable("read_sign_in_configuration", reason, e, "Independent GitHub sign-in configuration could not be verified.")
 				return
 			}
-			if oauth.ConfigParameter != management.ConfigParameter {
+			if oauth.ConfigParameter != managementconfig.ConfigParameter {
 				unavailable("read_sign_in_configuration", "reference_invalid", nil, "Independent GitHub configuration reference is invalid.")
 				return
 			}

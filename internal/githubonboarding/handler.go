@@ -24,8 +24,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 const Prefix = AppParameterPrefix + "onboarding/"
@@ -167,7 +168,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		repositoryBridge := false
 		if h.Status != nil {
 			var progress BrowserProgress
-			if err := ReadSetup(r.Context(), h.Parameters, "progress", &progress); err != nil && !errors.Is(err, management.ErrMissing) {
+			if err := ReadSetup(r.Context(), h.Parameters, "progress", &progress); err != nil && !errors.Is(err, managementconfig.ErrMissing) {
 				h.reject(w, r, slog.LevelError, http.StatusServiceUnavailable, route, state, err, unavailable)
 				return
 			}
@@ -307,8 +308,8 @@ func (h Handler) offer(ctx context.Context, req Request) (page, int, error) {
 // never removes them, and refuses a new App while they exist. Only presence is
 // read, so nothing is decrypted.
 func (h Handler) credentialsSaved(ctx context.Context) (bool, error) {
-	_, err := h.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(management.ConfigParameter)})
-	if parameterNotFound(err) {
+	_, err := h.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(managementconfig.ConfigParameter)})
+	if managementconfig.ParameterNotFound(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -505,7 +506,7 @@ func (h Handler) loadRequest(ctx context.Context, state string) (Request, error)
 	var req Request
 	out, err := h.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path(state, "request")), WithDecryption: aws.Bool(true)})
 	if err != nil {
-		if parameterNotFound(err) {
+		if managementconfig.ParameterNotFound(err) {
 			return req, fail("request_missing", "no onboarding request exists for this state", nil)
 		}
 		return req, awsFailure(ctx, "request_read_failed", "SSM", "GetParameter", "onboarding request", err, "onboarding request could not be read (%s)")
@@ -542,7 +543,7 @@ func (h Handler) loadResult(ctx context.Context, state string) (Result, bool, er
 	var result Result
 	out, err := h.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path(state, "result")), WithDecryption: aws.Bool(true)})
 	if err != nil {
-		if parameterNotFound(err) {
+		if managementconfig.ParameterNotFound(err) {
 			return result, false, nil
 		}
 		return result, false, awsFailure(ctx, "result_read_failed", "SSM", "GetParameter", "onboarding result", err, "stored onboarding result could not be read (%s)")
@@ -585,7 +586,7 @@ func sameConversion(stored, incoming Result) bool {
 func (h Handler) marker(ctx context.Context, state, name string) (string, error) {
 	out, err := h.Parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path(state, name))})
 	if err != nil {
-		if parameterNotFound(err) {
+		if managementconfig.ParameterNotFound(err) {
 			return "", nil
 		}
 		return "", awsFailure(ctx, "marker_read_failed", "SSM", "GetParameter", "onboarding "+name+" marker", err, "onboarding marker could not be read (%s)")
@@ -605,7 +606,7 @@ func (r Request) valid(now time.Time) bool {
 }
 
 func (r Request) wellFormed() bool {
-	if r.OwnerID <= 0 || r.AdminID <= 0 || !statePattern.MatchString(r.State) || !validOwner(r.Owner) || !validOwner(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
+	if r.OwnerID <= 0 || r.AdminID <= 0 || !statePattern.MatchString(r.State) || !identifier.ValidGitHubLogin(r.Owner) || !identifier.ValidGitHubLogin(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
 		return false
 	}
 	for _, raw := range []string{r.ManagementURL, r.WebhookURL, r.LifecycleURL} {
@@ -615,10 +616,6 @@ func (r Request) wellFormed() bool {
 		}
 	}
 	return true
-}
-
-func validOwner(value string) bool {
-	return regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`).MatchString(value) && !strings.Contains(value, "--")
 }
 
 func (r Request) action() string {
@@ -691,7 +688,7 @@ func acceptedEvents(events []string) bool {
 }
 
 func validateConvertibleResult(result Result) error {
-	if result.ID <= 0 || !slugPattern.MatchString(result.Slug) || result.ClientID == "" || len(result.ClientID) > 128 || result.ClientSecret == "" || len(result.ClientSecret) > 512 || result.WebhookSecret == "" || len(result.WebhookSecret) > 512 || !strings.Contains(result.PEM, "PRIVATE KEY") || len(result.PEM) > 3500 || !validOwner(result.Owner.Login) || result.Owner.ID <= 0 || (result.Owner.Type != "User" && result.Owner.Type != "Organization") || len(result.Permissions) > 16 || len(result.Events) > 16 {
+	if result.ID <= 0 || !slugPattern.MatchString(result.Slug) || result.ClientID == "" || len(result.ClientID) > 128 || result.ClientSecret == "" || len(result.ClientSecret) > 512 || result.WebhookSecret == "" || len(result.WebhookSecret) > 512 || !strings.Contains(result.PEM, "PRIVATE KEY") || len(result.PEM) > 3500 || !identifier.ValidGitHubLogin(result.Owner.Login) || result.Owner.ID <= 0 || (result.Owner.Type != "User" && result.Owner.Type != "Organization") || len(result.Permissions) > 16 || len(result.Events) > 16 {
 		return errors.New("invalid conversion response")
 	}
 	return nil
@@ -794,12 +791,6 @@ func (e *Error) Unwrap() error { return e.Cause }
 
 // AuthoredFailure marks the text as MAR-authored (see reviewer.FailureMessage).
 func (e *Error) AuthoredFailure() {}
-
-// GitHubCall reports the failed GitHub API call, if any, so management can
-// classify a readiness failure as upstream and log its identity.
-func (e *Error) GitHubCall() (operation string, status int, requestID string) {
-	return e.Operation, e.HTTPStatus, e.GitHubRequestID
-}
 
 func fail(reason, message string, cause error) error {
 	return &Error{Reason: reason, Message: message, Cause: cause}

@@ -50,9 +50,7 @@ func classifyFindings(scope string, inspected *findings.InspectedRaw, err error)
 type findingsRead func(context.Context, artifacts.Store, string, string, func(io.Reader) error) (int64, string, error)
 
 func readFindingsPrefix(ctx context.Context, store artifacts.Store, bucket, key string, parse func(io.Reader) error) (int64, string, error) {
-	if stream, ok := store.(interface {
-		ReadObjectPrefix(context.Context, string, string, int64, func(io.Reader) error) (int64, string, error)
-	}); ok {
+	if stream, ok := store.(artifacts.PrefixReader); ok {
 		return stream.ReadObjectPrefix(ctx, bucket, key, manifests.MaxFindingsResultBytes, parse)
 	}
 	return readVerifiedFindings(ctx, store, bucket, key, parse)

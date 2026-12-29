@@ -9,8 +9,10 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -52,6 +54,9 @@ func managementReason(err error) (string, bool) {
 	var e *opError
 	if errors.As(err, &e) && e.reason != "" {
 		return e.reason, true
+	}
+	if config, ok := errors.AsType[*managementconfig.Error](err); ok {
+		return config.Reason, true
 	}
 	var g *GitHubError
 	if errors.As(err, &g) && g.Reason != "" {
@@ -121,12 +126,12 @@ func failureAttrs(fallback string, err error) []any {
 		if code := logctx.Token(g.OAuthError); code != "" {
 			attrs = append(attrs, "github_error", code)
 		}
-	} else if operation, status, requestID, ok := githubCallOf(err); ok {
-		attrs = append(attrs, "github_operation", operation)
-		if status > 0 {
-			attrs = append(attrs, "github_status", status)
+	} else if call, ok := errors.AsType[*githubonboarding.Error](err); ok && call.Operation != "" {
+		attrs = append(attrs, "github_operation", call.Operation)
+		if call.HTTPStatus > 0 {
+			attrs = append(attrs, "github_status", call.HTTPStatus)
 		}
-		if id := logctx.Token(requestID); id != "" {
+		if id := logctx.Token(call.GitHubRequestID); id != "" {
 			attrs = append(attrs, "github_request_id", id)
 		}
 	}
@@ -168,13 +173,13 @@ func operationFailed(ctx context.Context, status int, fallback string, err error
 // a state that needs an operator stays one Error and this record, at Info,
 // only ties it to the page.
 func readinessFailed(ctx context.Context, status int, fallback string, err error, attrs ...any) {
-	var state ReadinessFailure
-	if !errors.As(err, &state) {
+	state, ok := errors.AsType[*githubonboarding.Error](err)
+	if !ok {
 		operationFailed(ctx, status, fallback, err, attrs...)
 		return
 	}
 	attrs = append(append(attrs, "response_status", status), failureAttrs(fallback, err)...)
-	attrs = append(attrs, "readiness_reason", state.ReadinessReason())
+	attrs = append(attrs, "readiness_reason", state.Reason)
 	level := state.ReadinessLevel()
 	if level >= slog.LevelError {
 		level = slog.LevelInfo

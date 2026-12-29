@@ -261,7 +261,7 @@ func TestWorkspaceShellEmbedsTheAPISnapshotOnceAndEscapesIt(t *testing.T) {
 		return InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, Total: 1}, nil
 	}
 	hostile := `</script><script>alert(1)</script><!--`
-	f.h.InstallationComplete = func(context.Context) (bool, string, error) { return false, hostile, nil }
+	f.h.Installation = &fakeInstallation{complete: func(context.Context) (bool, string, error) { return false, hostile, nil }}
 	cookie := f.login(t)
 	checks = 0
 	page := f.request("GET", "/", nil, cookie)
@@ -317,11 +317,11 @@ func TestWorkspaceSnapshotAndSaveReportDependencyFailures(t *testing.T) {
 	}
 	// Installation status that cannot be read is shown as unconfirmed, not
 	// as installed, and the workspace remains usable.
-	f.h.InstallationComplete = func(context.Context) (bool, string, error) { return true, "", errors.New("ssm throttled") }
+	f.h.Installation = &fakeInstallation{complete: func(context.Context) (bool, string, error) { return true, "", errors.New("ssm throttled") }}
 	if code, body := read(); code != 200 || body["installed"] != false || body["ready"] != false || !strings.Contains(body["installationMessage"].(string), "could not be confirmed") {
 		t.Fatalf("installation failure: %d %v", code, body)
 	}
-	f.h.InstallationComplete = nil
+	f.h.Installation = nil
 	f.h.Store = unlistableGrants{f.store}
 	if code, body := read(); code != 503 || body["error"] != "workspace_administrators_unavailable" {
 		t.Fatalf("grant failure: %d %v", code, body)

@@ -11,9 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
@@ -29,7 +26,7 @@ import (
 const AdmissionPath = "admission.json"
 const AdmissionSchema = "admission.v2"
 const LicenseBlockSchema = "license-block.v1"
-const LicenseStatusPath = "license-status.json"
+const LicenseStatusPath = artifacts.LicenseStatusPath
 const LicenseStatusSchema = "license-status.v1"
 
 // LicenseBlockPath returns the run-relative artifact path for a pre-agent
@@ -690,27 +687,9 @@ func syncLicenseStatus(ctx context.Context, store artifacts.Store, now time.Time
 	return putLicenseStatus(ctx, store, bucket, key, body)
 }
 
-type mutableObjectPutter interface {
-	PutObject(ctx context.Context, bucket, key string, body []byte, contentType string) error
-}
-
 func putLicenseStatus(ctx context.Context, store artifacts.Store, bucket, key string, body []byte) error {
-	if putter, ok := store.(mutableObjectPutter); ok {
+	if putter, ok := store.(artifacts.MutableObjectPutter); ok {
 		return putter.PutObject(ctx, bucket, key, body, "application/json")
-	}
-	if s3Store, ok := store.(*artifacts.S3); ok && s3Store.Client != nil {
-		_, err := s3Store.Client.PutObject(ctx, &s3.PutObjectInput{
-			Bucket:               aws.String(bucket),
-			Key:                  aws.String(key),
-			Body:                 bytes.NewReader(body),
-			ContentLength:        aws.Int64(int64(len(body))),
-			ContentType:          aws.String("application/json"),
-			ServerSideEncryption: types.ServerSideEncryptionAes256,
-		})
-		if err != nil {
-			return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, err)
-		}
-		return nil
 	}
 	size, sum := artifacts.HashBytes(body)
 	err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(body), size, sum, "application/json")

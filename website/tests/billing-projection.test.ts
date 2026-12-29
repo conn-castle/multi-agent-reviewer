@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -433,7 +434,13 @@ test("projected BillingLicense payloads pass Licensing formatting and Go Disallo
 
   writeFileSync(
     join(scratchDir, "go.mod"),
-    "module marbillingparity\ngo 1.22\n",
+    "module github.com/conn-castle/multi-agent-reviewer\ngo 1.22\n",
+  );
+  // client.go imports this package by its repository path.
+  cpSync(
+    join(root, "internal/identifier"),
+    join(scratchDir, "internal/identifier"),
+    { recursive: true },
   );
   writeFileSync(
     join(scratchDir, "client.go"),

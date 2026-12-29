@@ -80,6 +80,33 @@ func (s *memoryStore) List(_ context.Context, pk string) ([]Record, error) {
 	return out, nil
 }
 
+// fakeInstallation is a finished installation unless a test says otherwise.
+type fakeInstallation struct {
+	identity        branding.Installation
+	reads, finishes int
+	connected       bool
+	connectedErr    error
+	complete        func(context.Context) (bool, string, error)
+}
+
+func (i *fakeInstallation) Identity(context.Context) (branding.Installation, error) {
+	i.reads++
+	return i.identity, nil
+}
+func (i *fakeInstallation) SetupIdentity(*http.Request) (branding.Installation, error) {
+	return i.identity, nil
+}
+func (i *fakeInstallation) GitHubConnected(context.Context) (bool, error) {
+	return i.connected, i.connectedErr
+}
+func (i *fakeInstallation) Finish(context.Context) error { i.finishes++; return nil }
+func (i *fakeInstallation) Complete(ctx context.Context) (bool, string, error) {
+	if i.complete != nil {
+		return i.complete(ctx)
+	}
+	return true, "The application infrastructure is deployed in your AWS account.", nil
+}
+
 type fixture struct {
 	h         Handler
 	config    Config
@@ -347,9 +374,16 @@ func TestLockedAndInvalidInputs(t *testing.T) {
 	if w := f.request("POST", "/auth/login", nil); w.Code != 503 || !strings.Contains(w.Body.String(), "installation is locked") {
 		t.Fatal("unconfigured install was claimable")
 	}
-	for _, name := range []string{"", "@alice", "a@b.com", "../alice", "https://github.com/alice", "a--b", "-alice"} {
-		if _, err := f.h.GitHub.Lookup(context.Background(), name); err == nil {
-			t.Fatalf("accepted %q", name)
+	for _, name := range []string{"a", "conn-castle", strings.Repeat("a", 39)} {
+		user := User{ID: 1, Type: "User", Login: name}
+		if !user.Valid() {
+			t.Fatalf("rejected GitHub login %q", name)
+		}
+	}
+	for _, name := range []string{"", "@alice", "a@b.com", "../alice", "https://github.com/alice", "a--b", "-alice", "acme-", "my_org", ".github", "acme/repo", "acme\n", strings.Repeat("a", 40)} {
+		_, err := f.h.GitHub.Lookup(context.Background(), name)
+		if gh, ok := errors.AsType[*GitHubError](err); !ok || gh.Reason != "username_invalid" {
+			t.Fatalf("invalid GitHub login %q: %v", name, err)
 		}
 	}
 	if _, err := f.h.GitHub.Lookup(context.Background(), "org"); err == nil {
@@ -562,11 +596,8 @@ func TestPublicOwnerLookupSeparatesOrganizationFromAdministrator(t *testing.T) {
 
 func TestBootstrapCompletionRequiresApprovedOwnerSessionAndCSRF(t *testing.T) {
 	f := newFixture(t)
-	starts := 0
-	f.h.Bootstrap = true
-	ready := false
-	f.h.SetupReady = func(context.Context) (bool, error) { return ready, nil }
-	f.h.CompleteSetup = func(context.Context) error { starts++; return nil }
+	installation := &fakeInstallation{}
+	f.h.Bootstrap, f.h.Installation = true, installation
 	if w := f.request("POST", "/setup/complete", nil); w.Code != 401 {
 		t.Fatalf("anonymous completion: %d", w.Code)
 	}
@@ -576,21 +607,21 @@ func TestBootstrapCompletionRequiresApprovedOwnerSessionAndCSRF(t *testing.T) {
 	if !strings.Contains(anonymous, `action="/auth/login"`) || !strings.Contains(anonymous, "Step 2 of 3") || strings.Contains(anonymous, "Connect GitHub<small>Complete") {
 		t.Fatalf("unverified GitHub shown as connected: %s", anonymous)
 	}
-	f.h.SetupReady = func(context.Context) (bool, error) { return false, errors.New("unreadable") }
+	installation.connectedErr = errors.New("unreadable")
 	if w := f.request("GET", "/", nil); w.Code != 503 {
 		t.Fatalf("readiness failure rendered as a state: %d", w.Code)
 	}
-	f.h.SetupReady = func(context.Context) (bool, error) { return true, nil }
+	installation.connected, installation.connectedErr = true, nil
 	if verified := f.request("GET", "/", nil).Body.String(); !strings.Contains(verified, "Connect GitHub<small>Complete") || !strings.Contains(verified, "Step 3 of 3") {
 		t.Fatalf("verified GitHub not shown as connected: %s", verified)
 	}
-	f.h.SetupReady = func(context.Context) (bool, error) { return ready, nil }
+	installation.connected = false
 	session := f.login(t)
 	notReady := f.request("GET", "/", nil, session)
 	if strings.Contains(notReady.Body.String(), `action="/setup/complete"`) || !strings.Contains(notReady.Body.String(), "still being verified") {
 		t.Fatalf("premature completion action: %s", notReady.Body.String())
 	}
-	ready = true
+	installation.connected = true
 	home := f.request("GET", "/", nil, session)
 	if !strings.Contains(home.Body.String(), `action="/setup/complete"`) {
 		t.Fatal("ready installation missing completion action")
@@ -607,9 +638,15 @@ func TestBootstrapCompletionRequiresApprovedOwnerSessionAndCSRF(t *testing.T) {
 	if w := f.request("POST", "/setup/complete", url.Values{"csrf": {token}}, session); w.Code != 303 || w.Header().Get("Location") != "/setup" {
 		t.Fatalf("approved completion failed: %d %s", w.Code, w.Body.String())
 	}
-	if starts != 1 {
-		t.Fatalf("unexpected deployment starts: %d", starts)
+	if installation.finishes != 1 {
+		t.Fatalf("unexpected deployment starts: %d", installation.finishes)
 	}
+	// Only the bootstrap function may start the final AWS work.
+	f.h.Bootstrap = false
+	if w := f.request("POST", "/setup/complete", url.Values{"csrf": {token}}, session); w.Code != 403 || installation.finishes != 1 {
+		t.Fatalf("full function restarted setup: %d starts=%d", w.Code, installation.finishes)
+	}
+	f.h.Bootstrap = true
 	if w := f.request("GET", "/settings", nil, session); w.Code != 409 {
 		t.Fatal("incomplete installation exposed review configuration")
 	}
@@ -617,12 +654,9 @@ func TestBootstrapCompletionRequiresApprovedOwnerSessionAndCSRF(t *testing.T) {
 
 func TestAuthenticatedPagesKeepInstallationIdentity(t *testing.T) {
 	f := newFixture(t)
-	reads := 0
-	f.h.Installation = func(context.Context) (branding.Installation, error) {
-		reads++
-		return branding.Installation{Account: "123456789012", Region: "us-east-1", Administrator: "owner"}, nil
-	}
-	if body := f.request("GET", "/", nil).Body.String(); strings.Contains(body, "123456789012") || reads != 0 {
+	installation := &fakeInstallation{identity: branding.Installation{Account: "123456789012", Region: "us-east-1", Administrator: "owner"}}
+	f.h.Installation = installation
+	if body := f.request("GET", "/", nil).Body.String(); strings.Contains(body, "123456789012") || installation.reads != 0 {
 		t.Fatal("anonymous page exposed installation context")
 	}
 	cookie := f.login(t)
@@ -634,9 +668,6 @@ func TestAuthenticatedPagesKeepInstallationIdentity(t *testing.T) {
 	body = f.request("GET", "/", nil, cookie).Body.String()
 	if !strings.Contains(body, "123456789012") || !strings.Contains(body, "us-east-1") {
 		t.Fatal("finish setup lost installation identity")
-	}
-	f.h.SetupContext = func(*http.Request) (branding.Installation, error) {
-		return branding.Installation{Account: "123456789012", Region: "us-east-1", Administrator: "owner"}, nil
 	}
 	body = f.request("GET", "/", nil).Body.String()
 	if !strings.Contains(body, "123456789012") || !strings.Contains(body, "Sign in with GitHub") || strings.Contains(body, `action="/setup/complete"`) {

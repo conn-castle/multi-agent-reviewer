@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -81,6 +82,16 @@ func renderBootstrap(ctx context.Context, w http.ResponseWriter, c Config, s Rec
 const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
+// Installation provides the setup state and actions used by the dashboard.
+type Installation interface {
+	Identity(context.Context) (branding.Installation, error)
+	// SetupIdentity requires a valid setup cookie instead of a signed-in session.
+	SetupIdentity(*http.Request) (branding.Installation, error)
+	GitHubConnected(context.Context) (bool, error)
+	Finish(context.Context) error
+	Complete(context.Context) (bool, string, error)
+}
+
 type Handler struct {
 	UpdateSummary func(context.Context) (lifecycle.Summary, error)
 	LifecycleURL  string
@@ -89,24 +100,20 @@ type Handler struct {
 	// PrivatePage reuses this handler's PKCE, session and CSRF boundary on an independent origin.
 	PrivatePage func(http.ResponseWriter, *http.Request, Config, Record)
 
-	Reviews              *ReviewService
-	InstallationComplete func(context.Context) (bool, string, error)
-	SetupContext         func(*http.Request) (branding.Installation, error)
-	Installation         func(context.Context) (branding.Installation, error)
-	Setup                http.Handler
-	Bootstrap            bool
-	CompleteSetup        func(context.Context) error
-	SetupReady           func(context.Context) (bool, error)
-	Catalog              *ModelCatalog
-	Settings             reviewsettings.Store
-	Connections          *Connections
-	Licensing            *LicenseConnection
-	Readiness            func(context.Context) (InstallationStatus, error)
-	Store                Store
-	GitHub               GitHub
-	Onboarding           http.Handler
-	Config               func(context.Context) (Config, error)
-	Now                  func() time.Time
+	Reviews      *ReviewService
+	Installation Installation
+	Setup        http.Handler
+	Bootstrap    bool
+	Catalog      *ModelCatalog
+	Settings     reviewsettings.Store
+	Connections  *Connections
+	Licensing    *LicenseConnection
+	Readiness    func(context.Context) (InstallationStatus, error)
+	Store        Store
+	GitHub       GitHub
+	Onboarding   http.Handler
+	Config       func(context.Context) (Config, error)
+	Now          func() time.Time
 }
 
 type page struct {
@@ -180,15 +187,10 @@ func failurePage(ctx context.Context, w http.ResponseWriter, status int, message
 	render(ctx, w, status, page{Title: "Unable to continue", Message: message})
 }
 
-var (
-	ErrInstallationIdentityMissing = errors.New("Installation identity is missing. Ask the operator to restore /multi-agent-reviewer/setup/identity in Systems Manager Parameter Store.")
-	ErrInstallationProgressMissing = errors.New("Installation progress is missing. Ask the operator to restore /multi-agent-reviewer/setup/progress in Systems Manager Parameter Store.")
-)
-
 func installationIdentityUnavailable(ctx context.Context, w http.ResponseWriter, err error) {
-	if errors.Is(err, ErrInstallationIdentityMissing) {
+	if errors.Is(err, githubonboarding.ErrInstallationIdentityMissing) {
 		operationFailed(ctx, 503, "installation_identity_missing", err)
-		failurePage(ctx, w, 503, ErrInstallationIdentityMissing.Error())
+		failurePage(ctx, w, 503, githubonboarding.ErrInstallationIdentityMissing.Error())
 		return
 	}
 	unavailable(ctx, w, "installation_identity_failed", err)
@@ -261,7 +263,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				c, configErr := h.Config(ctx)
 				if configErr == nil {
 					if _, sessionErr := h.session(r, c); sessionErr == nil {
-						identity, identityErr := h.Installation(ctx)
+						identity, identityErr := h.Installation.Identity(ctx)
 						if identityErr != nil {
 							installationIdentityUnavailable(ctx, w, identityErr)
 							return
@@ -351,8 +353,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					unavailable(ctx, w, "setup_readiness_failed", err)
 					return
 				}
-				if h.SetupContext != nil {
-					identity, err := h.SetupContext(r)
+				if h.Installation != nil {
+					identity, err := h.Installation.SetupIdentity(r)
 					if err != nil {
 						unavailable(ctx, w, "installation_identity_failed", err)
 						return
@@ -377,7 +379,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.Installation != nil {
-		identity, identityErr := h.Installation(ctx)
+		identity, identityErr := h.Installation.Identity(ctx)
 		if identityErr != nil {
 			installationIdentityUnavailable(ctx, w, identityErr)
 			return
@@ -421,11 +423,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.URL.Path, "/api/workspace/connections/"):
 		h.workspaceConnection(w, r)
 	case r.URL.Path == "/setup/complete" && r.Method == "POST":
-		if h.CompleteSetup == nil || s.User.ID != c.Owner.ID {
+		if !h.Bootstrap || h.Installation == nil || s.User.ID != c.Owner.ID {
 			reject(ctx, w, 403, "setup_owner_required", "Only the AWS-approved installation owner may complete setup.")
 			return
 		}
-		if err := h.CompleteSetup(ctx); err != nil {
+		if err := h.Installation.Finish(ctx); err != nil {
 			unavailable(ctx, w, "setup_completion_failed", err)
 			return
 		}
@@ -529,7 +531,7 @@ func (h Handler) session(r *http.Request, c Config) (Record, error) {
 	if err != nil {
 		return s, err
 	}
-	if s.Expires <= h.now().Unix() || s.Generation != c.Generation || !s.User.valid() {
+	if s.Expires <= h.now().Unix() || s.Generation != c.Generation || !s.User.Valid() {
 		return s, ErrMissing
 	}
 	g, err := h.grant(r.Context(), c, s.User)
@@ -697,10 +699,10 @@ func (h Handler) callback(w http.ResponseWriter, r *http.Request, c Config) {
 
 // setupReady reports whether the GitHub App installation is verified.
 func (h Handler) setupReady(ctx context.Context) (bool, error) {
-	if h.SetupReady == nil {
+	if h.Installation == nil {
 		return false, nil
 	}
-	return h.SetupReady(ctx)
+	return h.Installation.GitHubConnected(ctx)
 }
 
 func (h Handler) home(w http.ResponseWriter, r *http.Request, c Config, s Record, candidate *User) {

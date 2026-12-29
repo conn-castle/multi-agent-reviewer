@@ -37,7 +37,8 @@ var ErrIntegrity = errors.New("artifact integrity check failed")
 // ErrSizeLimit means a stored object exceeds the caller's download bound.
 var ErrSizeLimit = errors.New("artifact download size limit exceeded")
 
-// Store is the immutable byte/file artifact boundary.
+// Store is the immutable byte/file artifact boundary. S3 also implements
+// the optional capabilities below.
 type Store interface {
 	HeadBucket(ctx context.Context, bucket string) error
 	PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error
@@ -52,13 +53,48 @@ type ObjectOpener interface {
 	OpenObject(ctx context.Context, bucket, key string, maxBytes int64) (io.ReadCloser, error)
 }
 
+// ExactReader is the optional streaming form of GetExact. See ReadExact.
+type ExactReader interface {
+	ReadExact(ctx context.Context, bucket, key string, maxBytes int64, consume func(io.Reader)) (size int64, sha256hex string, err error)
+}
+
+// PrefixReader stops when read returns. Size and digest come from S3 metadata
+// and are unverified. On retry, read must replace its previous state.
+type PrefixReader interface {
+	ReadObjectPrefix(ctx context.Context, bucket, key string, maxBytes int64, read func(io.Reader) error) (size int64, sha256hex string, err error)
+}
+
+// ExistenceProber distinguishes absence from denied access by exact-key listing.
+type ExistenceProber interface {
+	ExactObjectExists(ctx context.Context, bucket, key string) (bool, error)
+}
+
+// RetryingPutter retries immutable writes within ctx. Callers must reconcile
+// ErrAlreadyExists because a previous attempt may have created the object.
+type RetryingPutter interface {
+	PutImmutableWithRetry(ctx context.Context, bucket, key string, body io.ReadSeeker, size int64, sha256hex, contentType string) error
+}
+
+// MutableObjectPutter permits overwrites only for runs/*/license-status.json.
+type MutableObjectPutter interface {
+	PutObject(ctx context.Context, bucket, key string, body []byte, contentType string) error
+}
+
+var _ interface {
+	Store
+	ObjectOpener
+	ExactReader
+	PrefixReader
+	ExistenceProber
+	RetryingPutter
+	MutableObjectPutter
+} = (*S3)(nil)
+
 // ReadExact lets the consumer inspect a prefix of a bounded object while
 // returning the size and digest of the entire object. The consumer may be
 // called again on retry and must replace any state from the previous call.
 func ReadExact(ctx context.Context, store Store, bucket, key string, maxBytes int64, consume func(io.Reader)) (int64, string, error) {
-	if stream, ok := store.(interface {
-		ReadExact(context.Context, string, string, int64, func(io.Reader)) (int64, string, error)
-	}); ok {
+	if stream, ok := store.(ExactReader); ok {
 		return stream.ReadExact(ctx, bucket, key, maxBytes, consume)
 	}
 	var buf bytes.Buffer

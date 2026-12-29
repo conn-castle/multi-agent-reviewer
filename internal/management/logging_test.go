@@ -24,8 +24,10 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -361,15 +363,15 @@ func TestConfigFailuresAreDistinguishable(t *testing.T) {
 		code   string
 	}{
 		{"read denied", configParameters{err: &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-ssm-message"}}, "config_read_failed", "AccessDeniedException"},
-		{"malformed", configParameters{values: map[string]string{ConfigParameter: "{config-secret-value", OutputsParameter: outputs}}, "config_malformed", ""},
-		{"outputs missing", configParameters{values: map[string]string{ConfigParameter: valid}}, "outputs_missing", ""},
-		{"outputs malformed", configParameters{values: map[string]string{ConfigParameter: valid, OutputsParameter: "not-json"}}, "outputs_malformed", ""},
-		{"invalid", configParameters{values: map[string]string{ConfigParameter: strings.Replace(valid, `"type":"User"`, `"type":"Bot"`, 1), OutputsParameter: outputs}}, "config_invalid", ""},
+		{"malformed", configParameters{values: map[string]string{managementconfig.ConfigParameter: "{config-secret-value", managementconfig.OutputsParameter: outputs}}, "config_malformed", ""},
+		{"outputs missing", configParameters{values: map[string]string{managementconfig.ConfigParameter: valid}}, "outputs_missing", ""},
+		{"outputs malformed", configParameters{values: map[string]string{managementconfig.ConfigParameter: valid, managementconfig.OutputsParameter: "not-json"}}, "outputs_malformed", ""},
+		{"invalid", configParameters{values: map[string]string{managementconfig.ConfigParameter: strings.Replace(valid, `"type":"User"`, `"type":"Bot"`, 1), managementconfig.OutputsParameter: outputs}}, "config_invalid", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
 			f := newFixture(t)
-			f.h.Config = func(ctx context.Context) (Config, error) { return LoadConfig(ctx, tc.params) }
+			f.h.Config = func(ctx context.Context) (Config, error) { return managementconfig.LoadConfig(ctx, tc.params) }
 			if out := f.invoke(t, "GET", "/", nil); out.StatusCode != 503 {
 				t.Fatalf("status=%d", out.StatusCode)
 			}
@@ -752,27 +754,21 @@ func TestGrantConflictsAreLoggedWithSubject(t *testing.T) {
 	logs.excludes(token, owner.Value)
 }
 
-// authoredDependencyError stands in for another package's MAR-authored error
-// type (such as the GitHub readiness check's), which management cannot name.
-type authoredDependencyError struct{ cause error }
-
-func (e *authoredDependencyError) Error() string {
-	return "GitHub App credentials could not be read; retry shortly"
+func unreadableCredentials() error {
+	return &githubonboarding.Error{Reason: "credentials_unreadable", Message: "GitHub App credentials could not be read; retry shortly", Cause: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "raw-ssm-message"}}
 }
-func (e *authoredDependencyError) Unwrap() error    { return e.cause }
-func (e *authoredDependencyError) AuthoredFailure() {}
 
 func TestReadinessFailureLogsAuthoredDetailOnly(t *testing.T) {
 	logs := captureLogs(t)
 	f, _ := connectionFixture(t)
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
-		return InstallationStatus{}, &authoredDependencyError{cause: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "raw-ssm-message"}}
+		return InstallationStatus{}, unreadableCredentials()
 	}
 	cookie := f.login(t)
 	if w := f.request("GET", "/", nil, cookie); w.Code != 200 {
 		t.Fatalf("home status=%d", w.Code)
 	}
-	assertFields(t, logs.find("management_operation_failed", "readiness_github"), map[string]any{"level": "ERROR", "detail": "GitHub App credentials could not be read; retry shortly", "error_code": "ThrottlingException"})
+	assertFields(t, logs.find("management_readiness_not_ready", "readiness_github"), map[string]any{"level": "INFO", "readiness_reason": "credentials_unreadable", "detail": "GitHub App credentials could not be read; retry shortly", "error_code": "ThrottlingException"})
 	logs.excludes("raw-ssm-message")
 }
 
@@ -837,18 +833,6 @@ func TestOAuthConfigurationRejectionsStayClientErrorsButLogError(t *testing.T) {
 	logs.excludes("raw github description", "secret-code-value", f.config.ClientSecret)
 }
 
-// githubCallDependencyError stands in for the GitHub readiness check's error
-// type, which management cannot name, when a GitHub API call failed.
-type githubCallDependencyError struct{ operation string }
-
-func (e *githubCallDependencyError) Error() string {
-	return "GitHub verification rejected (HTTP 503)"
-}
-func (e *githubCallDependencyError) AuthoredFailure() {}
-func (e *githubCallDependencyError) GitHubCall() (string, int, string) {
-	return e.operation, 503, "FEED:3"
-}
-
 func TestSettingsRepositoryAccessFailureStatusFollowsCause(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -856,9 +840,9 @@ func TestSettingsRepositoryAccessFailureStatusFollowsCause(t *testing.T) {
 		status int
 		fields map[string]any
 	}{
-		{"GitHub call failed", &githubCallDependencyError{operation: "list_repositories"}, 502, map[string]any{"github_operation": "list_repositories", "github_status": 503, "github_request_id": "FEED:3"}},
-		{"credentials unreadable", &authoredDependencyError{cause: &smithy.GenericAPIError{Code: "ThrottlingException", Message: "raw-ssm-message"}}, 503, map[string]any{"error_code": "ThrottlingException"}},
-		{"not a GitHub call", &githubCallDependencyError{}, 503, nil},
+		{"GitHub call failed", &githubonboarding.Error{Reason: "github_unavailable", Operation: "list_repositories", HTTPStatus: 503, GitHubRequestID: "FEED:3"}, 502, map[string]any{"level": "WARN", "github_operation": "list_repositories", "github_status": 503, "github_request_id": "FEED:3"}},
+		{"credentials unreadable", unreadableCredentials(), 503, map[string]any{"level": "INFO", "error_code": "ThrottlingException"}},
+		{"not a GitHub call", &githubonboarding.Error{Reason: "credentials_missing"}, 503, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -869,8 +853,8 @@ func TestSettingsRepositoryAccessFailureStatusFollowsCause(t *testing.T) {
 			if w := f.request("GET", "/settings?repository=42", nil, cookie); w.Code != tc.status {
 				t.Fatalf("status=%d, want %d", w.Code, tc.status)
 			}
-			r := logs.find("management_operation_failed", "repository_access_unverified")
-			assertFields(t, r, map[string]any{"level": "ERROR", "response_status": tc.status})
+			r := logs.find("management_readiness_not_ready", "repository_access_unverified")
+			assertFields(t, r, map[string]any{"response_status": tc.status})
 			assertFields(t, r, tc.fields)
 			if tc.fields == nil {
 				if _, ok := r["github_operation"]; ok {
@@ -994,19 +978,6 @@ func TestStaleOrUnofferedConnectionStartRedirectsToCurrentAttempt(t *testing.T) 
 	logs.none("management_request_rejected")
 }
 
-// readinessState stands in for the GitHub readiness check's error type, which
-// management cannot import: a MAR-authored failure with its readiness state.
-type readinessState struct {
-	reason, message, action string
-	level                   slog.Level
-}
-
-func (e *readinessState) Error() string              { return e.message }
-func (e *readinessState) AuthoredFailure()           {}
-func (e *readinessState) ReadinessReason() string    { return e.reason }
-func (e *readinessState) ReadinessLevel() slog.Level { return e.level }
-func (e *readinessState) ReadinessAction() string    { return e.action }
-
 // Each GitHub readiness state is logged at its own level with its readiness
 // reason and request correlation; a state that needs an operator is already
 // the check's Error, so the page's record is Info. Every page that shows a
@@ -1017,14 +988,14 @@ func TestReadinessStatesUseTheirLevelAndShowTheirAction(t *testing.T) {
 		name, level, msg, readinessReason, detail, action, link string
 		err                                                     error
 	}{
-		{name: "setup incomplete", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "setup_incomplete", detail: "GitHub App setup is incomplete", action: "open the browser installation page",
-			err: &readinessState{reason: "setup_incomplete", message: "GitHub App setup is incomplete", action: "Ask your AWS operator to open the browser installation page.", level: slog.LevelInfo}},
-		{name: "permissions awaiting approval", level: "WARN", msg: "management_readiness_not_ready", readinessReason: "installation_permissions", detail: "GitHub App installation is missing checks:write approval", action: "approve any pending permission request", link: installationSettings,
-			err: &readinessState{reason: "installation_permissions", message: "GitHub App installation is missing checks:write approval", action: "In the App's GitHub installation settings, approve any pending permission request.", level: slog.LevelWarn}},
-		{name: "credentials unreadable", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "credentials_unreadable", detail: "GitHub App credentials could not be read (ThrottlingException)", action: "check the management function's access",
-			err: &readinessState{reason: "credentials_unreadable", message: "GitHub App credentials could not be read (ThrottlingException)", action: "Retry shortly; if it persists, ask your AWS operator to check the management function's access.", level: slog.LevelError}},
-		{name: "suspended installation", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "installation_unavailable", detail: "The GitHub App installation is suspended", action: "Unsuspend the App",
-			err: &readinessState{reason: "installation_unavailable", message: "The GitHub App installation is suspended", action: "Unsuspend the App in GitHub.", level: slog.LevelError}},
+		{name: "setup incomplete", level: "DEBUG", msg: "management_readiness_not_ready", readinessReason: "setup_incomplete", detail: "GitHub App setup is incomplete", action: "on your browser installation page",
+			err: &githubonboarding.Error{Reason: "setup_incomplete", Message: "GitHub App setup is incomplete"}},
+		{name: "permissions awaiting approval", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "installation_permissions", detail: "GitHub App installation is missing checks:write approval", action: "approve any pending permission request", link: installationSettings,
+			err: &githubonboarding.Error{Reason: "installation_permissions", Message: "GitHub App installation is missing checks:write approval"}},
+		{name: "credentials unreadable", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "credentials_unreadable", detail: "GitHub App credentials could not be read (AccessDeniedException)", action: "check the management function's access",
+			err: &githubonboarding.Error{Reason: "credentials_unreadable", Message: "GitHub App credentials could not be read (AccessDeniedException)"}},
+		{name: "suspended installation", level: "INFO", msg: "management_readiness_not_ready", readinessReason: "installation_unavailable", detail: "The GitHub App installation is suspended", action: "Unsuspend or reinstall the App",
+			err: &githubonboarding.Error{Reason: "installation_unavailable", Message: "The GitHub App installation is suspended"}},
 		{name: "unauthored failure", level: "ERROR", msg: "management_operation_failed", action: "Retry shortly; if it persists, ask your AWS operator to inspect the management logs",
 			err: errors.New("raw readiness text")},
 	} {
@@ -1033,8 +1004,8 @@ func TestReadinessStatesUseTheirLevelAndShowTheirAction(t *testing.T) {
 			f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
 			// Like the production check, the fake writes an operator-level
 			// state as its own Error before returning it.
-			var state *readinessState
-			operatorState := errors.As(tc.err, &state) && state.level >= slog.LevelError
+			var state *githubonboarding.Error
+			operatorState := errors.As(tc.err, &state) && state.ReadinessLevel() >= slog.LevelError
 			f.h.Readiness = func(ctx context.Context) (InstallationStatus, error) {
 				if operatorState {
 					slog.ErrorContext(ctx, "github_readiness_failed", "reason", tc.readinessReason)

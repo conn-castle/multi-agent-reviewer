@@ -15,8 +15,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
 func TestCurrentInstallationReadiness(t *testing.T) {
@@ -246,8 +244,8 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 			if err == nil || !strings.Contains(err.Error(), test.message) || strings.Contains(err.Error(), "raw service text") {
 				t.Fatalf("readiness message: %v", err)
 			}
-			var state management.ReadinessFailure
-			if !errors.As(err, &state) || state.ReadinessReason() != test.reason || !strings.Contains(state.ReadinessAction(), test.action) {
+			var state *Error
+			if !errors.As(err, &state) || state.Reason != test.reason || !strings.Contains(state.ReadinessAction(), test.action) {
 				t.Fatalf("readiness state: %v", err)
 			}
 			if test.reason == "credentials_unreadable" && strings.Contains(state.ReadinessAction(), "browser installation page") {
@@ -264,11 +262,8 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 					t.Fatalf("AWS failure records: readiness %v service %v", records[0], service)
 				}
 			}
-			var call management.GitHubCall
-			if errors.As(err, &call) {
-				if operation, _, _ := call.GitHubCall(); operation != "" {
-					t.Fatalf("credential failure claims GitHub call %s", operation)
-				}
+			if state.Operation != "" {
+				t.Fatalf("credential failure claims GitHub call %s", state.Operation)
 			}
 		})
 	}
@@ -302,7 +297,7 @@ func TestEveryReadinessStateHasItsLevelAndAction(t *testing.T) {
 		{&Error{Reason: "token_empty"}, slog.LevelError, "GitHub did not answer correctly"},
 		{&Error{Reason: "repository_metadata_invalid"}, slog.LevelError, "GitHub did not answer correctly"},
 	} {
-		if test.err.ReadinessLevel() != test.level || !strings.Contains(test.err.ReadinessAction(), test.action) || test.err.ReadinessReason() != test.err.Reason {
+		if test.err.ReadinessLevel() != test.level || !strings.Contains(test.err.ReadinessAction(), test.action) {
 			t.Errorf("%s (HTTP %d): level %v action %q", test.err.Reason, test.err.HTTPStatus, test.err.ReadinessLevel(), test.err.ReadinessAction())
 		}
 	}
@@ -331,13 +326,10 @@ func TestInstallationCheckLogsGitHubCallFailure(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "BEEF:7") {
 		t.Fatalf("token failure: %v", err)
 	}
-	// Management classifies the settings page's failure through this contract.
-	var call management.GitHubCall
-	if !errors.As(err, &call) {
-		t.Fatalf("GitHub call failure is not a management.GitHubCall: %T", err)
-	}
-	if operation, status, requestID := call.GitHubCall(); operation != "create_installation_token" || status != 403 || requestID != "BEEF:7" {
-		t.Fatalf("GitHub call identity: %s %d %s", operation, status, requestID)
+	// Management classifies the settings page's failure by these fields.
+	var state *Error
+	if !errors.As(err, &state) || state.Operation != "create_installation_token" || state.HTTPStatus != 403 || state.GitHubRequestID != "BEEF:7" {
+		t.Fatalf("GitHub call identity: %#v", err)
 	}
 	records := logRecords(t, logs, "github_readiness_failed")
 	if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != "github_rejected" || records[0]["github_operation"] != "create_installation_token" || records[0]["github_status"] != float64(403) || records[0]["github_request_id"] != "BEEF:7" {
@@ -377,8 +369,8 @@ func TestInstallationCheckLogsGitHubWaitsAsWarnings(t *testing.T) {
 			logs := captureLogs(t)
 			p := &memoryParameters{values: map[string]string{PrivateKeyParameter: private}}
 			_, err := Client{HTTP: server.Client(), APIURL: server.URL}.InstallationCheck(p, 1, 2)(context.Background())
-			var state management.ReadinessFailure
-			if !errors.As(err, &state) || state.ReadinessReason() != test.reason || !strings.Contains(state.ReadinessAction(), test.action) || strings.Contains(err.Error(), "raw GitHub text") {
+			var state *Error
+			if !errors.As(err, &state) || state.Reason != test.reason || !strings.Contains(state.ReadinessAction(), test.action) || strings.Contains(err.Error(), "raw GitHub text") {
 				t.Fatalf("readiness state: %v", err)
 			}
 			records := logRecords(t, logs, "github_readiness_failed")

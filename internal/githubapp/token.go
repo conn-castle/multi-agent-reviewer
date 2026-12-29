@@ -23,6 +23,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
@@ -51,14 +52,11 @@ const (
 	maxTokenBytes    = 4096
 )
 
-var (
-	ownerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
-	repoPattern  = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9._-]{0,99}$`)
-)
+var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9._-]{0,99}$`)
 
 // ValidOwner reports whether owner is a valid GitHub user or organization name.
 func ValidOwner(owner string) bool {
-	return ownerPattern.MatchString(owner)
+	return identifier.ValidGitHubOwner(owner)
 }
 
 // ValidRepository reports whether name is a valid GitHub repository name

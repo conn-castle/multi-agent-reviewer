@@ -37,6 +37,8 @@
 | [cmd/browser-install](cmd/browser-install/)                 | Customer-AWS installation, update and ZIP migration worker                                       |
 | [cmd/package-browser-release](cmd/package-browser-release/) | Browser release artifact and manifest packager                                                   |
 | [internal/management](internal/management/)                 | GitHub sign-in, account connections, reviewer settings, access management                        |
+| [internal/githubonboarding](internal/githubonboarding/)     | Browser setup, GitHub App connection, installer workflow and GitHub readiness                    |
+| [internal/managementconfig](internal/managementconfig/)     | Dashboard sign-in configuration in Parameter Store, shared by setup and management               |
 | [internal/install](internal/install/)                       | Release validation, AWS checks, image copying, guarded installation/update                       |
 | [internal/prepare](internal/prepare/)                       | Trusted PR snapshot, checkout sanitization, diff and manifest                                    |
 | [internal/reviewer](internal/reviewer/)                     | Five native provider adapters and process/evidence handling                                      |
@@ -50,6 +52,7 @@
 | [internal/publish](internal/publish/)                       | Artifact revalidation, history, publication and reconciliation                                   |
 | [internal/postgres](internal/postgres/)                     | Embedded SQL schema, forward-only migrations, and transactional history                          |
 | [internal/artifacts](internal/artifacts/)                   | Immutable S3 upload and verified download                                                        |
+| [internal/resultframe](internal/resultframe/)               | Gzip and JSON framing shared by the stage result objects                                         |
 | [infrastructure](infrastructure/)                           | CDK stacks (`stack.ts` with `network`, `storage`, `tasks`, `workflow`, `management`, plus `lifecycle.ts` and `release.ts`), publisher template, and tests |
 | [website](website/)                                         | Public site, `/docs`, account workspace, licensing API, Stripe billing, and dashboard bundle     |
 | [schemas](schemas/)                                         | Versioned artifact and output contracts                                                          |
