@@ -6,6 +6,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as sqs from "aws-cdk-lib/aws-sqs";
+import { conditionalKeyPolicy, dynamoKeyStatement } from "./iam";
 import { GoFunction } from "./lambda-code";
 import { PREPARE_DESCRIPTION } from "./tasks";
 
@@ -123,47 +124,15 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
   });
   // AWS does not document the minimum for item writes; match the other lifecycle writers.
   // https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/encryption.usagenotes.html
-  const recorderKeyPolicy = new iam.Policy(
+  const recorderKeyPolicy = conditionalKeyPolicy(
     scope,
     "ReviewRecorderLifecycleKeyPolicy",
     {
       roles: [role],
-      statements: [
-        new iam.PolicyStatement({
-          actions: [
-            "kms:Decrypt",
-            "kms:Encrypt",
-            "kms:GenerateDataKey",
-            "kms:DescribeKey",
-          ],
-          resources: [props.lifecycleKey],
-          conditions: {
-            StringEquals: {
-              "kms:ViaService": `dynamodb.${scope.region}.amazonaws.com`,
-            },
-          },
-        }),
-      ],
+      keyArn: props.lifecycleKey,
+      hasKey: props.hasLifecycleKey,
+      statements: [dynamoKeyStatement(scope.region)],
     },
-  );
-  const recorderKeyCfnPolicy = recorderKeyPolicy.node
-    .defaultChild as iam.CfnPolicy;
-  const nilKmsKeyArn = scope.formatArn({
-    service: "kms",
-    resource: "key",
-    resourceName: "00000000-0000-0000-0000-000000000000",
-  });
-  recorderKeyCfnPolicy.addPropertyOverride(
-    "PolicyDocument.Statement.0.Effect",
-    cdk.Fn.conditionIf(props.hasLifecycleKey.logicalId, "Allow", "Deny"),
-  );
-  recorderKeyCfnPolicy.addPropertyOverride(
-    "PolicyDocument.Statement.0.Resource",
-    cdk.Fn.conditionIf(
-      props.hasLifecycleKey.logicalId,
-      props.lifecycleKey,
-      nilKmsKeyArn,
-    ),
   );
   const recorder = new GoFunction(scope, "ReviewRecorder", {
     role,
@@ -184,7 +153,7 @@ export function reviewRecorder(scope: cdk.Stack, props: RecorderProps) {
     },
   });
   (recorder.node.defaultChild as lambda.CfnFunction).addResourceDependency(
-    recorderKeyCfnPolicy,
+    recorderKeyPolicy,
   );
   new lambda.CfnEventSourceMapping(scope, "ReviewRecorderQueueMapping", {
     functionName: recorder.functionName,
