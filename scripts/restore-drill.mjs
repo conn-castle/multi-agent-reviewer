@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { hostname as osHostname } from "node:os";
 import {
@@ -13,6 +12,17 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
+import {
+  awsCLI,
+  createNotFoundHandlers,
+  defaultSleep,
+  getCallerIdentity,
+  listStackResources,
+  validateRegionAndAccount,
+  waitUntil,
+} from "./aws-cli.mjs";
+
+export { awsCLI };
 
 const APP_STACK = "MultiAgentReviewer";
 const DRILL_PREFIX = "mar-restore-drill-";
@@ -31,17 +41,7 @@ const SIGNAL_EXIT_CODES = {
   SIGTERM: 143,
 };
 
-const NOT_FOUND_CODES = new Set([
-  "ResourceNotFoundException",
-  "ResourceNotFound",
-  "DBClusterNotFound",
-  "DBClusterNotFoundFault",
-  "DBInstanceNotFound",
-  "DBInstanceNotFoundFault",
-  "DBClusterSnapshotNotFound",
-  "DBClusterSnapshotNotFoundFault",
-  "BackupNotFoundException",
-]);
+const { isNotFound, ignoreSyncNotFound } = createNotFoundHandlers(["BackupNotFoundException"]);
 
 const ALREADY_EXISTS_CODES = new Set([
   "DBClusterAlreadyExistsFault",
@@ -51,6 +51,7 @@ const ALREADY_EXISTS_CODES = new Set([
   "TableAlreadyExistsException",
 ]);
 
+const MAX_SIGNAL_RETRIES = 5;
 const SIGNAL_EXIT_CODE_SET = new Set(Object.values(SIGNAL_EXIT_CODES));
 
 const RETRYABLE_RDS_DELETE_CODES = new Set([
@@ -103,63 +104,6 @@ const TERMINAL_RESTORE_INSTANCE_STATES = new Set([
   "storage-full",
 ]);
 
-function defaultSleep(ms, signal) {
-  if (signal?.aborted) {
-    return Promise.reject(createAbortError(signal.reason));
-  }
-  return new Promise((resolvePromise, rejectPromise) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolvePromise();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      rejectPromise(createAbortError(signal.reason));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-function createAbortError(reason) {
-  const err = new Error(reason ? `Interrupted: ${reason}` : "Interrupted");
-  err.name = "AbortError";
-  return err;
-}
-
-export function awsCLI(args, { region, profile, maxAttempts = 2 } = {}) {
-  try {
-    const cliArgs = [...args, "--output", "json", "--no-cli-pager"];
-    if (region) cliArgs.push("--region", region);
-    if (profile) cliArgs.push("--profile", profile);
-    const raw = execFileSync("aws", cliArgs, {
-      encoding: "utf8",
-      timeout: 60000,
-      killSignal: "SIGKILL",
-      maxBuffer: 16 << 20,
-      env: {
-        ...process.env,
-        AWS_MAX_ATTEMPTS: String(maxAttempts),
-        AWS_CLI_AUTO_PROMPT: "off",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const trimmed = String(raw ?? "").trim();
-    return trimmed ? JSON.parse(trimmed) : {};
-  } catch (error) {
-    const stderr = String(error?.stderr ?? "");
-    const code = stderr.match(/An error occurred \(([A-Za-z0-9._-]+)\)/)?.[1];
-    const message = stderr.split("\n").find((line) => line.trim()) || error.message;
-    const err = new Error(
-      `AWS ${args[0]} ${args[1]} failed${code ? ` (${code})` : ""}: ${message}`,
-    );
-    err.awsCode = code;
-    err.stderr = stderr;
-    err.signal = error?.signal ?? null;
-    err.status = Number.isInteger(error?.status) ? error.status : null;
-    throw err;
-  }
-}
-
 function isSignalInterruptedError(error) {
   if (!error) return false;
   if (error.signal && Object.prototype.hasOwnProperty.call(SIGNAL_EXIT_CODES, error.signal)) {
@@ -168,34 +112,18 @@ function isSignalInterruptedError(error) {
   return Number.isInteger(error.status) && SIGNAL_EXIT_CODE_SET.has(error.status);
 }
 
-async function callWithSignalRetry(fn, deps, maxRetries = 5) {
-  for (let retry = 0; ; retry++) {
+async function callWithSignalRetry(fn, deps, budget = { remaining: MAX_SIGNAL_RETRIES }) {
+  for (;;) {
     try {
       return fn();
     } catch (error) {
-      if (isSignalInterruptedError(error) && retry < maxRetries) {
+      if (isSignalInterruptedError(error) && budget.remaining > 0) {
+        budget.remaining--;
         await deps.sleep(deps.waitIntervalMs);
         continue;
       }
       throw error;
     }
-  }
-}
-
-function isNotFound(error, ...extraPatterns) {
-  if (!error) return false;
-  if (error.awsCode && NOT_FOUND_CODES.has(error.awsCode)) return true;
-  const text = `${error.message ?? ""} ${error.stderr ?? ""}`;
-  if (error.awsCode === "ValidationError" && /does not exist/i.test(text)) return true;
-  return extraPatterns.some((pattern) => pattern.test(text));
-}
-
-function ignoreSyncNotFound(fn, ...extraPatterns) {
-  try {
-    return fn();
-  } catch (error) {
-    if (isNotFound(error, ...extraPatterns)) return null;
-    throw error;
   }
 }
 
@@ -227,16 +155,8 @@ function hasCloudFormationTag(tagMap) {
   return Object.keys(tagMap).some((key) => key.startsWith("aws:cloudformation:"));
 }
 
-function isDrillClusterId(id) {
+function isDrillResource(id) {
   return typeof id === "string" && id.startsWith(DRILL_PREFIX);
-}
-
-function isDrillInstanceId(id) {
-  return typeof id === "string" && id.startsWith(DRILL_PREFIX);
-}
-
-function isDrillTableName(name) {
-  return typeof name === "string" && name.startsWith(DRILL_PREFIX);
 }
 
 function expectedResourceNamesForDrillId(drillId) {
@@ -293,12 +213,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
   if (values.plan && values.execute) {
     throw new Error("Specify either --plan or --execute, not both");
   }
-  if (!values.region || !/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(values.region)) {
-    throw new Error("--region is required and must be a valid AWS region");
-  }
-  if (values.account !== undefined && !/^\d{12}$/.test(values.account)) {
-    throw new Error("--account must be a 12-digit AWS account ID");
-  }
+  validateRegionAndAccount(values);
   if (values["drill-id"] !== undefined) {
     if (
       !/^(?:[a-z0-9]|[a-z0-9](?:[a-z0-9]|-(?!-)){0,22}[a-z0-9])$/.test(values["drill-id"])
@@ -435,18 +350,8 @@ function discoverReceiptsFromDir(stateDir, { account, region, drillId, checkPidA
   return { recoverable, active };
 }
 
-function listStackResources(call, stackName) {
-  const resources = [];
-  let nextToken;
-  do {
-    const args = ["cloudformation", "list-stack-resources", "--stack-name", stackName];
-    if (nextToken) args.push("--next-token", nextToken);
-    const out = ignoreSyncNotFound(() => call(args));
-    if (!out) return [];
-    resources.push(...(out.StackResourceSummaries ?? []));
-    nextToken = out.NextToken;
-  } while (nextToken);
-  return resources;
+function listExistingStackResources(call, stackName) {
+  return ignoreSyncNotFound(() => listStackResources(call, stackName)) ?? [];
 }
 
 function collectLiveStackPhysicalIds(call) {
@@ -457,7 +362,7 @@ function collectLiveStackPhysicalIds(call) {
     "MarAssets",
     "MultiAgentReviewerSetup",
   ]) {
-    for (const r of listStackResources(call, stackName)) {
+    for (const r of listExistingStackResources(call, stackName)) {
       if (r.PhysicalResourceId) physicalIds.add(r.PhysicalResourceId);
     }
   }
@@ -465,7 +370,7 @@ function collectLiveStackPhysicalIds(call) {
 }
 
 function discoverLiveAppDefaults(call) {
-  const resources = listStackResources(call, APP_STACK);
+  const resources = listExistingStackResources(call, APP_STACK);
   const clusterIds = resources
     .filter((r) => r.ResourceType === "AWS::RDS::DBCluster" && r.PhysicalResourceId)
     .map((r) => r.PhysicalResourceId);
@@ -612,20 +517,6 @@ function buildCleanupCommand(options, stateFile, drillId) {
   return parts.join(" ");
 }
 
-async function waitUntil(checkFn, description, { sleep, signal, maxAttempts, intervalMs }) {
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (signal?.aborted) {
-      throw createAbortError(signal.reason);
-    }
-    const result = await checkFn();
-    if (result.done) return result.value;
-    if (attempt + 1 < maxAttempts) {
-      await sleep(intervalMs, signal);
-    }
-  }
-  throw new Error(`Timed out waiting for ${description}`);
-}
-
 function assertNoPreexistingDrillResources(call, { clusterId, writerId, tableName }) {
   const existingCluster = ignoreSyncNotFound(() =>
     call(["rds", "describe-db-clusters", "--db-cluster-identifier", clusterId]),
@@ -657,223 +548,6 @@ function assertNoPreexistingDrillResources(call, { clusterId, writerId, tableNam
   }
 }
 
-async function teardownDrillInstance(call, instanceId, liveIds, ownership, deps) {
-  if (!isDrillInstanceId(instanceId) || liveIds.has(instanceId)) {
-    throw new Error(`Refusing to delete non-drill or stack-owned DB instance: ${instanceId}`);
-  }
-
-  const maxAttempts = deps.maxTeardownWaitAttempts ?? deps.maxWaitAttempts;
-  let deletedRequested = false;
-  let signalRetries = 0;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    let out;
-    try {
-      out = ignoreSyncNotFound(() =>
-        call(["rds", "describe-db-instances", "--db-instance-identifier", instanceId]),
-      );
-    } catch (error) {
-      if (isSignalInterruptedError(error) && signalRetries < 5) {
-        signalRetries++;
-        attempt--;
-        await deps.sleep(deps.waitIntervalMs);
-        continue;
-      }
-      throw error;
-    }
-    const instance = out?.DBInstances?.[0];
-    if (!instance) {
-      return {
-        resource: instanceId,
-        type: "rds:db-instance",
-        status: attempt === 0 && !deletedRequested ? "absent" : "deleted",
-      };
-    }
-    const tagMap = normalizeTagMap(instance.TagList);
-    if (hasCloudFormationTag(tagMap)) {
-      throw new Error(`Refusing to delete CloudFormation-owned DB instance: ${instanceId}`);
-    }
-    if (!hasOwnedDrillTags(tagMap, ownership?.drillId)) {
-      throw new Error(
-        `Refusing to delete DB instance ${instanceId}: missing required restore-drill ownership tags`,
-      );
-    }
-
-    const status = String(instance.DBInstanceStatus ?? "").toLowerCase();
-    if (status === "deleting") {
-      deletedRequested = true;
-    } else if (!NON_DELETABLE_RDS_STATES.has(status) && !deletedRequested) {
-      try {
-        call([
-          "rds",
-          "delete-db-instance",
-          "--db-instance-identifier",
-          instanceId,
-          "--skip-final-snapshot",
-        ]);
-        deletedRequested = true;
-      } catch (error) {
-        if (isNotFound(error)) {
-          return { resource: instanceId, type: "rds:db-instance", status: "deleted" };
-        }
-        if (isSignalInterruptedError(error) && signalRetries < 5) {
-          signalRetries++;
-          attempt--;
-        } else if (!RETRYABLE_RDS_DELETE_CODES.has(error.awsCode)) {
-          throw error;
-        }
-      }
-    }
-    if (attempt + 1 < maxAttempts) {
-      await deps.sleep(deps.waitIntervalMs);
-    }
-  }
-
-  const finalCheck = await callWithSignalRetry(
-    () =>
-      ignoreSyncNotFound(() =>
-        call(["rds", "describe-db-instances", "--db-instance-identifier", instanceId]),
-      ),
-    deps,
-  );
-  if (!finalCheck?.DBInstances?.[0]) {
-    return { resource: instanceId, type: "rds:db-instance", status: "deleted" };
-  }
-  throw new Error(
-    `Timed out waiting for drill DB instance ${instanceId} to be deleted (last status: ${finalCheck.DBInstances[0].DBInstanceStatus})`,
-  );
-}
-
-async function teardownDrillCluster(call, clusterId, liveIds, ownership, deps) {
-  if (!isDrillClusterId(clusterId) || liveIds.has(clusterId)) {
-    throw new Error(`Refusing to delete non-drill or stack-owned DB cluster: ${clusterId}`);
-  }
-
-  const initialDesc = await callWithSignalRetry(
-    () =>
-      ignoreSyncNotFound(() =>
-        call(["rds", "describe-db-clusters", "--db-cluster-identifier", clusterId]),
-      ),
-    deps,
-  );
-  const initialCluster = initialDesc?.DBClusters?.[0];
-  if (!initialCluster) {
-    return { resource: clusterId, type: "rds:db-cluster", status: "absent", memberResults: [] };
-  }
-
-  const initialTagMap = normalizeTagMap(initialCluster.TagList);
-  if (hasCloudFormationTag(initialTagMap)) {
-    throw new Error(`Refusing to delete CloudFormation-owned DB cluster: ${clusterId}`);
-  }
-  if (!hasOwnedDrillTags(initialTagMap, ownership?.drillId)) {
-    throw new Error(
-      `Refusing to delete DB cluster ${clusterId}: missing required restore-drill ownership tags`,
-    );
-  }
-
-  const memberIds = (initialCluster.DBClusterMembers ?? [])
-    .map((m) => m?.DBInstanceIdentifier)
-    .filter(Boolean);
-  const memberResults = [];
-  for (const memberId of memberIds) {
-    memberResults.push(await teardownDrillInstance(call, memberId, liveIds, ownership, deps));
-  }
-
-  const maxAttempts = deps.maxTeardownWaitAttempts ?? deps.maxWaitAttempts;
-  let deleteRequested = false;
-  let signalRetries = 0;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    let desc;
-    try {
-      desc = ignoreSyncNotFound(() =>
-        call(["rds", "describe-db-clusters", "--db-cluster-identifier", clusterId]),
-      );
-    } catch (error) {
-      if (isSignalInterruptedError(error) && signalRetries < 5) {
-        signalRetries++;
-        attempt--;
-        await deps.sleep(deps.waitIntervalMs);
-        continue;
-      }
-      throw error;
-    }
-    const cluster = desc?.DBClusters?.[0];
-    if (!cluster) {
-      return { resource: clusterId, type: "rds:db-cluster", status: "deleted", memberResults };
-    }
-    const status = String(cluster.Status ?? "").toLowerCase();
-    if (status === "deleting") {
-      deleteRequested = true;
-    } else if (!NON_DELETABLE_RDS_STATES.has(status)) {
-      if (cluster.DeletionProtection) {
-        try {
-          call([
-            "rds",
-            "modify-db-cluster",
-            "--db-cluster-identifier",
-            clusterId,
-            "--no-deletion-protection",
-            "--apply-immediately",
-          ]);
-        } catch (error) {
-          if (isNotFound(error)) {
-            return { resource: clusterId, type: "rds:db-cluster", status: "deleted", memberResults };
-          }
-          if (isSignalInterruptedError(error) && signalRetries < 5) {
-            signalRetries++;
-            attempt--;
-          } else if (!RETRYABLE_RDS_DELETE_CODES.has(error.awsCode)) {
-            throw error;
-          }
-        }
-        // Re-describe on the next poll to confirm deletion protection is off before deleting.
-        if (attempt + 1 < maxAttempts) {
-          await deps.sleep(deps.waitIntervalMs);
-        }
-        continue;
-      }
-      if (!deleteRequested) {
-        try {
-          call([
-            "rds",
-            "delete-db-cluster",
-            "--db-cluster-identifier",
-            clusterId,
-            "--skip-final-snapshot",
-          ]);
-          deleteRequested = true;
-        } catch (error) {
-          if (isNotFound(error)) {
-            return { resource: clusterId, type: "rds:db-cluster", status: "deleted", memberResults };
-          }
-          if (isSignalInterruptedError(error) && signalRetries < 5) {
-            signalRetries++;
-            attempt--;
-          } else if (!RETRYABLE_RDS_DELETE_CODES.has(error.awsCode)) {
-            throw error;
-          }
-        }
-      }
-    }
-    if (attempt + 1 < maxAttempts) {
-      await deps.sleep(deps.waitIntervalMs);
-    }
-  }
-
-  const finalDesc = await callWithSignalRetry(
-    () =>
-      ignoreSyncNotFound(() =>
-        call(["rds", "describe-db-clusters", "--db-cluster-identifier", clusterId]),
-      ),
-    deps,
-  );
-  if (!finalDesc?.DBClusters?.[0]) {
-    return { resource: clusterId, type: "rds:db-cluster", status: "deleted", memberResults };
-  }
-  throw new Error(
-    `Timed out waiting for drill DB cluster ${clusterId} to be deleted (last status: ${finalDesc.DBClusters[0].Status})`,
-  );
-}
-
 function tableMatchesReceiptEvidence(table, evidenceList) {
   if (!Array.isArray(evidenceList) || evidenceList.length === 0) return false;
   return evidenceList.some((ev) => {
@@ -883,173 +557,162 @@ function tableMatchesReceiptEvidence(table, evidenceList) {
   });
 }
 
-async function teardownDrillTable(call, tableName, liveIds, ownership, deps) {
-  if (!isDrillTableName(tableName) || liveIds.has(tableName)) {
-    throw new Error(`Refusing to delete non-drill or stack-owned DynamoDB table: ${tableName}`);
+const INSTANCE = {
+  type: "rds:db-instance",
+  label: "DB instance",
+  status: "DBInstanceStatus",
+  describe: (call, id) =>
+    call(["rds", "describe-db-instances", "--db-instance-identifier", id])?.DBInstances?.[0],
+  remove: (call, id) =>
+    call(["rds", "delete-db-instance", "--db-instance-identifier", id, "--skip-final-snapshot"]),
+};
+
+const CLUSTER = {
+  type: "rds:db-cluster",
+  label: "DB cluster",
+  status: "Status",
+  describe: (call, id) =>
+    call(["rds", "describe-db-clusters", "--db-cluster-identifier", id])?.DBClusters?.[0],
+  protection: "DeletionProtection",
+  unprotect: (call, id) =>
+    call([
+      "rds",
+      "modify-db-cluster",
+      "--db-cluster-identifier",
+      id,
+      "--no-deletion-protection",
+      "--apply-immediately",
+    ]),
+  remove: (call, id) =>
+    call(["rds", "delete-db-cluster", "--db-cluster-identifier", id, "--skip-final-snapshot"]),
+};
+
+const TABLE = {
+  type: "dynamodb:table",
+  label: "DynamoDB table",
+  status: "TableStatus",
+  describe: (call, id) => call(["dynamodb", "describe-table", "--table-name", id])?.Table,
+  protection: "DeletionProtectionEnabled",
+  unprotect: (call, id) =>
+    call(["dynamodb", "update-table", "--table-name", id, "--no-deletion-protection-enabled"]),
+  remove: (call, id) => call(["dynamodb", "delete-table", "--table-name", id]),
+};
+
+function tableTags(call, table) {
+  if (!table.TableArn) return {};
+  const out = ignoreSyncNotFound(() =>
+    call(["dynamodb", "list-tags-of-resource", "--resource-arn", table.TableArn]),
+  );
+  return normalizeTagMap(out?.Tags);
+}
+
+function assertDrillOwnership(kind, id, tags, ownership, table) {
+  if (hasCloudFormationTag(tags)) {
+    throw new Error(`Refusing to delete CloudFormation-owned ${kind.label}: ${id}`);
+  }
+  if (hasOwnedDrillTags(tags, ownership?.drillId)) return;
+  if (table && tableMatchesReceiptEvidence(table, ownership?.tableEvidenceByName?.get(id))) return;
+  throw new Error(
+    `Refusing to delete ${kind.label} ${id}: missing required restore-drill ownership tags` +
+      (table ? " or matching backup receipt" : ""),
+  );
+}
+
+async function teardownDrillResource(kind, id, call, liveIds, ownership, deps) {
+  if (!isDrillResource(id) || liveIds.has(id)) {
+    throw new Error(`Refusing to delete non-drill or stack-owned ${kind.label}: ${id}`);
+  }
+  const describe = () => ignoreSyncNotFound(() => kind.describe(call, id));
+  const result = { resource: id, type: kind.type, status: "absent" };
+  if (kind === CLUSTER) {
+    result.memberResults = [];
+    const cluster = await callWithSignalRetry(describe, deps);
+    if (!cluster) return result;
+    assertDrillOwnership(kind, id, normalizeTagMap(cluster.TagList), ownership);
+    for (const member of cluster.DBClusterMembers ?? []) {
+      const memberId = member?.DBInstanceIdentifier;
+      if (memberId) {
+        result.memberResults.push(
+          await teardownDrillResource(INSTANCE, memberId, call, liveIds, ownership, deps),
+        );
+      }
+    }
   }
 
   const maxAttempts = deps.maxTeardownWaitAttempts ?? deps.maxWaitAttempts;
+  const signalBudget = { remaining: MAX_SIGNAL_RETRIES };
   let deleteRequested = false;
-  let signalRetries = 0;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    let desc;
-    try {
-      desc = ignoreSyncNotFound(() =>
-        call(["dynamodb", "describe-table", "--table-name", tableName]),
-      );
-    } catch (error) {
-      if (isSignalInterruptedError(error) && signalRetries < 5) {
-        signalRetries++;
-        attempt--;
-        await deps.sleep(deps.waitIntervalMs);
-        continue;
-      }
-      throw error;
+  // Retry the whole poll after a signal. A mutation may have succeeded before interruption.
+  const poll = (attempt) => {
+    const current = describe();
+    if (!current) {
+      return kind === CLUSTER || attempt > 0 ? "deleted" : "absent";
     }
-    const table = desc?.Table;
-    if (!table) {
-      return {
-        resource: tableName,
-        type: "dynamodb:table",
-        status: attempt === 0 && !deleteRequested ? "absent" : "deleted",
-      };
+    if (kind === INSTANCE) {
+      assertDrillOwnership(kind, id, normalizeTagMap(current.TagList), ownership);
     }
-
-    const status = String(table.TableStatus ?? "").toUpperCase();
-    if (status === "DELETING") {
+    const status = String(current[kind.status] ?? "").toLowerCase();
+    if (status === "deleting") {
       deleteRequested = true;
-    } else if (status !== "CREATING" && status !== "UPDATING" && !deleteRequested) {
-      let tagMap = {};
-      if (table.TableArn) {
-        try {
-          const tagOut = ignoreSyncNotFound(() =>
-            call(["dynamodb", "list-tags-of-resource", "--resource-arn", table.TableArn]),
-          );
-          tagMap = normalizeTagMap(tagOut?.Tags);
-        } catch (error) {
-          if (isSignalInterruptedError(error) && signalRetries < 5) {
-            signalRetries++;
-            attempt--;
-            await deps.sleep(deps.waitIntervalMs);
-            continue;
-          }
-          if (RETRYABLE_DDB_DELETE_CODES.has(error.awsCode)) {
-            if (attempt + 1 < maxAttempts) await deps.sleep(deps.waitIntervalMs);
-            continue;
-          }
-          throw error;
-        }
-      }
-      if (hasCloudFormationTag(tagMap)) {
-        throw new Error(`Refusing to delete CloudFormation-owned DynamoDB table: ${tableName}`);
-      }
-      const evidenceList = ownership?.tableEvidenceByName?.get(tableName) ?? [];
-      const restoreMatchesReceipt = tableMatchesReceiptEvidence(table, evidenceList);
-      if (!hasOwnedDrillTags(tagMap, ownership?.drillId) && !restoreMatchesReceipt) {
-        throw new Error(
-          `Refusing to delete DynamoDB table ${tableName}: missing required restore-drill ownership tags or matching backup receipt`,
-        );
-      }
+      return;
+    }
+    if (kind === TABLE) {
+      if (deleteRequested || status === "creating" || status === "updating") return;
+    } else if (NON_DELETABLE_RDS_STATES.has(status)) {
+      return;
+    }
 
-      if (table.DeletionProtectionEnabled) {
-        try {
-          call([
-            "dynamodb",
-            "update-table",
-            "--table-name",
-            tableName,
-            "--no-deletion-protection-enabled",
-          ]);
-        } catch (error) {
-          if (isNotFound(error)) {
-            return { resource: tableName, type: "dynamodb:table", status: "deleted" };
-          }
-          if (isSignalInterruptedError(error) && signalRetries < 5) {
-            signalRetries++;
-            attempt--;
-          } else if (!RETRYABLE_DDB_DELETE_CODES.has(error.awsCode)) {
-            throw error;
-          }
-        }
-        // Re-describe on the next poll to confirm deletion protection is off before deleting.
-        if (attempt + 1 < maxAttempts) {
-          await deps.sleep(deps.waitIntervalMs);
-        }
-        continue;
+    try {
+      if (kind === TABLE) {
+        assertDrillOwnership(kind, id, tableTags(call, current), ownership, current);
       }
-
-      try {
-        call(["dynamodb", "delete-table", "--table-name", tableName]);
+      // Confirm protection is off on a subsequent poll before deleting.
+      if (kind.protection && current[kind.protection]) {
+        kind.unprotect(call, id);
+      } else if (!deleteRequested) {
+        kind.remove(call, id);
         deleteRequested = true;
-      } catch (error) {
-        if (isNotFound(error)) {
-          return { resource: tableName, type: "dynamodb:table", status: "deleted" };
-        }
-        if (isSignalInterruptedError(error) && signalRetries < 5) {
-          signalRetries++;
-          attempt--;
-        } else if (!RETRYABLE_DDB_DELETE_CODES.has(error.awsCode)) {
-          throw error;
-        }
       }
+    } catch (error) {
+      if (isNotFound(error)) return "deleted";
+      const retryable = kind === TABLE ? RETRYABLE_DDB_DELETE_CODES : RETRYABLE_RDS_DELETE_CODES;
+      if (!retryable.has(error.awsCode)) throw error;
     }
-    if (attempt + 1 < maxAttempts) {
-      await deps.sleep(deps.waitIntervalMs);
-    }
-  }
+  };
 
-  const finalDesc = await callWithSignalRetry(
-    () =>
-      ignoreSyncNotFound(() =>
-        call(["dynamodb", "describe-table", "--table-name", tableName]),
-      ),
-    deps,
-  );
-  if (!finalDesc?.Table) {
-    return { resource: tableName, type: "dynamodb:table", status: "deleted" };
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const status = await callWithSignalRetry(() => poll(attempt), deps, signalBudget);
+    if (status) return { ...result, status };
+    if (attempt + 1 < maxAttempts) await deps.sleep(deps.waitIntervalMs);
   }
+  const last = await callWithSignalRetry(describe, deps);
+  if (!last) return { ...result, status: "deleted" };
   throw new Error(
-    `Timed out waiting for drill DynamoDB table ${tableName} to be deleted (last status: ${finalDesc.Table.TableStatus})`,
+    `Timed out waiting for drill ${kind.label} ${id} to be deleted (last status: ${last[kind.status]})`,
   );
 }
 
 async function runTeardownResources(call, targets, liveIds, ownership, deps, onProgress) {
   const results = [];
   const errors = [];
-
-  const record = (res, errMsg) => {
-    results.push(res);
-    if (errMsg) errors.push(errMsg);
-    if (onProgress) onProgress(res, errMsg);
-  };
-
-  for (const instanceId of targets.instances ?? []) {
-    try {
-      record(await teardownDrillInstance(call, instanceId, liveIds, ownership, deps), null);
-    } catch (error) {
-      const msg = error?.message ?? String(error);
-      record({ resource: instanceId, type: "rds:db-instance", status: "failed", error: msg }, msg);
+  for (const [kind, ids] of [
+    [INSTANCE, targets.instances],
+    [CLUSTER, targets.clusters],
+    [TABLE, targets.tables],
+  ]) {
+    for (const id of ids ?? []) {
+      let result;
+      try {
+        result = await teardownDrillResource(kind, id, call, liveIds, ownership, deps);
+      } catch (error) {
+        const message = error?.message ?? String(error);
+        errors.push(message);
+        result = { resource: id, type: kind.type, status: "failed", error: message };
+      }
+      results.push(result);
+      onProgress?.(result, result.error ?? null);
     }
   }
-
-  for (const clusterId of targets.clusters ?? []) {
-    try {
-      record(await teardownDrillCluster(call, clusterId, liveIds, ownership, deps), null);
-    } catch (error) {
-      const msg = error?.message ?? String(error);
-      record({ resource: clusterId, type: "rds:db-cluster", status: "failed", error: msg }, msg);
-    }
-  }
-
-  for (const tableName of targets.tables ?? []) {
-    try {
-      record(await teardownDrillTable(call, tableName, liveIds, ownership, deps), null);
-    } catch (error) {
-      const msg = error?.message ?? String(error);
-      record({ resource: tableName, type: "dynamodb:table", status: "failed", error: msg }, msg);
-    }
-  }
-
   return { results, errors };
 }
 
@@ -1154,7 +817,7 @@ function discoverLeftoverDrillResources(
       (Boolean(doc.dynamodbRestoreInitiated) ||
         Boolean(r.tableId) ||
         (doc.created ?? []).some((c) => c?.type === "dynamodb:table" && c?.resource === r.tableName));
-    if (r.tableName && isDrillTableName(r.tableName) && initiated) {
+    if (isDrillResource(r.tableName) && initiated) {
       const list = tableEvidenceByName.get(r.tableName) ?? [];
       list.push({
         receiptPath,
@@ -1177,6 +840,36 @@ function discoverLeftoverDrillResources(
     }
   }
 
+  function consider(targets, kind, id, tags, table) {
+    const skip = (reason) => {
+      targets.delete(id);
+      if (reason) skipped.push({ type: kind.type, resource: id, reason });
+      return false;
+    };
+    if (liveIds.has(id) || hasCloudFormationTag(tags)) return skip("stack-owned");
+    if (activeResourceNames.has(id) || activeDrillIds.has(tags[DRILL_ID_TAG_KEY])) {
+      return skip("active-drill");
+    }
+    if (!hasOwnedDrillTags(tags, effectiveDrillId)) {
+      if (table && conflictedTables.has(id)) {
+        unresolved.push({
+          type: kind.type,
+          resource: id,
+          reason: "conflicting-receipts",
+          receipts: conflictedTables.get(id),
+        });
+        return skip();
+      }
+      if (!table || !tableMatchesReceiptEvidence(table, tableEvidenceByName.get(id))) {
+        if (tags[DRILL_TAG_KEY] !== DRILL_TAG_VALUE) return skip("missing-drill-tag");
+        return skip(receiptResourceNames.has(id) ? "mismatched-or-missing-drill-id-tag" : null);
+      }
+    }
+    if (table && !drillIdMatchesFilter(effectiveDrillId, id, tags)) return skip();
+    targets.add(id);
+    return true;
+  }
+
   let clusterMarker;
   do {
     const args = ["rds", "describe-db-clusters"];
@@ -1184,35 +877,11 @@ function discoverLeftoverDrillResources(
     const out = call(args);
     for (const c of out?.DBClusters ?? []) {
       const id = c?.DBClusterIdentifier;
-      if (!isDrillClusterId(id)) continue;
-      const tagMap = normalizeTagMap(c.TagList);
-      if (liveIds.has(id) || hasCloudFormationTag(tagMap)) {
-        clusters.delete(id);
-        skipped.push({ type: "rds:db-cluster", resource: id, reason: "stack-owned" });
-        continue;
-      }
-      if (activeResourceNames.has(id) || activeDrillIds.has(tagMap[DRILL_ID_TAG_KEY])) {
-        clusters.delete(id);
-        skipped.push({ type: "rds:db-cluster", resource: id, reason: "active-drill" });
-        continue;
-      }
-      if (!hasOwnedDrillTags(tagMap, effectiveDrillId)) {
-        clusters.delete(id);
-        if (tagMap[DRILL_TAG_KEY] !== DRILL_TAG_VALUE) {
-          skipped.push({ type: "rds:db-cluster", resource: id, reason: "missing-drill-tag" });
-        } else if (receiptResourceNames.has(id)) {
-          skipped.push({
-            type: "rds:db-cluster",
-            resource: id,
-            reason: "mismatched-or-missing-drill-id-tag",
-          });
-        }
-        continue;
-      }
-      clusters.add(id);
+      if (!isDrillResource(id)) continue;
+      if (!consider(clusters, CLUSTER, id, normalizeTagMap(c.TagList))) continue;
       for (const member of c.DBClusterMembers ?? []) {
         const mId = member?.DBInstanceIdentifier;
-        if (mId && isDrillInstanceId(mId) && !liveIds.has(mId) && !activeResourceNames.has(mId)) {
+        if (isDrillResource(mId) && !liveIds.has(mId) && !activeResourceNames.has(mId)) {
           instances.add(mId);
         }
       }
@@ -1227,32 +896,7 @@ function discoverLeftoverDrillResources(
     const out = call(args);
     for (const i of out?.DBInstances ?? []) {
       const id = i?.DBInstanceIdentifier;
-      if (!isDrillInstanceId(id)) continue;
-      const tagMap = normalizeTagMap(i.TagList);
-      if (liveIds.has(id) || hasCloudFormationTag(tagMap)) {
-        instances.delete(id);
-        skipped.push({ type: "rds:db-instance", resource: id, reason: "stack-owned" });
-        continue;
-      }
-      if (activeResourceNames.has(id) || activeDrillIds.has(tagMap[DRILL_ID_TAG_KEY])) {
-        instances.delete(id);
-        skipped.push({ type: "rds:db-instance", resource: id, reason: "active-drill" });
-        continue;
-      }
-      if (!hasOwnedDrillTags(tagMap, effectiveDrillId)) {
-        instances.delete(id);
-        if (tagMap[DRILL_TAG_KEY] !== DRILL_TAG_VALUE) {
-          skipped.push({ type: "rds:db-instance", resource: id, reason: "missing-drill-tag" });
-        } else if (receiptResourceNames.has(id)) {
-          skipped.push({
-            type: "rds:db-instance",
-            resource: id,
-            reason: "mismatched-or-missing-drill-id-tag",
-          });
-        }
-        continue;
-      }
-      instances.add(id);
+      if (isDrillResource(id)) consider(instances, INSTANCE, id, normalizeTagMap(i.TagList));
     }
     instMarker = out?.Marker;
   } while (instMarker);
@@ -1263,79 +907,21 @@ function discoverLeftoverDrillResources(
     if (lastTable) args.push("--exclusive-start-table-name", lastTable);
     const out = call(args);
     for (const tname of out?.TableNames ?? []) {
-      if (!isDrillTableName(tname)) continue;
-      if (liveIds.has(tname)) {
-        tables.delete(tname);
-        skipped.push({ type: "dynamodb:table", resource: tname, reason: "stack-owned" });
+      if (!isDrillResource(tname)) continue;
+      if (liveIds.has(tname) || activeResourceNames.has(tname)) {
+        consider(tables, TABLE, tname, {});
         continue;
       }
-      if (activeResourceNames.has(tname)) {
-        tables.delete(tname);
-        skipped.push({ type: "dynamodb:table", resource: tname, reason: "active-drill" });
-        continue;
-      }
-      const desc = ignoreSyncNotFound(() =>
-        call(["dynamodb", "describe-table", "--table-name", tname]),
-      );
-      const table = desc?.Table;
-      const arn = table?.TableArn;
-      if (!arn) continue;
-
-      let tagMap = {};
+      const table = ignoreSyncNotFound(() => TABLE.describe(call, tname));
+      if (!table?.TableArn) continue;
+      let tags = {};
       try {
-        const tagOut = ignoreSyncNotFound(() =>
-          call(["dynamodb", "list-tags-of-resource", "--resource-arn", arn]),
-        );
-        tagMap = normalizeTagMap(tagOut?.Tags);
+        tags = tableTags(call, table);
       } catch (error) {
-        const status = String(table.TableStatus ?? "").toUpperCase();
-        if (status === "CREATING" && RETRYABLE_DDB_DELETE_CODES.has(error.awsCode)) {
-          tagMap = {};
-        } else {
-          throw error;
-        }
+        const creating = String(table.TableStatus ?? "").toUpperCase() === "CREATING";
+        if (!creating || !RETRYABLE_DDB_DELETE_CODES.has(error.awsCode)) throw error;
       }
-
-      if (hasCloudFormationTag(tagMap)) {
-        tables.delete(tname);
-        skipped.push({ type: "dynamodb:table", resource: tname, reason: "stack-owned" });
-        continue;
-      }
-      if (activeDrillIds.has(tagMap[DRILL_ID_TAG_KEY])) {
-        tables.delete(tname);
-        skipped.push({ type: "dynamodb:table", resource: tname, reason: "active-drill" });
-        continue;
-      }
-      if (conflictedTables.has(tname) && !hasOwnedDrillTags(tagMap, effectiveDrillId)) {
-        tables.delete(tname);
-        unresolved.push({
-          type: "dynamodb:table",
-          resource: tname,
-          reason: "conflicting-receipts",
-          receipts: conflictedTables.get(tname),
-        });
-        continue;
-      }
-      const evidenceList = tableEvidenceByName.get(tname) ?? [];
-      const matchesReceiptRestore = tableMatchesReceiptEvidence(table, evidenceList);
-      if (!hasOwnedDrillTags(tagMap, effectiveDrillId) && !matchesReceiptRestore) {
-        tables.delete(tname);
-        if (tagMap[DRILL_TAG_KEY] !== DRILL_TAG_VALUE) {
-          skipped.push({ type: "dynamodb:table", resource: tname, reason: "missing-drill-tag" });
-        } else if (receiptResourceNames.has(tname)) {
-          skipped.push({
-            type: "dynamodb:table",
-            resource: tname,
-            reason: "mismatched-or-missing-drill-id-tag",
-          });
-        }
-        continue;
-      }
-      if (!drillIdMatchesFilter(effectiveDrillId, tname, tagMap)) {
-        tables.delete(tname);
-        continue;
-      }
-      tables.add(tname);
+      consider(tables, TABLE, tname, tags, table);
     }
     lastTable = out?.LastEvaluatedTableName;
   } while (lastTable);
@@ -1368,16 +954,7 @@ export async function runRestoreDrill(options, deps = {}) {
   const call = (args, extra = {}) =>
     aws(args, { region: options.region, profile: options.profile, ...extra });
 
-  const identity = call(["sts", "get-caller-identity"]);
-  const account = identity?.Account;
-  if (!account) {
-    throw new Error("Could not determine AWS account ID from sts get-caller-identity");
-  }
-  if (options.account && account !== options.account) {
-    throw new Error(
-      `Connected AWS account ${account} does not match expected --account ${options.account}`,
-    );
-  }
+  const { Account: account } = getCallerIdentity(call, options.account);
 
   const liveIds = collectLiveStackPhysicalIds(call);
 
