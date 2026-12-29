@@ -104,8 +104,8 @@ const TERMINAL_RESTORE_INSTANCE_STATES = new Set([
   "storage-full",
 ]);
 
-function isSignalInterruptedError(error) {
-  if (!error) return false;
+function canRetrySignal(error, budget) {
+  if (!error || budget.remaining <= 0) return false;
   if (error.signal && Object.prototype.hasOwnProperty.call(SIGNAL_EXIT_CODES, error.signal)) {
     return true;
   }
@@ -117,7 +117,7 @@ async function callWithSignalRetry(fn, deps, budget = { remaining: MAX_SIGNAL_RE
     try {
       return fn();
     } catch (error) {
-      if (isSignalInterruptedError(error) && budget.remaining > 0) {
+      if (canRetrySignal(error, budget)) {
         budget.remaining--;
         await deps.sleep(deps.waitIntervalMs);
         continue;
@@ -675,6 +675,7 @@ async function teardownDrillResource(kind, id, call, liveIds, ownership, deps) {
       }
     } catch (error) {
       if (isNotFound(error)) return "deleted";
+      if (canRetrySignal(error, signalBudget)) throw error;
       const retryable = kind === TABLE ? RETRYABLE_DDB_DELETE_CODES : RETRYABLE_RDS_DELETE_CODES;
       if (!retryable.has(error.awsCode)) throw error;
     }

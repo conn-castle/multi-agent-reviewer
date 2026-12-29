@@ -81,7 +81,7 @@ export function awsCLI(args, { region, profile, maxAttempts = 2, useTimeout = fa
   }
 }
 
-export function createNotFoundHandlers(extraCodes) {
+export function createNotFoundHandlers(extraCodes = []) {
   const codes = new Set([
     "ResourceNotFoundException",
     "ResourceNotFound",

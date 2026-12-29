@@ -992,9 +992,10 @@ test("teardown retries signal-interrupted AWS calls (both error.signal and exit 
         }
         if (args[0] === "rds" && args[1] === "delete-db-cluster") {
           deleteCount++;
-          if (deleteCount === 1) {
+          if (deleteCount <= 2) {
             const err = new Error("AWS rds delete-db-cluster failed: SIGINT");
             err.signal = "SIGINT";
+            if (deleteCount === 2) err.awsCode = "InvalidDBClusterStateFault";
             throw err;
           }
         }
@@ -1019,12 +1020,13 @@ test("teardown retries signal-interrupted AWS calls (both error.signal and exit 
         log: () => {},
         registerSignals: () => () => {},
         waitIntervalMs: 0,
+        maxTeardownWaitAttempts: 1,
       },
     );
 
     assert.equal(result.status, "passed");
     assert.equal(fake.clusters.has("mar-restore-drill-sr1"), false);
-    assert.ok(deleteCount >= 2);
+    assert.equal(deleteCount, 3);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
