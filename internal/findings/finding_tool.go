@@ -3,18 +3,13 @@ package findings
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -49,29 +44,8 @@ type CodeSource struct {
 // UnmarshalJSON keeps source offsets as explicit input, rather than allowing
 // encoding/json to turn missing/null integers into zero or overwrite duplicates.
 func (r *CodeSource) UnmarshalJSON(raw []byte) error {
-	d := json.NewDecoder(bytes.NewReader(raw))
-	if token, err := d.Token(); err != nil || token != json.Delim('{') {
-		return fmt.Errorf("code source must be an object")
-	}
 	var parsed CodeSource
-	seen := map[string]bool{}
-	for d.More() {
-		token, err := d.Token()
-		key, ok := token.(string)
-		if err != nil || !ok {
-			return fmt.Errorf("code source field is invalid")
-		}
-		if seen[key] {
-			return fmt.Errorf("code source field %q appears more than once", key)
-		}
-		seen[key] = true
-		var value json.RawMessage
-		if err := d.Decode(&value); err != nil {
-			return fmt.Errorf("code source field %q is invalid: %w", key, err)
-		}
-		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			return fmt.Errorf("code source field %q must not be null", key)
-		}
+	seen, err := toolObject(raw, "code source", func(key string, value json.RawMessage) error {
 		var target *int
 		switch key {
 		case "start_index":
@@ -84,9 +58,10 @@ func (r *CodeSource) UnmarshalJSON(raw []byte) error {
 		if err := json.Unmarshal(value, target); err != nil {
 			return fmt.Errorf("code source field %q must be an integer", key)
 		}
-	}
-	if token, err := d.Token(); err != nil || token != json.Delim('}') {
-		return fmt.Errorf("code source object is incomplete")
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if !seen["start_index"] || !seen["end_index"] {
 		return fmt.Errorf("code source requires start_index and end_index")
@@ -119,33 +94,10 @@ const findingCommentLimitBytes = MaxInlineBodyBytes - PublicationReserveBytes
 
 const entryIDPrefix = "entry-"
 
-// toolError is the structured failure printed to the agent. Constraint names
-// the rule that failed; Conflicts lists entries the agent must inspect.
-type toolError struct {
-	Constraint string   `json:"constraint"`
-	Message    string   `json:"error"`
-	Conflicts  []string `json:"conflicts,omitempty"`
-}
-
-func (e *toolError) Error() string { return e.Message }
-
-func rejected(constraint, format string, args ...any) *toolError {
-	return &toolError{Constraint: constraint, Message: fmt.Sprintf(format, args...)}
-}
-
 // RunFindingTool runs the provider-neutral local CLI. Input and state paths are
 // supplied by MAR for this isolated call, not selected by the agent's arguments.
 func RunFindingTool(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
-	if err := runFindingTool(args, stdin, stdout, getenv); err != nil {
-		failure := &toolError{Constraint: "session", Message: reviewer.FailureMessage(err)}
-		errors.As(err, &failure)
-		_ = json.NewEncoder(stdout).Encode(struct {
-			OK bool `json:"ok"`
-			*toolError
-		}{false, failure})
-		return 1
-	}
-	return 0
+	return toolExit(stdout, runFindingTool(args, stdin, stdout, getenv))
 }
 
 func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(string) string) error {
@@ -164,13 +116,11 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 			return rejected("usage", "%s takes no arguments; run reviewer findings --help for the contract", args[0])
 		}
 	case "remove":
-		fs := flag.NewFlagSet("findings remove", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		id := fs.String("id", "", "accepted entry ID")
-		if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 || *id == "" {
+		var ok bool
+		removeID, ok = toolID(args)
+		if !ok {
 			return rejected("usage", "remove requires --id ID from reviewer findings list")
 		}
-		removeID = *id
 	default:
 		return rejected("usage", "unknown command %q; use add, list, remove, or finish", args[0])
 	}
@@ -188,37 +138,29 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 	validator := findingValidator{source: source}
 	var input []byte
 	if args[0] == "add" {
-		input, err = io.ReadAll(io.LimitReader(stdin, ModelInputLimitBytes+1))
+		input, err = toolInput(stdin, ModelInputLimitBytes)
 		if err != nil {
-			return rejected("input", "cannot read stdin")
+			return err
 		}
-		if len(input) > ModelInputLimitBytes {
-			return rejected("input", "stdin exceeds %d bytes", ModelInputLimitBytes)
-		}
+		defer zero(input)
 	}
-	lock, err := os.OpenFile(statePath+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	state := toolState{path: statePath, kind: "finding"}
+	unlock, err := state.lock()
 	if err != nil {
-		return rejected("session", "cannot lock finding state")
+		return err
 	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return rejected("session", "cannot lock finding state")
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer unlock()
 	doc := FindingDocument{Version: NormalizationSchemaVersion, SourceSHA256: sha256Hex(source), NextID: 1, Selections: []FindingSelection{}}
-	if _, err := os.Lstat(statePath); err == nil {
-		raw, err := readBoundedFile(statePath, OutputLimitBytes, "finding state")
-		if err != nil {
-			return rejected("state", "%s", reviewer.FailureMessage(err))
-		}
+	if err := state.load(func(raw []byte) error {
 		if err := strictFindingJSON(raw, &doc); err != nil {
 			return rejected("state", "saved finding state is invalid and was not changed")
 		}
 		if err := validator.validateDocument(doc, false); err != nil {
 			return rejected("state", "saved finding state is invalid and was not changed: %s", reviewer.FailureMessage(err))
 		}
-	} else if !os.IsNotExist(err) {
-		return rejected("session", "cannot inspect finding state")
+		return nil
+	}); err != nil {
+		return err
 	}
 	var response map[string]any
 	switch args[0] {
@@ -256,25 +198,8 @@ func runFindingTool(args []string, stdin io.Reader, stdout io.Writer, getenv fun
 	if err := validator.validateDocument(doc, false); err != nil {
 		return rejected("state", "%s", reviewer.FailureMessage(err))
 	}
-	body, err := json.Marshal(doc)
-	if err != nil || len(body) > OutputLimitBytes {
-		return rejected("state", "finding state would exceed %d bytes", OutputLimitBytes)
-	}
-	if reviewer.ContainsCredential(body) || credentialInModelJSON(body) {
-		return rejected("credential", "submission appears to contain a credential; remove it from comment, reason, path, or quote")
-	}
-	file, err := os.CreateTemp(filepath.Dir(statePath), ".findings-")
-	if err != nil {
-		return rejected("session", "cannot write finding state")
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(body)
-	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil {
-		return rejected("session", "cannot write finding state")
-	}
-	if err := os.Rename(file.Name(), statePath); err != nil {
-		return rejected("session", "cannot publish finding state")
+	if err := state.save(doc); err != nil {
+		return err
 	}
 	return writeToolResponse(stdout, response)
 }
@@ -335,30 +260,9 @@ func decodeAddRequest(raw []byte) (FindingSelection, string, error) {
 	if !utf8.Valid(raw) {
 		return invalid("stdin is not valid UTF-8")
 	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	if token, err := d.Token(); err != nil || token != json.Delim('{') {
-		return invalid("stdin must be one JSON object; run reviewer findings --help for examples")
-	}
 	var entry FindingSelection
 	var body string
-	seen := map[string]bool{}
-	for d.More() {
-		token, err := d.Token()
-		key, ok := token.(string)
-		if err != nil || !ok {
-			return invalid("stdin must be one JSON object")
-		}
-		if seen[key] {
-			return invalid("field %q appears more than once", key)
-		}
-		seen[key] = true
-		var value json.RawMessage
-		if err := d.Decode(&value); err != nil {
-			return invalid("field %q is not valid JSON", key)
-		}
-		if string(value) == "null" {
-			return invalid("field %q must not be null; omit optional fields instead", key)
-		}
+	seen, err := toolObject(raw, "stdin", func(key string, value json.RawMessage) error {
 		var target any
 		expected := "a string"
 		switch key {
@@ -385,22 +289,20 @@ func decodeAddRequest(raw []byte) (FindingSelection, string, error) {
 		case "code_sources":
 			target, expected = &entry.CodeSources, "an array of source byte ranges"
 		default:
-			return invalid("unknown field %q; allowed fields are kind, start_index, end_index, body, comment, reason, path, line, side, quote, code_sources", key)
+			return fmt.Errorf("unknown field %q; allowed fields are kind, start_index, end_index, body, comment, reason, path, line, side, quote, code_sources", key)
 		}
 		// encoding/json rejects fractions, exponents and overflow for int.
 		decodeErr := json.Unmarshal(value, target)
 		if decodeErr != nil {
 			if key == "code_sources" {
-				return invalid("field %q: %s", key, decodeErr)
+				return fmt.Errorf("field %q: %s", key, decodeErr)
 			}
-			return invalid("field %q must be %s", key, expected)
+			return fmt.Errorf("field %q must be %s", key, expected)
 		}
-	}
-	if token, err := d.Token(); err != nil || token != json.Delim('}') {
-		return invalid("stdin must be one JSON object")
-	}
-	if _, err := d.Token(); err != io.EOF {
-		return invalid("stdin must contain exactly one JSON object; remove trailing data")
+		return nil
+	})
+	if err != nil {
+		return invalid("%s", err)
 	}
 	for _, key := range []string{"kind", "start_index", "end_index", "body"} {
 		if !seen[key] {
@@ -646,12 +548,6 @@ func listEntries(doc FindingDocument) []listedEntry {
 		out = append(out, listedEntry{e, sameRange(doc.Selections, e)})
 	}
 	return out
-}
-
-func writeToolResponse(stdout io.Writer, response map[string]any) error {
-	encoder := json.NewEncoder(stdout)
-	encoder.SetEscapeHTML(false)
-	return encoder.Encode(response)
 }
 
 type sourceGap struct {

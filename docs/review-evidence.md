@@ -876,11 +876,11 @@ because they hold no findings without a new read:
 - the review detail page when the consolidation evidence cannot be read, where it
   falls back to listing each inline comment, shown without the line.
 
-`reviewoutput.Revalidate`, `reviewoutput.Canonicalize` and `publish.Render` know no
-attempt and accept no line. The offline diagnostics script verifies the
-consolidated output's size and digest and never displays its content. The
-finding tool still rejects the prefix in a reviewer's comment: the line is
-written by MAR, never by a model.
+`findings.RevalidateAttempt` with an empty `findings.Attribution` and
+`publish.Render` both reject attribution lines. The offline diagnostics script
+verifies the consolidated output's size and digest and never displays its content.
+The finding tool still rejects the prefix in a reviewer's comment because
+only MAR writes the line.
 
 The receipt that joins GitHub comment IDs to these findings belongs to the
 later response stage; this release writes no receipt.
@@ -1115,7 +1115,7 @@ qualification of that lifecycle and its synthetic-provider limitations.
 ### Normalize and Consolidate startup failure recovery
 
 Normalize and Consolidate each allow one startup retry per stage. MAR waits
-one second, then continues the same Agent Layer 1.14.2 handle with the same
+one second, then continues the same Agent Layer 1.14.3 handle with the same
 prompt when enough stage deadline remains for the 30-second launch publication
 bound and at least three seconds of work, and when the retry fits in the call
 log budget. Launch publication keeps its existing uncancellable 30-second bound

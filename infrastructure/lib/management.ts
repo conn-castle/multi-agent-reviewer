@@ -15,6 +15,7 @@ import * as scheduler from "aws-cdk-lib/aws-scheduler";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as ssm from "aws-cdk-lib/aws-ssm";
+import { conditionalKeyPolicy, grantEcsRunTaskSync } from "./iam";
 import { GoFunction, type LambdaPackage } from "./lambda-code";
 import { createAuthTable, createHistoryReaderSecret } from "./storage";
 import type { ImageTarget } from "./stack";
@@ -109,26 +110,9 @@ export function createManagement(
         assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
       },
     );
-    props.authTasks[provider].definition.grantRun(connectionRole);
-    connectionRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["events:PutTargets", "events:PutRule", "events:DescribeRule"],
-        resources: [
-          scope.formatArn({
-            service: "events",
-            resource: "rule",
-            resourceName: "StepFunctionsGetEventsForECSTaskRule",
-          }),
-        ],
-      }),
-    );
-    connectionRole.addToPrincipalPolicy(
-      new iam.PolicyStatement({
-        actions: ["ecs:DescribeTasks", "ecs:StopTask"],
-        resources: ["*"],
-        conditions: { ArnEquals: { "ecs:cluster": props.cluster.clusterArn } },
-      }),
-    );
+    grantEcsRunTaskSync(connectionRole, props.cluster, [
+      props.authTasks[provider],
+    ]);
     const connectionTask = ecsTask(
       scope,
       `${capitalize(provider)}ConnectionLogin`,
@@ -437,39 +421,13 @@ export function createManagement(
       ],
     }),
   );
-  const historyReaderKeyPolicy = new iam.Policy(
-    scope,
-    "HistoryReaderLifecycleKeyPolicy",
-    {
-      roles: [historyReaderProvisioner.role!],
-      statements: [
-        new iam.PolicyStatement({
-          actions: ["kms:Decrypt"],
-          resources: [lifecycleKey],
-        }),
-      ],
-    },
-  );
-  const historyReaderKeyCfnPolicy = historyReaderKeyPolicy.node
-    .defaultChild as iam.CfnPolicy;
-  const nilKmsKeyArn = scope.formatArn({
-    service: "kms",
-    resource: "key",
-    resourceName: "00000000-0000-0000-0000-000000000000",
+  conditionalKeyPolicy(scope, "HistoryReaderLifecycleKeyPolicy", {
+    roles: [historyReaderProvisioner.role!],
+    keyArn: lifecycleKey,
+    hasKey: hasLifecycleKey,
+    statements: [{ actions: ["kms:Decrypt"] }],
+    dependents: [historyReader.node.defaultChild as cdk.CfnResource],
   });
-  historyReaderKeyCfnPolicy.addPropertyOverride(
-    "PolicyDocument.Statement.0.Effect",
-    cdk.Fn.conditionIf(hasLifecycleKey.logicalId, "Allow", "Deny"),
-  );
-  historyReaderKeyCfnPolicy.addPropertyOverride(
-    "PolicyDocument.Statement.0.Resource",
-    cdk.Fn.conditionIf(hasLifecycleKey.logicalId, lifecycleKey, nilKmsKeyArn),
-  );
-  // Keep HistoryReaderLifecycleKeyPolicy unconditional (conditioning only its KMS
-  // statement) so keyless installs never skip Custom::HistoryReader via DependsOn.
-  (historyReader.node.defaultChild as cdk.CfnResource).addResourceDependency(
-    historyReaderKeyCfnPolicy,
-  );
   const management = new GoFunction(scope, "Management", {
     code: props.lambdaCode.management,
     memorySize: 128,
@@ -829,7 +787,6 @@ export function createManagement(
       "MAR_CATALOG_IMAGE_DIGEST",
       props.imageDigests[provider],
     );
-    task.definition.grantRun(catalogRole);
     const grantCatalog = (
       role: iam.IGrantable,
       actions: string[],
@@ -915,25 +872,7 @@ export function createManagement(
       End: true,
     };
   }
-  catalogRole.addToPrincipalPolicy(
-    new iam.PolicyStatement({
-      actions: ["events:PutTargets", "events:PutRule", "events:DescribeRule"],
-      resources: [
-        scope.formatArn({
-          service: "events",
-          resource: "rule",
-          resourceName: "StepFunctionsGetEventsForECSTaskRule",
-        }),
-      ],
-    }),
-  );
-  catalogRole.addToPrincipalPolicy(
-    new iam.PolicyStatement({
-      actions: ["ecs:DescribeTasks", "ecs:StopTask"],
-      resources: ["*"],
-      conditions: { ArnEquals: { "ecs:cluster": props.cluster.clusterArn } },
-    }),
-  );
+  grantEcsRunTaskSync(catalogRole, props.cluster, catalogTasks);
   const catalogMachine = new sfn.StateMachine(scope, "ModelCatalogMachine", {
     role: catalogRole,
     stateMachineType: sfn.StateMachineType.STANDARD,

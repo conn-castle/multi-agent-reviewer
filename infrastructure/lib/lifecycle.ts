@@ -13,6 +13,7 @@ import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
+import { conditionalKeyPolicy } from "./iam";
 import { GO_FUNCTION, LAMBDA_CODE_PREFIX, lambdaCodeKey } from "./lambda-code";
 import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
 import { parseFunctionUrlConcurrencyCap } from "./release";
@@ -293,43 +294,23 @@ export class LifecycleStack extends cdk.Stack {
       worker = fn("PhaseWorker", "lifecycle-worker", 840),
       failure = fn("Failure", "lifecycle-failure", 840),
       replay = fn("Replay", "lifecycle-replay", 300);
-    const fnLegacyKeyPolicy = new iam.Policy(
-      this,
-      "LifecycleFunctionsLegacyKeyPolicy",
-      {
-        roles: [http.role, worker.role, failure.role, replay.role],
-        statements: [
-          new iam.PolicyStatement({
-            actions: [
-              "kms:Decrypt",
-              "kms:Encrypt",
-              "kms:ReEncrypt*",
-              "kms:GenerateDataKey*",
-              "kms:DescribeKey",
-            ],
-            resources: [key.keyArn],
-          }),
-        ],
-      },
-    );
-    const fnLegacyKeyCfnPolicy = fnLegacyKeyPolicy.node
-      .defaultChild as iam.CfnPolicy;
-    const nilKmsKeyArn = arn("kms", "key/00000000-0000-0000-0000-000000000000");
-    fnLegacyKeyCfnPolicy.addPropertyOverride(
-      "PolicyDocument.Statement.0.Effect",
-      cdk.Fn.conditionIf(hasLegacyRecoveryKey.logicalId, "Allow", "Deny"),
-    );
-    fnLegacyKeyCfnPolicy.addPropertyOverride(
-      "PolicyDocument.Statement.0.Resource",
-      cdk.Fn.conditionIf(
-        hasLegacyRecoveryKey.logicalId,
-        key.keyArn,
-        nilKmsKeyArn,
-      ),
-    );
-    for (const fnItem of [http, worker, failure, replay]) {
-      fnItem.f.addResourceDependency(fnLegacyKeyCfnPolicy);
-    }
+    const legacyKey = { keyArn: key.keyArn, hasKey: hasLegacyRecoveryKey };
+    const keyUsage = {
+      actions: [
+        "kms:Decrypt",
+        "kms:Encrypt",
+        "kms:ReEncrypt*",
+        "kms:GenerateDataKey*",
+        "kms:DescribeKey",
+      ],
+    };
+    const functions = [http, worker, failure, replay];
+    conditionalKeyPolicy(this, "LifecycleFunctionsLegacyKeyPolicy", {
+      ...legacyKey,
+      roles: functions.map((item) => item.role),
+      statements: [keyUsage],
+      dependents: functions.map((item) => item.f),
+    });
     const machineArn = arn(
       "states",
       "stateMachine:MultiAgentReviewerLifecycle",
@@ -904,46 +885,17 @@ export class LifecycleStack extends cdk.Stack {
         ),
       ],
     });
-    const backupLegacyKeyPolicy = new iam.Policy(
-      this,
-      "AWSBackupRoleLegacyKeyPolicy",
-      {
-        roles: [backupRole],
-        statements: [
-          new iam.PolicyStatement({
-            actions: [
-              "kms:Decrypt",
-              "kms:Encrypt",
-              "kms:ReEncrypt*",
-              "kms:GenerateDataKey*",
-              "kms:DescribeKey",
-            ],
-            resources: [key.keyArn],
-          }),
-          new iam.PolicyStatement({
-            actions: ["kms:CreateGrant", "kms:DescribeKey"],
-            resources: [key.keyArn],
-            conditions: { Bool: { "kms:GrantIsForAWSResource": "true" } },
-          }),
-        ],
-      },
-    );
-    const backupLegacyKeyCfnPolicy = backupLegacyKeyPolicy.node
-      .defaultChild as iam.CfnPolicy;
-    for (const stmtIdx of [0, 1]) {
-      backupLegacyKeyCfnPolicy.addPropertyOverride(
-        `PolicyDocument.Statement.${stmtIdx}.Effect`,
-        cdk.Fn.conditionIf(hasLegacyRecoveryKey.logicalId, "Allow", "Deny"),
-      );
-      backupLegacyKeyCfnPolicy.addPropertyOverride(
-        `PolicyDocument.Statement.${stmtIdx}.Resource`,
-        cdk.Fn.conditionIf(
-          hasLegacyRecoveryKey.logicalId,
-          key.keyArn,
-          nilKmsKeyArn,
-        ),
-      );
-    }
+    conditionalKeyPolicy(this, "AWSBackupRoleLegacyKeyPolicy", {
+      ...legacyKey,
+      roles: [backupRole],
+      statements: [
+        keyUsage,
+        {
+          actions: ["kms:CreateGrant", "kms:DescribeKey"],
+          conditions: { Bool: { "kms:GrantIsForAWSResource": "true" } },
+        },
+      ],
+    });
     worker.f.addPropertyOverride(
       "Environment.Variables.MAR_BACKUP_ROLE",
       backupRole.roleArn,
@@ -1583,37 +1535,19 @@ export class LifecycleStack extends cdk.Stack {
     );
     // CloudFormation's AWS::KMS::Key handler reads these. The role cannot
     // change the key's policy, tags or state.
-    const deploymentLegacyKeyPolicy = new iam.Policy(
-      this,
-      "DeploymentRoleLegacyKeyPolicy",
-      {
-        roles: [deploymentRole],
-        statements: [
-          new iam.PolicyStatement({
-            actions: [
-              "kms:GetKeyPolicy",
-              "kms:GetKeyRotationStatus",
-              "kms:ListResourceTags",
-            ],
-            resources: [key.keyArn],
-          }),
-        ],
-      },
-    );
-    const deploymentLegacyKeyCfnPolicy = deploymentLegacyKeyPolicy.node
-      .defaultChild as iam.CfnPolicy;
-    deploymentLegacyKeyCfnPolicy.addPropertyOverride(
-      "PolicyDocument.Statement.0.Effect",
-      cdk.Fn.conditionIf(hasLegacyRecoveryKey.logicalId, "Allow", "Deny"),
-    );
-    deploymentLegacyKeyCfnPolicy.addPropertyOverride(
-      "PolicyDocument.Statement.0.Resource",
-      cdk.Fn.conditionIf(
-        hasLegacyRecoveryKey.logicalId,
-        key.keyArn,
-        nilKmsKeyArn,
-      ),
-    );
+    conditionalKeyPolicy(this, "DeploymentRoleLegacyKeyPolicy", {
+      ...legacyKey,
+      roles: [deploymentRole],
+      statements: [
+        {
+          actions: [
+            "kms:GetKeyPolicy",
+            "kms:GetKeyRotationStatus",
+            "kms:ListResourceTags",
+          ],
+        },
+      ],
+    });
     worker.role.addToPolicy(
       new iam.PolicyStatement({
         actions: ["iam:PassRole"],

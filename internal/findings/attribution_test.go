@@ -142,9 +142,9 @@ func TestRevalidateRejectsEveryOtherReservedText(t *testing.T) {
 			}
 		})
 	}
-	// Without an attempt, Revalidate keeps main's rule: no reserved text.
-	if _, err := Revalidate(storedOutput(t, "Summary.", line+"\n"+testContent)); err == nil || reviewer.FailureMessage(err) != sentinelMessage {
-		t.Fatalf("Revalidate accepted an attribution line: %v", err)
+	// Without an attempt, RevalidateAttempt keeps main's rule: no reserved text.
+	if _, err := RevalidateAttempt(storedOutput(t, "Summary.", line+"\n"+testContent), Attribution{}); err == nil || reviewer.FailureMessage(err) != sentinelMessage {
+		t.Fatalf("RevalidateAttempt accepted an attribution line: %v", err)
 	}
 }
 
@@ -162,7 +162,7 @@ func TestRevalidateWithoutTheLineIsUnchanged(t *testing.T) {
 		"   ":                                                                             "normalizer output: invalid_output: inline comment body is required",
 	} {
 		raw := storedOutput(t, "Summary.", body)
-		_, plain := Revalidate(raw)
+		_, plain := RevalidateAttempt(raw, Attribution{})
 		_, held := RevalidateAttempt(raw, testAttribution())
 		for _, err := range []error{plain, held} {
 			if err == nil && want != "" {

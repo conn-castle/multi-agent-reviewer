@@ -18,7 +18,7 @@ import (
 func TestCreateInlineOnlyKeepsSingleCall(t *testing.T) {
 	t.Parallel()
 	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment, InlineComments: []findings.InlineComment{{Path: "README", Line: 1, Side: findings.SideRight, Body: "Rename this."}}}
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestCreateReportsStringArrayDiagnostics(t *testing.T) {
 		Event:           findings.EventComment,
 		InlineComments:  []findings.InlineComment{{Body: "x", Path: "file.go", Line: 1, Side: findings.SideRight}},
 	}
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestFindMarkerRejectsDuplicateMarkedReviews(t *testing.T) {
 
 func TestCreateRejectsReviewByAnotherLoginButReportsIt(t *testing.T) {
 	t.Parallel()
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestReviewListingAuthenticationFailures(t *testing.T) {
 
 func TestCreateMapsRejectedPostStatus(t *testing.T) {
 	t.Parallel()
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
 	if err != nil {
 		t.Fatal(err)
 	}

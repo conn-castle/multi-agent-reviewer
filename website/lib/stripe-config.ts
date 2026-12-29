@@ -1,3 +1,4 @@
+import { awsOptions } from "./aws-clients.ts";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import Stripe from "stripe";
 import { AccountError } from "./account.ts";
@@ -13,14 +14,6 @@ type CachedSecret = {
   until: number;
 };
 
-let stripeKeyCache: CachedSecret | undefined;
-let stripeKeyUnavailableUntil = 0;
-let stripeKeyLoading: Promise<string> | undefined;
-
-let webhookSecretCache: CachedSecret | undefined;
-let webhookSecretUnavailableUntil = 0;
-let webhookSecretLoading: Promise<string> | undefined;
-
 let cachedClient: { key: string; client: Stripe } | undefined;
 
 const validStripeSecret = (value: unknown): value is string =>
@@ -35,30 +28,19 @@ const validPriceId = (value: unknown): value is string =>
 const validPortalConfigurationId = (value: unknown): value is string =>
   typeof value === "string" && /^bpc_[A-Za-z0-9]+$/.test(value);
 
-export function resetStripeConfigCaches() {
-  stripeKeyCache = undefined;
-  stripeKeyUnavailableUntil = 0;
-  stripeKeyLoading = undefined;
-  webhookSecretCache = undefined;
-  webhookSecretUnavailableUntil = 0;
-  webhookSecretLoading = undefined;
-  cachedClient = undefined;
-}
+type SecretKind = "stripe_secret" | "stripe_webhook_secret";
+type SecretValidator = (value: unknown) => value is string;
 
 async function loadSsmSecureString(
   parameter: string,
   region: string,
-  kind: "stripe_secret" | "stripe_webhook_secret",
-  validate: (value: unknown) => value is string,
+  kind: SecretKind,
+  validate: SecretValidator,
 ): Promise<string> {
   let client: SSMClient | undefined;
   let operation = "configure_client";
   try {
-    client = new SSMClient({
-      region,
-      maxAttempts: 2,
-      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-    });
+    client = new SSMClient(awsOptions(region));
     operation = "read_parameter";
     const result = await client.send(
       new GetParameterCommand({
@@ -93,105 +75,75 @@ async function loadSsmSecureString(
   }
 }
 
-export async function loadStripeSecretKey(): Promise<string> {
-  const direct = process.env.MAR_STRIPE_SECRET_KEY;
-  if (direct) {
-    if (!validStripeSecret(direct)) {
-      throw new Error("Configured MAR_STRIPE_SECRET_KEY is invalid.");
+function secretLoader(
+  kind: SecretKind,
+  label: string,
+  directEnv: string,
+  parameterEnv: string,
+  validate: SecretValidator,
+) {
+  let cache: CachedSecret | undefined;
+  let unavailableUntil = 0;
+  let loading: Promise<string> | undefined;
+
+  return async (): Promise<string> => {
+    const direct = process.env[directEnv];
+    if (direct) {
+      if (!validate(direct))
+        throw new Error(`Configured ${directEnv} is invalid.`);
+      return direct;
     }
-    return direct;
-  }
-  const parameter = process.env.MAR_STRIPE_SECRET_PARAMETER;
-  const region = process.env.MAR_AWS_REGION;
-  if (!parameter?.startsWith("/") || !region) {
-    throw new Error("Stripe billing secret is not configured.");
-  }
-  const now = Date.now();
-  if (
-    stripeKeyCache &&
-    stripeKeyCache.parameter === parameter &&
-    stripeKeyCache.region === region &&
-    stripeKeyCache.until > now
-  ) {
-    return stripeKeyCache.value;
-  }
-  if (now < stripeKeyUnavailableUntil) {
-    throw new Error("Stripe billing secret is temporarily unavailable.");
-  }
-  stripeKeyLoading ??= loadSsmSecureString(
-    parameter,
-    region,
-    "stripe_secret",
-    validStripeSecret,
-  )
-    .then((value) => {
-      stripeKeyCache = {
-        parameter,
-        region,
-        value,
-        until: Date.now() + SECRET_CACHE_TTL_MS,
-      };
-      return value;
-    })
-    .catch((error) => {
-      stripeKeyUnavailableUntil = Date.now() + NEGATIVE_BACKOFF_MS;
-      throw error;
-    })
-    .finally(() => {
-      stripeKeyLoading = undefined;
-    });
-  return stripeKeyLoading;
+    const parameter = process.env[parameterEnv];
+    const region = process.env.MAR_AWS_REGION;
+    if (!parameter?.startsWith("/") || !region)
+      throw new Error(`${label} is not configured.`);
+
+    const now = Date.now();
+    if (
+      cache?.parameter === parameter &&
+      cache.region === region &&
+      cache.until > now
+    )
+      return cache.value;
+    if (now < unavailableUntil)
+      throw new Error(`${label} is temporarily unavailable.`);
+
+    loading ??= loadSsmSecureString(parameter, region, kind, validate)
+      .then((value) => {
+        cache = {
+          parameter,
+          region,
+          value,
+          until: Date.now() + SECRET_CACHE_TTL_MS,
+        };
+        return value;
+      })
+      .catch((error) => {
+        unavailableUntil = Date.now() + NEGATIVE_BACKOFF_MS;
+        throw error;
+      })
+      .finally(() => {
+        loading = undefined;
+      });
+    return loading;
+  };
 }
 
-export async function loadStripeWebhookSecret(): Promise<string> {
-  const direct = process.env.MAR_STRIPE_WEBHOOK_SECRET;
-  if (direct) {
-    if (!validWebhookSecret(direct)) {
-      throw new Error("Configured MAR_STRIPE_WEBHOOK_SECRET is invalid.");
-    }
-    return direct;
-  }
-  const parameter = process.env.MAR_STRIPE_WEBHOOK_SECRET_PARAMETER;
-  const region = process.env.MAR_AWS_REGION;
-  if (!parameter?.startsWith("/") || !region) {
-    throw new Error("Stripe webhook secret is not configured.");
-  }
-  const now = Date.now();
-  if (
-    webhookSecretCache &&
-    webhookSecretCache.parameter === parameter &&
-    webhookSecretCache.region === region &&
-    webhookSecretCache.until > now
-  ) {
-    return webhookSecretCache.value;
-  }
-  if (now < webhookSecretUnavailableUntil) {
-    throw new Error("Stripe webhook secret is temporarily unavailable.");
-  }
-  webhookSecretLoading ??= loadSsmSecureString(
-    parameter,
-    region,
-    "stripe_webhook_secret",
-    validWebhookSecret,
-  )
-    .then((value) => {
-      webhookSecretCache = {
-        parameter,
-        region,
-        value,
-        until: Date.now() + SECRET_CACHE_TTL_MS,
-      };
-      return value;
-    })
-    .catch((error) => {
-      webhookSecretUnavailableUntil = Date.now() + NEGATIVE_BACKOFF_MS;
-      throw error;
-    })
-    .finally(() => {
-      webhookSecretLoading = undefined;
-    });
-  return webhookSecretLoading;
-}
+export const loadStripeSecretKey = secretLoader(
+  "stripe_secret",
+  "Stripe billing secret",
+  "MAR_STRIPE_SECRET_KEY",
+  "MAR_STRIPE_SECRET_PARAMETER",
+  validStripeSecret,
+);
+
+export const loadStripeWebhookSecret = secretLoader(
+  "stripe_webhook_secret",
+  "Stripe webhook secret",
+  "MAR_STRIPE_WEBHOOK_SECRET",
+  "MAR_STRIPE_WEBHOOK_SECRET_PARAMETER",
+  validWebhookSecret,
+);
 
 export function stripePriceId(): string {
   const priceId = process.env.MAR_STRIPE_PRICE_ID;

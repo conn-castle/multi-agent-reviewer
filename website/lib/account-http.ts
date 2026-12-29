@@ -1,3 +1,4 @@
+import { readBoundedBody } from "./request-body.ts";
 import { requestOrigin } from "./request-origin.ts";
 import { recordAccountAcquisition } from "./server-analytics.ts";
 import {
@@ -54,33 +55,13 @@ async function body(request: Request): Promise<Record<string, unknown>> {
       "invalid_request",
       "The request is incomplete.",
     );
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  try {
-    while (true) {
-      const result = await reader.read();
-      if (result.done) break;
-      length += result.value.byteLength;
-      if (length > 4096) {
-        await reader.cancel();
-        throw new AccountError(
-          413,
-          "request_too_large",
-          "The account request is too large.",
-        );
-      }
-      chunks.push(result.value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const bytes = await readBoundedBody(request, 4096);
+  if (bytes === 413)
+    throw new AccountError(
+      413,
+      "request_too_large",
+      "The account request is too large.",
+    );
   let value: unknown;
   try {
     value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));

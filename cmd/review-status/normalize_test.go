@@ -169,7 +169,7 @@ func TestNormalizationHandlerRecordsConcurrentCaughtFailures(t *testing.T) {
 		if _, _, err := store.GetExact(context.Background(), bucket, key, &body, manifests.MaxFindingsResultBytes); err != nil {
 			t.Fatalf("%s branch manifest not retained: %v", provider, err)
 		}
-		if _, err := manifests.DecodeNormalizeResult(body.Bytes()); err != nil {
+		if _, err := manifests.ReadNormalizeResult(bytes.NewReader(body.Bytes())); err != nil {
 			t.Fatalf("%s branch manifest invalid: %v", provider, err)
 		}
 	}

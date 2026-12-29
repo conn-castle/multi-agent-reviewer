@@ -18,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 // The fixture's uncommitted outcome proves the no-manifest failure path: the
@@ -240,7 +241,7 @@ func TestFindingsFixturesWriteExactKeys(t *testing.T) {
 				path := "normalize/" + p.ReviewerKey() + "/" + fixtureNorm + "/result.json.gz"
 				want = append(want, path)
 				raw := store.objects["runs/"+fixtureRunID+"/"+path]
-				n, err := manifests.DecodeNormalizeResult(raw)
+				n, err := testevidence.ReadGzip[manifests.NormalizeResult](raw)
 				if err != nil || n.Capture == nil || len(n.Capture.Parts) != 0 || len(n.Capture.FinalPart) == 0 {
 					t.Fatalf("Normalize capture: %v", err)
 				}
@@ -369,7 +370,7 @@ func TestFindingsCommitsKeepOutputWhenDiagnosticsAreInvalid(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix := "runs/" + fixtureRunID + "/"
-	n, err := manifests.DecodeNormalizeResult(store.objects[prefix+manifests.NormalizeResultPath(p.ReviewerKey(), fixtureNorm)])
+	n, err := testevidence.ReadGzip[manifests.NormalizeResult](store.objects[prefix+manifests.NormalizeResultPath(p.ReviewerKey(), fixtureNorm)])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +433,7 @@ func TestResultRecoveryDoesNotReplayNormalization(t *testing.T) {
 	if err != nil || recovered.Status != manifests.NormalizationRecorded || recovered.Manifest.Outcome != "success" {
 		t.Fatalf("recovered=%+v err=%v", recovered, err)
 	}
-	result, err := manifests.DecodeNormalizeResult(store.objects[key])
+	result, err := testevidence.ReadGzip[manifests.NormalizeResult](store.objects[key])
 	if err != nil {
 		t.Fatal(err)
 	}

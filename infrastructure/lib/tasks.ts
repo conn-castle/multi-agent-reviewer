@@ -10,6 +10,7 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
+import { conditionalKeyPolicy } from "./iam";
 import type { ImageTarget } from "./stack";
 
 export interface StageTask {
@@ -588,36 +589,15 @@ export function createLifecycleSQL(
       ],
     }),
   );
-  const sqlKeyPolicy = new iam.Policy(scope, "LifecycleSQLLifecycleKeyPolicy", {
+  conditionalKeyPolicy(scope, "LifecycleSQLLifecycleKeyPolicy", {
     roles: [lifecycleSQL.definition.taskRole],
+    keyArn: props.lifecycleKey,
+    hasKey: props.hasLifecycleKey,
     statements: [
-      new iam.PolicyStatement({
-        actions: ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"],
-        resources: [props.lifecycleKey],
-      }),
+      { actions: ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"] },
     ],
+    dependents: [lifecycleSQL.definition.node.defaultChild as cdk.CfnResource],
   });
-  const sqlKeyCfnPolicy = sqlKeyPolicy.node.defaultChild as iam.CfnPolicy;
-  const nilKmsKeyArn = scope.formatArn({
-    service: "kms",
-    resource: "key",
-    resourceName: "00000000-0000-0000-0000-000000000000",
-  });
-  sqlKeyCfnPolicy.addPropertyOverride(
-    "PolicyDocument.Statement.0.Effect",
-    cdk.Fn.conditionIf(props.hasLifecycleKey.logicalId, "Allow", "Deny"),
-  );
-  sqlKeyCfnPolicy.addPropertyOverride(
-    "PolicyDocument.Statement.0.Resource",
-    cdk.Fn.conditionIf(
-      props.hasLifecycleKey.logicalId,
-      props.lifecycleKey,
-      nilKmsKeyArn,
-    ),
-  );
-  (
-    lifecycleSQL.definition.node.defaultChild as cdk.CfnResource
-  ).addResourceDependency(sqlKeyCfnPolicy);
   const lifecycleSQLBinding = {
     Cluster: props.cluster.clusterArn,
     Definition: lifecycleSQL.definition.taskDefinitionArn,
@@ -627,36 +607,29 @@ export function createLifecycleSQL(
   return { lifecycleSQL, lifecycleSQLBinding };
 }
 
-export interface TrustedOpts {
+interface StageOpts {
   cpu: number;
   memory: number;
   image: ecs.ContainerImage;
   command: string[];
   securityGroup: ec2.ISecurityGroup;
   bucket?: s3.IBucket;
+  s3ReadPatterns?: string[];
+  s3CreatePatterns?: string[];
+}
+
+export interface TrustedOpts extends StageOpts {
   githubKey?: ssm.IStringParameter;
   githubAppId?: number;
   githubInstallationId?: number;
-  s3CreatePatterns?: string[];
   // Exact keys written through artifacts.PutVerified: create, read back, and
   // list as an exact prefix to reconcile an ambiguous write.
   s3VerifiedWrites?: string[];
-  s3ReadPatterns?: string[];
   databaseSecret?: secretsmanager.ISecret;
-  claudeToken?: ssm.IStringParameter;
 }
 
-export interface ProviderOpts {
+export interface ProviderOpts extends StageOpts {
   stageAgent?: string;
-  cpu: number;
-  memory: number;
-  image: ecs.ContainerImage;
-  command: string[];
-  securityGroup: ec2.ISecurityGroup;
-  bucket?: s3.IBucket;
-  s3ReadPatterns?: string[];
-  s3CreatePatterns?: string[];
-  s3VerifiedWrites?: string[];
   authFs?: efs.FileSystem;
   accessPoint?: efs.AccessPoint;
   claudeToken?: ssm.IStringParameter;
@@ -672,12 +645,14 @@ function taskLogDriver(id: string, logGroup: logs.ILogGroup): ecs.LogDriver {
   });
 }
 
-export function trustedStage(
+function createStage(
   scope: Construct,
   id: string,
-  opts: TrustedOpts,
+  opts: StageOpts,
   droppedCapabilities: readonly string[],
-): StageTask {
+  environment: Record<string, string>,
+  secrets: Record<string, ecs.Secret>,
+) {
   const task = new ecs.FargateTaskDefinition(scope, id, {
     cpu: opts.cpu,
     memoryLimitMiB: opts.memory,
@@ -695,8 +670,44 @@ export function trustedStage(
     retention: logs.RetentionDays.ONE_MONTH,
     removalPolicy: cdk.RemovalPolicy.DESTROY,
   });
+  const container = task.addContainer("host", {
+    image: opts.image,
+    command: opts.command,
+    logging: taskLogDriver(id, logGroup),
+    environment: { MAR_TASK_TYPE: id, ...environment },
+    secrets,
+    linuxParameters: linux,
+    readonlyRootFilesystem: true,
+    essential: true,
+    stopTimeout: cdk.Duration.seconds(120),
+  });
+  mountScratch(container);
+  return { task, container };
+}
+
+function grantStageAccess(
+  scope: Construct,
+  task: ecs.FargateTaskDefinition,
+  opts: StageOpts,
+): void {
+  denyDeletes(task.taskRole);
+  denyLicenseReads(scope, task.taskRole);
+  if (opts.bucket) {
+    grantReadOnly(opts.bucket, task.taskRole, opts.s3ReadPatterns);
+  }
+  if (opts.bucket && opts.s3CreatePatterns) {
+    grantCreatePatterns(opts.bucket, task.taskRole, opts.s3CreatePatterns);
+  }
+}
+
+export function trustedStage(
+  scope: Construct,
+  id: string,
+  opts: TrustedOpts,
+  droppedCapabilities: readonly string[],
+): StageTask {
   const secrets: Record<string, ecs.Secret> = {};
-  const environment: Record<string, string> = { MAR_TASK_TYPE: id };
+  const environment: Record<string, string> = {};
   if (opts.githubKey && opts.githubAppId && opts.githubInstallationId) {
     secrets.MAR_GITHUB_APP_PRIVATE_KEY = ecs.Secret.fromSsmParameter(
       opts.githubKey,
@@ -711,31 +722,15 @@ export function trustedStage(
       opts.databaseSecret,
     );
   }
-  if (opts.claudeToken) {
-    secrets.CLAUDE_CODE_OAUTH_TOKEN = ecs.Secret.fromSsmParameter(
-      opts.claudeToken,
-    );
-  }
-  const container = task.addContainer("host", {
-    image: opts.image,
-    command: opts.command,
-    logging: taskLogDriver(id, logGroup),
+  const { task } = createStage(
+    scope,
+    id,
+    opts,
+    droppedCapabilities,
     environment,
     secrets,
-    linuxParameters: linux,
-    readonlyRootFilesystem: true,
-    essential: true,
-    stopTimeout: cdk.Duration.seconds(120),
-  });
-  mountScratch(container);
-  denyDeletes(task.taskRole);
-  denyLicenseReads(scope, task.taskRole);
-  if (opts.bucket) {
-    grantReadOnly(opts.bucket, task.taskRole, opts.s3ReadPatterns);
-  }
-  if (opts.bucket && opts.s3CreatePatterns) {
-    grantCreatePatterns(opts.bucket, task.taskRole, opts.s3CreatePatterns);
-  }
+  );
+  grantStageAccess(scope, task, opts);
   if (opts.bucket && opts.s3VerifiedWrites) {
     grantVerifiedWrites(opts.bucket, task.taskRole, opts.s3VerifiedWrites);
   }
@@ -772,15 +767,20 @@ export function providerStage(
   opts: ProviderOpts,
   droppedCapabilities: readonly string[],
 ): StageTask {
-  const task = new ecs.FargateTaskDefinition(scope, id, {
-    cpu: opts.cpu,
-    memoryLimitMiB: opts.memory,
-    runtimePlatform: {
-      cpuArchitecture: ecs.CpuArchitecture.X86_64,
-      operatingSystemFamily: ecs.OperatingSystemFamily.LINUX,
-    },
-  });
-  addScratchVolumes(task);
+  const secrets: Record<string, ecs.Secret> = {};
+  if (opts.claudeToken) {
+    secrets.CLAUDE_CODE_OAUTH_TOKEN = ecs.Secret.fromSsmParameter(
+      opts.claudeToken,
+    );
+  }
+  const { task, container } = createStage(
+    scope,
+    id,
+    opts,
+    droppedCapabilities,
+    opts.stageAgent ? { MAR_STAGE_AGENT: opts.stageAgent } : {},
+    secrets,
+  );
   if (opts.authFs && opts.accessPoint) {
     task.addVolume({
       name: "auth",
@@ -793,37 +793,6 @@ export function providerStage(
         },
       },
     });
-  }
-  const linux = new ecs.LinuxParameters(scope, `${id}Linux`, {
-    initProcessEnabled: true,
-  });
-  dropCaps(linux, droppedCapabilities);
-  const logGroup = new logs.LogGroup(scope, `${id}Logs`, {
-    retention: logs.RetentionDays.ONE_MONTH,
-    removalPolicy: cdk.RemovalPolicy.DESTROY,
-  });
-  const secrets: Record<string, ecs.Secret> = {};
-  if (opts.claudeToken) {
-    secrets.CLAUDE_CODE_OAUTH_TOKEN = ecs.Secret.fromSsmParameter(
-      opts.claudeToken,
-    );
-  }
-  const container = task.addContainer("host", {
-    image: opts.image,
-    command: opts.command,
-    environment: {
-      MAR_TASK_TYPE: id,
-      ...(opts.stageAgent ? { MAR_STAGE_AGENT: opts.stageAgent } : {}),
-    },
-    logging: taskLogDriver(id, logGroup),
-    secrets,
-    linuxParameters: linux,
-    readonlyRootFilesystem: true,
-    essential: true,
-    stopTimeout: cdk.Duration.seconds(120),
-  });
-  mountScratch(container);
-  if (opts.authFs && opts.accessPoint) {
     container.addMountPoints({
       containerPath: "/var/lib/mar/auth",
       sourceVolume: "auth",
@@ -844,17 +813,7 @@ export function providerStage(
       }),
     );
   }
-  denyDeletes(task.taskRole);
-  denyLicenseReads(scope, task.taskRole);
-  if (opts.bucket) {
-    grantReadOnly(opts.bucket, task.taskRole, opts.s3ReadPatterns);
-  }
-  if (opts.bucket && opts.s3CreatePatterns) {
-    grantCreatePatterns(opts.bucket, task.taskRole, opts.s3CreatePatterns);
-  }
-  if (opts.bucket && opts.s3VerifiedWrites) {
-    grantVerifiedWrites(opts.bucket, task.taskRole, opts.s3VerifiedWrites);
-  }
+  grantStageAccess(scope, task, opts);
   if (opts.authHandoff) {
     task.taskRole.addToPrincipalPolicy(
       new iam.PolicyStatement({

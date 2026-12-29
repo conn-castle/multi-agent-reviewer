@@ -83,21 +83,6 @@ func snapshotReadError(ctx context.Context, store artifacts.Store, bucket, key s
 	return readErr
 }
 
-// ConsumePrepared verifies the manifest and downloads only the reviewer checkout archive.
-func ConsumePrepared(ctx context.Context, store artifacts.Store, bucket, dest string, prepared prepare.Result) error {
-	loaded, err := LoadRunManifest(ctx, store, bucket, prepared.Manifest.RunID)
-	if err != nil {
-		return err
-	}
-	if loaded.Size != prepared.ManifestSize || loaded.SHA256 != prepared.ManifestSHA256 {
-		return failure.New("run manifest failed checksum or size verification")
-	}
-	if err := prepare.MatchConsumedManifest(loaded.Manifest, prepared); err != nil {
-		return err
-	}
-	return materializeRun(ctx, store, bucket, dest, loaded)
-}
-
 // ConsumeRun verifies the manifest and downloads only the reviewer checkout archive.
 func ConsumeRun(ctx context.Context, store artifacts.Store, bucket, dest, runID string) (LoadedRun, error) {
 	loaded, err := LoadRunManifest(ctx, store, bucket, runID)
