@@ -437,6 +437,8 @@ func TestStoppedObserverLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 		{name: "pre-start", code: "TaskFailedToStart", taskStart: started, reason: "OutOfMemoryError", containers: host(`,"exitCode":137`)},
 		{name: "start absent", code: "UserInitiated", containers: host(`,"startedAt":null,"exitCode":false`)},
 		{name: "malformed optionals", code: "UserInitiated", taskStart: secret, containers: host(`,"startedAt":12,"exitCode":0.5`)},
+		{name: "malformed sidecar", code: "UserInitiated", containers: `[{"name":7},{"name":"host","lastStatus":"STOPPED","exitCode":143}]`, level: "ERROR", exit: float64(143)},
+		{name: "duplicate hosts around malformed sidecar", code: "UserInitiated", containers: `[{"name":"host","lastStatus":"STOPPED","exitCode":143},{"name":7},{"name":"host"}]`},
 		{name: "malformed containers", code: "UserInitiated", taskStart: started, containers: `{"name":"host"}`},
 		{name: "host running", code: "UserInitiated", taskStart: started, containers: `[{"name":"host","lastStatus":"RUNNING","exitCode":0}]`},
 		{name: "host missing", code: "UserInitiated", taskStart: started, containers: `[{"name":"sidecar","lastStatus":"STOPPED","exitCode":0}]`},

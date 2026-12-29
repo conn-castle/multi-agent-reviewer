@@ -71,25 +71,33 @@ type StoppedContainer struct {
 	Reason    json.RawMessage `json:"reason"`
 }
 
-// Host returns the unique host or the reason its facts are unavailable.
+// Host returns the unique host for diagnostics and the availability of its
+// facts for storage. A malformed sibling invalidates retained evidence but
+// does not suppress diagnostics from an unambiguous host.
 func (detail StoppedDetail) Host() (*StoppedContainer, string) {
-	var containers *[]StoppedContainer
-	if reason := readStoppedFact(detail.Containers, &containers); reason != "" {
+	var entries *[]json.RawMessage
+	if reason := readStoppedFact(detail.Containers, &entries); reason != "" {
 		return nil, reason
 	}
 	var host *StoppedContainer
-	for i, c := range *containers {
+	var unavailable string
+	for _, entry := range *entries {
+		var c StoppedContainer
+		if json.Unmarshal(entry, &c) != nil {
+			unavailable = "invalid"
+			continue
+		}
 		if c.Name == "host" {
 			if host != nil {
 				return nil, "invalid"
 			}
-			host = &(*containers)[i]
+			host = &c
 		}
 	}
-	if host == nil {
-		return nil, "not_reported"
+	if host == nil && unavailable == "" {
+		unavailable = "not_reported"
 	}
-	return host, ""
+	return host, unavailable
 }
 
 func (c StoppedContainer) Exit() (*int, string) {
@@ -126,7 +134,7 @@ func (detail StoppedDetail) Report() StopReport {
 		}
 	}
 
-	if container, hostFact := detail.Host(); container != nil {
+	if container, hostFact := detail.Host(); hostFact == "" {
 		var reason string
 		report.ExitCode, reason = container.Exit()
 		if reason != "" {
