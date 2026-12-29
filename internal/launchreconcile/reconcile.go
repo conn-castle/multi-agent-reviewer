@@ -1160,9 +1160,7 @@ func sameFailures(got, want []manifests.ProviderLaunchFailure) bool {
 }
 
 func readExisting(ctx context.Context, store artifacts.Store, bucket, key string, limit int64) ([]byte, bool, error) {
-	existence, ok := store.(interface {
-		ExactObjectExists(context.Context, string, string) (bool, error)
-	})
+	existence, ok := store.(artifacts.ExistenceProber)
 	if !ok {
 		return nil, false, fmt.Errorf("artifact store does not support canonical existence checks")
 	}

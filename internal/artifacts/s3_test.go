@@ -465,6 +465,30 @@ func TestReadExactReturnsIdentityAfterConsumerStops(t *testing.T) {
 	}
 }
 
+func TestPutObjectOverwritesOnlyLicenseStatus(t *testing.T) {
+	const run = "runs/abcdefghijklmnop/"
+	fake := &memoryS3{}
+	store := &S3{Client: fake}
+	for _, body := range []string{"first", "second"} {
+		if err := store.PutObject(t.Context(), "mar-dev-bucket", run+LicenseStatusPath, []byte(body), "application/json"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := fake.puts[1]
+	if string(fake.objects[run+LicenseStatusPath]) != "second" || put.IfNoneMatch != nil ||
+		put.ServerSideEncryption != types.ServerSideEncryptionAes256 || aws.ToString(put.ContentType) != "application/json" || aws.ToInt64(put.ContentLength) != 6 {
+		t.Fatalf("license status write: %+v", put)
+	}
+	for _, key := range []string{run + PrepareResultPath, run + "nested/" + LicenseStatusPath, LicenseStatusPath} {
+		if err := store.PutObject(t.Context(), "mar-dev-bucket", key, nil, "application/json"); err == nil {
+			t.Errorf("overwrite of %s was accepted", key)
+		}
+	}
+	if len(fake.puts) != 2 {
+		t.Fatalf("rejected writes reached S3: %d puts", len(fake.puts))
+	}
+}
+
 func TestExactObjectExistsUsesOneExactPrefixResult(t *testing.T) {
 	key := "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
 	fake := &memoryS3{t: t, objects: map[string][]byte{key + ".old": []byte("stale")}}

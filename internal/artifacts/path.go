@@ -68,6 +68,9 @@ const PrepareResultPath = "prepare/result.json.gz"
 // preparation that committed the result. It is optional evidence.
 const PrepareDescriptionPath = "prepare/description.json"
 
+// LicenseStatusPath is the only run artifact that may be overwritten.
+const LicenseStatusPath = "license-status.json"
+
 func SnapshotKey(runID, sha256 string) (string, error) {
 	if !ValidID(runID) {
 		return "", failure.New("snapshot run identity is invalid")

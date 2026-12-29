@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/resultframe"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
@@ -125,8 +126,8 @@ func maximumMeasurements(stage string) telemetry.Measurements {
 
 func requireMemberSizeError(t *testing.T, err error, field string) {
 	t.Helper()
-	var sizeErr *resultMemberSizeError
-	if !errors.As(err, &sizeErr) || sizeErr.name != field {
+	var sizeErr *resultframe.FieldSizeError
+	if !errors.As(err, &sizeErr) || sizeErr.Name != field {
 		t.Fatalf("%s: expected member size error, got %v", field, err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -30,9 +31,10 @@ type Client interface {
 	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 }
 
-// listClient is kept separate from Client so exact existence checks do not
-// widen the Store contract or the SDK surface required by unrelated callers.
-type listClient interface {
+// ListClient is the optional Client extension that ExactObjectExists requires.
+// It is separate so existence checks do not widen the SDK surface required by
+// unrelated callers.
+type ListClient interface {
 	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
 }
 
@@ -157,6 +159,28 @@ func (s *S3) putImmutable(ctx context.Context, bucket, key string, body io.Reade
 			return conflict
 		}
 		return storageFailure(ctx, "PutObject", key, err)
+	}
+	return nil
+}
+
+// PutObject overwrites the license status, the only mutable artifact.
+func (s *S3) PutObject(ctx context.Context, bucket, key string, body []byte, contentType string) error {
+	if mutable, _ := path.Match("runs/*/"+LicenseStatusPath, key); !mutable {
+		return failure.New(fmt.Sprintf("S3 object %s is immutable", key))
+	}
+	if s == nil || s.Client == nil {
+		return failure.New(fmt.Sprintf("S3 upload of %s failed", key))
+	}
+	_, err := s.Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:               aws.String(bucket),
+		Key:                  aws.String(key),
+		Body:                 bytes.NewReader(body),
+		ContentLength:        aws.Int64(int64(len(body))),
+		ContentType:          aws.String(contentType),
+		ServerSideEncryption: types.ServerSideEncryptionAes256,
+	})
+	if err != nil {
+		return ServiceFailure(ctx, "S3", "PutObject", key, err)
 	}
 	return nil
 }
@@ -299,7 +323,7 @@ func (s *S3) ExactObjectExists(ctx context.Context, bucket, key string) (bool, e
 	if s == nil {
 		return false, failure.New(fmt.Sprintf("S3 existence check of %s failed", key))
 	}
-	client, ok := s.Client.(listClient)
+	client, ok := s.Client.(ListClient)
 	if !ok {
 		return false, failure.New(fmt.Sprintf("S3 existence check of %s failed", key))
 	}

@@ -300,18 +300,13 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &httpStatus) && httpStatus.HTTPStatusCode() == 404
 }
 
-// exactExistence is the optional exact-key listing probe (S3.ExactObjectExists).
-type exactExistence interface {
-	ExactObjectExists(ctx context.Context, bucket, key string) (bool, error)
-}
-
 // ProbeExists runs the store's exact-key listing probe when it has one, so a
 // caller that expects absence on its normal path can check before reading and
 // avoid logging a 403 read failure for an object that simply does not exist.
 // probed is false when the store has no probe; the caller then reads and uses
 // Absent. A probe error is returned: denial is never evidence of absence.
 func ProbeExists(ctx context.Context, store Store, bucket, key string) (found, probed bool, err error) {
-	probe, ok := store.(exactExistence)
+	probe, ok := store.(ExistenceProber)
 	if !ok {
 		return false, false, nil
 	}

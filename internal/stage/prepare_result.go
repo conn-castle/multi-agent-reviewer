@@ -1,7 +1,6 @@
 package stage
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -17,6 +16,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/resultframe"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -51,33 +51,29 @@ func DecodePrepareResult(raw []byte, runID string) (LoadedRun, telemetry.TaskMea
 
 func decodePrepareResult(raw io.Reader, runID string) (LoadedRun, telemetry.TaskMeasurements, error) {
 	var empty telemetry.TaskMeasurements
-	compressed := &io.LimitedReader{R: raw, N: MaxPrepareResultBytes + 1}
-	input := bufio.NewReader(compressed)
-	reader, err := gzip.NewReader(input)
+	frame, err := resultframe.Open(raw, MaxPrepareResultBytes, maxPrepareResultJSON)
 	if err != nil {
 		return LoadedRun{}, empty, failure.Wrap("Prepare result gzip header is invalid", err)
 	}
-	defer reader.Close()
-	reader.Multistream(false)
-	body, err := io.ReadAll(io.LimitReader(reader, maxPrepareResultJSON+1))
+	defer frame.Close()
+	body, err := io.ReadAll(frame)
 	if err != nil {
 		return LoadedRun{}, empty, failure.Wrap("Prepare result gzip could not be verified", err)
 	}
-	if len(body) > maxPrepareResultJSON {
+	if frame.ExpandedExceeded() {
 		return LoadedRun{}, empty, failure.Wrap("decoded Prepare result exceeds size limit", artifacts.ErrSizeLimit)
 	}
-	_, err = input.Peek(1)
-	if compressed.N == 0 {
+	err = frame.End()
+	if frame.CompressedExceeded() {
 		return LoadedRun{}, empty, failure.Wrap("compressed Prepare result exceeds size limit", artifacts.ErrSizeLimit)
 	}
-	if err != io.EOF {
-		if err != nil {
-			return LoadedRun{}, empty, failure.Wrap("Prepare result gzip could not be verified", err)
-		}
+	if errors.Is(err, resultframe.ErrTrailingData) {
 		return LoadedRun{}, empty, failure.New("Prepare result gzip contains trailing data")
 	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
+	if err != nil {
+		return LoadedRun{}, empty, failure.Wrap("Prepare result gzip could not be verified", err)
+	}
+	decoder := resultframe.NewDecoder(bytes.NewReader(body), maxPrepareResultJSON)
 	loaded, err := decodePrepareManifest(decoder, runID)
 	if err != nil {
 		return LoadedRun{}, empty, err
@@ -88,14 +84,14 @@ func decodePrepareResult(raw io.Reader, runID string) (LoadedRun, telemetry.Task
 		key string
 		dst any
 	}{{"measurements", &measurements}, {"diff", &diff}} {
-		if err := takeResultToken(decoder, field.key); err != nil {
+		if err := takeResultTokens(decoder, field.key); err != nil {
 			return LoadedRun{}, empty, err
 		}
 		if err := decoder.Decode(field.dst); err != nil {
 			return LoadedRun{}, empty, failure.Wrap("Prepare result JSON is invalid", err)
 		}
 	}
-	if err := takeResultToken(decoder, json.Delim('}')); err != nil {
+	if err := takeResultTokens(decoder, json.Delim('}')); err != nil {
 		return LoadedRun{}, empty, err
 	}
 	if measurements.Events == nil || diff == nil || len(bytes.TrimSpace(body[decoder.InputOffset():])) != 0 {
@@ -116,24 +112,18 @@ func decodePrepareResult(raw io.Reader, runID string) (LoadedRun, telemetry.Task
 	return loaded, measurements, nil
 }
 
-func takeResultToken(decoder *json.Decoder, want json.Token) error {
-	token, err := decoder.Token()
-	if err != nil {
-		return failure.Wrap("Prepare result JSON is invalid", err)
-	}
-	if token != want {
-		return failure.New("Prepare result JSON is invalid")
+func takeResultTokens(decoder *resultframe.Decoder, tokens ...json.Token) error {
+	if err := decoder.Expect(tokens...); err != nil {
+		return failure.Wrap("Prepare result JSON is invalid", errors.Unwrap(err))
 	}
 	return nil
 }
 
 // decodePrepareManifest consumes the fixed prefix only. JSON stores the
 // manifest as base64 so downstream identities can hash its original bytes.
-func decodePrepareManifest(decoder *json.Decoder, runID string) (LoadedRun, error) {
-	for _, want := range []json.Token{json.Delim('{'), "schema_version", prepareResultSchema, "run_manifest"} {
-		if err := takeResultToken(decoder, want); err != nil {
-			return LoadedRun{}, failure.Wrap("Prepare result schema or manifest field is invalid", err)
-		}
+func decodePrepareManifest(decoder *resultframe.Decoder, runID string) (LoadedRun, error) {
+	if err := takeResultTokens(decoder, json.Delim('{'), "schema_version", prepareResultSchema, "run_manifest"); err != nil {
+		return LoadedRun{}, failure.Wrap("Prepare result schema or manifest field is invalid", err)
 	}
 	token, err := decoder.Token()
 	encoded, ok := token.(string)
@@ -177,17 +167,15 @@ func (b *prepareManifestBody) Read(p []byte) (int, error) {
 
 func readPrepareManifest(body io.Reader, runID string) (LoadedRun, error) {
 	source := &prepareManifestBody{Reader: body}
-	reader, err := gzip.NewReader(io.LimitReader(source, MaxPrepareResultBytes))
+	// Bound the bytes available to Decoder even if a token never terminates.
+	window := int64(base64.StdEncoding.EncodedLen(artifacts.MaxManifestBytes) + 256)
+	decoder, err := resultframe.OpenPrefix(io.LimitReader(source, MaxPrepareResultBytes), window)
 	if err != nil {
 		return LoadedRun{}, classifyPrepareManifestError(failure.Wrap("Prepare result gzip header is invalid", err), source.readErr, false)
 	}
-	defer reader.Close()
-
-	// Bound the bytes available to Decoder even if a token never terminates.
-	prefix := &io.LimitedReader{R: reader, N: int64(base64.StdEncoding.EncodedLen(artifacts.MaxManifestBytes) + 256)}
-	loaded, err := decodePrepareManifest(json.NewDecoder(prefix), runID)
+	loaded, err := decodePrepareManifest(decoder, runID)
 	if err != nil {
-		return LoadedRun{}, classifyPrepareManifestError(err, source.readErr, prefix.N == 0)
+		return LoadedRun{}, classifyPrepareManifestError(err, source.readErr, decoder.Exhausted())
 	}
 	return loaded, nil
 }
@@ -366,21 +354,22 @@ func UploadRun(ctx context.Context, store artifacts.Store, bucket string, result
 	if len(body) > maxPrepareResultJSON {
 		return failure.Wrap("decoded Prepare result exceeds size limit", artifacts.ErrSizeLimit)
 	}
-	var compressed bytes.Buffer
-	writer := gzip.NewWriter(&compressed)
-	_, err = writer.Write(body)
-	if err = errors.Join(err, writer.Close()); err != nil {
+	compressed, err := resultframe.Compress(gzip.DefaultCompression, func(writer *gzip.Writer) error {
+		_, err := writer.Write(body)
+		return err
+	})
+	if err != nil {
 		return failure.Wrap("Prepare result could not be compressed", err)
 	}
-	if compressed.Len() > MaxPrepareResultBytes {
+	if len(compressed) > MaxPrepareResultBytes {
 		return failure.Wrap("compressed Prepare result exceeds size limit", artifacts.ErrSizeLimit)
 	}
 	key, err := artifacts.RunKey(runID, artifacts.PrepareResultPath)
 	if err != nil {
 		return err
 	}
-	size, sum := artifacts.HashBytes(compressed.Bytes())
-	return artifacts.PutVerified(ctx, store, bucket, key, bytes.NewReader(compressed.Bytes()), size, sum, "application/gzip")
+	size, sum := artifacts.HashBytes(compressed)
+	return artifacts.PutVerified(ctx, store, bucket, key, bytes.NewReader(compressed), size, sum, "application/gzip")
 }
 
 func readPreparedDiff(workDir string) ([]byte, error) {
