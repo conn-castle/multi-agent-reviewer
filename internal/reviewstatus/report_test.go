@@ -315,7 +315,7 @@ func TestIncompleteEvidenceNotesFollowReviewAndNormalizeStatus(t *testing.T) {
 	})
 
 	normalized := h.normalization(0, nil)
-	doc, err := manifests.DecodeNormalizeResult(h.objects[normalized.ManifestPath])
+	doc, err := testevidence.ReadGzip[manifests.NormalizeResult](h.objects[normalized.ManifestPath])
 	if err != nil {
 		t.Fatal(err)
 	}

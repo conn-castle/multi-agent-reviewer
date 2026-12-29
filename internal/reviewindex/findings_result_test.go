@@ -14,13 +14,14 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func addConsolidateRetry(t *testing.T, s fixtureStore, i hosted.ExecutionInput) {
 	t.Helper()
 	rel := manifests.ConsolidateResultPath(i.ConsolidationAttemptID)
 	key := runKey(i.RunID, rel)
-	doc, err := manifests.DecodeConsolidateResult(storedBytes(t, s, key))
+	doc, err := testevidence.ReadGzip[manifests.ConsolidateResult](storedBytes(t, s, key))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,10 +43,7 @@ func addConsolidateRetry(t *testing.T, s fixtureStore, i hosted.ExecutionInput) 
 	first.ExecutionEvidence, last.ExecutionEvidence = &firstRef, &lastRef
 	doc.Capture.Metadata = lastCapture.Metadata
 	doc.Capture.Calls = []reviewer.CallCaptureMetadata{firstCapture, lastCapture}
-	doc.CallLog, err = findings.EncodeCallLog([]findings.CallRecord{first, last})
-	if err != nil {
-		t.Fatal(err)
-	}
+	doc.CallLog = testevidence.IndentedJSON(t, []findings.CallRecord{first, last})
 	doc.Manifest.CallLog.SizeBytes, doc.Manifest.CallLog.SHA256 = artifacts.HashBytes(doc.CallLog)
 	raw, err := doc.EncodeCommit(t.Context())
 	if err != nil {

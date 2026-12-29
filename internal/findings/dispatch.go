@@ -486,18 +486,14 @@ func (d *dispatchConversation) answer(observation dispatchObservation) (Inspecte
 	return inspected, nil
 }
 
-// The project contains only MAR-generated settings: no repository instructions,
-// skills, external MCP servers, inherited settings, or prior session state.
-// Agent Layer's built-in dispatch server remains projected; max_depth=1 blocks
-// nested provider work by the normalizer.
-func prepareDispatchProject(ctx context.Context, spec reviewer.ProcessSpec) error {
-	return prepareAgentDispatchProject(ctx, spec, reviewer.Codex)
-}
-
 func (d *dispatchConversation) selectedAgent() string {
 	return d.agent
 }
 
+// The project contains only MAR-generated settings: no repository instructions,
+// skills, external MCP servers, inherited settings, or prior session state.
+// Agent Layer's built-in dispatch server remains projected; max_depth=1 blocks
+// nested provider work by the normalizer.
 func prepareAgentDispatchProject(ctx context.Context, spec reviewer.ProcessSpec, agent string) error {
 	// Agent Layer's native Codex command requires a Git workspace. Initialize
 	// an empty repository, not a checkout of the reviewed PR. Disable templates

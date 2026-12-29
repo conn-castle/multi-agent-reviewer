@@ -31,7 +31,7 @@ func TestLocationCorrectsPostableAnchorOnlyWithExactCode(t *testing.T) {
 
 func TestWeakCommentAndGenericSymbolsDoNotInventAnchors(t *testing.T) {
 	for _, tc := range []struct{ line, quote string }{{"// processWidget()", "processWidget"}, {"# processWidget()", "processWidget"}, {"-- processWidget()", "processWidget"}, {"* processWidget()", "processWidget"}, {"/* processWidget() */", "processWidget"}, {"return New()", "New"}, {"return err.Error()", "Error"}, {"object.processWidget()", "processWidget()"}} {
-		if sourceQuoteMatches(tc.line, tc.quote) {
+		if quoteMatches(tc.line, tc.quote, symbolCallPattern(tc.quote), true) {
 			t.Fatalf("weak quote %q matched %q", tc.quote, tc.line)
 		}
 	}
@@ -39,7 +39,7 @@ func TestWeakCommentAndGenericSymbolsDoNotInventAnchors(t *testing.T) {
 
 func TestSymbolQuotesMatchCodeThatStartsWithStarOrDecrement(t *testing.T) {
 	for _, tc := range []struct{ line, quote string }{{"*out = processWidget()", "processWidget"}, {"--counter; processWidget()", "processWidget"}} {
-		if !sourceQuoteMatches(tc.line, tc.quote) {
+		if !quoteMatches(tc.line, tc.quote, symbolCallPattern(tc.quote), true) {
 			t.Fatalf("code quote %q missed %q", tc.quote, tc.line)
 		}
 	}
@@ -47,14 +47,14 @@ func TestSymbolQuotesMatchCodeThatStartsWithStarOrDecrement(t *testing.T) {
 
 func TestSymbolQuotesMatchPreprocessorDirectives(t *testing.T) {
 	for _, tc := range []struct{ line, quote string }{{"#define processWidget(", "processWidget"}, {"#include processWidget()", "processWidget"}} {
-		if !sourceQuoteMatches(tc.line, tc.quote) {
+		if !quoteMatches(tc.line, tc.quote, symbolCallPattern(tc.quote), true) {
 			t.Fatalf("preprocessor quote %q missed %q", tc.quote, tc.line)
 		}
 	}
-	if sourceQuoteMatches("# processWidget()", "processWidget") {
+	if quoteMatches("# processWidget()", "processWidget", symbolCallPattern("processWidget"), true) {
 		t.Fatal("hash comment was treated as code")
 	}
-	if sourceQuoteMatches("# error handling around processWidget() is wrong", "processWidget") {
+	if quoteMatches("# error handling around processWidget() is wrong", "processWidget", symbolCallPattern("processWidget"), true) {
 		t.Fatal("hash comment starting with a directive word was treated as code")
 	}
 }
