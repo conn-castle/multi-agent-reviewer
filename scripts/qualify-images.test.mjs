@@ -140,7 +140,7 @@ for(const key of ['MAR_CODEX_REVIEW_NATIVE_BINARY','MAR_MUSE_BINARY']) {
 `,{targets:'codex,grok,antigravity,muse'});
     assert.equal(result.status,0,result.stderr);
     assert.equal(report.images.length,4);
-    assert.equal(report.cleanup.length,10);
+    assert.equal(report.cleanup.length,7);
     assert.ok(report.cleanup.every(item=>item.status==='removed'));
     assert.equal(existsSync(join(directory,'codex')),false);
     assert.equal(existsSync(join(directory,'muse')),false);
@@ -184,10 +184,10 @@ writeFileSync('qualified','done');
     assert.equal(build.args.includes('--no-cache-filter'),false,'all stages retain caching');
   }
   assert.deepEqual(report.images.map(image=>image.target),['trusted','codex','claude','grok','antigravity','muse']);
-  assert.equal(report.bases.length,5,'trusted uses the base-only path, not provider preparation');
-  assert.ok(report.bases.every(image=>image.target!=='trusted'));
+  assert.deepEqual(remaining(f).builds.map(build=>build.target),['trusted','runtime-base']);
+  assert.deepEqual(report.bases.map(base=>base.target),['runtime-base']);
   assert.equal(report.inputs.length,2);
-  assert.equal(report.cleanup.length,13);
+  assert.equal(report.cleanup.length,9);
   assert.ok(report.cleanup.every(item=>item.status==='removed'));
   assert.deepEqual(Object.keys(remaining(f).images),['unrelated:keep']);
   assert.deepEqual(remaining(f).containers,{});
@@ -198,6 +198,7 @@ test('an explicit trusted target verifies the bundle before its cached build',()
   const {result,report}=invoke(f,"if(!process.env.MAR_TRUSTED_IMAGE?.startsWith('sha256:')) throw Error('missing trusted image');",{targets:'trusted'});
   assert.equal(result.status,0,result.stderr);
   const [build]=remaining(f).builds;
+  assert.equal(remaining(f).builds.length,1);
   assert.equal(build.target,'trusted');
   assert.equal(report.steps[0].name,'verify-rds-ca');
   assert.ok(existsSync(join(f.repo,'rds-checked')));
@@ -308,9 +309,9 @@ renameSync(path,path+'.before-failure');mkdirSync(path);process.exit(${code});
 test('partial builds clean previous images and failed-client exports without starting consumers',()=>{
   for(const exported of [false,true]) {
     const f=fixture();
-    const {result,report}=invoke(f,'throw Error("must not run")',{targets:'codex,grok,muse',env:{FAIL_BUILD:'grok',...(exported?{EXPORT_FAILED_BUILD:'1'}:{})}});
+    const {result,report}=invoke(f,'throw Error("must not run")',{targets:'trusted,grok,muse',env:{FAIL_BUILD:'runtime-base',...(exported?{EXPORT_FAILED_BUILD:'1'}:{})}});
     assert.equal(result.status,19,result.stderr);
-    assert.deepEqual(report.images.map(image=>image.target),['codex','grok']);
+    assert.deepEqual(report.images.map(image=>image.target),['trusted']);
     assert.equal(report.steps.some(step=>step.name==='consumers'),false);
     assert.deepEqual(Object.keys(remaining(f).images),['unrelated:keep']);
   }
@@ -492,7 +493,7 @@ test('SIGTERM and SIGINT await consumer interruption before cleanup',async()=>{
 test('interruption during a build retires an exported image even before the build client returns',async()=>{
   const f=fixture(),ready=join(f.repo,'build-ready');
   const child=spawn(process.execPath,[f.script,'--targets','grok','--',process.execPath,'-e','throw Error("must not run")'],{
-    cwd:f.repo,env:{...f.env,HOLD_BUILD:'grok',BUILD_READY:ready}});
+    cwd:f.repo,env:{...f.env,HOLD_BUILD:'runtime-base',BUILD_READY:ready}});
   let stdout='',stderr='';child.stdout.on('data',data=>stdout+=data);child.stderr.on('data',data=>stderr+=data);
   const finished=new Promise(resolveDone=>child.on('close',status=>resolveDone(status)));
   try {
@@ -657,6 +658,7 @@ test('hosted image jobs verify RDS first, retire build cache after their builds,
     assert.ok(builds.every(build=>steps.indexOf(check)<steps.indexOf(build)),'fresh verification must precede every image build');
     const builder=steps.find(step=>step.uses?.startsWith('docker/setup-buildx-action@'));
     const codex=builds.find(step=>step.with.tags==='${{ env.MAR_NORMALIZATION_IMAGE }}');
+    assert.equal(builds.filter(step=>step.with.target==='runtime-base').length,1,name);
     // Targets share the build and runtime stages: later builds reuse the
     // builder cache, which is reclaimed once after the last build.
     const retirements=steps.filter(step=>step.run?.includes('docker buildx prune'));
@@ -692,7 +694,7 @@ test('hosted image jobs verify RDS first, retire build cache after their builds,
     assert.ok(steps.indexOf(consumer)>prepare);
   }
   assert.equal(retirementRuns.size,1,'image jobs share one retirement command');
-  assert.deepEqual(Object.keys(exporters).sort(),['antigravity','codex','grok','muse','trusted']);
+  assert.deepEqual(Object.keys(exporters).sort(),['codex','trusted']);
   for(const target of Object.keys(exporters)) assert.equal(exporters[target],exporters.codex.replaceAll('qualification-codex','qualification-'+target));
   assert.equal(trustedJob,workflow.jobs['native-cloudstage']);
   assert.equal(trusted.with.outputs,'type=cacheonly');

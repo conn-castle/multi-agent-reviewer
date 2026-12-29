@@ -115,34 +115,35 @@ try {
   if(targets.includes('trusted')) await run('verify-rds-ca',process.execPath,[join(root,'scripts/check-rds-ca.mjs')],{timeout:45000});
   const worker=join(directory,'worker');
   await run('build-worker','go',['build','-trimpath','-buildvcs=false','-o',worker,'./cmd/browser-install'],{env:{...inherited,CGO_ENABLED:'0',GOOS:'linux',GOARCH:'amd64'},timeout:240000});
-  for(const target of targets) {
+  // Native providers share one runtime-base build.
+  for(const target of new Set(targets.map(target=>target==='trusted'?target:'runtime-base'))) {
     const reference='mar-qualification-'+owner+':'+target;
     if(await inspect('image',reference)) throw failure('Refusing preexisting reference '+reference);
     // Register before starting the build: export may succeed even if the client
     // fails before returning or writing its iidfile.
-    const image={target,reference}; report.images.push(image); save();
+    const image={target,reference}; (target==='trusted'?report.images:report.bases).push(image); save();
     const iidfile=join(directory,target+'.iid');
-    const stage=['codex','claude','grok','antigravity','muse'].includes(target)?'runtime-base':target;
-    await docker('build-'+target,['build','--platform','linux/amd64','--target',stage,'--tag',reference,
+    await docker('build-'+target,['build','--platform','linux/amd64','--target',target,'--tag',reference,
       '--label',ownerLabel+'='+owner,'--iidfile',iidfile,'--file','docker/Dockerfile','.'],{timeout:30*60*1000});
     const built=await inspect('image',reference);
     if(!built || built.Config.Labels?.[ownerLabel]!==owner || built.Id!==readFileSync(iidfile,'utf8').trim()) {
       throw failure('Build identity could not be verified for '+reference);
     }
     image.id=built.Id; save();
-    // The exact worker assembles the runnable runtime from this exact base.
-    // Its report distinguishes manifest/config identities across Docker load.
-    if(['codex','claude','antigravity','grok','muse'].includes(target)) {
-      const runtime={target,reference:reference+'-runtime'};
-      report.bases.push({...image});image.reference=runtime.reference;delete image.id;save();
-      const identityFile=join(directory,target+'-runtime.json');
-      await run('prepare-'+target,worker,['internal-native','prepare-local','--base',reference,'--target',target,'--tag',runtime.reference,'--out',identityFile],{timeout:10*60*1000});
-      const prepared=await inspect('image',runtime.reference);
-      const identity=JSON.parse(readFileSync(identityFile,'utf8'));
-      if(!prepared || prepared.Id!==identity.local_id || prepared.Config.Labels?.[ownerLabel]!==owner)throw failure('Prepared runtime identity mismatch');
-      image.reference=runtime.reference;image.id=prepared.Id;image.runtime_identity=identity;
-      env[variables[target]]=image.id;save();
-    } else env[variables[target]]=image.id;
+    if(target==='trusted') env[variables[target]]=image.id;
+  }
+  // The exact worker assembles each runnable runtime from the exact shared base.
+  // Its report distinguishes manifest/config identities across Docker load.
+  for(const target of targets.filter(target=>target!=='trusted')) {
+    const image={target,reference:'mar-qualification-'+owner+':'+target+'-runtime'};
+    report.images.push(image);save();
+    const identityFile=join(directory,target+'-runtime.json');
+    await run('prepare-'+target,worker,['internal-native','prepare-local','--base',report.bases[0].reference,'--target',target,'--tag',image.reference,'--out',identityFile],{timeout:10*60*1000});
+    const prepared=await inspect('image',image.reference);
+    const identity=JSON.parse(readFileSync(identityFile,'utf8'));
+    if(!prepared || prepared.Id!==identity.local_id || prepared.Config.Labels?.[ownerLabel]!==owner)throw failure('Prepared runtime identity mismatch');
+    image.id=prepared.Id;image.runtime_identity=identity;
+    env[variables[target]]=image.id;save();
   }
   for(const [target,source,variable] of [
     ['codex','/opt/providers/codex/vendor/bin/codex','MAR_CODEX_REVIEW_NATIVE_BINARY'],
