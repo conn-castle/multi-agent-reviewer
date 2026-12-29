@@ -8,8 +8,12 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 )
 
 // ErrTrailingData means compressed bytes follow the gzip member.
@@ -29,49 +33,75 @@ func Compress(level int, write func(*gzip.Writer) error) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// Reader streams the JSON of a single gzip member. Reads end one byte past
-// either limit, so callers must check the Exceeded methods before accepting
-// the contents or treating an early end as truncation.
+// Stream bounds decompressed input even if a JSON token never ends.
+// Callers may reset N between fields to limit read-ahead per value.
+type Stream struct {
+	io.LimitedReader
+	io.Closer
+}
+
+// OpenStream limits expanded bytes and preserves any io.ByteReader on body.
+// Prepare and findings prefixes allow multiple gzip members. Review prefixes
+// and all full reads stop at the first member.
+func OpenStream(body io.Reader, limit int64, multistream bool) (*Stream, error) {
+	gz, err := gzip.NewReader(body)
+	if err != nil {
+		return nil, err
+	}
+	gz.Multistream(multistream)
+	return &Stream{io.LimitedReader{R: gz, N: limit}, gz}, nil
+}
+
+// Reader checks both size limits and the end of a single gzip member.
+// Reads stop one byte past either limit so callers can distinguish an
+// oversized object from a truncated one.
 type Reader struct {
-	compressed, expanded io.LimitedReader
-	buffered             *bufio.Reader
-	gzip                 *gzip.Reader
+	*Stream
+	compressed *io.LimitedReader
+	buffered   *bufio.Reader
 }
 
 // Open reads the gzip header. The caller closes the Reader, but still owns body.
 func Open(body io.Reader, maxCompressed, maxExpanded int64) (*Reader, error) {
-	r := &Reader{compressed: io.LimitedReader{R: body, N: maxCompressed + 1}}
-	r.buffered = bufio.NewReader(&r.compressed)
-	var err error
-	if r.gzip, err = gzip.NewReader(r.buffered); err != nil {
+	compressed := &io.LimitedReader{R: body, N: maxCompressed + 1}
+	buffered := bufio.NewReader(compressed)
+	stream, err := OpenStream(buffered, maxExpanded+1, false)
+	if err != nil {
 		return nil, err
 	}
-	r.gzip.Multistream(false)
-	r.expanded = io.LimitedReader{R: r.gzip, N: maxExpanded + 1}
-	return r, nil
+	return &Reader{stream, compressed, buffered}, nil
 }
 
-func (r *Reader) Read(p []byte) (int, error) { return r.expanded.Read(p) }
-
-func (r *Reader) Close() error { return r.gzip.Close() }
-
-// CompressedExceeded reports whether body holds more than maxCompressed bytes,
-// as far as it has been read.
 func (r *Reader) CompressedExceeded() bool { return r.compressed.N == 0 }
-
-// ExpandedExceeded reports whether the JSON holds more than maxExpanded bytes,
-// as far as it has been read.
-func (r *Reader) ExpandedExceeded() bool { return r.expanded.N == 0 }
+func (r *Reader) ExpandedExceeded() bool   { return r.N == 0 }
 
 // End checks that body ends with the gzip member. Call it after Read returns
 // io.EOF. It returns ErrTrailingData or the error that prevented the check.
 func (r *Reader) End() error {
 	switch _, err := r.buffered.Peek(1); err {
-	case nil:
-		return ErrTrailingData
 	case io.EOF:
 		return nil
+	case nil:
+		return ErrTrailingData
 	default:
 		return err
 	}
+}
+
+// NewDecoder rejects unknown fields in typed result members.
+func NewDecoder(body io.Reader) *json.Decoder {
+	d := json.NewDecoder(body)
+	d.DisallowUnknownFields()
+	return d
+}
+
+// Expect consumes tokens in order and reports the first mismatch, retaining
+// any read error for callers that distinguish truncation from invalid JSON.
+func Expect(d *json.Decoder, tokens ...json.Token) error {
+	for _, want := range tokens {
+		if got, err := d.Token(); err != nil || got != want {
+			return failure.Wrap(fmt.Sprintf("expected %v", want), err)
+		}
+	}
+	return nil
 }

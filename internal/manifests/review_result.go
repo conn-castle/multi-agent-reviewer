@@ -123,8 +123,8 @@ func decodeReviewResult(body io.Reader) (ReviewResult, error) {
 		return result, err
 	}
 	defer frame.Close()
-	dec := resultframe.NewDecoder(frame, MaxExpandedReviewResultBytes+1)
-	if err := dec.Expect(json.Delim('{')); err != nil {
+	dec := resultframe.NewDecoder(frame)
+	if err := resultframe.Expect(dec, json.Delim('{')); err != nil {
 		if frame.ExpandedExceeded() {
 			return result, fmt.Errorf("expanded object exceeds size limit")
 		}
@@ -150,7 +150,7 @@ func decodeReviewResult(body io.Reader) (ReviewResult, error) {
 			return ReviewResult{}, err
 		}
 	}
-	if err := dec.Expect(json.Delim('}')); err != nil || len(fields) != 0 {
+	if err := resultframe.Expect(dec, json.Delim('}')); err != nil || len(fields) != 0 {
 		return ReviewResult{}, fmt.Errorf("review result fields are incomplete")
 	}
 	_, err = dec.Token()
@@ -185,13 +185,13 @@ func ReadReviewManifest(ctx context.Context, store artifacts.Store, bucket, key 
 // must independently bound and hash the compressed object for its identity.
 func DecodeReviewManifest(body io.Reader) (ProviderAttempt, error) {
 	var manifest ProviderAttempt
-	frame, err := resultframe.Open(body, MaxReviewResultBytes, MaxExpandedReviewResultBytes)
+	frame, err := resultframe.OpenStream(body, artifacts.MaxManifestBytes, false)
 	if err != nil {
 		return manifest, err
 	}
 	defer frame.Close()
-	dec := resultframe.NewDecoder(frame, artifacts.MaxManifestBytes)
-	if err := dec.Expect(json.Delim('{'), "schema_version", ReviewResultSchema, "manifest"); err != nil {
+	dec := resultframe.NewDecoder(frame)
+	if err := resultframe.Expect(dec, json.Delim('{'), "schema_version", ReviewResultSchema, "manifest"); err != nil {
 		return manifest, fmt.Errorf("review result header is invalid: %v", err)
 	}
 	if err := dec.Decode(&manifest); err != nil {

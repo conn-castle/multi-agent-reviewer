@@ -30,9 +30,7 @@ type Client interface {
 	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 }
 
-// ListClient is the optional Client extension that ExactObjectExists requires.
-// It is separate so existence checks do not widen the SDK surface required by
-// unrelated callers.
+// ListClient is the optional Client extension required by ExactObjectExists.
 type ListClient interface {
 	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
 }

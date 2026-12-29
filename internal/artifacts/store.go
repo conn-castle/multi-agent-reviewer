@@ -37,9 +37,8 @@ var ErrIntegrity = errors.New("artifact integrity check failed")
 // ErrSizeLimit means a stored object exceeds the caller's download bound.
 var ErrSizeLimit = errors.New("artifact download size limit exceeded")
 
-// Store is the immutable byte/file artifact boundary. The interfaces below
-// extend it with optional capabilities. S3 implements all of them; callers
-// assert these named interfaces and define what a store without one does.
+// Store is the immutable byte/file artifact boundary. S3 also implements
+// the optional capabilities below.
 type Store interface {
 	HeadBucket(ctx context.Context, bucket string) error
 	PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha256hex, contentType string) error
@@ -59,30 +58,24 @@ type ExactReader interface {
 	ReadExact(ctx context.Context, bucket, key string, maxBytes int64, consume func(io.Reader)) (size int64, sha256hex string, err error)
 }
 
-// PrefixReader is the optional read that stops when read returns, without
-// downloading the rest of the object. The size and digest are the ones S3
-// recorded, not verified against the bytes. read may be called again on retry
-// and must replace any state from the previous call.
+// PrefixReader stops when read returns. Size and digest come from S3 metadata
+// and are unverified. On retry, read must replace its previous state.
 type PrefixReader interface {
 	ReadObjectPrefix(ctx context.Context, bucket, key string, maxBytes int64, read func(io.Reader) error) (size int64, sha256hex string, err error)
 }
 
-// ExistenceProber is the optional exact-key listing probe. It tells an absent
-// object from a denied read. See ProbeExists.
+// ExistenceProber distinguishes absence from denied access by exact-key listing.
 type ExistenceProber interface {
 	ExactObjectExists(ctx context.Context, bucket, key string) (bool, error)
 }
 
-// RetryingPutter is the optional immutable write that retries within ctx. The
-// caller must reconcile ErrAlreadyExists, since an earlier attempt may have
-// created the object.
+// RetryingPutter retries immutable writes within ctx. Callers must reconcile
+// ErrAlreadyExists because a previous attempt may have created the object.
 type RetryingPutter interface {
 	PutImmutableWithRetry(ctx context.Context, bucket, key string, body io.ReadSeeker, size int64, sha256hex, contentType string) error
 }
 
-// MutableObjectPutter is the optional overwriting write. It exists only for
-// runs/*/license-status.json; every other object is immutable, and S3 rejects
-// any other key.
+// MutableObjectPutter permits overwrites only for runs/*/license-status.json.
 type MutableObjectPutter interface {
 	PutObject(ctx context.Context, bucket, key string, body []byte, contentType string) error
 }

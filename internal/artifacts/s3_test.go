@@ -466,32 +466,34 @@ func TestReadExactReturnsIdentityAfterConsumerStops(t *testing.T) {
 }
 
 func TestPutObjectOverwritesOnlyLicenseStatus(t *testing.T) {
+	const bucket, contentType = "mar-dev-bucket", "application/json"
 	const run = "runs/abcdefghijklmnop/"
+	const key = run + "license-status.json"
 	fake := &memoryS3{}
 	store := &S3{Client: fake}
 	for _, body := range []string{"first", "second"} {
-		if err := store.PutObject(t.Context(), "mar-dev-bucket", run+LicenseStatusPath, []byte(body), "application/json"); err != nil {
+		if err := store.PutObject(t.Context(), bucket, key, []byte(body), contentType); err != nil {
 			t.Fatal(err)
 		}
 	}
 	put := fake.puts[1]
-	if string(fake.objects[run+LicenseStatusPath]) != "second" || put.IfNoneMatch != nil ||
-		put.ServerSideEncryption != types.ServerSideEncryptionAes256 || aws.ToString(put.ContentType) != "application/json" || aws.ToInt64(put.ContentLength) != 6 {
+	if string(fake.objects[key]) != "second" || put.IfNoneMatch != nil || put.ServerSideEncryption != types.ServerSideEncryptionAes256 ||
+		aws.ToString(put.ContentType) != contentType || aws.ToInt64(put.ContentLength) != 6 {
 		t.Fatalf("license status write: %+v", put)
 	}
 	for _, tc := range []struct{ bucket, key, contentType string }{
-		{"mar-dev-bucket", run + PrepareResultPath, "application/json"},
-		{"mar-dev-bucket", run + "nested/" + LicenseStatusPath, "application/json"},
-		{"mar-dev-bucket", LicenseStatusPath, "application/json"},
-		{"mar-dev-bucket", "abcdefghijklmnop/" + LicenseStatusPath, "application/json"},
-		{"mar-dev-bucket", "runs//" + LicenseStatusPath, "application/json"},
-		{"mar-dev-bucket", "runs/../" + LicenseStatusPath, "application/json"},
-		{"mar-dev-bucket", "runs/abcdefghijklmno\n/" + LicenseStatusPath, "application/json"},
-		{"mar-dev-bucket", "runs/not-a-run-id/" + LicenseStatusPath, "application/json"},
-		{"Invalid_Bucket", run + LicenseStatusPath, "application/json"},
-		{"mar-dev-bucket", run + LicenseStatusPath, " "},
+		{bucket, run + PrepareResultPath, contentType},
+		{bucket, run + "nested/" + LicenseStatusPath, contentType},
+		{bucket, LicenseStatusPath, contentType},
+		{bucket, "abcdefghijklmnop/license-status.json", contentType},
+		{bucket, "runs//license-status.json", contentType},
+		{bucket, "runs/../license-status.json", contentType},
+		{bucket, "runs/abcdefghijklmno\n/license-status.json", contentType},
+		{bucket, "runs/not-a-run-id/license-status.json", contentType},
+		{"Invalid_Bucket", key, contentType},
+		{bucket, key, " "},
 	} {
-		if err := store.PutObject(t.Context(), tc.bucket, tc.key, nil, tc.contentType); err == nil {
+		if err := store.PutObject(t.Context(), tc.bucket, tc.key, []byte("second"), tc.contentType); err == nil {
 			t.Errorf("overwrite was accepted: %+v", tc)
 		}
 	}

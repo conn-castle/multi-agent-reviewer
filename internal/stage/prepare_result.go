@@ -73,7 +73,7 @@ func decodePrepareResult(raw io.Reader, runID string) (LoadedRun, telemetry.Task
 	if err != nil {
 		return LoadedRun{}, empty, failure.Wrap("Prepare result gzip could not be verified", err)
 	}
-	decoder := resultframe.NewDecoder(bytes.NewReader(body), maxPrepareResultJSON)
+	decoder := resultframe.NewDecoder(bytes.NewReader(body))
 	loaded, err := decodePrepareManifest(decoder, runID)
 	if err != nil {
 		return LoadedRun{}, empty, err
@@ -112,8 +112,8 @@ func decodePrepareResult(raw io.Reader, runID string) (LoadedRun, telemetry.Task
 	return loaded, measurements, nil
 }
 
-func takeResultTokens(decoder *resultframe.Decoder, tokens ...json.Token) error {
-	if err := decoder.Expect(tokens...); err != nil {
+func takeResultTokens(decoder *json.Decoder, tokens ...json.Token) error {
+	if err := resultframe.Expect(decoder, tokens...); err != nil {
 		return failure.Wrap("Prepare result JSON is invalid", errors.Unwrap(err))
 	}
 	return nil
@@ -121,7 +121,7 @@ func takeResultTokens(decoder *resultframe.Decoder, tokens ...json.Token) error 
 
 // decodePrepareManifest consumes the fixed prefix only. JSON stores the
 // manifest as base64 so downstream identities can hash its original bytes.
-func decodePrepareManifest(decoder *resultframe.Decoder, runID string) (LoadedRun, error) {
+func decodePrepareManifest(decoder *json.Decoder, runID string) (LoadedRun, error) {
 	if err := takeResultTokens(decoder, json.Delim('{'), "schema_version", prepareResultSchema, "run_manifest"); err != nil {
 		return LoadedRun{}, failure.Wrap("Prepare result schema or manifest field is invalid", err)
 	}
@@ -169,13 +169,14 @@ func readPrepareManifest(body io.Reader, runID string) (LoadedRun, error) {
 	source := &prepareManifestBody{Reader: body}
 	// Bound the bytes available to Decoder even if a token never terminates.
 	window := int64(base64.StdEncoding.EncodedLen(artifacts.MaxManifestBytes) + 256)
-	decoder, err := resultframe.OpenPrefix(io.LimitReader(source, MaxPrepareResultBytes), window)
+	prefix, err := resultframe.OpenStream(io.LimitReader(source, MaxPrepareResultBytes), window, true)
 	if err != nil {
 		return LoadedRun{}, classifyPrepareManifestError(failure.Wrap("Prepare result gzip header is invalid", err), source.readErr, false)
 	}
-	loaded, err := decodePrepareManifest(decoder, runID)
+	defer prefix.Close()
+	loaded, err := decodePrepareManifest(resultframe.NewDecoder(prefix), runID)
 	if err != nil {
-		return LoadedRun{}, classifyPrepareManifestError(err, source.readErr, decoder.Exhausted())
+		return LoadedRun{}, classifyPrepareManifestError(err, source.readErr, prefix.N == 0)
 	}
 	return loaded, nil
 }

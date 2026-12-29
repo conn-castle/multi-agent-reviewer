@@ -84,7 +84,23 @@ var (
 	errFindingsResultCompressedSize = errors.New("compressed object exceeds size limit")
 )
 
-func encodeFindingsResult(schema string, fields []resultframe.Field, callLog []byte, validate func() error) ([]byte, error) {
+type resultMemberSizeError struct {
+	name  string
+	limit int64
+}
+
+func (e *resultMemberSizeError) Error() string {
+	return fmt.Sprintf("result member %q exceeds %d bytes", e.name, e.limit)
+}
+
+func (f resultField) checkSize(size int64) error {
+	if size > f.limit {
+		return &resultMemberSizeError{name: f.name, limit: f.limit}
+	}
+	return nil
+}
+
+func encodeFindingsResult(schema string, fields []resultField, callLog []byte, validate func() error) ([]byte, error) {
 	out, err := resultframe.Compress(gzip.BestSpeed, func(zw *gzip.Writer) error {
 		return writeFindingsResult(zw, schema, fields, callLog)
 	})
@@ -102,20 +118,20 @@ func encodeFindingsResult(schema string, fields []resultframe.Field, callLog []b
 	return out, nil
 }
 
-func writeFindingsResult(zw *gzip.Writer, schema string, fields []resultframe.Field, callLog []byte) error {
+func writeFindingsResult(zw *gzip.Writer, schema string, fields []resultField, callLog []byte) error {
 	header := `{"schema_version":"` + schema + `"`
 	expanded := len(header) + 1 // Include the closing brace.
 	if _, err := io.WriteString(zw, header); err != nil {
 		return err
 	}
-	fields = append(fields, resultframe.Field{Name: "call_log", Dest: callLog, Limit: encodedMemberLimit(findings.CallLogLimitBytes)})
+	fields = append(fields, resultField{"call_log", callLog, encodedMemberLimit(findings.CallLogLimitBytes)})
 	for _, f := range fields {
-		key := `,"` + f.Name + `":`
-		value, err := json.Marshal(f.Dest)
+		key := `,"` + f.name + `":`
+		value, err := json.Marshal(f.dest)
 		if err != nil {
 			return err
 		}
-		if err := f.CheckSize(int64(len(value))); err != nil {
+		if err := f.checkSize(int64(len(value))); err != nil {
 			return err
 		}
 		expanded += len(key) + len(value)
@@ -129,7 +145,7 @@ func writeFindingsResult(zw *gzip.Writer, schema string, fields []resultframe.Fi
 			return err
 		}
 		// End each prefix at a deflate boundary to avoid pulling payload bytes.
-		if f.Name == "manifest" || f.Name == "warnings" {
+		if f.name == "manifest" || f.name == "warnings" {
 			if err := zw.Flush(); err != nil {
 				return err
 			}
@@ -165,13 +181,18 @@ func ReadConsolidateWarnings(body io.Reader) (ConsolidationAttempt, []byte, erro
 	return m, raw, err
 }
 
-func readFindingsPrefix(body io.Reader, schema string, fields ...resultframe.Field) error {
-	window := resultframe.PrefixWindow(fields)
-	d, err := resultframe.OpenPrefix(&prefixReader{Reader: io.LimitReader(body, 2*window)}, window)
+func readFindingsPrefix(body io.Reader, schema string, fields ...resultField) error {
+	limit := int64(resultFieldReadAhead)
+	for _, f := range fields {
+		limit += f.limit + resultFieldReadAhead
+	}
+	z, err := resultframe.OpenStream(&prefixReader{Reader: io.LimitReader(body, 2*limit)}, resultFieldReadAhead, true)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", schema, err)
 	}
-	return d.DecodeFields(schema, fields)
+	defer z.Close()
+	_, err = readResultFields(&z.LimitedReader, schema, fields)
+	return err
 }
 
 // Implement io.ByteReader so gzip does not buffer compressed payload beyond
@@ -367,37 +388,46 @@ func ReadConsolidateResult(body io.Reader, visit func(findings.CallRecord) error
 	return r, err
 }
 
-const maxResultMeasurementsBytes = artifacts.MaxManifestBytes
+type resultField struct {
+	name  string
+	dest  any
+	limit int64
+}
+
+const (
+	resultFieldReadAhead       = 128
+	maxResultMeasurementsBytes = artifacts.MaxManifestBytes
+)
 
 var maxResultCaptureBytes = encodedMemberLimit(agentoutput.MaxPartBytes) + artifacts.MaxManifestBytes
 
-func manifestResultField(m any) resultframe.Field {
-	return resultframe.Field{Name: "manifest", Dest: m, Limit: artifacts.MaxManifestBytes}
+func manifestResultField(m any) resultField {
+	return resultField{"manifest", m, artifacts.MaxManifestBytes}
 }
 
-func warningsResultField(warnings *[]byte) resultframe.Field {
-	return resultframe.Field{Name: "warnings", Dest: warnings, Limit: encodedMemberLimit(MaxWarningsBytes)}
+func warningsResultField(warnings *[]byte) resultField {
+	return resultField{"warnings", warnings, encodedMemberLimit(MaxWarningsBytes)}
 }
 
-func (r *NormalizeResult) fields() []resultframe.Field {
-	return []resultframe.Field{
+func (r *NormalizeResult) fields() []resultField {
+	return []resultField{
 		manifestResultField(&r.Manifest),
-		{Name: "measurements", Dest: &r.Measurements, Limit: maxResultMeasurementsBytes},
-		{Name: "instruction", Dest: &r.Instruction, Limit: encodedMemberLimit(artifacts.MaxManifestBytes)},
-		{Name: "findings", Dest: &r.Findings, Limit: encodedMemberLimit(findings.OutputLimitBytes)},
-		{Name: "capture", Dest: &r.Capture, Limit: maxResultCaptureBytes},
+		{"measurements", &r.Measurements, maxResultMeasurementsBytes},
+		{"instruction", &r.Instruction, encodedMemberLimit(artifacts.MaxManifestBytes)},
+		{"findings", &r.Findings, encodedMemberLimit(findings.OutputLimitBytes)},
+		{"capture", &r.Capture, maxResultCaptureBytes},
 	}
 }
 
-func (r *ConsolidateResult) fields() []resultframe.Field {
-	return []resultframe.Field{
+func (r *ConsolidateResult) fields() []resultField {
+	return []resultField{
 		manifestResultField(&r.Manifest),
 		warningsResultField(&r.Warnings),
-		{Name: "measurements", Dest: &r.Measurements, Limit: maxResultMeasurementsBytes},
-		{Name: "instruction", Dest: &r.Instruction, Limit: encodedMemberLimit(artifacts.MaxManifestBytes)},
-		{Name: "output_schema", Dest: &r.OutputSchema, Limit: encodedMemberLimit(artifacts.MaxManifestBytes)},
-		{Name: "output", Dest: &r.Output, Limit: encodedMemberLimit(findings.OutputLimitBytes)},
-		{Name: "capture", Dest: &r.Capture, Limit: maxResultCaptureBytes},
+		{"measurements", &r.Measurements, maxResultMeasurementsBytes},
+		{"instruction", &r.Instruction, encodedMemberLimit(artifacts.MaxManifestBytes)},
+		{"output_schema", &r.OutputSchema, encodedMemberLimit(artifacts.MaxManifestBytes)},
+		{"output", &r.Output, encodedMemberLimit(findings.OutputLimitBytes)},
+		{"capture", &r.Capture, maxResultCaptureBytes},
 	}
 }
 
@@ -405,7 +435,80 @@ func encodedMemberLimit(raw int) int64 {
 	return int64(base64.StdEncoding.EncodedLen(raw)) + 2 // Include JSON quotes.
 }
 
-func readFindingsResult(body io.Reader, schema string, fields []resultframe.Field, visit func(findings.CallRecord) error,
+// Inspect the decoder's buffered value before typed decoding, without
+// retaining another copy of a potentially large capture.
+type structuredResultMember struct{ dest any }
+
+func (m structuredResultMember) UnmarshalJSON(raw []byte) error {
+	keys := json.NewDecoder(bytes.NewReader(raw))
+	keys.UseNumber()
+	if err := checkResultKeys(keys); err != nil {
+		return err
+	}
+	return resultframe.NewDecoder(bytes.NewReader(raw)).Decode(m.dest)
+}
+
+// Check decoded names per object, including objects inside arrays. The typed
+// decoder alone accepts repeated keys and can overwrite earlier values.
+func checkResultKeys(d *json.Decoder) error {
+	token, err := d.Token()
+	if err != nil {
+		return err
+	}
+	if token != json.Delim('{') && token != json.Delim('[') {
+		return nil
+	}
+	seen := make(map[string]bool)
+	for d.More() {
+		if token == json.Delim('{') {
+			key, err := d.Token()
+			if err != nil {
+				return err
+			}
+			name := key.(string)
+			if seen[name] {
+				return fmt.Errorf("duplicate JSON key %q", name)
+			}
+			seen[name] = true
+		}
+		if err := checkResultKeys(d); err != nil {
+			return err
+		}
+	}
+	_, err = d.Token()
+	return err
+}
+
+func readResultFields(member *io.LimitedReader, schema string, fields []resultField) (*json.Decoder, error) {
+	d := resultframe.NewDecoder(member)
+	if err := resultframe.Expect(d, json.Delim('{'), "schema_version", schema); err != nil {
+		return nil, fmt.Errorf("%s header is invalid", schema)
+	}
+	for _, f := range fields {
+		member.N = f.limit + resultFieldReadAhead
+		if err := resultframe.Expect(d, f.name); err != nil {
+			return nil, fmt.Errorf("expected result field %q", f.name)
+		}
+		start := d.InputOffset()
+		dest := f.dest
+		if _, binary := dest.(*[]byte); !binary {
+			dest = &structuredResultMember{dest}
+		}
+		if err := d.Decode(dest); err != nil {
+			if member.N == 0 && (errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
+				return nil, &resultMemberSizeError{name: f.name, limit: f.limit}
+			}
+			return nil, fmt.Errorf("invalid result field %q: %w", f.name, err)
+		}
+		// Check the consumed size separately from read-ahead, discounting the colon.
+		if err := f.checkSize(d.InputOffset() - start - 1); err != nil {
+			return nil, err
+		}
+	}
+	return d, nil
+}
+
+func readFindingsResult(body io.Reader, schema string, fields []resultField, visit func(findings.CallRecord) error,
 	verify func(func(resultCalls) error) error) error {
 	frame, err := resultframe.Open(body, MaxFindingsResultBytes, maxExpandedFindingsResultBytes)
 	if err != nil {
@@ -419,13 +522,15 @@ func readFindingsResult(body io.Reader, schema string, fields []resultframe.Fiel
 	return err
 }
 
-func decodeFindingsResult(frame *resultframe.Reader, schema string, fields []resultframe.Field, visit func(findings.CallRecord) error,
+func decodeFindingsResult(frame *resultframe.Reader, schema string, fields []resultField, visit func(findings.CallRecord) error,
 	verify func(func(resultCalls) error) error) error {
-	d := resultframe.NewDecoder(frame, resultframe.PrefixWindow(fields))
-	if err := d.DecodeFields(schema, fields); err != nil {
+	member := &io.LimitedReader{R: frame, N: resultFieldReadAhead}
+	d, err := readResultFields(member, schema, fields)
+	if err != nil {
 		return err
 	}
-	if err := d.Expect("call_log"); err != nil {
+	member.N = resultFieldReadAhead
+	if err := resultframe.Expect(d, "call_log"); err != nil {
 		return fmt.Errorf("expected final call_log field")
 	}
 	// JSON's decoder buffers a string as a single token. Continue from its
@@ -641,13 +746,13 @@ func (d findingsDiagnostics) finalizeCallLog(ctx context.Context, raw *[]byte, p
 func (d findingsDiagnostics) encode(ctx context.Context, encode func() ([]byte, error)) ([]byte, error) {
 	for {
 		body, err := encode()
-		var oversized *resultframe.FieldSizeError
+		var oversized *resultMemberSizeError
 		var marshalErr *json.MarshalerError
 		switch {
-		case errors.As(err, &oversized) && oversized.Name == "measurements":
+		case errors.As(err, &oversized) && oversized.name == "measurements":
 			slog.WarnContext(ctx, d.stage+"_measurements_incomplete", "reason", oversized.Error())
 			*d.measurements = telemetry.UnavailableMeasurements(d.stage + "_measurements_oversized")
-		case errors.As(err, &oversized) && oversized.Name == "capture":
+		case errors.As(err, &oversized) && oversized.name == "capture":
 			d.replaceCapture(ctx, oversized.Error())
 		case errors.Is(err, errFindingsResultEncodingSize) || errors.As(err, &marshalErr):
 			return d.encodeWithoutDiagnostics(ctx, encode)
