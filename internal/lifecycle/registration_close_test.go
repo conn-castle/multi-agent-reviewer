@@ -610,7 +610,7 @@ func TestAWSFailureIsReportedForItsRegistrationOnly(t *testing.T) {
 			r := newCloseRig(t)
 			if c.operation == "GetParameter" {
 				t.Setenv("MAR_LIFECYCLE_CLUSTER", "")
-				r.fake.parameter = `{"clusterName":"` + reviewClusterName + `"}`
+				r.fake.parameter = `{"githubAppId":"4697897","lifecycleSQL":false,"clusterName":"` + reviewClusterName + `"}`
 			}
 			// Writers are settled in ID order; the failing call is the first.
 			names := []string{"one", "two"}
