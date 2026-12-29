@@ -644,6 +644,9 @@ func (c *evidenceCapture) followSessions(home, base, provider string) func() {
 				}
 				if !day && !sessionFile {
 					visit(next, depth+1)
+					if disabled {
+						return
+					}
 					continue
 				}
 				if !first {

@@ -876,11 +876,11 @@ because they hold no findings without a new read:
 - the review detail page when the consolidation evidence cannot be read, where it
   falls back to listing each inline comment, shown without the line.
 
-`reviewoutput.Revalidate`, `reviewoutput.Canonicalize` and `publish.Render` know no
-attempt and accept no line. The offline diagnostics script verifies the
-consolidated output's size and digest and never displays its content. The
-finding tool still rejects the prefix in a reviewer's comment: the line is
-written by MAR, never by a model.
+`findings.RevalidateAttempt` with an empty `findings.Attribution` and
+`publish.Render` both reject attribution lines. The offline diagnostics script
+verifies the consolidated output's size and digest and never displays its content.
+The finding tool still rejects the prefix in a reviewer's comment because
+only MAR writes the line.
 
 The receipt that joins GitHub comment IDs to these findings belongs to the
 later response stage; this release writes no receipt.

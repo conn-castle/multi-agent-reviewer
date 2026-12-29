@@ -67,40 +67,39 @@ func walkObject(d *json.Decoder, visit func(string) error) (map[string]bool, err
 }
 
 func toolObject(raw []byte, label string, visit func(string, json.RawMessage) error) (map[string]bool, error) {
+	field := label + " field"
+	expected := label + " must be an object"
+	incomplete := label + " object is incomplete"
+	nullHint := ""
+	stdin := label == "stdin"
+	if stdin {
+		field = "field"
+		incomplete = "stdin must be one JSON object"
+		expected = incomplete + "; run reviewer findings --help for examples"
+		nullHint = "; omit optional fields instead"
+	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
-		if label == "stdin" {
-			return nil, fmt.Errorf("stdin must be one JSON object; run reviewer findings --help for examples")
-		}
-		return nil, fmt.Errorf("%s must be an object", label)
+		return nil, errors.New(expected)
 	}
 	seen, err := walkObject(d, func(key string) error {
 		var value json.RawMessage
 		if err := d.Decode(&value); err != nil {
-			if label == "code source" {
-				return fmt.Errorf("code source field %q is invalid: %w", key, err)
+			if stdin {
+				return fmt.Errorf("field %q is not valid JSON", key)
 			}
-			return fmt.Errorf("field %q is not valid JSON", key)
+			return fmt.Errorf("%s %q is invalid: %w", field, key, err)
 		}
 		if string(value) == "null" {
-			if label == "code source" {
-				return fmt.Errorf("code source field %q must not be null", key)
-			}
-			return fmt.Errorf("field %q must not be null; omit optional fields instead", key)
+			return fmt.Errorf("%s %q must not be null%s", field, key, nullHint)
 		}
 		return visit(key, value)
 	})
 	if key, ok := err.(duplicateField); ok {
-		if label == "code source" {
-			return nil, fmt.Errorf("code source field %q appears more than once", string(key))
-		}
-		return nil, fmt.Errorf("field %q appears more than once", string(key))
+		return nil, fmt.Errorf("%s %q appears more than once", field, string(key))
 	}
-	if _, syntax := err.(*json.SyntaxError); syntax || err == io.EOF {
-		if label == "stdin" {
-			return nil, fmt.Errorf("stdin must be one JSON object")
-		}
-		return nil, fmt.Errorf("code source object is incomplete")
+	if _, syntax := err.(*json.SyntaxError); syntax || err == io.EOF || err == io.ErrUnexpectedEOF {
+		return nil, errors.New(incomplete)
 	}
 	if err != nil {
 		return nil, err
