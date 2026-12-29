@@ -20,10 +20,10 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
-	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
@@ -562,48 +562,47 @@ const (
 func cleanupInstallerRole(ctx context.Context, cfg aws.Config) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	// The SDK reports a credential failure without a distinguishing type.
-	if _, err := cfg.Credentials.Retrieve(cleanupCtx); err != nil {
+	// A directly constructed aws.Config has no SDK environment sources.
+	for _, key := range []string{"AWS_ENDPOINT_URL_IAM", "AWS_ENDPOINT_URL"} {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			cfg.BaseEndpoint = aws.String(strings.TrimRight(value, "/"))
+			break
+		}
+	}
+	creds, err := cfg.Credentials.Retrieve(cleanupCtx)
+	if err != nil {
 		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", "credentials_unavailable", "error_type", fmt.Sprintf("%T", err))
 		return
 	}
-	client := iam.NewFromConfig(cfg, func(o *iam.Options) {
-		// IAM is signed for us-east-1, including at a custom endpoint, where the
-		// SDK would otherwise sign for the installation's Region.
-		o.Region = "us-east-1"
-		o.RetryMaxAttempts = 1
+	cfg.Credentials = credentials.StaticCredentialsProvider{Value: creds}
+	cfg.Region = "us-east-1" // Sign for global IAM even with a custom endpoint.
+	cfg.RetryMaxAttempts = 1
+	_, err = iam.NewFromConfig(cfg).DeleteRolePolicy(cleanupCtx, &iam.DeleteRolePolicyInput{
+		RoleName:   aws.String(installerRoleName),
+		PolicyName: aws.String(installerRolePolicyName),
 	})
-	_, err := client.DeleteRolePolicy(cleanupCtx, &iam.DeleteRolePolicyInput{RoleName: aws.String(installerRoleName), PolicyName: aws.String(installerRolePolicyName)})
 	if err == nil {
 		slog.InfoContext(ctx, "installer_role_policy_deleted", "role", installerRoleName, "policy", installerRolePolicyName)
 		return
 	}
-	var missing *iamtypes.NoSuchEntityException
-	if errors.As(err, &missing) {
+	cause := logctx.CauseOf(err)
+	if cause.ErrorCode == "NoSuchEntity" {
 		slog.InfoContext(ctx, "installer_role_policy_deleted", "role", installerRoleName, "policy", installerRolePolicyName, "already_absent", true)
 		return
 	}
-	// The SDK also wraps failures without a response in ResponseError, so match
-	// transport failures first.
-	var attrs []any
-	var response *smithyhttp.ResponseError
-	var send *smithyhttp.RequestSendError
-	var canceled *smithy.CanceledError
-	switch {
-	case errors.As(err, &send):
-		attrs = []any{"reason", "transport_failed", "error_type", fmt.Sprintf("%T", send.Err)}
-	case errors.As(err, &canceled):
-		attrs = []any{"reason", "transport_failed", "error_type", fmt.Sprintf("%T", canceled.Err)}
-	case errors.As(err, &response):
-		attrs = []any{"reason", "iam_rejected", "http_status", response.HTTPStatusCode()}
-		var api smithy.APIError
-		if errors.As(err, &api) {
-			if code := logctx.Token(api.ErrorCode()); code != "" {
-				attrs = append(attrs, "error_code", code)
-			}
+	if cause.HTTPStatus == 0 {
+		reason := "request_build_failed"
+		if send, ok := errors.AsType[*smithyhttp.RequestSendError](err); ok {
+			reason, err = "transport_failed", send.Err
+		} else if canceled, ok := errors.AsType[*smithy.CanceledError](err); ok {
+			reason, err = "transport_failed", canceled.Err
 		}
-	default:
-		attrs = []any{"reason", "request_build_failed", "error_type", fmt.Sprintf("%T", err)}
+		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", reason, "error_type", fmt.Sprintf("%T", err))
+		return
+	}
+	attrs := []any{"reason", "iam_rejected", "http_status", cause.HTTPStatus}
+	if code := cause.ErrorCode; code != "" {
+		attrs = append(attrs, "error_code", code)
 	}
 	slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", attrs...)
 }

@@ -28,9 +28,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -795,7 +794,7 @@ func TestCleanupInstallerRoleUsesSignedDeleteRolePolicyAndHandlesErrors(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			var authHeader, roleName, policyName, action, version string
 			var calls int
-			iamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			iamServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				authHeader = r.Header.Get("Authorization")
 				_ = r.ParseForm()
@@ -810,7 +809,6 @@ func TestCleanupInstallerRoleUsesSignedDeleteRolePolicyAndHandlesErrors(t *testi
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
 			}))
-			defer iamServer.Close()
 
 			if tc.useIAM {
 				t.Setenv("AWS_ENDPOINT_URL_IAM", iamServer.URL)
@@ -824,12 +822,13 @@ func TestCleanupInstallerRoleUsesSignedDeleteRolePolicyAndHandlesErrors(t *testi
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			t.Cleanup(func() { slog.SetDefault(origLogger) })
 
-			cfg, err := awsbody.LoadConfig(context.Background(), config.WithRegion("us-west-2"), config.WithHTTPClient(iamServer.Client()),
-				config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("synthetic", "synthetic", "")))
-			if err != nil {
-				t.Fatal(err)
+			cfg := aws.Config{
+				Region:      "us-west-2",
+				Credentials: credentials.NewStaticCredentialsProvider("synthetic", "synthetic", ""),
+				HTTPClient:  iamServer.Client(),
 			}
 			cleanupInstallerRole(context.Background(), cfg)
+			iamServer.Close() // Wait for the handler even when it dropped the connection.
 			if calls != 1 {
 				t.Fatalf("calls = %d, want 1", calls)
 			}
