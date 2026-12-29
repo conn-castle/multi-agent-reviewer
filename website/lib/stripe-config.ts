@@ -1,4 +1,4 @@
-import { secureStringLoader } from "./aws-clients.ts";
+import { awsFailureDetails, secureStringLoader } from "./aws-clients.ts";
 import Stripe from "stripe";
 import { AccountError } from "./account.ts";
 import { STRIPE_API_VERSION, type StripeGateway } from "./stripe-types.ts";
@@ -35,18 +35,13 @@ function secretLoader(
       return value;
     },
     failure(error, operation) {
-      const metadata =
-        error && typeof error === "object" && "$metadata" in error
-          ? (error.$metadata as { requestId?: string })
-          : undefined;
       console.error(
         JSON.stringify({
           level: "error",
           event: "stripe_secret_load_failed",
           secret_kind: kind,
           operation,
-          error_name: error instanceof Error ? error.name : "UnknownError",
-          aws_request_id: metadata?.requestId,
+          ...awsFailureDetails(error),
         }),
       );
       return new Error("Stripe billing configuration is unavailable.");

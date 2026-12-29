@@ -415,7 +415,8 @@ test("loadSyntheticLicenseKey shares decrypted reads, expires them and backs off
   };
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
-  const errorLog = t.mock.method(console, "error", (_message: string) => {});
+  const errors: string[] = [];
+  t.mock.method(console, "error", (message: string) => errors.push(message));
   let type = "SecureString";
   const value = "ak_live_synthetic_probe_key_9876543210";
   const send = t.mock.method(
@@ -434,7 +435,7 @@ test("loadSyntheticLicenseKey shares decrypted reads, expires them and backs off
     WithDecryption: true,
   });
   now += 59_999;
-  await load();
+  assert.deepEqual(await load(), [value, value]);
   assert.equal(send.mock.callCount(), 1);
 
   now += 1;
@@ -443,11 +444,8 @@ test("loadSyntheticLicenseKey shares decrypted reads, expires them and backs off
   now += 4_999;
   await assert.rejects(load(), /temporarily unavailable/);
   assert.equal(send.mock.callCount(), 2);
-  assert.equal(errorLog.mock.callCount(), 1);
-  assert.equal(
-    JSON.parse(errorLog.mock.calls[0].arguments[0]).operation,
-    "validate_parameter",
-  );
+  assert.equal(errors.length, 1);
+  assert.equal(JSON.parse(errors[0]).operation, "validate_parameter");
 
   now += 1;
   type = "SecureString";

@@ -1,4 +1,4 @@
-import { secureStringLoader } from "./secure-string.ts";
+import { awsFailureDetails, secureStringLoader } from "./secure-string.ts";
 
 export function clerkClientConfigured() {
   return Boolean(process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY);
@@ -23,21 +23,16 @@ const loadClerkSecret = secureStringLoader({
       )
     )
       throw new Error("The website Clerk keys use different environments.");
+    process.env.CLERK_SECRET_KEY = key;
     return key;
   },
   failure(error, operation) {
-    const metadata =
-      error && typeof error === "object" && "$metadata" in error
-        ? (error.$metadata as { requestId?: string })
-        : undefined;
-    const errorName = error instanceof Error ? error.name : "UnknownError";
     console.error(
       JSON.stringify({
         level: "error",
         event: "website_auth_configuration_failed",
         operation,
-        error_name: errorName,
-        aws_request_id: metadata?.requestId,
+        ...awsFailureDetails(error),
         credential_sources: {
           environment: Boolean(
             process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY,
@@ -63,15 +58,13 @@ export async function authenticationConfigured() {
     !process.env.CLERK_SECRET_KEY
   ) {
     // Amplify supplies compute credentials during requests, not server startup.
-    // Deduplicate concurrent cold requests and retain only the validated key.
     try {
-      process.env.CLERK_SECRET_KEY = await loadClerkSecret(
+      await loadClerkSecret(
         process.env.MAR_CLERK_SECRET_PARAMETER,
         process.env.MAR_AWS_REGION,
       );
     } catch {
-      // Keep public rendering available without hammering an unavailable
-      // dependency; the loader already emitted the sanitized ERROR.
+      // The loader logged the failure. Public rendering can continue.
     }
   }
   return Boolean(process.env.CLERK_SECRET_KEY);

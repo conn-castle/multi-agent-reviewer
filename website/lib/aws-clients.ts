@@ -1,13 +1,9 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { awsOptions } from "./secure-string.ts";
 
-// Kept in a module without DynamoDB so that the proxy, through auth.ts, can
-// import it without loading that SDK.
-export { awsOptions, secureStringLoader } from "./secure-string.ts";
-
-function dynamoClient(region: string) {
-  return new DynamoDBClient(awsOptions(region));
-}
+// The proxy imports the SSM loader directly to avoid loading DynamoDB.
+export { awsOptions };
+export { awsFailureDetails, secureStringLoader } from "./secure-string.ts";
 
 // Each consumer keeps only its own latest client group. Changing a companion
 // service endpoint (or the billing table) replaces the entire group.
@@ -25,7 +21,7 @@ export function memoizeDynamo<T>() {
       dependency,
     ]);
     if (!cached || cached.key !== key)
-      cached = { key, value: create(dynamoClient(region)) };
+      cached = { key, value: create(new DynamoDBClient(awsOptions(region))) };
     return cached;
   };
 }
