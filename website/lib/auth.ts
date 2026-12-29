@@ -1,52 +1,31 @@
+import type { SecureStringOptions } from "./aws-clients.ts";
+
 export function clerkClientConfigured() {
   return Boolean(process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY);
 }
-
-let loading: Promise<void> | undefined;
-let unavailableUntil = 0;
 
 // The proxy's per-request decision, forwarded as a server-only request
 // header: "ready" only when clerkMiddleware ran for this request.
 export const authenticationDecisionHeader = "x-mar-authentication";
 
-async function loadSecret() {
-  let client: import("@aws-sdk/client-ssm").SSMClient | undefined;
-  let operation = "configure_client";
-  try {
-    const { GetParameterCommand, SSMClient } =
-      await import("@aws-sdk/client-ssm");
-    const region = process.env.MAR_AWS_REGION;
-    if (!region) throw new Error("The website AWS region is not configured.");
-    client = new SSMClient({
-      region,
-      maxAttempts: 2,
-      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-    });
-    operation = "read_parameter";
-    const result = await client.send(
-      new GetParameterCommand({
-        Name: process.env.MAR_CLERK_SECRET_PARAMETER,
-        WithDecryption: true,
-      }),
-    );
-    operation = "validate_parameter";
-    const key = result.Parameter?.Value;
-    if (
-      result.Parameter?.Type !== "SecureString" ||
-      !key ||
-      !/^sk_(live|test)_\S+$/.test(key)
-    )
+const clerkSecretOptions: SecureStringOptions = {
+  // process.env.CLERK_SECRET_KEY keeps the validated key.
+  ttlMs: 0,
+  unavailable: "Website authentication is temporarily unavailable.",
+  parse(key, step) {
+    if (!key || !/^sk_(live|test)_\S+$/.test(key))
       throw new Error("The website Clerk credential is invalid.");
     const environment = key.startsWith("sk_live_") ? "live" : "test";
-    operation = "validate_environment";
+    step("validate_environment");
     if (
       !process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY?.startsWith(
         `pk_${environment}_`,
       )
     )
       throw new Error("The website Clerk keys use different environments.");
-    process.env.CLERK_SECRET_KEY = key;
-  } catch (error) {
+    return key;
+  },
+  failure(error, operation) {
     const metadata =
       error && typeof error === "object" && "$metadata" in error
         ? (error.$metadata as { requestId?: string })
@@ -72,11 +51,11 @@ async function loadSecret() {
         },
       }),
     );
-    throw new Error("Website authentication could not be configured.");
-  } finally {
-    client?.destroy();
-  }
-}
+    return new Error("Website authentication could not be configured.");
+  },
+};
+let loadClerkSecret:
+  ReturnType<typeof import("./aws-clients.ts").secureStringLoader> | undefined;
 
 export async function authenticationConfigured() {
   if (!clerkClientConfigured()) return false;
@@ -87,17 +66,18 @@ export async function authenticationConfigured() {
   ) {
     // Amplify supplies compute credentials during requests, not server startup.
     // Deduplicate concurrent cold requests and retain only the validated key.
-    if (Date.now() < unavailableUntil) return false;
-    loading ??= loadSecret()
-      .catch(() => {
-        // Keep public rendering available without hammering an unavailable
-        // dependency; loadSecret already emitted the sanitized ERROR.
-        unavailableUntil = Date.now() + 5000;
-      })
-      .finally(() => {
-        loading = undefined;
-      });
-    await loading;
+    // Import on demand so public proxy requests don't load the AWS SDK.
+    const { secureStringLoader } = await import("./aws-clients.ts");
+    loadClerkSecret ??= secureStringLoader(clerkSecretOptions);
+    try {
+      process.env.CLERK_SECRET_KEY = await loadClerkSecret(
+        process.env.MAR_CLERK_SECRET_PARAMETER,
+        process.env.MAR_AWS_REGION,
+      );
+    } catch {
+      // Keep public rendering available without hammering an unavailable
+      // dependency; the loader already emitted the sanitized ERROR.
+    }
   }
   return Boolean(process.env.CLERK_SECRET_KEY);
 }

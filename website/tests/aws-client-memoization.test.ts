@@ -22,6 +22,7 @@ test("AWS client factories memoize underlying clients and stores while isolating
     });
 
     const accounts = accountStore();
+    assert.equal(accountStore(), accounts);
     const store1 = installationLicenseStore();
     const store2 = installationLicenseStore();
     assert.equal(store1, store2);
@@ -84,7 +85,7 @@ test("AWS client factories memoize underlying clients and stores while isolating
     process.env.AWS_ENDPOINT_URL_DYNAMODB = "http://127.0.0.1:14568";
     const billing6 = stripeBillingStore();
     assert.notEqual(billing6, billing5);
-    assert.equal(accountStore(), accounts);
+    assert.notEqual(accountStore(), accounts);
   } finally {
     for (const key of Object.keys(process.env))
       if (!(key in original)) delete process.env[key];
