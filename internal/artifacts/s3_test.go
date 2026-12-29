@@ -500,6 +500,11 @@ func TestPutObjectOverwritesOnlyLicenseStatus(t *testing.T) {
 	if len(fake.puts) != 2 {
 		t.Fatalf("rejected writes reached S3: %d puts", len(fake.puts))
 	}
+	logs := captureLogs(t)
+	err := (&S3{Client: conflictClient{}}).PutObject(t.Context(), bucket, key, nil, contentType)
+	if record := decodeServiceFailure(t, logs()); err == nil || record["aws_operation"] != "PutObject" || record["s3_phases"] == nil {
+		t.Fatalf("failed write lost its transport diagnosis: err=%v record=%v", err, record)
+	}
 }
 
 func TestExactObjectExistsUsesOneExactPrefixResult(t *testing.T) {

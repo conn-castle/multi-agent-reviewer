@@ -173,6 +173,7 @@ func (s *S3) PutObject(ctx context.Context, bucket, key string, body []byte, con
 	if s == nil || s.Client == nil {
 		return failure.New(fmt.Sprintf("S3 upload of %s failed", key))
 	}
+	ctx, observe := observeS3(ctx)
 	_, err := s.Client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:               aws.String(bucket),
 		Key:                  aws.String(key),
@@ -180,9 +181,9 @@ func (s *S3) PutObject(ctx context.Context, bucket, key string, body []byte, con
 		ContentLength:        aws.Int64(size),
 		ContentType:          aws.String(contentType),
 		ServerSideEncryption: types.ServerSideEncryptionAes256,
-	})
+	}, observe)
 	if err != nil {
-		return ServiceFailure(ctx, "S3", "PutObject", key, err)
+		return storageFailure(ctx, "PutObject", key, err)
 	}
 	return nil
 }
