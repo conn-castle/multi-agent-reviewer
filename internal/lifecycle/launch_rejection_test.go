@@ -65,13 +65,17 @@ func TestConfiguredExecutionRejectionDoesNotBlockDrain(t *testing.T) {
 			cfg := maintenance.Configure(syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), store.Table)
 			cfg.BaseEndpoint = aws.String(server.URL)
 			client := sfn.NewFromConfig(cfg)
-			_, e := client.StartExecution(context.Background(), &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String("rejected"), Input: aws.String(`{"run_id":"exact-input"}`)})
+			in := &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String("rejected"), Input: aws.String(`{"run_id":"exact-input"}`)}
+			_, e := client.StartExecution(context.Background(), in)
 			if e == nil || calls.Load() != 1 {
 				t.Fatalf("real rejected native start not reached: %v calls=%d", e, calls.Load())
 			}
 			row := readWriter(t, store, maintenance.ExecutionWriterID(executionARNForTest(machine, "rejected")))
 			if row["launch_state"] != "rejected" || row["rejection_code"] != code || !strings.Contains(row["launch_request"], "exact-input") || row["pin"] == "" {
 				t.Fatalf("no authoritative exact rejection receipt: %+v", row)
+			}
+			if fence, e := store.Barrier().FenceExecution(context.Background(), in); fence == nil || e != nil {
+				t.Fatalf("rejected execution treated as launched: %v", e)
 			}
 			writers, e := store.Barrier().Writers(context.Background())
 			if e != nil || len(writers) != 0 {
@@ -283,6 +287,15 @@ func TestAdmissionClosureFencesPreparedLaunchWithoutLeaseOrNativeListing(t *test
 	request := &sfn.StartExecutionInput{StateMachineArn: aws.String("arn:aws:states:us-east-1:111122223333:stateMachine:review"), Name: aws.String("closed-before-launch"), Input: aws.String(`{}`)}
 	if _, e := barrier.StartExecution(ctx, sfn.NewFromConfig(syntheticConfig(server.URL)), request); e == nil {
 		t.Fatal("admission closure failed to fence launch")
+	}
+	// A replacement that found the launch still prepared must not settle it
+	// between Drain's listing and its rejection.
+	fence, e := store.Barrier().FenceExecution(ctx, request)
+	if e != nil || fence == nil {
+		t.Fatalf("prepared launch has no fence: %v", e)
+	}
+	if _, e := api.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: fence.Items}); !maintenance.Conflict(e) {
+		t.Fatalf("fence after admission closed: %v", e)
 	}
 	if done, _, e := (&AWS{Store: store}).Drain(ctx); e != nil || !done {
 		t.Fatalf("unlaunched prepared registration trapped drain: %v %v", done, e)

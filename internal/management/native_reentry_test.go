@@ -21,12 +21,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go/middleware"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
@@ -338,40 +340,139 @@ func TestModelCatalogReentersMatchingNativeJobThroughConfiguredSDK(t *testing.T)
 	for _, lost := range []bool{false, true} {
 		t.Run(fmt.Sprint(lost), func(t *testing.T) {
 			f, cloud := connectionFixture(t)
-			catalog := addCatalog(f, cloud)
+			addCatalog(f, cloud)
 			ctx := context.Background()
+			client, native, starts := nativeReentryClient(t, lost, false)
+			f.h.Connections.Store = DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 			if e := f.h.Connections.Start(ctx, "", f.now); e != nil {
 				t.Fatal(e)
 			}
 			attempt := currentAttempt(t, f)
-			handoff, e := f.h.Connections.handoff(attempt)
-			if e != nil {
-				t.Fatal(e)
-			}
-			if e = handoff.PublishConnected(ctx); e != nil {
-				t.Fatal(e)
-			}
+			publishConnectionResult(t, f.h.Connections, attempt)
 			cloud.states[attempt.arn()] = "SUCCEEDED"
-			client, _, starts := nativeReentryClient(t, lost, false)
-			f.h.Catalog.Executions = client
-			_, e = f.h.Catalog.provider(ctx, "codex", "image", true, true)
-			if (e != nil) != lost {
-				t.Fatalf("initial catalog %v", e)
+			c := f.h.Catalog
+			c.Store = modelcatalog.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+			control := &unavailableLifecycleMetadata{API: native.Dynamo, fail: "control"}
+			c.Barrier, c.Executions = maintenance.Store{API: control, Table: native.Store.Table}, client
+			require := func(ok bool, detail ...any) {
+				t.Helper()
+				if !ok {
+					t.Fatal(detail...)
+				}
 			}
-			id := catalog.rows["codex"].Pending.ID
-			if _, e = f.h.Catalog.provider(ctx, "codex", "image", true, true); e != nil {
-				t.Fatalf("matching catalog job blocked: %v", e)
+			gate := func(open bool) {
+				t.Helper()
+				before, err := native.Store.Read(ctx)
+				require(err == nil, "read gate", err)
+				after := before
+				after.AdmissionOpen = open
+				err = native.Store.Save(ctx, before, after)
+				require(err == nil, "save gate", err)
 			}
-			if catalog.rows["codex"].Pending.ID != id {
-				t.Fatal("catalog reentry replaced job")
+			invoke, logs := Invocation(f.h), captureLogs(t)
+			refresh := func(want int32, failure bool) modelcatalog.Catalog {
+				t.Helper()
+				logs.buf.Reset()
+				_, err := invoke(ctx, []byte(`{"operation":"catalog_refresh"}`))
+				require((err != nil) == failure && starts.Load() == want, "starts, expected, error:", starts.Load(), want, err)
+				if failure {
+					logs.find("model_catalog_request_failed", "catalog_unavailable")
+				} else {
+					logs.none("model_catalog_request_failed")
+				}
+				row, err := c.Store.Load(ctx, "codex")
+				require(err == nil || errors.Is(err, modelcatalog.ErrMissing), "load catalog", err)
+				return row
 			}
+			launch := func(job *modelcatalog.Job) error {
+				t.Helper()
+				require(job != nil, "missing pending claim")
+				in, err := c.execution(*job)
+				require(err == nil, "encode launch", err)
+				_, err = client.StartExecution(ctx, in)
+				return err
+			}
+			refresh(0, true) // unreadable gate
+			control.fail = ""
+			gate(false)
+			for range 2 {
+				require(refresh(0, false).Pending == nil, "claimed while paused")
+			}
+
+			// Close after admission. Reopen just before expiry and complete
+			// after it, even if the native response was lost.
+			const window = modelcatalog.RefreshWindow
+			pause := func() { gate(false) }
+			gate(true)
+			control.afterRead = pause
+			old := refresh(0, false).Pending
+			f.now = f.now.Add(window - time.Second)
+			gate(true)
+			job := refresh(1, lost).Pending
 			want := int32(1)
 			if lost {
 				want = 2
 			}
-			if starts.Load() != want {
-				t.Fatalf("native starts=%d want=%d", starts.Load(), want)
+			retry := refresh(want, false).Pending
+			require(job != nil && retry != nil && *job == *retry, "retry replaced job", job, retry)
+			require(job.Expires == f.now.Add(window).Unix(), "short window", job)
+			var exists *sfntypes.ExecutionAlreadyExists
+			require(errors.As(launch(old), &exists) && starts.Load() == want, "late original launch escaped")
+			f.now = f.now.Add(2 * time.Second)
+			choices := &modelcatalog.Choices{Models: []string{"gpt"}, Efforts: []string{"high"}}
+			err := c.Store.Complete(ctx, *job, choices, "", f.now)
+			require(err == nil && refresh(want, false).Updated == f.now.Unix(), "completion lost", err)
+
+			// Manual refreshes of current choices also recover, immediately
+			// or after a second pause during replacement at expiry.
+			manual := func() {
+				control.afterRead = pause
+				_, err := c.Views(ctx, true, true)
+				require(errors.Is(err, maintenance.ErrPaused), "manual refresh", err)
 			}
+			manual()
+			old = refresh(want, false).Pending
+			gate(true)
+			if lost {
+				f.now = f.now.Add(window)
+				manual()
+				gate(true)
+			}
+			want++
+			job = refresh(want, false).Pending
+			require(old != nil && job != nil && job.ID != old.ID && job.Expires == f.now.Add(window).Unix(), "manual claim not renewed", job)
+			f.now = f.now.Add(window)
+			row := refresh(want, false)
+			require(row.Error == "refresh_expired" && row.Pending == nil, "unreported launch", row)
+
+			// The next day the original launch completes just before replacement.
+			f.now = f.now.Add(modelcatalog.MaxAge)
+			control.afterRead = pause
+			old = refresh(want, false).Pending
+			gate(true)
+			control.afterRead = func() {
+				require(launch(old) == nil, "original start failed")
+				require(c.Store.Complete(ctx, *old, choices, "", f.now) == nil, "original completion failed")
+			}
+			want++
+			row = refresh(want, false)
+			require(row.Pending == nil && row.Updated == f.now.Unix(), "refreshed a current catalog again", row)
+
+			// A day later it is only launched just before replacement.
+			f.now = f.now.Add(modelcatalog.MaxAge)
+			control.afterRead = pause
+			old = refresh(want, false).Pending
+			gate(true)
+			control.afterRead = func() { require(launch(old) == nil, "concurrent start failed") }
+			want++
+			job = refresh(want, false).Pending
+			require(old != nil && job != nil && *job == *old, "replaced concurrent launch", job)
+			gate(false)
+			refresh(want, false)
+			f.now = f.now.Add(window - time.Second)
+			gate(true)
+			job = refresh(want, false).Pending
+			require(job != nil && *job == *old, "replaced running job", job)
 		})
 	}
 }
@@ -592,8 +693,9 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 
 type unavailableLifecycleMetadata struct {
 	maintenance.API
-	fail  string
-	reads int
+	fail      string
+	reads     int
+	afterRead func()
 }
 
 func (s *unavailableLifecycleMetadata) GetItem(ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
@@ -603,6 +705,10 @@ func (s *unavailableLifecycleMetadata) GetItem(ctx context.Context, in *dynamodb
 		if s.fail == "control" && key == maintenance.Control || s.fail == "delivery" && strings.HasPrefix(key, "delivery/") {
 			return nil, errors.New("synthetic metadata outage")
 		}
+	}
+	if key == maintenance.Control && s.afterRead != nil {
+		defer s.afterRead()
+		s.afterRead = nil
 	}
 	return s.API.GetItem(ctx, in, opts...)
 }

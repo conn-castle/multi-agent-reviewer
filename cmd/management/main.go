@@ -309,6 +309,9 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 			snapshot, err := hosted.LoadDeployment(ctx, p, deployment.Parameter)
 			return snapshot.Images, err
 		}}
+		if h.Lifecycle != nil {
+			h.Catalog.Barrier = h.Lifecycle.Store.Barrier()
+		}
 	}
 	h.Licensing = &management.LicenseConnection{Store: store, Parameters: p, Client: licensing.NewClient()}
 	return h, nil

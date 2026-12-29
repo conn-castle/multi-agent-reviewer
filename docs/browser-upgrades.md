@@ -378,6 +378,15 @@ and settings, then starts the latest eligible revision. Closed, inaccessible,
 disabled or already-claimed work is skipped. An execution admitted before the
 pause cannot cross the reopened admission epoch.
 
+During a pause, deployment, daily and sign-in model refreshes log
+`catalog_refresh_decision` with `outcome=deferred` and `reason=update_in_progress`.
+Reopening reviews, including after a failed update, wakes `Replay` to refresh
+stale catalogs for connected providers. A claim that never launched, even a
+manual one, gets a fresh window. A possible launch keeps its ID and deadline.
+If the wake fails (`lifecycle_kick_replay_failed`), the daily schedule retries.
+Other refresh errors still log `model_catalog_request_failed` and fail the
+`Management` invocation.
+
 ## Other backups
 
 Independent of updates, the `ManagementAuth` table has point-in-time recovery,

@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -19,7 +20,7 @@ type API interface {
 }
 type Store interface {
 	Load(context.Context, string) (Catalog, error)
-	Begin(context.Context, Job, string) (Catalog, bool, error)
+	Begin(context.Context, Job, string, *maintenance.ExecutionFence) (Catalog, bool, error)
 	Complete(context.Context, Job, *Choices, string, time.Time) error
 }
 type DynamoStore struct {
@@ -68,7 +69,7 @@ func (s DynamoStore) Load(ctx context.Context, p string) (Catalog, error) {
 	c, _, err := s.load(ctx, p)
 	return c, err
 }
-func (s DynamoStore) write(ctx context.Context, provider, before, connection string, c Catalog) error {
+func (s DynamoStore) write(ctx context.Context, provider, before, connection string, c Catalog, fence ...types.TransactWriteItem) error {
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return failure.New("model catalog encoding failed")
@@ -82,8 +83,9 @@ func (s DynamoStore) write(ctx context.Context, provider, before, connection str
 		put.ExpressionAttributeValues = map[string]types.AttributeValue{":before": &types.AttributeValueMemberS{Value: before}}
 	}
 	check := &types.ConditionCheck{TableName: aws.String(s.Table), Key: key("connection:" + provider), ConditionExpression: aws.String("#data = :connection"), ExpressionAttributeNames: map[string]string{"#data": "data"}, ExpressionAttributeValues: map[string]types.AttributeValue{":connection": &types.AttributeValueMemberS{Value: connection}}}
+	items := append([]types.TransactWriteItem{{ConditionCheck: check}, {Put: put}}, fence...)
 	for attempt := 0; attempt < 3; attempt++ {
-		_, err = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{ConditionCheck: check}, {Put: put}}})
+		_, err = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: items})
 		var conflict *types.TransactionCanceledException
 		transient := false
 		if errors.As(err, &conflict) {
@@ -112,7 +114,7 @@ func (s DynamoStore) write(ctx context.Context, provider, before, connection str
 	}
 	return nil
 }
-func (s DynamoStore) Begin(ctx context.Context, j Job, connection string) (Catalog, bool, error) {
+func (s DynamoStore) Begin(ctx context.Context, j Job, connection string, fence *maintenance.ExecutionFence) (Catalog, bool, error) {
 	if j.Validate() != nil || ConnectionHash(connection) != j.Connection {
 		return Catalog{}, false, failure.New("model catalog connection binding is invalid")
 	}
@@ -120,14 +122,22 @@ func (s DynamoStore) Begin(ctx context.Context, j Job, connection string) (Catal
 	if err != nil && !errors.Is(err, ErrMissing) {
 		return c, false, err
 	}
-	if c.Active(time.Unix(j.Started, 0)) && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
+	var items []types.TransactWriteItem
+	if fence != nil {
+		// The fenced claim was the reason to refresh. If it has since completed
+		// or been replaced, the caller must use the current catalog instead.
+		if c.Pending == nil || c.Pending.ID != fence.Name {
+			return c, false, ErrConflict
+		}
+		items = fence.Items
+	} else if c.Active(time.Unix(j.Started, 0)) && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
 		return c, false, nil
 	}
 	c.Pending = &j
 	c.Attempted = j.Started
 	c.AttemptImage, c.AttemptConnection = j.Image, j.Connection
 	c.Error = ""
-	if err := s.write(ctx, j.Provider, raw, connection, c); err != nil {
+	if err := s.write(ctx, j.Provider, raw, connection, c, items...); err != nil {
 		return c, false, err
 	}
 	return c, true, nil

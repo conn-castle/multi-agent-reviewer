@@ -60,7 +60,7 @@ func (a *AWS) kickReplay(ctx context.Context) error {
 	_, e := a.Lambda.Invoke(ctx, &lambda.InvokeInput{
 		FunctionName:   aws.String(a.ReplayFunction),
 		InvocationType: lt.InvocationTypeEvent,
-		Payload:        []byte(`{}`),
+		Payload:        []byte(`{"reopened":true}`),
 	})
 	return e
 }
@@ -181,7 +181,7 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 
 // Controller starts update executions of machine.
 func (a *AWS) Controller(machine string) Controller {
-	return Controller{Store: a.Store, SFN: a.SFN, Stacks: a.CFN, Machine: machine}
+	return Controller{Store: a.Store, SFN: a.SFN, Stacks: a.CFN, Machine: machine, KickReplay: a.kickReplay}
 }
 
 type historyOutputs struct {
@@ -258,25 +258,21 @@ var (
 // Replay runs requests that arrived while reviews were paused and retained
 // status updates.
 func (a *AWS) Replay(ctx context.Context) error {
-	return a.replay(ctx, 0)
+	return a.ReplayEvent(ctx, nil)
 }
 
 // ReplayEvent handles scheduled, kicked, and delayed self-requeue invocations
-// of the replay Lambda.
+// of the replay Lambda. After an update reopened reviews, it also starts the
+// automatic model catalog refresh, which the application defers while paused.
 func (a *AWS) ReplayEvent(ctx context.Context, raw json.RawMessage) error {
 	var ev struct {
-		Attempt int `json:"attempt"`
+		Attempt  int  `json:"attempt"`
+		Reopened bool `json:"reopened"`
 	}
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &ev)
 	}
-	if ev.Attempt < 0 {
-		ev.Attempt = 0
-	}
-	return a.replay(ctx, ev.Attempt)
-}
-
-func (a *AWS) replay(ctx context.Context, attempt int) error {
+	attempt := max(0, ev.Attempt)
 	st, e := a.Store.Read(ctx)
 	if e != nil {
 		return e
@@ -298,6 +294,16 @@ func (a *AWS) replay(ctx context.Context, attempt int) error {
 			}
 		})
 		return appErr
+	}
+	var catalogErr error
+	if ev.Reopened {
+		// Dispatch before waiting on saved reviews. Management deduplicates retries.
+		if catalogErr = loadApp(); catalogErr == nil {
+			_, catalogErr = a.Lambda.Invoke(ctx, &lambda.InvokeInput{
+				FunctionName: aws.String(app.ReplayFunction), InvocationType: lt.InvocationTypeEvent,
+				Payload: []byte(`{"operation":"catalog_refresh"}`),
+			})
+		}
 	}
 	hasPending := false
 	replayErr := a.Store.Replay(ctx, func(ctx context.Context, intent Intent) error {
@@ -336,9 +342,8 @@ func (a *AWS) replay(ctx context.Context, attempt int) error {
 		}
 		return nil
 	})
-	// Intent and retained status have independent durable obligations.
-	// A permanent per-request failure must not starve the other stage.
-	statusErr := a.replayStatus(ctx)
+	// A failure of one stage must not starve the others.
+	err := errors.Join(catalogErr, replayErr, a.replayStatus(ctx))
 	if hasPending {
 		if attempt >= maxPendingRequeueAttempts {
 			slog.WarnContext(ctx, "lifecycle_replay_pending_cap_reached", "attempt", attempt)
@@ -346,7 +351,7 @@ func (a *AWS) replay(ctx context.Context, attempt int) error {
 			if delay := pendingRequeueDelay(attempt); delay > 0 {
 				select {
 				case <-ctx.Done():
-					return errors.Join(replayErr, statusErr, ctx.Err())
+					return errors.Join(err, ctx.Err())
 				case <-time.After(delay):
 				}
 			}
@@ -367,7 +372,7 @@ func (a *AWS) replay(ctx context.Context, attempt int) error {
 			}
 		}
 	}
-	return errors.Join(replayErr, statusErr)
+	return err
 }
 
 func (a *AWS) waitForReplayClaim(ctx context.Context, table string, intent Intent, runID string) (bool, error) {

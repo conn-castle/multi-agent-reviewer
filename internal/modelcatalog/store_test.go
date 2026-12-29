@@ -69,7 +69,7 @@ func TestCatalogRefreshRetainsSuccessAndRejectsStaleWriters(t *testing.T) {
 	s, d, j := fixture()
 	ctx := context.Background()
 	original := Choices{Models: []string{"opus[1m]", "claude-haiku-5-5"}, Efforts: []string{"high"}, CLI: "2.1"}
-	if _, _, err := s.Begin(ctx, j, d.rows["connection:claude"]); err != nil {
+	if _, _, err := s.Begin(ctx, j, d.rows["connection:claude"], nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Complete(ctx, j, &original, "", time.Unix(1100, 0)); err != nil {
@@ -79,7 +79,7 @@ func TestCatalogRefreshRetainsSuccessAndRejectsStaleWriters(t *testing.T) {
 	retry.ID = strings.Repeat("c", 32)
 	retry.Started = 1200
 	retry.Expires = 1800
-	if _, _, err := s.Begin(ctx, retry, d.rows["connection:claude"]); err != nil {
+	if _, _, err := s.Begin(ctx, retry, d.rows["connection:claude"], nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Complete(ctx, retry, nil, "discovery_failed", time.Unix(1300, 0)); err != nil {
@@ -96,7 +96,7 @@ func TestCatalogRefreshRetainsSuccessAndRejectsStaleWriters(t *testing.T) {
 func TestConcurrentReconnectCannotPublishDiscovery(t *testing.T) {
 	s, d, j := fixture()
 	ctx := context.Background()
-	if _, _, err := s.Begin(ctx, j, d.rows["connection:claude"]); err != nil {
+	if _, _, err := s.Begin(ctx, j, d.rows["connection:claude"], nil); err != nil {
 		t.Fatal(err)
 	}
 	d.beforeWrite = func() { d.rows["connection:claude"] = "connected account two" }
@@ -115,7 +115,7 @@ func TestSupersededConnectionRetiresOnlyItsOwnClaim(t *testing.T) {
 		t.Run(map[bool]string{false: "old claim", true: "new claim"}[replacementClaim], func(t *testing.T) {
 			s, d, job := fixture()
 			ctx := context.Background()
-			if _, _, err := s.Begin(ctx, job, d.rows["connection:claude"]); err != nil {
+			if _, _, err := s.Begin(ctx, job, d.rows["connection:claude"], nil); err != nil {
 				t.Fatal(err)
 			}
 			d.rows["connection:claude"] = "reconnected account"
@@ -123,7 +123,7 @@ func TestSupersededConnectionRetiresOnlyItsOwnClaim(t *testing.T) {
 				newJob := job
 				newJob.ID = strings.Repeat("e", 32)
 				newJob.Connection = ConnectionHash(d.rows["connection:claude"])
-				if _, _, err := s.Begin(ctx, newJob, d.rows["connection:claude"]); err != nil {
+				if _, _, err := s.Begin(ctx, newJob, d.rows["connection:claude"], nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -169,15 +169,15 @@ func TestCatalogStorageFailuresNeverReportAClaimOrPublication(t *testing.T) {
 	api := &unavailableDatabase{database: *db, readErr: failure}
 	store := DynamoStore{API: api, Table: "auth"}
 	ctx := context.Background()
-	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"]); !errors.Is(err, failure) {
+	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"], nil); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
 	api.readErr, api.writeErr = nil, failure
-	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"]); !errors.Is(err, failure) {
+	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"], nil); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
 	api.writeErr = nil
-	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"]); err != nil {
+	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"], nil); err != nil {
 		t.Fatal(err)
 	}
 	api.writeErr = failure
@@ -197,14 +197,14 @@ func TestCatalogStorageFailuresNeverReportAClaimOrPublication(t *testing.T) {
 func TestRefreshDeduplicatesAndExpiresWithoutAcceptingLateSuccess(t *testing.T) {
 	s, d, j := fixture()
 	ctx := context.Background()
-	if _, new, err := s.Begin(ctx, j, d.rows["connection:claude"]); err != nil || !new {
+	if _, new, err := s.Begin(ctx, j, d.rows["connection:claude"], nil); err != nil || !new {
 		t.Fatal(new, err)
 	}
 	duplicate := j
 	duplicate.ID = strings.Repeat("d", 32)
 	duplicate.Started++
 	duplicate.Expires++
-	joined, new, err := s.Begin(ctx, duplicate, d.rows["connection:claude"])
+	joined, new, err := s.Begin(ctx, duplicate, d.rows["connection:claude"], nil)
 	if err != nil || new || joined.Pending.ID != j.ID {
 		t.Fatal(joined, new, err)
 	}
@@ -249,7 +249,7 @@ func TestTransientTransactionContentionDoesNotStrandRefresh(t *testing.T) {
 	_, db, job := fixture()
 	api := &contendedDatabase{database: *db, conflicts: 1}
 	store := DynamoStore{API: api, Table: "auth"}
-	if _, _, err := store.Begin(context.Background(), job, db.rows["connection:claude"]); err != nil {
+	if _, _, err := store.Begin(context.Background(), job, db.rows["connection:claude"], nil); err != nil {
 		t.Fatal(err)
 	}
 	cached, err := store.Load(context.Background(), "claude")

@@ -1693,6 +1693,8 @@ type Controller struct {
 	Stacks  StackAPI
 	Machine string
 	Now     func() time.Time
+	// KickReplay runs after Launched reopens reviews.
+	KickReplay func(context.Context) error
 }
 
 // Readiness binds a Start click to the installed release, control revision and
@@ -1838,7 +1840,7 @@ func (c Controller) Launched(ctx context.Context, st State) (bool, error) {
 	default:
 		cause = fmt.Sprintf("The update workflow stopped unexpectedly (%s)", out.Status)
 	}
-	e = Updater{Store: c.Store, Stacks: c.Stacks, Now: c.Now}.interrupted(ctx, o.Execution, cause)
+	e = Updater{Store: c.Store, Stacks: c.Stacks, Now: c.Now, KickReplay: c.KickReplay}.interrupted(ctx, o.Execution, cause)
 	if errors.Is(e, errSettling) {
 		// Recorded as waiting for CloudFormation; a later page load, or the
 		// Failure function's retry, finishes it. The page says so.

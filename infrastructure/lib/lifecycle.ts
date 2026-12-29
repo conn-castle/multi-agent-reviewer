@@ -785,16 +785,19 @@ export class LifecycleStack extends cdk.Stack {
         resources: [cache.arnForObjects("initialization/*")],
       }),
     );
-    worker.f.addPropertyOverride(
-      "Environment.Variables.MAR_LIFECYCLE_REPLAY",
-      replay.arn,
-    );
-    worker.role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["lambda:InvokeFunction"],
-        resources: [replay.arn],
-      }),
-    );
+    // Every function that can reopen reviews runs Replay afterward.
+    for (const f of [worker, failure, http]) {
+      f.f.addPropertyOverride(
+        "Environment.Variables.MAR_LIFECYCLE_REPLAY",
+        replay.arn,
+      );
+      f.role.addToPolicy(
+        new iam.PolicyStatement({
+          actions: ["lambda:InvokeFunction"],
+          resources: [replay.arn],
+        }),
+      );
+    }
     // Pause (worker) and the Failure function on an event close a workflow's
     // or sign-in task's registration from AWS's current answer: the workflow's
     // status (states:DescribeExecution, above), the review cluster's tasks

@@ -458,7 +458,7 @@ func TestPlanRequiresInstalledAssetsRole(t *testing.T) {
 }
 
 func (h *harness) controller() Controller {
-	return Controller{Store: h.store, SFN: h.sfn, Stacks: h.cloud, Machine: machineARN, Now: h.updater.Now}
+	return Controller{Store: h.store, SFN: h.sfn, Stacks: h.cloud, Machine: machineARN, Now: h.updater.Now, KickReplay: h.updater.KickReplay}
 }
 
 func (h *harness) start(t *testing.T) {
@@ -1275,11 +1275,18 @@ func TestUpdatePageRecordsAnEndedExecutionAndExplainsUnreadableStatus(t *testing
 	t.Run("ended", func(t *testing.T) {
 		h := newHarness(t)
 		h.start(t)
+		h.through(t, "prepare")
+		h.drained = false // stopped while Pause waits for a running review
+		if _, err := h.updater.Worker(t.Context(), h.input("pause")); err != nil || h.state().AdmissionOpen {
+			t.Fatalf("pause: %v", err)
+		}
+		kicked := 0
+		h.updater.KickReplay = func(context.Context) error { kicked++; return nil }
 		h.sfn.status = sfnt.ExecutionStatusTimedOut
 		h.clock = h.clock.Add(2 * time.Minute)
 		h.get(t, h.page(nil), "/api/status")
 		st := h.state()
-		if st.Operation.Phase != "failed" || !st.AdmissionOpen || !strings.Contains(st.Operation.Failure, "stopped unexpectedly (TIMED_OUT)") {
+		if kicked != 1 || st.Operation.Phase != "failed" || !st.AdmissionOpen || !strings.Contains(st.Operation.Failure, "stopped unexpectedly (TIMED_OUT)") {
 			t.Fatalf("ended execution not recorded: %+v", st.Operation)
 		}
 	})

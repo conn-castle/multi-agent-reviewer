@@ -112,7 +112,7 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 		if e != nil {
 			return middleware.InitializeOutput{}, middleware.Metadata{}, e
 		}
-		reentry = read("launch_state") == "pending" || read("launch_state") == "uncertain" || read("launch_state") == "launched" || read("launch_state") == "finished"
+		reentry = mayHaveLaunched(priorItem)
 		if reentry {
 			if read("launch_request") != w.Request || read("pin") != w.Pin || read("native") != w.Native {
 				return middleware.InitializeOutput{}, middleware.Metadata{}, errors.New("native re-entry differs from the retained exact request")
@@ -194,13 +194,11 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 			if readErr != nil {
 				return middleware.InitializeOutput{}, middleware.Metadata{}, readErr
 			}
-			if len(winnerItem) > 0 {
-				if state, ok := winnerItem["launch_state"].(*dt.AttributeValueMemberS); ok && (state.Value == "pending" || state.Value == "uncertain" || state.Value == "launched" || state.Value == "finished") {
-					if attempt+1 == maxLaunchClaimAttempts {
-						return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native launch claim conflicted repeatedly (%s); inspect retained registration before retrying: %w", w.ID, ErrConflict)
-					}
-					continue
+			if mayHaveLaunched(winnerItem) {
+				if attempt+1 == maxLaunchClaimAttempts {
+					return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native launch claim conflicted repeatedly (%s); inspect retained registration before retrying: %w", w.ID, ErrConflict)
 				}
+				continue
 			}
 			return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native launch is already registered or unconfirmed (%s); inspect the retained exact launch request and native identity before retrying", w.ID)
 		}
@@ -343,6 +341,56 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 	}
 	return out, metadata, launchErr
 }
+
+// mayHaveLaunched reports whether a registration's request was, or could have
+// been, sent and not rejected. A prepared request was never sent.
+func mayHaveLaunched(item map[string]dt.AttributeValue) bool {
+	state, ok := item["launch_state"].(*dt.AttributeValueMemberS)
+	return ok && (state.Value == "pending" || state.Value == "uncertain" || state.Value == "launched" || state.Value == "finished")
+}
+
+// ExecutionFence ties the transaction that retires an unsent launch to
+// the execution it protects. Commit it together with the replacement claim.
+type ExecutionFence struct {
+	Name  string
+	Items []dt.TransactWriteItem
+}
+
+// FenceExecution returns nil if the request may have reached Step Functions.
+// Otherwise the transaction races the transition to pending. A later start
+// sees a finished registration and returns ExecutionAlreadyExists. Once
+// admission closes, only Drain may settle a prepared launch.
+func (s Store) FenceExecution(ctx context.Context, in *sfn.StartExecutionInput) (*ExecutionFence, error) {
+	w, e := executionWriter(in)
+	if e != nil {
+		return nil, e
+	}
+	_, item, e := s.getWriterOrFinished(ctx, w.ID)
+	if e != nil || mayHaveLaunched(item) {
+		return nil, e
+	}
+	raw, e := json.Marshal(in)
+	if e != nil {
+		return nil, e
+	}
+	table := aws.String(s.Table)
+	return &ExecutionFence{Name: *in.Name, Items: []dt.TransactWriteItem{
+		Check(s.Table, "admission_open"),
+		{Update: &dt.Update{
+			TableName: table, Key: Key("writer/" + w.ID),
+			UpdateExpression:         aws.String("SET launch_state=:finished, launch_request=:request, pin=:pin, #native=:native, launch_owner=if_not_exists(launch_owner, :none), expires=:expires"),
+			ConditionExpression:      aws.String("attribute_not_exists(pk) OR (pin=:pin AND launch_state IN (:prepared, :rejected))"),
+			ExpressionAttributeNames: map[string]string{"#native": "native"},
+			ExpressionAttributeValues: map[string]dt.AttributeValue{
+				":finished": S("finished"), ":prepared": S("prepared"), ":rejected": S("rejected"),
+				":request": S(string(raw)), ":pin": S(w.Pin), ":native": S(w.Native),
+				":none": S(""), ":expires": N(time.Now().Add(rejectedWriterTTL).Unix()),
+			},
+		}},
+		{ConditionCheck: &dt.ConditionCheck{TableName: table, Key: Key("finished/" + w.ID), ConditionExpression: aws.String("attribute_not_exists(pk)")}},
+	}}, nil
+}
+
 func launchErrOrUnknown(e error) error {
 	if e != nil {
 		return e
