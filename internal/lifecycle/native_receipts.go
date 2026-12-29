@@ -15,6 +15,7 @@ import (
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
@@ -212,7 +213,7 @@ func (a *AWS) settleExecution(ctx context.Context, w maintenance.Writer, stopped
 	}
 	cluster, e := a.reviewCluster(ctx)
 	if e != nil {
-		return false, fmt.Errorf("could not find the review cluster for workflow %s (%s); Pause finishes it once the cluster is known. Start the update again; if this repeats, check the SSM parameter /multi-agent-reviewer/hosted/outputs and the lifecycle roles' ssm:GetParameter permission", execution, SafeDiagnostic(e))
+		return false, fmt.Errorf("could not find the review cluster for workflow %s (%s); Pause finishes it once the cluster is known. Start the update again; if this repeats, check the SSM parameter %s and the lifecycle roles' ssm:GetParameter permission", execution, SafeDiagnostic(e), hosted.OutputsParameter)
 	}
 	skip := a.eventTask(stopped, cluster)
 	tasks, incomplete, later, e := a.tasksOf(ctx, cluster, skip, func(t et.Task) bool { return aws.ToString(t.Group) == execution })
@@ -593,16 +594,14 @@ func (a *AWS) reviewCluster(ctx context.Context) (string, error) {
 	if cluster := os.Getenv("MAR_LIFECYCLE_CLUSTER"); cluster != "" {
 		return cluster, nil
 	}
-	var hosted struct {
-		Cluster string `json:"clusterName"`
-	}
-	if e := a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &hosted); e != nil {
+	outputs, e := a.hostedOutputs(ctx)
+	if e != nil {
 		return "", e
 	}
-	if hosted.Cluster == "" {
+	if outputs.ClusterName == "" {
 		return "", errors.New("hosted outputs name no review cluster")
 	}
-	return hosted.Cluster, nil
+	return outputs.ClusterName, nil
 }
 
 // observeStoppedTask reports whether a schema provisioning task has stopped,

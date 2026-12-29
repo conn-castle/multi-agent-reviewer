@@ -20,6 +20,13 @@ type AuthTask struct {
 	SecurityGroups []string `json:"securityGroups"`
 }
 
+// SQLTask is the database task binding, published in Outputs and passed to the
+// schema provisioning custom resource.
+type SQLTask struct {
+	Cluster, Definition     string
+	Subnets, SecurityGroups []string
+}
+
 // Outputs are the deployed operational identities. The resume canary
 // exists only in a deployment synthesized with the resumeCanaryRepository
 // context, and serves only that repository.
@@ -38,6 +45,31 @@ type Outputs struct {
 	ClaudeSetupTokenParameter   string              `json:"claudeSetupTokenParameter"`
 	AuthHandoffPrefix           string              `json:"authHandoffPrefix"`
 	Auth                        map[string]AuthTask `json:"auth"`
+	HistoryCluster              string              `json:"historyCluster"`
+	HistoryReaderSecret         string              `json:"historyReaderSecret"`
+	LifecycleSQL                SQLTask             `json:"lifecycleSQL"`
+	LifecycleReplayFunction     string              `json:"lifecycleReplayFunction"`
+	LifecycleStatusFunction     string              `json:"lifecycleStatusFunction"`
+}
+
+// UnmarshalJSON accepts each GitHub ID as a number or, as the stack publishes
+// it, a string. Readers check that the fields they need are present.
+func (o *Outputs) UnmarshalJSON(raw []byte) error {
+	type fields Outputs
+	decoded := struct {
+		*fields
+		GitHubAppID          json.RawMessage `json:"githubAppId"`
+		GitHubInstallationID json.RawMessage `json:"githubInstallationId"`
+	}{fields: (*fields)(o)}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	var err error
+	if o.GitHubAppID, err = parseGitHubID(decoded.GitHubAppID); err != nil {
+		return err
+	}
+	o.GitHubInstallationID, err = parseGitHubID(decoded.GitHubInstallationID)
+	return err
 }
 
 // ParameterReader reads the deployed configuration parameters.
@@ -53,46 +85,11 @@ func LoadOutputs(ctx context.Context, api ParameterReader) (Outputs, error) {
 	if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
 		return Outputs{}, failure.New("hosted operational configuration could not be read")
 	}
-	var decoded struct {
-		LifecycleTable              string              `json:"lifecycleTable"`
-		DeploymentParameter         string              `json:"deploymentParameter"`
-		SettingsTable               string              `json:"settingsTable"`
-		GitHubAppID                 json.RawMessage     `json:"githubAppId"`
-		GitHubInstallationID        json.RawMessage     `json:"githubInstallationId"`
-		StateMachineArn             string              `json:"stateMachineArn"`
-		FixtureStateMachineArn      string              `json:"fixtureStateMachineArn,omitempty"`
-		ResumeCanaryStateMachineArn string              `json:"resumeCanaryStateMachineArn,omitempty"`
-		ResumeCanaryRepository      string              `json:"resumeCanaryRepository,omitempty"`
-		ClusterName                 string              `json:"clusterName"`
-		Bucket                      string              `json:"bucket"`
-		ClaudeSetupTokenParameter   string              `json:"claudeSetupTokenParameter"`
-		AuthHandoffPrefix           string              `json:"authHandoffPrefix"`
-		Auth                        map[string]AuthTask `json:"auth"`
-	}
-	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.LifecycleTable == "" || decoded.StateMachineArn == "" || decoded.Bucket == "" || (decoded.ResumeCanaryStateMachineArn == "") != (decoded.ResumeCanaryRepository == "") {
+	var outputs Outputs
+	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &outputs) != nil || outputs.LifecycleTable == "" || outputs.StateMachineArn == "" || outputs.Bucket == "" || (outputs.ResumeCanaryStateMachineArn == "") != (outputs.ResumeCanaryRepository == "") {
 		return Outputs{}, failure.New("hosted operational configuration is invalid")
 	}
-	appID, appErr := parseGitHubID(decoded.GitHubAppID)
-	installationID, installationErr := parseGitHubID(decoded.GitHubInstallationID)
-	if appErr != nil || installationErr != nil {
-		return Outputs{}, failure.New("hosted operational configuration is invalid")
-	}
-	return Outputs{
-		LifecycleTable:              decoded.LifecycleTable,
-		DeploymentParameter:         decoded.DeploymentParameter,
-		SettingsTable:               decoded.SettingsTable,
-		GitHubAppID:                 appID,
-		GitHubInstallationID:        installationID,
-		StateMachineArn:             decoded.StateMachineArn,
-		FixtureStateMachineArn:      decoded.FixtureStateMachineArn,
-		ResumeCanaryStateMachineArn: decoded.ResumeCanaryStateMachineArn,
-		ResumeCanaryRepository:      decoded.ResumeCanaryRepository,
-		ClusterName:                 decoded.ClusterName,
-		Bucket:                      decoded.Bucket,
-		ClaudeSetupTokenParameter:   decoded.ClaudeSetupTokenParameter,
-		AuthHandoffPrefix:           decoded.AuthHandoffPrefix,
-		Auth:                        decoded.Auth,
-	}, nil
+	return outputs, nil
 }
 
 func LoadDeployment(ctx context.Context, api ParameterReader, parameter string) (deployment.Snapshot, error) {

@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 )
 
 // AWS joins the lifecycle store and the AWS clients used by the updater
@@ -102,12 +103,15 @@ func (a *AWS) parameter(ctx context.Context, name string, v any) error {
 	return nil
 }
 
-type SQLTask struct {
-	Cluster, Definition     string
-	Subnets, SecurityGroups []string
+// hostedOutputs reads the application stack's published outputs. Each caller
+// checks the fields it needs.
+func (a *AWS) hostedOutputs(ctx context.Context) (hosted.Outputs, error) {
+	var outputs hosted.Outputs
+	e := a.parameter(ctx, hosted.OutputsParameter, &outputs)
+	return outputs, e
 }
 
-func (a *AWS) findSQL(ctx context.Context, task SQLTask, token string) (string, error) {
+func (a *AWS) findSQL(ctx context.Context, task hosted.SQLTask, token string) (string, error) {
 	if len(token) < 36 {
 		return "", errors.New("SQL client-token ownership is invalid")
 	}

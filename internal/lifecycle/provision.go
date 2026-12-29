@@ -12,13 +12,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	et "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/smithy-go/middleware"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 )
 
 type provisionTask struct {
 	Request, Stack, Token, ARN, Receipt string
-	Task                                SQLTask
+	Task                                hosted.SQLTask
 	Terminated, Succeeded               bool
 	Rejection                           string `json:",omitempty"`
 	LaunchInput                         string `json:",omitempty"`
@@ -42,7 +43,7 @@ func (a *AWS) SchemaProvision(ctx context.Context, event cfn.Event) (string, map
 		return physical, nil, e
 	}
 	prop := func(key string) string { v, _ := event.ResourceProperties[key].(string); return v }
-	var task SQLTask
+	var task hosted.SQLTask
 	if json.Unmarshal([]byte(prop("SQLTask")), &task) != nil || task.Definition == "" {
 		return physical, nil, errors.New("the database setup task is not configured correctly")
 	}

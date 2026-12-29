@@ -3,6 +3,7 @@ package hosted
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -81,7 +82,9 @@ func TestLoadOutputsRetainsLifecycleConfiguration(t *testing.T) {
 		"bucket":"mar-artifacts-123456789012",
 		"githubAppId":4697897,
 		"githubInstallationId":"156094796",
-		"lifecycleTable":"mar-lifecycle"
+		"historyCluster":"cluster","historyReaderSecret":"secret",
+		"lifecycleSQL":{"Cluster":"sql-cluster","Definition":"sql:1","Subnets":["subnet"],"SecurityGroups":["sg"]},
+		"lifecycleReplayFunction":"replay","lifecycleStatusFunction":"status"
 	}`
 	outputs, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(jsonVal)})
 	if err != nil {
@@ -89,6 +92,10 @@ func TestLoadOutputsRetainsLifecycleConfiguration(t *testing.T) {
 	}
 	if outputs.LifecycleTable != "mar-lifecycle" {
 		t.Errorf("LifecycleTable = %q, want mar-lifecycle", outputs.LifecycleTable)
+	}
+	if outputs.HistoryCluster != "cluster" || outputs.HistoryReaderSecret != "secret" || outputs.LifecycleReplayFunction != "replay" || outputs.LifecycleStatusFunction != "status" ||
+		!reflect.DeepEqual(outputs.LifecycleSQL, SQLTask{Cluster: "sql-cluster", Definition: "sql:1", Subnets: []string{"subnet"}, SecurityGroups: []string{"sg"}}) {
+		t.Errorf("lifecycle fields were lost: %+v", outputs)
 	}
 }
 
