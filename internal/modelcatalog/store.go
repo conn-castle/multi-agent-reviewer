@@ -20,8 +20,10 @@ type API interface {
 type Store interface {
 	Load(context.Context, string) (Catalog, error)
 	// Begin claims a refresh, or joins the active claim for the same image and
-	// connection unless replace names it.
-	Begin(ctx context.Context, job Job, connection, replace string) (Catalog, bool, error)
+	// connection. If that claim's ID is unlaunched, its workflow never started:
+	// Begin replaces it, in one transaction with the fence that keeps it from
+	// starting.
+	Begin(ctx context.Context, job Job, connection, unlaunched string, fence ...types.TransactWriteItem) (Catalog, bool, error)
 	Complete(context.Context, Job, *Choices, string, time.Time) error
 }
 type DynamoStore struct {
@@ -70,7 +72,7 @@ func (s DynamoStore) Load(ctx context.Context, p string) (Catalog, error) {
 	c, _, err := s.load(ctx, p)
 	return c, err
 }
-func (s DynamoStore) write(ctx context.Context, provider, before, connection string, c Catalog) error {
+func (s DynamoStore) write(ctx context.Context, provider, before, connection string, c Catalog, fence ...types.TransactWriteItem) error {
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return failure.New("model catalog encoding failed")
@@ -85,7 +87,7 @@ func (s DynamoStore) write(ctx context.Context, provider, before, connection str
 	}
 	check := &types.ConditionCheck{TableName: aws.String(s.Table), Key: key("connection:" + provider), ConditionExpression: aws.String("#data = :connection"), ExpressionAttributeNames: map[string]string{"#data": "data"}, ExpressionAttributeValues: map[string]types.AttributeValue{":connection": &types.AttributeValueMemberS{Value: connection}}}
 	for attempt := 0; attempt < 3; attempt++ {
-		_, err = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{ConditionCheck: check}, {Put: put}}})
+		_, err = s.API.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: append([]types.TransactWriteItem{{ConditionCheck: check}, {Put: put}}, fence...)})
 		var conflict *types.TransactionCanceledException
 		transient := false
 		if errors.As(err, &conflict) {
@@ -114,7 +116,7 @@ func (s DynamoStore) write(ctx context.Context, provider, before, connection str
 	}
 	return nil
 }
-func (s DynamoStore) Begin(ctx context.Context, j Job, connection, replace string) (Catalog, bool, error) {
+func (s DynamoStore) Begin(ctx context.Context, j Job, connection, unlaunched string, fence ...types.TransactWriteItem) (Catalog, bool, error) {
 	if j.Validate() != nil || ConnectionHash(connection) != j.Connection {
 		return Catalog{}, false, failure.New("model catalog connection binding is invalid")
 	}
@@ -122,14 +124,18 @@ func (s DynamoStore) Begin(ctx context.Context, j Job, connection, replace strin
 	if err != nil && !errors.Is(err, ErrMissing) {
 		return c, false, err
 	}
-	if c.Active(time.Unix(j.Started, 0)) && c.Pending.ID != replace && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
-		return c, false, nil
+	matches := c.Pending != nil && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection
+	if !matches || c.Pending.ID != unlaunched {
+		if matches && c.Active(time.Unix(j.Started, 0)) {
+			return c, false, nil
+		}
+		fence = nil
 	}
 	c.Pending = &j
 	c.Attempted = j.Started
 	c.AttemptImage, c.AttemptConnection = j.Image, j.Connection
 	c.Error = ""
-	if err := s.write(ctx, j.Provider, raw, connection, c); err != nil {
+	if err := s.write(ctx, j.Provider, raw, connection, c, fence...); err != nil {
 		return c, false, err
 	}
 	return c, true, nil

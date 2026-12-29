@@ -384,21 +384,22 @@ func TestModelCatalogReentersMatchingNativeJobThroughConfiguredSDK(t *testing.T)
 
 // Early and duplicate automatic refreshes neither fail nor launch while an
 // update holds the real admission gate, even when it closes after the check.
-// Reopening launches once with a usable window, however old the refused claim,
+// Reopening launches once with a full window, however old the refused claim,
 // so a result after the refused claim's deadline is saved. That includes a
 // manual refresh, whose request failed, of recent choices. A launched refresh
 // that never reports is still a failure, not retried. One still running when a
-// failed update reopens is joined, not launched again.
+// failed update reopens is joined, not launched again. Overlapping refreshes
+// launch once, whether a claim is launched just after or just before another
+// refresh replaces it.
 func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	addCatalog(f, cloud)
 	client, native, starts := nativeReentryClient(t, false, false)
 	catalog, barrier := modelcatalog.DynamoStore{API: native.Dynamo, Table: native.Store.Table}, native.Store.Barrier()
 	f.h.Connections.Store = DynamoStore{API: native.Dynamo, Table: native.Store.Table}
-	f.h.Catalog.Store, f.h.Catalog.Executions = catalog, client
-	f.h.Catalog.Launched = func(ctx context.Context, job string) (bool, error) {
-		return barrier.ExecutionLaunched(ctx, f.h.Catalog.Machine, job)
-	}
+	executions := &delayedCatalogStart{CatalogExecutions: client}
+	f.h.Catalog.Store, f.h.Catalog.Executions = catalog, executions
+	f.h.Catalog.Fence = barrier.FenceExecution
 	connectCodex(t, f)
 	gate := func(ctx context.Context) (bool, error) { return barrier.Open(ctx, "admission_open") }
 	checked := func(context.Context) (bool, error) { return true, nil } // closed after the check
@@ -418,7 +419,7 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 		{"paused after the check", expired, false, checked, nil, true, 0, false},
 		{"reopened just before expiry", expired - time.Second, true, gate, nil, true, 1, true},
 		{"manual, paused after the check", time.Hour, false, checked, maintenance.ErrPaused, true, 1, false},
-		{"reopened at once", time.Second, true, gate, nil, true, 2, true},
+		{"reopened at once", 0, true, gate, nil, true, 2, true},
 		{"manual, paused after the check again", modelcatalog.MaxAge - expired - time.Minute, false, checked, maintenance.ErrPaused, true, 2, false},
 		{"still paused", expired / 2, false, gate, nil, true, 2, false},
 		{"reopened at expiry", expired / 2, true, gate, nil, true, 3, false},
@@ -453,7 +454,7 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 			logs.none("model_catalog_request_failed")
 		}
 		current, e := catalog.Load(t.Context(), "codex")
-		if (current.Pending != nil) != step.claimed || starts.Load() != step.starts || starts.Load() > launched && current.Pending.Expires < f.now.Add(expired-launchGrace).Unix() {
+		if (current.Pending != nil) != step.claimed || starts.Load() != step.starts || starts.Load() > launched && current.Pending.Expires != f.now.Add(expired).Unix() {
 			t.Fatalf("%s: starts=%d catalog=%+v %v", step.name, starts.Load(), current, e)
 		}
 		if step.saved {
@@ -464,6 +465,48 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 			}
 		}
 	}
+	for i, launchedFirst := range []bool{false, true} {
+		f.now = f.now.Add(24 * time.Hour)
+		refresh := func() {
+			if _, e := Invocation(f.h)(t.Context(), []byte(`{"operation":"catalog_refresh"}`)); e != nil {
+				t.Fatal(e)
+			}
+		}
+		executions.delay = func(in *sfn.StartExecutionInput) {
+			f.h.Catalog.Fence = func(ctx context.Context, other *sfn.StartExecutionInput) ([]dt.TransactWriteItem, error) {
+				fence, e := barrier.FenceExecution(ctx, other)
+				if launchedFirst {
+					_, e = client.StartExecution(ctx, in)
+				}
+				return fence, e
+			}
+			refresh()
+			f.h.Catalog.Fence = barrier.FenceExecution
+		}
+		refresh()
+		current, e := catalog.Load(t.Context(), "codex")
+		if e != nil || starts.Load() != int32(5+i) {
+			t.Fatalf("launchedFirst=%v: starts=%d %v", launchedFirst, starts.Load(), e)
+		}
+		start, _ := f.h.Catalog.execution(*current.Pending)
+		if fence, e := barrier.FenceExecution(t.Context(), start); len(fence) != 0 || e != nil {
+			t.Fatalf("launchedFirst=%v: the pending claim was not launched: %v", launchedFirst, e)
+		}
+	}
+}
+
+// delayedCatalogStart runs delay once, before a start is sent.
+type delayedCatalogStart struct {
+	CatalogExecutions
+	delay func(*sfn.StartExecutionInput)
+}
+
+func (d *delayedCatalogStart) StartExecution(ctx context.Context, in *sfn.StartExecutionInput, opts ...func(*sfn.Options)) (*sfn.StartExecutionOutput, error) {
+	if delay := d.delay; delay != nil {
+		d.delay = nil
+		delay(in)
+	}
+	return d.CatalogExecutions.StartExecution(ctx, in, opts...)
 }
 
 func TestWaitingReviewReentersBeforeAdmissionThroughConfiguredNativeSDK(t *testing.T) {

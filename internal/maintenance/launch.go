@@ -349,11 +349,27 @@ func mayHaveLaunched(item map[string]dt.AttributeValue) bool {
 	return ok && (state.Value == "pending" || state.Value == "uncertain" || state.Value == "launched" || state.Value == "finished")
 }
 
-// ExecutionLaunched reports whether the named workflow may have started. It is
-// false only when no start was sent or AWS rejected it.
-func (s Store) ExecutionLaunched(ctx context.Context, machine, name string) (bool, error) {
-	_, item, e := s.getWriterOrFinished(ctx, ExecutionWriterID(executionIdentity(machine, name)))
-	return mayHaveLaunched(item), e
+// FenceExecution returns transaction items that keep a workflow from ever
+// starting, or none if it may already have started. A start sent after the
+// transaction gets ExecutionAlreadyExists; one sent before it fails the
+// transaction's conditions.
+func (s Store) FenceExecution(ctx context.Context, in *sfn.StartExecutionInput) ([]dt.TransactWriteItem, error) {
+	w, e := executionWriter(in)
+	if e != nil {
+		return nil, e
+	}
+	_, item, e := s.getWriterOrFinished(ctx, w.ID)
+	if e != nil || mayHaveLaunched(item) {
+		return nil, e
+	}
+	raw, e := json.Marshal(in)
+	if e != nil {
+		return nil, e
+	}
+	return []dt.TransactWriteItem{
+		{Update: &dt.Update{TableName: aws.String(s.Table), Key: Key("writer/" + w.ID), UpdateExpression: aws.String("SET launch_state=:finished, launch_request=:request, pin=:pin, #native=:native, launch_owner=if_not_exists(launch_owner, :none), expires=:expires"), ConditionExpression: aws.String("attribute_not_exists(pk) OR launch_state=:prepared OR launch_state=:rejected"), ExpressionAttributeNames: map[string]string{"#native": "native"}, ExpressionAttributeValues: map[string]dt.AttributeValue{":finished": S("finished"), ":prepared": S("prepared"), ":rejected": S("rejected"), ":request": S(string(raw)), ":pin": S(w.Pin), ":native": S(w.Native), ":none": S(""), ":expires": N(time.Now().Add(rejectedWriterTTL).Unix())}}},
+		{ConditionCheck: &dt.ConditionCheck{TableName: aws.String(s.Table), Key: Key("finished/" + w.ID), ConditionExpression: aws.String("attribute_not_exists(pk)")}},
+	}, nil
 }
 func launchErrOrUnknown(e error) error {
 	if e != nil {

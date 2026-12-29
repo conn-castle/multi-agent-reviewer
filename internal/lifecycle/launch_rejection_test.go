@@ -65,7 +65,8 @@ func TestConfiguredExecutionRejectionDoesNotBlockDrain(t *testing.T) {
 			cfg := maintenance.Configure(syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), store.Table)
 			cfg.BaseEndpoint = aws.String(server.URL)
 			client := sfn.NewFromConfig(cfg)
-			_, e := client.StartExecution(context.Background(), &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String("rejected"), Input: aws.String(`{"run_id":"exact-input"}`)})
+			in := &sfn.StartExecutionInput{StateMachineArn: aws.String(machine), Name: aws.String("rejected"), Input: aws.String(`{"run_id":"exact-input"}`)}
+			_, e := client.StartExecution(context.Background(), in)
 			if e == nil || calls.Load() != 1 {
 				t.Fatalf("real rejected native start not reached: %v calls=%d", e, calls.Load())
 			}
@@ -73,8 +74,8 @@ func TestConfiguredExecutionRejectionDoesNotBlockDrain(t *testing.T) {
 			if row["launch_state"] != "rejected" || row["rejection_code"] != code || !strings.Contains(row["launch_request"], "exact-input") || row["pin"] == "" {
 				t.Fatalf("no authoritative exact rejection receipt: %+v", row)
 			}
-			if launched, e := store.Barrier().ExecutionLaunched(context.Background(), machine, "rejected"); launched || e != nil {
-				t.Fatalf("rejected execution reported as launched: %v %v", launched, e)
+			if fence, e := store.Barrier().FenceExecution(context.Background(), in); len(fence) == 0 || e != nil {
+				t.Fatalf("rejected execution treated as launched: %v", e)
 			}
 			writers, e := store.Barrier().Writers(context.Background())
 			if e != nil || len(writers) != 0 {

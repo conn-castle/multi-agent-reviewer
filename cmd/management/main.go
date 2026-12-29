@@ -312,9 +312,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		if h.Lifecycle != nil {
 			barrier := h.Lifecycle.Store.Barrier()
 			h.Catalog.Open = func(ctx context.Context) (bool, error) { return barrier.Open(ctx, "admission_open") }
-			h.Catalog.Launched = func(ctx context.Context, job string) (bool, error) {
-				return barrier.ExecutionLaunched(ctx, machine, job)
-			}
+			h.Catalog.Fence = barrier.FenceExecution
 		}
 	}
 	h.Licensing = &management.LicenseConnection{Store: store, Parameters: p, Client: licensing.NewClient()}
