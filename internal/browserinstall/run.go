@@ -562,10 +562,10 @@ const (
 func cleanupInstallerRole(ctx context.Context, cfg aws.Config) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	// A directly constructed aws.Config has no SDK environment sources.
-	for _, key := range []string{"AWS_ENDPOINT_URL_IAM", "AWS_ENDPOINT_URL"} {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			cfg.BaseEndpoint = aws.String(strings.TrimRight(value, "/"))
+	var endpoint *string
+	for _, value := range []string{os.Getenv("AWS_ENDPOINT_URL_IAM"), os.Getenv("AWS_ENDPOINT_URL"), aws.ToString(cfg.BaseEndpoint)} {
+		if value = strings.TrimSpace(value); value != "" {
+			endpoint = aws.String(strings.TrimRight(value, "/") + "/")
 			break
 		}
 	}
@@ -580,6 +580,8 @@ func cleanupInstallerRole(ctx context.Context, cfg aws.Config) {
 	_, err = iam.NewFromConfig(cfg).DeleteRolePolicy(cleanupCtx, &iam.DeleteRolePolicyInput{
 		RoleName:   aws.String(installerRoleName),
 		PolicyName: aws.String(installerRolePolicyName),
+	}, func(o *iam.Options) {
+		o.BaseEndpoint = endpoint // NewFromConfig rereads the raw environment value.
 	})
 	if err == nil {
 		slog.InfoContext(ctx, "installer_role_policy_deleted", "role", installerRoleName, "policy", installerRolePolicyName)
