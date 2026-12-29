@@ -386,6 +386,14 @@ func TestStoppedObserverRejectsUntrustedEvents(t *testing.T) {
 	if len(store.objects) != 0 {
 		t.Fatalf("observer wrote objects: %v", store.objects)
 	}
+	for _, revision := range []string{"01", "+1", "0", "-1"} {
+		detail["taskDefinitionArn"] = strings.TrimSuffix(aws.ToString(api.task.TaskDefinitionArn), ":1") + ":" + revision
+		raw, _ := json.Marshal(event)
+		if err := b.ObserveStopped(context.Background(), raw); err == nil {
+			t.Fatalf("accepted revision %q", revision)
+		}
+	}
+	detail["taskDefinitionArn"] = aws.ToString(api.task.TaskDefinitionArn)
 	for _, field := range []string{"clusterArn", "taskArn", "group", "taskDefinitionArn", "lastStatus", "desiredStatus"} {
 		old := detail[field]
 		detail[field] = "wrong"
