@@ -1,17 +1,24 @@
+import {
+  installationRelease,
+  downloadFixture,
+  providerKey,
+} from "./installation-fixture.ts";
+import {
+  dynamoTable,
+  skipDynamo,
+  configureDynamo,
+} from "./dynamodb-fixture.ts";
 import { setupIdentity, setupSTS } from "./setup-identity-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DynamoDBClient, CreateTableCommand } from "@aws-sdk/client-dynamodb";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import {
   handleSetupConnection,
   registerSetupConnection,
 } from "../lib/installation-connection.ts";
-import { installationDownloads } from "../lib/installation-downloads-aws.ts";
 import {
   handleInstallationDownload,
   type DownloadAuthorization,
-  type InstallationRelease,
 } from "../lib/installation-downloads.ts";
 import { statusToken } from "../lib/installation-status.ts";
 import { renewalProof } from "../lib/download-renewal.ts";
@@ -34,39 +41,11 @@ import { AccountError } from "../lib/account.ts";
 import { licensing } from "../lib/licensing-aws.ts";
 import { billingLicenseForAccount } from "../lib/stripe-aws.ts";
 
-const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT;
 test(
   "linking and licensing public boundaries: explicit approval, private delivery, retries, reconnect, account isolation, trials and cleanup",
-  {
-    skip: endpoint
-      ? false
-      : "Requires a disposable loopback DynamoDB endpoint.",
-  },
+  { skip: skipDynamo },
   async (t) => {
-    assert.ok(
-      ["localhost", "127.0.0.1", "[::1]"].includes(new URL(endpoint!).hostname),
-    );
-    const client = new DynamoDBClient({
-      endpoint,
-      region: "us-east-1",
-      credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
-      maxAttempts: 2,
-    });
-    const table = `mar-licensing-test-${crypto.randomUUID()}`;
-    await client.send(
-      new CreateTableCommand({
-        TableName: table,
-        BillingMode: "PAY_PER_REQUEST",
-        AttributeDefinitions: [
-          { AttributeName: "pk", AttributeType: "S" },
-          { AttributeName: "sk", AttributeType: "S" },
-        ],
-        KeySchema: [
-          { AttributeName: "pk", KeyType: "HASH" },
-          { AttributeName: "sk", KeyType: "RANGE" },
-        ],
-      }),
-    );
+    const { client, table } = await dynamoTable("licensing-test", 2);
     const accounts = new DynamoAccountStore(client, table);
     let now = Date.now(),
       brokenVerify = false,
@@ -78,17 +57,10 @@ test(
       async create(link: Link) {
         creates++;
         const key = {
-          id: crypto.randomUUID(),
-          subject: link.owner!,
-          scopes: [...scopes],
-          claims: {
-            mar_account_id: link.account,
-            mar_installation_id: link.installation,
-            mar_link_id: link.id,
-          },
-          revoked: false,
-          expired: false,
-          secret: "ak_test_" + crypto.randomUUID().replaceAll("-", ""),
+          ...providerKey(
+            link,
+            "ak_test_" + crypto.randomUUID().replaceAll("-", ""),
+          ),
           expires: null,
         };
         issued.set(key.id, key);
@@ -1417,46 +1389,13 @@ test(
         async () => {
           const originalEnv = { ...process.env };
           try {
-            Object.assign(process.env, {
-              MAR_AWS_REGION: "us-east-1",
-              MAR_ACCOUNT_TABLE: table,
-              AWS_ENDPOINT_URL_DYNAMODB: endpoint,
-              AWS_ACCESS_KEY_ID: "synthetic",
-              AWS_SECRET_ACCESS_KEY: "synthetic",
-              AWS_EC2_METADATA_DISABLED: "true",
-            });
+            configureDynamo(table);
             const reinstallAccount = (
               await accounts.workspace("owner-reinstall")
             ).account;
-            const release: InstallationRelease = {
-              installer_interface: 5,
-              version: "v1.2.3",
-              release_id: "a".repeat(64),
-              template_url: "https://release.s3.amazonaws.com/starter.json",
-              qualified: true,
-              artifacts: {
-                worker: {
-                  key: "releases/v1.2.3/worker",
-                  version: "worker",
-                  sha256: "b".repeat(64),
-                  bytes: 100,
-                },
-                release: {
-                  key: "releases/v1.2.3/bundle",
-                  version: "bundle",
-                  sha256: "c".repeat(64),
-                  bytes: 1000,
-                },
-              },
-            };
+            const release = installationRelease();
             const downloadDeps = {
-              ...installationDownloads(),
-              owner: async () => reinstallAccount.owner,
-              account: async () => reinstallAccount,
-              now: () => now,
-              limit: async () => {},
-              release: async () => release,
-              profileReady: async () => {},
+              ...downloadFixture(reinstallAccount, release, () => now),
               profile: async () => ({
                 id: 77,
                 login: "setup-admin",

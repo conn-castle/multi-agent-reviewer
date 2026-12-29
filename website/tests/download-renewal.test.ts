@@ -1,14 +1,18 @@
+import {
+  installationRelease,
+  downloadFixture,
+} from "./installation-fixture.ts";
+import {
+  dynamoTable,
+  skipDynamo,
+  configureDynamo,
+} from "./dynamodb-fixture.ts";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  DynamoDBClient,
-  CreateTableCommand,
-  DeleteItemCommand,
-  QueryCommand,
-} from "@aws-sdk/client-dynamodb";
+import { DeleteItemCommand, QueryCommand } from "@aws-sdk/client-dynamodb";
 import { LicenseStore, change } from "../lib/license-store.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import {
@@ -16,7 +20,6 @@ import {
   handleDownloadRenewal,
   renewalProof,
 } from "../lib/download-renewal.ts";
-import { installationDownloads } from "../lib/installation-downloads-aws.ts";
 import {
   handleInstallationDownload,
   type DownloadDependencies,
@@ -28,79 +31,21 @@ import {
 } from "../lib/installation-status.ts";
 import type { Installation } from "../lib/licensing.ts";
 import { AccountError } from "../lib/account.ts";
-const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT;
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 test(
   "only the installation's own AWS setup can request a fresh download renewal, which crosses real storage/HTTP boundaries atomically without license linkage or expired-token revival",
-  { skip: endpoint ? false : "Requires disposable loopback DynamoDB." },
+  { skip: skipDynamo },
   async () => {
-    assert.ok(
-      ["localhost", "127.0.0.1", "[::1]"].includes(new URL(endpoint!).hostname),
-    );
-    const table = `mar-download-renewal-${randomUUID()}`;
-    Object.assign(process.env, {
-      MAR_AWS_REGION: "us-east-1",
-      MAR_ACCOUNT_TABLE: table,
-      AWS_ENDPOINT_URL_DYNAMODB: endpoint,
-      AWS_ACCESS_KEY_ID: "synthetic",
-      AWS_SECRET_ACCESS_KEY: "synthetic",
-      AWS_EC2_METADATA_DISABLED: "true",
-    });
-    const client = new DynamoDBClient({
-      endpoint,
-      region: "us-east-1",
-      credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
-      maxAttempts: 1,
-    });
-    await client.send(
-      new CreateTableCommand({
-        TableName: table,
-        BillingMode: "PAY_PER_REQUEST",
-        AttributeDefinitions: [
-          { AttributeName: "pk", AttributeType: "S" },
-          { AttributeName: "sk", AttributeType: "S" },
-        ],
-        KeySchema: [
-          { AttributeName: "pk", KeyType: "HASH" },
-          { AttributeName: "sk", KeyType: "RANGE" },
-        ],
-      }),
-    );
+    const { client, table } = await dynamoTable("download-renewal", 1);
+    configureDynamo(table);
     let now = Date.now();
     const store = new LicenseStore(client, table, () => now);
     const account = (
       await new DynamoAccountStore(client, table).workspace("google-owner")
     ).account;
-    const release: InstallationRelease = {
-      installer_interface: 5,
-      version: "v1.2.3",
-      qualified: true,
-      release_id: "a".repeat(64),
-      template_url: "https://release.s3.amazonaws.com/starter.json",
-      artifacts: {
-        worker: {
-          key: "releases/v1.2.3/worker",
-          version: "worker",
-          sha256: "b".repeat(64),
-          bytes: 100,
-        },
-        release: {
-          key: "releases/v1.2.3/bundle",
-          version: "bundle",
-          sha256: "c".repeat(64),
-          bytes: 1000,
-        },
-      },
-    };
+    const release = installationRelease();
     const deps: DownloadDependencies = {
-      ...installationDownloads(),
-      now: () => now,
-      owner: async () => account.owner,
-      account: async () => account,
-      limit: async () => {},
-      release: async () => release,
-      profileReady: async () => {},
-      profile: async () => ({ id: 77, login: "administrator", type: "User" }),
+      ...downloadFixture(account, release, () => now),
       sign: async () => "https://private.s3.amazonaws.com/file",
     };
     // The actual signed-in launch transaction issues the bearer that the AWS

@@ -1,6 +1,10 @@
+import { awsOptions, dynamoClient } from "./aws-clients.ts";
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
-import { DynamoDBClient, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import {
+  type DynamoDBClient,
+  UpdateItemCommand,
+} from "@aws-sdk/client-dynamodb";
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import type { ContactDependencies } from "./contact";
 
@@ -26,14 +30,9 @@ export async function loadContactDependencies(
   if (!clientAddress || !isIP(clientAddress))
     throw new Error("The trusted client address is unavailable.");
 
-  const options = {
-    region,
-    maxAttempts: 2,
-    requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-  };
   clients ??= {
-    dynamodb: new DynamoDBClient(options),
-    ses: new SESv2Client({ ...options, maxAttempts: 1 }),
+    dynamodb: dynamoClient(region),
+    ses: new SESv2Client({ ...awsOptions(region), maxAttempts: 1 }),
   };
   const { dynamodb, ses } = clients;
   return {

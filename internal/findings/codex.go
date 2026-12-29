@@ -279,13 +279,9 @@ func classifyDispatchFailure(agent string, obs dispatchObservation, record dispa
 	return err, record.TerminalExitCode == dispatchExitTargetFailure && !strings.HasPrefix(reason, agent+" ACP authenticate failed:")
 }
 
-// dispatchFailure classifies an invocation that ended without completing.
+// dispatchFailureForAgent classifies an invocation that ended without completing.
 // Only the Codex terminal reason that Agent Layer reports can classify a
 // quota; the same sentence quoted anywhere else is not that reason.
-func dispatchFailure(observation dispatchObservation) error {
-	return dispatchFailureForAgent(reviewer.Codex, observation)
-}
-
 func dispatchFailureForAgent(agent string, observation dispatchObservation) error {
 	if observation.State == "failed" {
 		reason := dispatchTerminalReason(agent, observation.Error)

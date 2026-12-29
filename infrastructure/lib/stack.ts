@@ -4,6 +4,7 @@ import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
+import { conditionalKeyPolicy, dynamoKeyStatement } from "./iam";
 import {
   GoFunction,
   LAMBDA_PACKAGES,
@@ -296,7 +297,52 @@ export class ReviewerStack extends cdk.Stack {
     });
 
     const dynamoKeyRoles: iam.IRole[] = [];
-    const dynamoKeyTargets: Construct[] = [];
+    const dynamoKeyTargets: cdk.CfnResource[] = [];
+    const lifecycleTableArn = this.formatArn({
+      service: "dynamodb",
+      resource: "table",
+      resourceName: mgmt.lifecycleTable,
+    });
+    const grantLifecycleAccess = (
+      child: GoFunction | ecs.FargateTaskDefinition,
+      role: iam.IRole,
+    ) => {
+      dynamoKeyRoles.push(role);
+      dynamoKeyTargets.push(child.node.defaultChild as cdk.CfnResource);
+      role.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: [
+            "dynamodb:GetItem",
+            ...(child === mgmt.historyReaderProvisioner
+              ? []
+              : ["dynamodb:Query"]),
+            "dynamodb:ConditionCheckItem",
+          ],
+          resources: [lifecycleTableArn],
+        }),
+      );
+      role.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: [
+            "dynamodb:PutItem",
+            "dynamodb:DeleteItem",
+            "dynamodb:UpdateItem",
+          ],
+          resources: [lifecycleTableArn],
+          conditions: {
+            "ForAllValues:StringEquals": {
+              "dynamodb:LeadingKeys": [
+                "lifecycle-writer",
+                "lifecycle-intent",
+                "lifecycle-delivery",
+                "lifecycle-availability",
+                "lifecycle-status",
+              ],
+            },
+          },
+        }),
+      );
+    };
     for (const child of this.node.findAll()) {
       if (
         child instanceof GoFunction &&
@@ -326,151 +372,23 @@ export class ReviewerStack extends cdk.Stack {
               "/multi-agent-reviewer/lifecycle/replay",
             ),
           );
-        if (child.role) {
-          dynamoKeyRoles.push(child.role);
-          dynamoKeyTargets.push(child);
-        }
-        child.addToRolePolicy(
-          new iam.PolicyStatement({
-            actions: [
-              "dynamodb:GetItem",
-              ...(child === mgmt.historyReaderProvisioner
-                ? []
-                : ["dynamodb:Query"]),
-              "dynamodb:ConditionCheckItem",
-            ],
-            resources: [
-              this.formatArn({
-                service: "dynamodb",
-                resource: "table",
-                resourceName: mgmt.lifecycleTable,
-              }),
-            ],
-          }),
-        );
-        child.addToRolePolicy(
-          new iam.PolicyStatement({
-            actions: [
-              "dynamodb:PutItem",
-              "dynamodb:DeleteItem",
-              "dynamodb:UpdateItem",
-            ],
-            resources: [
-              this.formatArn({
-                service: "dynamodb",
-                resource: "table",
-                resourceName: mgmt.lifecycleTable,
-              }),
-            ],
-            conditions: {
-              "ForAllValues:StringEquals": {
-                "dynamodb:LeadingKeys": [
-                  "lifecycle-writer",
-                  "lifecycle-intent",
-                  "lifecycle-delivery",
-                  "lifecycle-availability",
-                  "lifecycle-status",
-                ],
-              },
-            },
-          }),
-        );
+        if (child.role) grantLifecycleAccess(child, child.role);
       }
       if (child instanceof ecs.FargateTaskDefinition) {
         child.defaultContainer?.addEnvironment(
           "MAR_LIFECYCLE_TABLE",
           mgmt.lifecycleTable,
         );
-        dynamoKeyRoles.push(child.taskRole);
-        dynamoKeyTargets.push(child);
-        child.taskRole.addToPrincipalPolicy(
-          new iam.PolicyStatement({
-            actions: [
-              "dynamodb:GetItem",
-              "dynamodb:Query",
-              "dynamodb:ConditionCheckItem",
-            ],
-            resources: [
-              this.formatArn({
-                service: "dynamodb",
-                resource: "table",
-                resourceName: mgmt.lifecycleTable,
-              }),
-            ],
-          }),
-        );
-        child.taskRole.addToPrincipalPolicy(
-          new iam.PolicyStatement({
-            actions: [
-              "dynamodb:PutItem",
-              "dynamodb:DeleteItem",
-              "dynamodb:UpdateItem",
-            ],
-            resources: [
-              this.formatArn({
-                service: "dynamodb",
-                resource: "table",
-                resourceName: mgmt.lifecycleTable,
-              }),
-            ],
-            conditions: {
-              "ForAllValues:StringEquals": {
-                "dynamodb:LeadingKeys": [
-                  "lifecycle-writer",
-                  "lifecycle-intent",
-                  "lifecycle-delivery",
-                  "lifecycle-availability",
-                  "lifecycle-status",
-                ],
-              },
-            },
-          }),
-        );
+        grantLifecycleAccess(child, child.taskRole);
       }
     }
-    const dynamoKeyPolicy = new iam.Policy(this, "LifecycleKeyDynamoPolicy", {
+    conditionalKeyPolicy(this, "LifecycleKeyDynamoPolicy", {
       roles: dynamoKeyRoles,
-      statements: [
-        new iam.PolicyStatement({
-          actions: [
-            "kms:Decrypt",
-            "kms:Encrypt",
-            "kms:GenerateDataKey",
-            "kms:DescribeKey",
-          ],
-          resources: [mgmt.lifecycleKey],
-          conditions: {
-            StringEquals: {
-              "kms:ViaService": `dynamodb.${this.region}.amazonaws.com`,
-            },
-          },
-        }),
-      ],
+      keyArn: mgmt.lifecycleKey,
+      hasKey: mgmt.hasLifecycleKey,
+      statements: [dynamoKeyStatement(this.region)],
+      dependents: dynamoKeyTargets,
     });
-    const dynamoKeyCfnPolicy = dynamoKeyPolicy.node
-      .defaultChild as iam.CfnPolicy;
-    const nilKmsKeyArn = this.formatArn({
-      service: "kms",
-      resource: "key",
-      resourceName: "00000000-0000-0000-0000-000000000000",
-    });
-    dynamoKeyCfnPolicy.addPropertyOverride(
-      "PolicyDocument.Statement.0.Effect",
-      cdk.Fn.conditionIf(mgmt.hasLifecycleKey.logicalId, "Allow", "Deny"),
-    );
-    dynamoKeyCfnPolicy.addPropertyOverride(
-      "PolicyDocument.Statement.0.Resource",
-      cdk.Fn.conditionIf(
-        mgmt.hasLifecycleKey.logicalId,
-        mgmt.lifecycleKey,
-        nilKmsKeyArn,
-      ),
-    );
-    for (const target of dynamoKeyTargets) {
-      (target.node.defaultChild as cdk.CfnResource).addResourceDependency(
-        dynamoKeyCfnPolicy,
-      );
-    }
     for (const caller of [
       mgmt.management,
       workflow.webhook,

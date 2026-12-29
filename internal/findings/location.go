@@ -87,10 +87,7 @@ func resolveLocatedFinding(f *SourceFinding, diff []byte, m Membership) {
 		return
 	}
 	var matches []InlineComment
-	var callPattern *regexp.Regexp
-	if symbolQuote.MatchString(f.Quote) {
-		callPattern = regexp.MustCompile(`\b` + regexp.QuoteMeta(f.Quote) + `\s*\(`)
-	}
+	callPattern := symbolCallPattern(f.Quote)
 	for _, file := range files {
 		if file == nil || (file.NewName != f.Path && file.OldName != f.Path) {
 			continue
@@ -129,12 +126,12 @@ func resolveLocatedFinding(f *SourceFinding, diff []byte, m Membership) {
 
 var symbolQuote = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{2,}$`)
 
-func sourceQuoteMatches(line, quote string) bool {
+func symbolCallPattern(quote string) *regexp.Regexp {
 	var pattern *regexp.Regexp
 	if symbolQuote.MatchString(quote) {
 		pattern = regexp.MustCompile(`\b` + regexp.QuoteMeta(quote) + `\s*\(`)
 	}
-	return quoteMatches(line, quote, pattern, true)
+	return pattern
 }
 
 func quoteMatches(line, quote string, pattern *regexp.Regexp, allowSymbol bool) bool {

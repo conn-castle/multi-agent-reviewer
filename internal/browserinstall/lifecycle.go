@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	st "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
@@ -171,14 +172,14 @@ func BindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 	return e
 }
 func stackID(ctx context.Context, cfn *cloudformation.Client, name string) (string, error) {
-	out, e := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(name)})
+	out, e := cfnstack.Describe(ctx, cfn, name)
 	if e != nil {
 		return "", &install.Error{Reason: "stack_inspect_failed", Message: fmt.Sprintf("describe lifecycle stack %s failed", name), Cause: e}
 	}
-	if out == nil || len(out.Stacks) != 1 {
+	if out == nil {
 		return "", failure.New(fmt.Sprintf("expected one lifecycle stack for %s", name))
 	}
-	id := aws.ToString(out.Stacks[0].StackId)
+	id := aws.ToString(out.StackId)
 	if id == "" {
 		return "", failure.New(fmt.Sprintf("lifecycle stack %s has no native identity", name))
 	}
@@ -197,24 +198,15 @@ func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameter
 	if e != nil {
 		return e
 	}
-	native, e := cloudformation.NewFromConfig(cfg).DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewerLifecycle")})
+	retained, e := cfnstack.Describe(ctx, cloudformation.NewFromConfig(cfg), "MultiAgentReviewerLifecycle")
 	if e != nil {
 		return failure.Wrap("independent lifecycle controls could not be read for setup reporting", e)
 	}
-	if native == nil || len(native.Stacks) != 1 {
+	if retained == nil {
 		return failure.New("setup reporting lifecycle stack is missing or ambiguous")
 	}
-	retained := native.Stacks[0]
-	managed := false
-	for _, tag := range retained.Tags {
-		if aws.ToString(tag.Key) == "mar:managed-by" && aws.ToString(tag.Value) == "mar" {
-			managed = true
-		}
-	}
-	outputs := map[string]string{}
-	for _, output := range retained.Outputs {
-		outputs[aws.ToString(output.OutputKey)] = aws.ToString(output.OutputValue)
-	}
+	managed := cfnstack.Managed(retained)
+	outputs := cfnstack.Outputs(retained)
 	release, identityErr := releaseidentity.Read(retained.Parameters)
 	wantKeyOutput := controls.Key
 	if wantKeyOutput == "none" {

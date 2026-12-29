@@ -241,8 +241,13 @@ func (r *recorder) record(ctx context.Context, message events.SQSMessage) (item,
 	switch {
 	case e.Source == "aws.ecs" && e.Type == "ECS Task State Change":
 		id.job = "ecs_stop"
-		stop, ok := r.reviewTaskStop(e.Detail)
-		if !ok {
+		var stop taskproof.StoppedDetail
+		if json.Unmarshal(e.Detail, &stop) != nil || !stop.ValidFor(r.cluster) {
+			return id, refused("validate_event", "ECS stop identity or stop time is invalid")
+		}
+		family, valid := taskproof.DefinitionFamily(stop.Definition)
+		machine, ok := executionMachine(stop.Group)
+		if !valid || !ok || r.families[family]&r.machines[machine] == 0 {
 			return id, refused("validate_event", "ECS stop identity or stop time is invalid")
 		}
 		id.task = stop.Task
@@ -253,7 +258,7 @@ func (r *recorder) record(ctx context.Context, message events.SQSMessage) (item,
 			return id, result
 		}
 		cancel()
-		report := stopReport(e.Detail, stop)
+		report := stop.Report()
 		return id, r.save(ctx, taskproof.ReportKey(report.Task), taskproof.MaxStopReportBytes, report, func(body []byte) bool {
 			first, err := taskproof.DecodeStopReport(body, report.Cluster, report.Task, report.Group)
 			return err == nil && first.Definition == report.Definition && first.StoppedAt.Equal(report.StoppedAt)

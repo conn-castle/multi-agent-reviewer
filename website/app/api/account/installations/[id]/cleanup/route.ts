@@ -1,4 +1,4 @@
-import { requestAuthenticationReady } from "../../../../../../lib/request-authentication";
+import { apiOwner } from "../../../../../../lib/api-auth";
 import { accountStore } from "../../../../../../lib/account-store";
 import { licensing } from "../../../../../../lib/licensing-aws";
 import { json, safely } from "../../../../../../lib/license-http";
@@ -10,15 +10,8 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   return safely("installation_cleanup", async () => {
-    if (!(await requestAuthenticationReady()))
-      throw new Error("Website authentication is unavailable.");
-    const { auth } = await import("@clerk/nextjs/server");
-    const owner = (await auth()).userId;
-    if (!owner)
-      return json(401, {
-        error: "sign_in_required",
-        message: "Sign in to clean up your saved setup.",
-      });
+    const owner = await apiOwner("Sign in to clean up your saved setup.");
+    if (owner instanceof Response) return owner;
     const { id } = await params;
     if (
       !/^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(

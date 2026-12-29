@@ -67,7 +67,7 @@ func (b Bundle) validate() error {
 	alias := ""
 	for _, target := range Targets {
 		source := b.Images[target]
-		publicAlias, ok := publicImageAlias(source, target)
+		publicAlias, ok := PublicImageAlias(source, target)
 		if !ok || (alias != "" && alias != publicAlias) {
 			return fail("release_invalid", fmt.Sprintf("release image %s must be canonical public.ecr.aws/<alias>/mar/%s@sha256:<digest> with one shared alias", target, target), nil)
 		}
@@ -148,10 +148,10 @@ func validateAttachmentSecrets(application, bootstrap json.RawMessage) error {
 	return nil
 }
 
-// publicImageAlias accepts only the exact public.ecr.aws/<alias>/mar/<target>
+// PublicImageAlias accepts only the exact public.ecr.aws/<alias>/mar/<target>
 // repository and canonical SHA-256 digest form; DecodeBundle enforces one alias
 // across all targets.
-func publicImageAlias(source, target string) (string, bool) {
+func PublicImageAlias(source, target string) (string, bool) {
 	ref, err := name.NewDigest(source, name.StrictValidation)
 	if err != nil || source != ref.Name() || !digestPattern.MatchString(ref.DigestStr()) {
 		return "", false

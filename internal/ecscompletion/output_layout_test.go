@@ -167,7 +167,7 @@ func TestBrokerRejectsCorruptFindingsBeforeCallback(t *testing.T) {
 			var encodedResult bytes.Buffer
 			z := gzip.NewWriter(&encodedResult)
 			if mode == "extract" {
-				doc, err := manifests.DecodeNormalizeResult(original)
+				doc, err := testevidence.ReadGzip[manifests.NormalizeResult](original)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -176,7 +176,7 @@ func TestBrokerRejectsCorruptFindingsBeforeCallback(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				doc, err := manifests.DecodeConsolidateResult(original)
+				doc, err := testevidence.ReadGzip[manifests.ConsolidateResult](original)
 				if err != nil {
 					t.Fatal(err)
 				}

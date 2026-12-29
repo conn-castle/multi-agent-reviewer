@@ -1,87 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createRequire } from "node:module";
-// Exercise the real website component/React with its account HTTP boundaries.
-// Only Clerk's SDK action is mocked; this is not a real session-revocation test.
-const { build } = createRequire(
-  new URL("../website/package.json", import.meta.url),
-)("esbuild");
-
-const root = resolve(import.meta.dirname, "..");
-let server, origin, directory;
-test.beforeAll(async () => {
-  directory = mkdtempSync(join(tmpdir(), "account-browser-"));
-  const outfile = join(directory, "account.js");
-  await build({
-    stdin: {
-      contents: `import React from 'react'; import {createRoot} from 'react-dom/client'; import AccountWorkspace from './components/AccountWorkspace'; const params=new URLSearchParams(location.search);
-      const initial=params.has('preloaded') ? ${JSON.stringify({ workspace, trial: { status: "trial_not_started" }, installations: [] })} : params.has('preloaded-error') ? {error:'Saved account storage is unavailable.'} : undefined;
-      createRoot(document.getElementById('app')).render(<AccountWorkspace name="Dashboard Tester" email="tester@example.invalid" initial={initial} />);`,
-      resolveDir: join(root, "website"),
-      loader: "tsx",
-    },
-    outfile,
-    bundle: true,
-    platform: "browser",
-    jsx: "automatic",
-    plugins: [
-      {
-        name: "clerk-action-boundary",
-        setup(builder) {
-          builder.onResolve({ filter: /^@clerk\/nextjs$/ }, () => ({
-            path: "clerk",
-            namespace: "fixture",
-          }));
-          builder.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
-            contents: `import {cloneElement} from 'react'; export function SignOutButton({children,redirectUrl}) { return cloneElement(children,{onClick:()=>{sessionStorage.setItem('fixture-clerk-signout',redirectUrl);window.location.assign(redirectUrl)}}); }`,
-            resolveDir: join(root, "website"),
-            loader: "js",
-          }));
-        },
-      },
-    ],
-  });
-  const script = readFileSync(outfile);
-  const styles = ["internal/branding/assets/notice.css", "website/app/globals.css", "website/app/account/account.css"]
-    .map((file) => readFileSync(join(root, file), "utf8"))
-    .join("\n");
-  server = createServer((request, response) => {
-    const path = new URL(request.url, "http://localhost").pathname;
-    if (path === "/account.js") {
-      response.writeHead(200, { "Content-Type": "text/javascript" });
-      response.end(script);
-    } else if (path === "/logo.svg") {
-      response.writeHead(200, { "Content-Type": "image/svg+xml" });
-      response.end(readFileSync(join(root, "website/public/logo.svg")));
-    } else if (path === "/styles.css") {
-      response.writeHead(200, { "Content-Type": "text/css" });
-      response.end(styles);
-    } else if (/^\/fonts\/(inter-variable\.woff2|sora-variable\.woff2|STIXTwoText-Regular\.woff2)$/.test(path)) {
-      response.writeHead(200, { "Content-Type": "font/woff2" });
-      response.end(readFileSync(join(root, "website/public", path.slice(1))));
-    } else if (path === "/account") {
-      response.writeHead(200, { "Content-Type": "text/html" });
-      response.end(
-        '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/styles.css"><div id="app"></div><script src="/account.js"></script>',
-      );
-    } else if (path === "/") {
-      response.writeHead(200, { "Content-Type": "text/html" });
-      response.end("<h1>Sign-out action requested</h1>");
-    } else {
-      response.writeHead(404);
-      response.end();
-    }
-  });
-  await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  origin = `http://127.0.0.1:${server.address().port}`;
-});
-test.afterAll(async () => {
-  if (server) await new Promise((done) => server.close(done));
-  if (directory) rmSync(directory, { recursive: true, force: true });
-});
+import { accountStyles, serveComponent, website } from "./component-fixture.mjs";
 
 const workspace = {
   account: {
@@ -93,6 +11,36 @@ const workspace = {
   },
   github: [],
 };
+// Exercise the real website component/React with its account HTTP boundaries.
+// Only Clerk's SDK action is mocked; this is not a real session-revocation test.
+let origin;
+serveComponent({
+  source: `import AccountWorkspace from './components/AccountWorkspace'; const params=new URLSearchParams(location.search);
+      const initial=params.has('preloaded') ? ${JSON.stringify({ workspace, trial: { status: "trial_not_started" }, installations: [] })} : params.has('preloaded-error') ? {error:'Saved account storage is unavailable.'} : undefined;`,
+  jsx: `<AccountWorkspace name="Dashboard Tester" email="tester@example.invalid" initial={initial} />`,
+  styles: ["../internal/branding/assets/notice.css", ...accountStyles],
+  page(path, html) {
+    if (path === "/account") return html;
+    if (path === "/") return { contentType: "text/html", body: "<h1>Sign-out action requested</h1>" };
+  },
+  plugins: [
+    {
+      name: "clerk-action-boundary",
+      setup(builder) {
+        builder.onResolve({ filter: /^@clerk\/nextjs$/ }, () => ({
+          path: "clerk",
+          namespace: "fixture",
+        }));
+        builder.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
+          contents: `import {cloneElement} from 'react'; export function SignOutButton({children,redirectUrl}) { return cloneElement(children,{onClick:()=>{sessionStorage.setItem('fixture-clerk-signout',redirectUrl);window.location.assign(redirectUrl)}}); }`,
+          resolveDir: website,
+          loader: "js",
+        }));
+      },
+    },
+  ],
+}, url => { origin = url; });
+
 async function responses(page, mode, trial = { status: "trial_not_started" }) {
   await page.route("**/api/account/installations/*/progress", (r) =>
     r.fulfill({

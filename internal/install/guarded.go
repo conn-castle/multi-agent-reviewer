@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 )
 
 // GuardedAPI is the CloudFormation surface for reading an installed stack's
@@ -54,10 +55,7 @@ func inspectStackIdentity(ctx context.Context, api GuardedAPI, id string, stack 
 	if updating(stack) || stack.StackStatus == types.StackStatusCreateInProgress {
 		return StackIdentity{}, fail("stack_busy", "the stack has an update that has not finished; check it in CloudFormation", nil)
 	}
-	identity := StackIdentity{ID: id, Release: releaseID(stack), Revision: StackRevision(stack), Outputs: map[string]string{}, Resources: map[string]string{}, Parameters: stack.Parameters, Tags: stack.Tags}
-	for _, o := range stack.Outputs {
-		identity.Outputs[aws.ToString(o.OutputKey)] = aws.ToString(o.OutputValue)
-	}
+	identity := StackIdentity{ID: id, Release: releaseID(stack), Revision: StackRevision(stack), Outputs: cfnstack.Outputs(stack), Resources: map[string]string{}, Parameters: stack.Parameters, Tags: stack.Tags}
 	in := &cloudformation.ListStackResourcesInput{StackName: aws.String(id)}
 	for {
 		out, e := api.ListStackResources(ctx, in)

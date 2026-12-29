@@ -2,7 +2,6 @@ package install
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -11,7 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
-	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
 )
@@ -24,27 +23,22 @@ type cloudFormationAPI interface {
 }
 
 func findStack(ctx context.Context, api cloudFormationAPI, name string) (*types.Stack, error) {
-	out, err := api.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(name)})
+	stack, err := cfnstack.Describe(ctx, api, name)
 	if err != nil {
-		var ae smithy.APIError
-		if errors.As(err, &ae) && ae.ErrorCode() == "ValidationError" && strings.Contains(ae.ErrorMessage(), "does not exist") {
+		if cfnstack.Missing(err) {
 			return nil, nil
 		}
 		return nil, awsFailure(ctx, "stack_inspect_failed", "inspect stack "+stackLabel(name), "CloudFormation", "DescribeStacks", stackLabel(name), err)
 	}
-	if len(out.Stacks) != 1 {
+	if stack == nil {
 		return nil, fail("stack_inspect_failed", "expected one stack for "+stackLabel(name), nil)
 	}
-	return &out.Stacks[0], nil
+	return stack, nil
 }
 
 func checkStack(stack *types.Stack, bundleID string) error {
-	tags := map[string]string{}
-	for _, t := range stack.Tags {
-		tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
-	}
 	name := stackLabel(aws.ToString(stack.StackName))
-	if tags["mar:managed-by"] != "mar" {
+	if !cfnstack.Managed(stack) {
 		return &Error{Reason: "stack_not_owned", Message: fmt.Sprintf("stack %s is not tagged as a MAR stack, so MAR will not change it", name), StackID: aws.ToString(stack.StackId)}
 	}
 	if _, err := readReleaseID(stack.Parameters); err != nil {
@@ -154,13 +148,13 @@ func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *clou
 			if initial != nil && !sameTags(initial.Tags, stack.Tags) {
 				return nil, withStack(fail("stack_tags_changed", "stack tags changed during deployment", nil), identity, aws.ToString(stack.ChangeSetId))
 			}
-			if err := preserveBootstrapOutputs(observed, stackOutputs(stack)); err != nil {
+			if err := preserveBootstrapOutputs(observed, cfnstack.Outputs(stack)); err != nil {
 				return nil, withStack(err, identity, aws.ToString(stack.ChangeSetId))
 			}
-			if err := preserveBootstrapOutputs(initial, stackOutputs(stack)); err != nil {
+			if err := preserveBootstrapOutputs(initial, cfnstack.Outputs(stack)); err != nil {
 				return nil, withStack(err, identity, aws.ToString(stack.ChangeSetId))
 			}
-			return stackOutputs(stack), nil
+			return cfnstack.Outputs(stack), nil
 		}
 		select {
 		case <-ctx.Done():
@@ -192,18 +186,11 @@ func safeName(value string, max int) bool {
 	}) < 0
 }
 
-func stackOutputs(stack *types.Stack) map[string]string {
-	outputs := map[string]string{}
-	for _, output := range stack.Outputs {
-		outputs[aws.ToString(output.OutputKey)] = aws.ToString(output.OutputValue)
-	}
-	return outputs
-}
 func preserveBootstrapOutputs(initial *types.Stack, after map[string]string) error {
 	if initial == nil {
 		return nil
 	}
-	return preservePermanentOutputs(stackOutputs(initial), after)
+	return preservePermanentOutputs(cfnstack.Outputs(initial), after)
 }
 
 func preservePermanentOutputs(before, after map[string]string) error {

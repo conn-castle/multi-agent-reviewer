@@ -850,6 +850,18 @@ func TestRecorderRejectsInvalidStop(t *testing.T) {
 	}
 }
 
+func TestRecorderMalformedSidecar(t *testing.T) {
+	h, f, _ := startHandler(t)
+	detail := ecsDetail(review, "native-review", task)
+	detail["containers"] = []map[string]any{{"name": "host", "exitCode": 143}, {"name": 7}}
+	invoke(t, h, stopEvent(t, detail), time.Now().Add(time.Minute), false)
+	var report taskproof.StopReport
+	if err := json.Unmarshal(f.objects[taskproof.ReportKey(task)], &report); err != nil ||
+		report.ExitCode != nil || report.Unavailable["exit_code"] != "invalid" || report.Unavailable["container_reason"] != "invalid" {
+		t.Fatalf("unexpected host evidence: %+v (%v)", report, err)
+	}
+}
+
 func TestRecorderStopReasonCategories(t *testing.T) {
 	for _, code := range types.TaskStopCode("").Values() {
 		if !taskproof.ValidReportStopCode(string(code)) {

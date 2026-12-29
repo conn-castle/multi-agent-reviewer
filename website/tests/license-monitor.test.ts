@@ -1,9 +1,9 @@
+import { dynamoTable, skipDynamo } from "./dynamodb-fixture.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import {
-  CreateTableCommand,
   DynamoDBClient,
   GetItemCommand,
   QueryCommand,
@@ -22,8 +22,6 @@ import {
   runLicenseMaintenance,
   type LicenseMonitorIncident,
 } from "../scripts/license-maintenance.ts";
-
-const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT;
 
 const legacyRecoveringIncident = {
   status: "recovering" as const,
@@ -462,34 +460,10 @@ test("loadSyntheticLicenseKey uses SSM WithDecryption", async () => {
 
 test(
   "central incident record persists without TTL and recovers from legacy state",
-  {
-    skip: endpoint
-      ? false
-      : "Requires a disposable loopback DynamoDB endpoint.",
-  },
+  { skip: skipDynamo },
   async () => {
-    const client = new DynamoDBClient({
-      endpoint,
-      region: "us-east-1",
-      credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
-      maxAttempts: 2,
-    });
-    const table = `mar-license-monitor-test-${crypto.randomUUID()}`;
+    const { client, table } = await dynamoTable("license-monitor-test", 2);
     try {
-      await client.send(
-        new CreateTableCommand({
-          TableName: table,
-          BillingMode: "PAY_PER_REQUEST",
-          AttributeDefinitions: [
-            { AttributeName: "pk", AttributeType: "S" },
-            { AttributeName: "sk", AttributeType: "S" },
-          ],
-          KeySchema: [
-            { AttributeName: "pk", KeyType: "HASH" },
-            { AttributeName: "sk", KeyType: "RANGE" },
-          ],
-        }),
-      );
       const store = new LicenseStore(client, table);
       const now = legacyRecoveringIncident.lastCheckedAt + 5 * 60_000;
       const legacyIncident = {
