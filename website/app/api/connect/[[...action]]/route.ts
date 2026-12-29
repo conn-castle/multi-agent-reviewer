@@ -1,21 +1,16 @@
 import { recordAccountAcquisition } from "../../../../lib/server-analytics";
 import { accountStore } from "../../../../lib/account-store";
-import { requestAuthenticationReady } from "../../../../lib/request-authentication";
+import { apiOwner } from "../../../../lib/api-auth";
 import { licensing } from "../../../../lib/licensing-aws";
-import { handleConnect, json, safely } from "../../../../lib/license-http";
+import { handleConnect, safely } from "../../../../lib/license-http";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 function handle(request: Request) {
   return safely("browser_connection", async () => {
-    if (!(await requestAuthenticationReady()))
-      throw new Error("Website authentication is unavailable.");
-    const { auth } = await import("@clerk/nextjs/server");
-    const owner = (await auth()).userId;
-    if (!owner)
-      return json(401, {
-        error: "sign_in_required",
-        message: "Sign in to your MAR account to approve this connection.",
-      });
+    const owner = await apiOwner(
+      "Sign in to your MAR account to approve this connection.",
+    );
+    if (owner instanceof Response) return owner;
     const service = await licensing();
     const store = accountStore();
     const { account } = await store.workspace(owner);

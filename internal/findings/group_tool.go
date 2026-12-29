@@ -3,14 +3,10 @@ package findings
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"reflect"
-	"syscall"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -29,16 +25,7 @@ type GroupDocument struct {
 
 // RunGroupTool validates each submission before persisting it in the session.
 func RunGroupTool(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
-	if err := runGroupTool(args, stdin, stdout, getenv); err != nil {
-		failure := &toolError{Constraint: "session", Message: reviewer.FailureMessage(err)}
-		errors.As(err, &failure)
-		_ = json.NewEncoder(stdout).Encode(struct {
-			OK bool `json:"ok"`
-			*toolError
-		}{false, failure})
-		return 1
-	}
-	return 0
+	return toolExit(stdout, runGroupTool(args, stdin, stdout, getenv))
 }
 
 func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(string) string) error {
@@ -56,13 +43,11 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 			return rejected("usage", "%s takes no arguments; run reviewer groups --help", args[0])
 		}
 	case "remove", "unwarn":
-		fs := flag.NewFlagSet("groups "+args[0], flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		id := fs.String("id", "", "source finding ID")
-		if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 || *id == "" {
+		var ok bool
+		removeID, ok = toolID(args)
+		if !ok {
 			return rejected("usage", "%s requires --id FINDING_ID from reviewer groups list", args[0])
 		}
-		removeID = *id
 	default:
 		return rejected("usage", "unknown command; run reviewer groups --help")
 	}
@@ -81,8 +66,8 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 	}
 	var payload []byte
 	if args[0] == "add" || args[0] == "warn" {
-		payload, err = io.ReadAll(io.LimitReader(stdin, OutputLimitBytes+1))
-		if err != nil || len(payload) > OutputLimitBytes {
+		payload, err = toolInput(stdin, OutputLimitBytes)
+		if err != nil {
 			return rejected("input", "stdin could not be read or exceeds %d bytes", OutputLimitBytes)
 		}
 		defer zero(payload)
@@ -90,23 +75,15 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 			return rejected("credential", "submission withheld for credential safety")
 		}
 	}
-	lock, err := os.OpenFile(statePath+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	state := toolState{path: statePath, kind: "group"}
+	unlock, err := state.lock()
 	if err != nil {
-		return rejected("session", "cannot lock group state")
+		return err
 	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return rejected("session", "cannot lock group state")
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer unlock()
 	inputSHA256 := sha256Hex(input)
 	doc := GroupDocument{Version: ConsolidationToolVersion, InputSHA256: inputSHA256, Consolidation: Consolidation{Groups: []FindingGroup{}, Warnings: []FidelityWarning{}}}
-	if _, err := os.Lstat(statePath); err == nil {
-		raw, err := readBoundedFile(statePath, OutputLimitBytes, "group state")
-		if err != nil {
-			return rejected("state", "cannot read saved group state; it was not changed")
-		}
-		defer zero(raw)
+	if err := state.load(func(raw []byte) error {
 		if reviewer.ContainsCredential(raw) || credentialInModelJSON(raw) {
 			return rejected("credential", "saved group state withheld for credential safety")
 		}
@@ -117,8 +94,9 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 		if err := validateGroupDocument(ids, inputSHA256, doc, false); err != nil {
 			return rejected("state", "saved group state is invalid and was not changed: %s", reviewer.FailureMessage(err))
 		}
-	} else if !os.IsNotExist(err) {
-		return rejected("session", "cannot inspect group state")
+		return nil
+	}); err != nil {
+		return err
 	}
 	switch args[0] {
 	case "add":
@@ -178,23 +156,8 @@ func runGroupTool(args []string, stdin io.Reader, stdout io.Writer, getenv func(
 	if err := validateGroupDocument(ids, inputSHA256, doc, false); err != nil {
 		return rejected("consolidate", "%s; run reviewer groups list and remove a conflicting group with reviewer groups remove --id FINDING_ID before adding its replacement", reviewer.FailureMessage(err))
 	}
-	body, err := json.Marshal(doc)
-	if err != nil || len(body) > OutputLimitBytes {
-		return rejected("state", "group state would exceed %d bytes", OutputLimitBytes)
-	}
-	defer zero(body)
-	file, err := os.CreateTemp(filepath.Dir(statePath), ".groups-")
-	if err != nil {
-		return rejected("session", "cannot write group state")
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(body)
-	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil {
-		return rejected("session", "cannot write group state")
-	}
-	if err := os.Rename(file.Name(), statePath); err != nil {
-		return rejected("session", "cannot publish group state")
+	if err := state.save(doc); err != nil {
+		return err
 	}
 	return writeToolResponse(stdout, map[string]any{"ok": true, "complete": doc.Complete})
 }
@@ -288,26 +251,10 @@ func strictGroupJSON(raw []byte, dest any) error {
 		}
 		switch token {
 		case json.Delim('{'):
-			seen := map[string]bool{}
-			for d.More() {
-				key, err := d.Token()
-				if err != nil {
-					return err
+			seen, err := walkObject(d, func(name string) error {
+				if kind != "" && !slices.Contains(fields[kind], name) {
+					return fmt.Errorf("unknown %s field %q", kind, name)
 				}
-				name, ok := key.(string)
-				if !ok || seen[name] {
-					return fmt.Errorf("invalid or duplicate field %q", name)
-				}
-				if kind != "" {
-					allowed := false
-					for _, field := range fields[kind] {
-						allowed = allowed || name == field
-					}
-					if !allowed {
-						return fmt.Errorf("unknown %s field %q", kind, name)
-					}
-				}
-				seen[name] = true
 				childKind := ""
 				if kind == "document" {
 					switch name {
@@ -317,16 +264,16 @@ func strictGroupJSON(raw []byte, dest any) error {
 						childKind = "warning"
 					}
 				}
-				if err := value(depth+1, childKind); err != nil {
-					return err
-				}
+				return value(depth+1, childKind)
+			})
+			if err != nil {
+				return err
 			}
 			for _, field := range fields[kind] {
 				if !seen[field] {
 					return fmt.Errorf("%s requires field %q", kind, field)
 				}
 			}
-			_, err = d.Token()
 		case json.Delim('['):
 			for d.More() {
 				if err := value(depth+1, kind); err != nil {
@@ -340,13 +287,5 @@ func strictGroupJSON(raw []byte, dest any) error {
 	if err := value(0, kind); err != nil {
 		return err
 	}
-	if _, err := d.Token(); err != io.EOF {
-		return fmt.Errorf("input must contain exactly one JSON value")
-	}
-	d = json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if err := d.Decode(dest); err != nil {
-		return err
-	}
-	return nil
+	return decodeExactlyOneJSON(raw, dest)
 }

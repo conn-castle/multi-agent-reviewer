@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -202,7 +203,9 @@ func TestHistoryConflictReasonReachesPublicationSummary(t *testing.T) {
 		t.Skip("MAR_DATABASE_URL is not set")
 	}
 	ctx := context.Background()
-	db, err := postgres.Open(ctx, postgres.URLFromEnv())
+	openCtx, cancelOpen := context.WithTimeout(ctx, 5*time.Second)
+	db, err := postgres.OpenWithResume(openCtx, postgres.URLFromEnv(), nil)
+	cancelOpen()
 	if err != nil {
 		t.Fatal(err)
 	}

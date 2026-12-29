@@ -157,20 +157,6 @@ func writeFindingsResult(zw *gzip.Writer, schema string, fields []resultField, c
 	return err
 }
 
-func DecodeNormalizeResult(body []byte) (NormalizeResult, error) {
-	if len(body) > MaxFindingsResultBytes {
-		return NormalizeResult{}, errFindingsResultCompressedSize
-	}
-	return readNormalizeResult(bytes.NewReader(body), true)
-}
-
-func DecodeConsolidateResult(body []byte) (ConsolidateResult, error) {
-	if len(body) > MaxFindingsResultBytes {
-		return ConsolidateResult{}, errFindingsResultCompressedSize
-	}
-	return readConsolidateResult(bytes.NewReader(body), nil, true)
-}
-
 func ReadNormalizeManifest(body io.Reader) (NormalizationAttempt, error) {
 	var m NormalizationAttempt
 	if err := readFindingsPrefix(body, NormalizeResultSchema, manifestResultField(&m)); err != nil {
@@ -386,16 +372,8 @@ func validResultEvidence(path string, e *reviewer.EvidenceReference) bool {
 
 // ReadNormalizeResult verifies the entire envelope without retaining its call log.
 func ReadNormalizeResult(body io.Reader) (NormalizeResult, error) {
-	return readNormalizeResult(body, false)
-}
-
-func readNormalizeResult(body io.Reader, retainCalls bool) (NormalizeResult, error) {
 	var r NormalizeResult
-	var callLog *[]byte
-	if retainCalls {
-		callLog = &r.CallLog
-	}
-	err := readFindingsResult(body, NormalizeResultSchema, r.fields(), callLog, nil, func(read func(resultCalls) error) error {
+	err := readFindingsResult(body, NormalizeResultSchema, r.fields(), nil, func(read func(resultCalls) error) error {
 		r.SchemaVersion = NormalizeResultSchema
 		return r.validateMembers(read)
 	})
@@ -405,16 +383,8 @@ func readNormalizeResult(body io.Reader, retainCalls bool) (NormalizeResult, err
 // ReadConsolidateResult verifies the full envelope and optionally visits each
 // verified call. The caller must discard visitor state if the object fails.
 func ReadConsolidateResult(body io.Reader, visit func(findings.CallRecord) error) (ConsolidateResult, error) {
-	return readConsolidateResult(body, visit, false)
-}
-
-func readConsolidateResult(body io.Reader, visit func(findings.CallRecord) error, retainCalls bool) (ConsolidateResult, error) {
 	var r ConsolidateResult
-	var callLog *[]byte
-	if retainCalls {
-		callLog = &r.CallLog
-	}
-	err := readFindingsResult(body, ConsolidateResultSchema, r.fields(), callLog, visit, func(read func(resultCalls) error) error {
+	err := readFindingsResult(body, ConsolidateResultSchema, r.fields(), visit, func(read func(resultCalls) error) error {
 		r.SchemaVersion = ConsolidateResultSchema
 		return r.validateMembers(read)
 	})
@@ -547,17 +517,17 @@ func readResultFields(member *io.LimitedReader, schema string, fields []resultFi
 	return d, nil
 }
 
-func readFindingsResult(body io.Reader, schema string, fields []resultField, callLog *[]byte, visit func(findings.CallRecord) error,
+func readFindingsResult(body io.Reader, schema string, fields []resultField, visit func(findings.CallRecord) error,
 	verify func(func(resultCalls) error) error) error {
 	bounded := &io.LimitedReader{R: body, N: MaxFindingsResultBytes + 1}
-	err := decodeFindingsResult(bounded, schema, fields, callLog, visit, verify)
+	err := decodeFindingsResult(bounded, schema, fields, visit, verify)
 	if bounded.N == 0 {
 		return errFindingsResultCompressedSize
 	}
 	return err
 }
 
-func decodeFindingsResult(body io.Reader, schema string, fields []resultField, callLog *[]byte, visit func(findings.CallRecord) error,
+func decodeFindingsResult(body io.Reader, schema string, fields []resultField, visit func(findings.CallRecord) error,
 	verify func(func(resultCalls) error) error) error {
 	compressed := bufio.NewReader(body)
 	gz, err := gzip.NewReader(compressed)
@@ -582,7 +552,7 @@ func decodeFindingsResult(body io.Reader, schema string, fields []resultField, c
 	if err := resultDelimiter(tail, ':'); err != nil {
 		return err
 	}
-	if err := verify(func(s resultCalls) error { return readResultCalls(tail, s, callLog, visit) }); err != nil {
+	if err := verify(func(s resultCalls) error { return readResultCalls(tail, s, visit) }); err != nil {
 		return err
 	}
 	if err := resultDelimiter(tail, '}'); err != nil {
@@ -616,7 +586,7 @@ func resultDelimiter(r *bufio.Reader, want byte) error {
 	return nil
 }
 
-func readResultCalls(r *bufio.Reader, s resultCalls, callLog *[]byte, visit func(findings.CallRecord) error) error {
+func readResultCalls(r *bufio.Reader, s resultCalls, visit func(findings.CallRecord) error) error {
 	if s.pin == nil {
 		if err := resultDelimiter(r, 'n'); err != nil {
 			return fmt.Errorf("unlinked result call log: %w", err)
@@ -636,19 +606,11 @@ func readResultCalls(r *bufio.Reader, s resultCalls, callLog *[]byte, visit func
 	quoted := &base64ResultMember{body: r}
 	h := sha256.New()
 	raw := &io.LimitedReader{R: io.TeeReader(base64.NewDecoder(base64.StdEncoding.Strict(), quoted), h), N: s.pin.SizeBytes + 1}
-	var retained bytes.Buffer
-	var calls io.Reader = raw
-	if callLog != nil {
-		calls = io.TeeReader(raw, &retained)
-	}
-	if err := s.verify(calls, visit); err != nil {
+	if err := s.verify(raw, visit); err != nil {
 		return err
 	}
 	if !quoted.closed || raw.N != 1 || hex.EncodeToString(h.Sum(nil)) != s.pin.SHA256 {
 		return fmt.Errorf("embedded call log failed size or checksum verification")
-	}
-	if callLog != nil {
-		*callLog = retained.Bytes()
 	}
 	return nil
 }

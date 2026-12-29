@@ -22,7 +22,7 @@ import (
 // agentLayerVersion is the only release the offline findings agent may run.
 // AL_NO_NETWORK makes any other pin exit before dispatch, so the image,
 // CI installer, and generated dispatch project must carry this same release.
-const agentLayerVersion = "1.14.2"
+const agentLayerVersion = "1.14.3"
 
 const (
 	dispatchRunsDir           = ".agent-layer/state/runs"
@@ -486,18 +486,14 @@ func (d *dispatchConversation) answer(observation dispatchObservation) (Inspecte
 	return inspected, nil
 }
 
-// The project contains only MAR-generated settings: no repository instructions,
-// skills, external MCP servers, inherited settings, or prior session state.
-// Agent Layer's built-in dispatch server remains projected; max_depth=1 blocks
-// nested provider work by the normalizer.
-func prepareDispatchProject(ctx context.Context, spec reviewer.ProcessSpec) error {
-	return prepareAgentDispatchProject(ctx, spec, reviewer.Codex)
-}
-
 func (d *dispatchConversation) selectedAgent() string {
 	return d.agent
 }
 
+// The project contains only MAR-generated settings: no repository instructions,
+// skills, external MCP servers, inherited settings, or prior session state.
+// Agent Layer's built-in dispatch server remains projected; max_depth=1 blocks
+// nested provider work by the normalizer.
 func prepareAgentDispatchProject(ctx context.Context, spec reviewer.ProcessSpec, agent string) error {
 	// Agent Layer's native Codex command requires a Git workspace. Initialize
 	// an empty repository, not a checkout of the reviewed PR. Disable templates

@@ -117,13 +117,6 @@ type WorkflowFailure struct {
 
 var workflowErrorCode = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.]{0,95}$`)
 
-// Report always reloads current execution state, including for delayed events.
-// The deployed function consumes one FIFO message group to serialize Check upserts.
-func (r Reporter) Report(ctx context.Context, event Event) error {
-	_, err := r.ReportResult(ctx, event)
-	return err
-}
-
 // Result is the same artifact-derived health projection sent to GitHub, not a
 // second persisted status. Unknown remains explicit when reporting cannot finish.
 type Result struct {
@@ -157,6 +150,8 @@ func (r Reporter) validate() error {
 	return nil
 }
 
+// ReportResult always reloads current execution state, including for delayed events.
+// The deployed function consumes one FIFO message group to serialize Check upserts.
 func (r Reporter) ReportResult(ctx context.Context, event Event) (Result, error) {
 	ctx = telemetry.Logs(ctx, "report")
 	result := Result{Status: "unknown"}

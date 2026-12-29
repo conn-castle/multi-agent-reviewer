@@ -1,8 +1,7 @@
+import { dynamoTable, skipDynamo } from "./dynamodb-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  DynamoDBClient,
-  CreateTableCommand,
   GetItemCommand,
   PutItemCommand,
   QueryCommand,
@@ -14,42 +13,12 @@ import {
 } from "../lib/account-store.ts";
 import { handleAccount } from "../lib/account-http.ts";
 
-const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT;
 test(
   "DynamoDB qualification: concurrent creation, atomic edits, stable identities, and shared lookup limits",
-  {
-    skip: endpoint
-      ? false
-      : "Set MAR_TEST_DYNAMODB_ENDPOINT to a disposable local DynamoDB endpoint.",
-  },
+  { skip: skipDynamo },
   async (context) => {
-    const url = new URL(endpoint!);
-    assert.ok(
-      ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname),
-      "Qualification must never use a real customer or production table.",
-    );
-    const client = new DynamoDBClient({
-      endpoint,
-      region: "us-east-1",
-      credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
-      maxAttempts: 2,
-    });
-    const table = "mar-account-test-" + crypto.randomUUID();
+    const { client, table } = await dynamoTable("account-test", 2);
     try {
-      await client.send(
-        new CreateTableCommand({
-          TableName: table,
-          BillingMode: "PAY_PER_REQUEST",
-          AttributeDefinitions: [
-            { AttributeName: "pk", AttributeType: "S" },
-            { AttributeName: "sk", AttributeType: "S" },
-          ],
-          KeySchema: [
-            { AttributeName: "pk", KeyType: "HASH" },
-            { AttributeName: "sk", KeyType: "RANGE" },
-          ],
-        }),
-      );
       const store = new DynamoAccountStore(client, table);
       let owner = "owner-a";
       const call = (path = "", value?: unknown) =>
@@ -144,19 +113,9 @@ test(
 
 test(
   "DynamoAccountStore.deleteAccount enforces installation/billing blocks, preserves disconnected keys, and cleans up >25 items",
-  {
-    skip: endpoint
-      ? false
-      : "Set MAR_TEST_DYNAMODB_ENDPOINT to a disposable local DynamoDB endpoint.",
-  },
+  { skip: skipDynamo },
   async () => {
-    const client = new DynamoDBClient({
-      endpoint,
-      region: "us-east-1",
-      credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
-      maxAttempts: 2,
-    });
-    const table = "mar-account-delete-test-" + crypto.randomUUID();
+    const { client, table } = await dynamoTable("account-delete-test", 2);
     const put = (
       pk: string,
       sk: string,
@@ -186,20 +145,6 @@ test(
         )
         .then((r) => r.Item);
     try {
-      await client.send(
-        new CreateTableCommand({
-          TableName: table,
-          BillingMode: "PAY_PER_REQUEST",
-          AttributeDefinitions: [
-            { AttributeName: "pk", AttributeType: "S" },
-            { AttributeName: "sk", AttributeType: "S" },
-          ],
-          KeySchema: [
-            { AttributeName: "pk", KeyType: "HASH" },
-            { AttributeName: "sk", KeyType: "RANGE" },
-          ],
-        }),
-      );
       const store = new DynamoAccountStore(client, table);
       const workspace = await store.workspace("owner-del");
       const account = workspace.account;
@@ -543,19 +488,9 @@ test("isSubscriptionSeatGated matches active, recoverable, paused, and unexpired
 
 test(
   "DynamoAccountStore gates add/remove atomically on subscription state and detects concurrent billing transitions",
-  {
-    skip: endpoint
-      ? false
-      : "Set MAR_TEST_DYNAMODB_ENDPOINT to a disposable local DynamoDB endpoint.",
-  },
+  { skip: skipDynamo },
   async () => {
-    const client = new DynamoDBClient({
-      endpoint,
-      region: "us-east-1",
-      credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
-      maxAttempts: 2,
-    });
-    const table = "mar-account-gating-test-" + crypto.randomUUID();
+    const { client, table } = await dynamoTable("account-gating-test", 2);
     const putBilling = (data: unknown, version = 0) =>
       client.send(
         new PutItemCommand({
@@ -575,20 +510,6 @@ test(
       createdAt: string;
     };
     try {
-      await client.send(
-        new CreateTableCommand({
-          TableName: table,
-          BillingMode: "PAY_PER_REQUEST",
-          AttributeDefinitions: [
-            { AttributeName: "pk", AttributeType: "S" },
-            { AttributeName: "sk", AttributeType: "S" },
-          ],
-          KeySchema: [
-            { AttributeName: "pk", KeyType: "HASH" },
-            { AttributeName: "sk", KeyType: "RANGE" },
-          ],
-        }),
-      );
       const store = new DynamoAccountStore(client, table);
       account = (await store.workspace("owner-gate")).account;
       const alice = { id: 101, login: "alice", name: "Alice", email: null };

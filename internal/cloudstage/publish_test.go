@@ -205,7 +205,7 @@ func (s publicationReadFailure) GetExact(ctx context.Context, bucket, key string
 	return s.memStore.GetExact(ctx, bucket, key, dest, max)
 }
 func TestPublicationArtifactFailureRetainsServiceCauseAndIdentity(t *testing.T) {
-	store, _, req := consolidationPublish(t, "success")
+	store, req := consolidationPublish(t)
 	for _, path := range []string{req.ProviderAttempts[0].Attempt.Path, req.ConsolidationAttempt.Path} {
 		t.Run(path, func(t *testing.T) {
 			key := "runs/" + req.RunID + "/" + path
@@ -249,52 +249,25 @@ func TestSkipPublisherUsesReservedReviewIDs(t *testing.T) {
 	}
 }
 
-func TestPublicationPublisherSkipsMintWhenEveryProviderFailed(t *testing.T) {
+func TestAuthenticatePublisher(t *testing.T) {
+	ctx, progress := stageprogress.With(t.Context(), false)
+	defer telemetry.MarkPart(ctx, "finalize")()
 	t.Setenv("GH_TOKEN", "")
-	store, run, req := failedProviderPublish(t)
-	called := false
-	pub, err := publicationPublisher(context.Background(), Host{Mint: func(context.Context, string, string, bool) (string, error) {
-		called = true
-		return "", fmt.Errorf("publication token was minted")
-	}}, store, "mar-dev-bucket", run, req)
-	if err != nil || pub != nil || called {
-		t.Fatalf("publisher=%v err=%v called=%v", pub, err, called)
-	}
-}
-
-func TestPublicationPublisherSkipsMintWhenConsolidationFailed(t *testing.T) {
-	t.Setenv("GH_TOKEN", "")
-	store, run, req := consolidationPublish(t, "failed")
-	called := false
-	pub, err := publicationPublisher(context.Background(), Host{Mint: func(context.Context, string, string, bool) (string, error) {
-		called = true
-		return "", fmt.Errorf("publication token was minted")
-	}}, store, "mar-dev-bucket", run, req)
-	if err != nil || pub != nil || called {
-		t.Fatalf("publisher=%v err=%v called=%v", pub, err, called)
-	}
-}
-
-func TestPublicationPublisherMintsOnlyForSuccessfulConsolidation(t *testing.T) {
-	t.Setenv("GH_TOKEN", "")
-	store, run, req := consolidationPublish(t, "success")
-	called := false
-	pub, err := publicationPublisher(context.Background(), Host{Mint: func(_ context.Context, owner, repo string, publication bool) (string, error) {
-		called = true
+	host := Host{Mint: func(_ context.Context, owner, repo string, publication bool) (string, error) {
 		if owner != "acme" || repo != "widget" || !publication {
 			t.Fatalf("mint owner=%s repo=%s publication=%v", owner, repo, publication)
 		}
 		return "token-value", nil
-	}}, store, "mar-dev-bucket", run, req)
-	if err != nil || pub == nil || !called {
-		t.Fatalf("publisher=%v err=%v called=%v", pub, err, called)
+	}}
+	if err := host.authenticatePublisher(ctx, "acme", "widget"); err != nil || os.Getenv("GH_TOKEN") != "token-value" {
+		t.Fatalf("publisher authentication failed: %v", err)
 	}
-	if os.Getenv("GH_TOKEN") != "token-value" {
-		t.Fatalf("GH_TOKEN=%s", os.Getenv("GH_TOKEN"))
+	if part := progress.Part.Load(); part == nil || *part != "finalize" {
+		t.Fatal("publisher authentication lost the finalize heartbeat")
 	}
 }
 
-func failedProviderPublish(t *testing.T) (*memStore, prepare.Manifest, publish.Request) {
+func failedProviderPublish(t *testing.T) *memStore {
 	t.Helper()
 	store := &memStore{objects: map[string][]byte{}}
 	runID := "abcdefghijklmnop"
@@ -304,19 +277,10 @@ func failedProviderPublish(t *testing.T) (*memStore, prepare.Manifest, publish.R
 	providerRaw := fixtureReviewResult(t, provider)
 	put(store, "runs/"+runID+"/"+artifacts.PrepareResultPath, testevidence.Preparation(t, runBody, []byte("d")))
 	put(store, "runs/"+runID+"/"+manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, attempt), providerRaw)
-	req, err := RequestFromExactKeys(context.Background(), store, PublishRequest{
-		RunID:                  runID,
-		Bucket:                 "mar-dev-bucket",
-		ConsolidationAttemptID: "aggregatenorm000",
-		Providers:              []ProviderWork{{Provider: reviewer.Codex, ProviderAttemptID: attempt}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return store, testRunManifest(), req
+	return store
 }
 
-func consolidationPublish(t *testing.T, outcome string) (*memStore, prepare.Manifest, publish.Request) {
+func consolidationPublish(t *testing.T) (*memStore, publish.Request) {
 	t.Helper()
 	store := &memStore{objects: map[string][]byte{}}
 	runID := "abcdefghijklmnop"
@@ -337,8 +301,8 @@ func consolidationPublish(t *testing.T, outcome string) (*memStore, prepare.Mani
 		ConsolidationAttemptID: normID,
 		Model:                  "gpt-5.6-luna",
 		Reasoning:              "low",
-		Outcome:                outcome,
-		Classification:         string(reviewer.InvalidOutput),
+		Outcome:                "success",
+		Classification:         string(reviewer.Success),
 		StartedAt:              "2026-09-04T00:00:00Z",
 		CompletedAt:            "2026-09-04T00:00:01Z",
 		ElapsedMS:              1000,
@@ -355,12 +319,9 @@ func consolidationPublish(t *testing.T, outcome string) (*memStore, prepare.Mani
 			}},
 		},
 	}
-	if outcome == "success" {
-		norm.Classification = string(reviewer.Success)
-		norm.ConsolidatedOutput = &manifests.RetainedObject{Path: "normalized-output", SizeBytes: 1, SHA256: validSHA}
-		norm.Warnings = &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: 1, SHA256: validSHA}
-		norm.CallLog = &manifests.RetainedObject{Path: "call-log", SizeBytes: 1, SHA256: validSHA}
-	}
+	norm.ConsolidatedOutput = &manifests.RetainedObject{Path: "normalized-output", SizeBytes: 1, SHA256: validSHA}
+	norm.Warnings = &manifests.RetainedObject{Path: manifests.ConsolidationWarningsName, SizeBytes: 1, SHA256: validSHA}
+	norm.CallLog = &manifests.RetainedObject{Path: "call-log", SizeBytes: 1, SHA256: validSHA}
 	normRaw := testevidence.ManifestPrefix(t, manifests.ConsolidateResultSchema, norm)
 	put(store, "runs/"+runID+"/"+artifacts.PrepareResultPath, testevidence.Preparation(t, runBody, []byte("d")))
 	put(store, "runs/"+runID+"/"+manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, attempt), providerRaw)
@@ -374,7 +335,7 @@ func consolidationPublish(t *testing.T, outcome string) (*memStore, prepare.Mani
 	if err != nil {
 		t.Fatal(err)
 	}
-	return store, testRunManifest(), req
+	return store, req
 }
 
 func testRunManifest() prepare.Manifest {
@@ -468,7 +429,7 @@ func publishTestWorkContext(t *testing.T, raw []byte, run string) context.Contex
 }
 
 func TestPublishDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
-	store, _, _ := failedProviderPublish(t)
+	store := failedProviderPublish(t)
 	t.Setenv(postgres.DatabaseURLEnv, "postgres://mar:PRIVATE_PASSWORD@"+rejectingPostgres(t)+"/mar?sslmode=disable")
 	var logs bytes.Buffer
 	prior := slog.Default()
@@ -621,7 +582,7 @@ func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 		{name: "present manifests", message: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mem, _, _ := consolidationPublish(t, "success")
+			mem, _ := consolidationPublish(t)
 			delete(mem.objects, tc.remove)
 			probing := &probingStore{memStore: mem, probeErr: tc.probeErr}
 			var store artifacts.Store = probing
@@ -670,33 +631,35 @@ func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 // of the generic step-failed message.
 func TestPublicationManifestFailuresAreAuthored(t *testing.T) {
 	t.Run("invalid provider manifest", func(t *testing.T) {
-		store, _, _ := consolidationPublish(t, "success")
+		store, _ := consolidationPublish(t)
 		put(store, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", []byte("{\"schema_version\":\"PRIVATE_NOT_A_MANIFEST\"}\n"))
 		_, err := RequestFromExactKeys(context.Background(), store, publishRequestFor("aggregatenorm000"))
 		if got := withFailureDetail(Outcome{}, err).Message; got != "a reviewer's saved result is damaged or does not match this run" {
 			t.Fatalf("message=%q err=%v", got, err)
 		}
 	})
-	t.Run("normalization manifest changed after resolution", func(t *testing.T) {
-		t.Setenv("GH_TOKEN", "")
-		store, run, req := consolidationPublish(t, "success")
-		put(store, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz", []byte("{}\n"))
-		_, err := publicationPublisher(context.Background(), Host{Mint: func(context.Context, string, string, bool) (string, error) {
-			t.Fatal("minted a token for an unverified normalization")
-			return "", nil
-		}}, store, "mar-dev-bucket", run, req)
-		if got := withFailureDetail(Outcome{}, err).Message; got != "the saved Consolidate result is damaged or does not match this run" {
-			t.Fatalf("message=%q err=%v", got, err)
-		}
-	})
-	t.Run("run manifest changed after resolution", func(t *testing.T) {
-		store, _, req := consolidationPublish(t, "success")
-		put(store, "runs/abcdefghijklmnop/prepare/result.json.gz", []byte("{}\n"))
-		_, err := readRunManifest(context.Background(), store, "mar-dev-bucket", req)
-		if got := withFailureDetail(Outcome{}, err).Message; got != "Prepare result gzip header is invalid" {
-			t.Fatalf("message=%q err=%v", got, err)
-		}
-	})
+
+	for path, want := range map[string]string{
+		artifacts.PrepareResultPath:                  "Prepare result gzip header is invalid",
+		manifests.ConsolidateResultPath(fixtureNorm): stage.ErrInvalidFindingsCommit.Error(),
+	} {
+		t.Run(path+" changed after resolution", func(t *testing.T) {
+			store, run, raw := publishedFixtureRun(t)
+			input, err := DecodePublish(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := RequestFromExactKeys(t.Context(), store, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			put(store, "runs/"+run+"/"+path, []byte("{}\n"))
+			err = publish.VerifyArtifacts(t.Context(), req, store)
+			if err == nil || !strings.Contains(withFailureDetail(Outcome{}, err).Message, want) {
+				t.Fatalf("expected authored verification failure, got %v", err)
+			}
+		})
+	}
 }
 
 // Every Publish failure before publish.Run names its phase on the outcome
@@ -719,12 +682,12 @@ func TestPublishPreRunFailuresNamePhase(t *testing.T) {
 			store: func(*testing.T) artifacts.Store { return &memStore{} }},
 		{name: "uncommitted normalization", raw: valid, phase: "resolve_finalization_artifacts", message: "Consolidate did not save its result",
 			store: func(t *testing.T) artifacts.Store {
-				mem, _, _ := consolidationPublish(t, "success")
+				mem, _ := consolidationPublish(t)
 				delete(mem.objects, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz")
 				return &probingStore{memStore: mem}
 			}},
 		{name: "database secret missing", raw: valid, phase: "database_credentials", message: "database secret is not configured",
-			store: func(t *testing.T) artifacts.Store { mem, _, _ := failedProviderPublish(t); return mem }},
+			store: func(t *testing.T) artifacts.Store { mem := failedProviderPublish(t); return mem }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("ECS_CONTAINER_METADATA_URI_V4", tc.metadata)
@@ -831,9 +794,10 @@ func TestPublishRecordsHistoryForAllFailedRun(t *testing.T) {
 // publishResultStore observes all task writes and implements S3 conditional creation.
 type publishResultStore struct {
 	*memStore
-	writes      []string
-	resultReads int
-	refuse      bool
+	writes                         []string
+	resultReads                    int
+	prepareReads, consolidateReads int
+	refuse                         bool
 }
 
 func (s *publishResultStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
@@ -848,7 +812,12 @@ func (s *publishResultStore) PutImmutable(ctx context.Context, bucket, key strin
 }
 
 func (s *publishResultStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, limit int64) (int64, string, error) {
-	if strings.Contains(key, "/publish/") {
+	switch {
+	case strings.HasSuffix(key, "/"+artifacts.PrepareResultPath):
+		s.prepareReads++
+	case strings.HasSuffix(key, "/"+manifests.ConsolidateResultPath(fixtureNorm)):
+		s.consolidateReads++
+	case strings.Contains(key, "/publish/"):
 		s.resultReads++
 	}
 	return s.memStore.GetExact(ctx, bucket, key, dest, limit)
@@ -951,6 +920,10 @@ esac
 			if err != nil || out.Status != StatusRecorded || out.Publication != "published" || out.History != "recorded" ||
 				out.DiagnosticsIncomplete != loseResult || !slices.Equal(store.writes, []string{key}) || store.resultReads != 0 {
 				t.Fatalf("first Publish outcome=%+v writes=%v reads=%d err=%v", out, store.writes, store.resultReads, err)
+			}
+			// Each input is resolved once and independently verified under the publication lock.
+			if store.prepareReads != 2 || store.consolidateReads != 2 {
+				t.Fatalf("Prepare reads=%d Consolidate reads=%d", store.prepareReads, store.consolidateReads)
 			}
 			first := slices.Clone(mem.objects[key])
 			if loseResult {
@@ -1285,7 +1258,9 @@ func TestPublishRefusedByLifecycleRecordsNothing(t *testing.T) {
 	records := captureStageLogs(t)
 	checks := 0
 	refuse := func(context.Context) error { checks++; return maintenance.ErrPaused }
-	out, err := Publish(context.Background(), raw, Host{Store: store, AuthorizeWrite: refuse})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out, err := Publish(ctx, raw, Host{Store: store, AuthorizeWrite: refuse})
 	if !errors.Is(err, maintenance.ErrPaused) || checks != 1 || out.Status != StatusStageFailed || out.Phase != "lifecycle" || out.History == "recorded" || out.Publication == "published" {
 		t.Fatalf("outcome=%+v err=%v checks=%d", out, err, checks)
 	}
@@ -1293,12 +1268,12 @@ func TestPublishRefusedByLifecycleRecordsNothing(t *testing.T) {
 	if failure["level"] != "ERROR" || failure["run_id"] != runID || failure["phase"] != "lifecycle" || failure["message"] != out.Message {
 		t.Fatalf("stage_failure=%v", failure)
 	}
-	db, err := postgres.Open(context.Background(), postgres.URLFromEnv())
+	db, err := postgres.OpenWithResume(ctx, postgres.URLFromEnv(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if stored, err := db.ExistingPublication(context.Background(), runID); err != nil || stored != nil {
+	if stored, err := db.ExistingPublication(ctx, runID); err != nil || stored != nil {
 		t.Fatalf("refused Publish recorded history: %+v err=%v", stored, err)
 	}
 }
@@ -1317,19 +1292,21 @@ func TestPublishRetiredBeforeHistoryCommitRecordsNothing(t *testing.T) {
 		}
 		return maintenance.ErrPaused
 	}
-	out, err := Publish(context.Background(), raw, Host{Store: store, AuthorizeWrite: retireAtCommit})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out, err := Publish(ctx, raw, Host{Store: store, AuthorizeWrite: retireAtCommit})
 	if !errors.Is(err, maintenance.ErrPaused) || checks != 2 || out.Status != StatusStageFailed || out.Phase != "lifecycle" || out.Publication != "skipped_fixture" || out.History != "not_recorded" {
 		t.Fatalf("outcome=%+v err=%v checks=%d", out, err, checks)
 	}
 	if failure := onlyRecord(t, records(), "stage_failure"); failure["phase"] != "lifecycle" || failure["run_id"] != runID {
 		t.Fatalf("stage_failure=%v", failure)
 	}
-	db, err := postgres.Open(context.Background(), postgres.URLFromEnv())
+	db, err := postgres.OpenWithResume(ctx, postgres.URLFromEnv(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if stored, err := db.ExistingPublication(context.Background(), runID); err != nil || stored != nil {
+	if stored, err := db.ExistingPublication(ctx, runID); err != nil || stored != nil {
 		t.Fatalf("history committed after the lifecycle refused it: %+v err=%v", stored, err)
 	}
 	result := requirePublishResult(t, store, runID, 0, 0)

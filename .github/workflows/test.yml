@@ -28,10 +28,10 @@ jobs:
       actions: read
     env:
       MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
-      # Claude uses the identical runtime-base already built for codex.
+      # Every provider uses the identical runtime-base built once for codex.
       MAR_CLAUDE_IMAGE: mar-normalization-qualification:ci
-      MAR_GROK_IMAGE: mar-grok-qualification:ci
-      MAR_ANTIGRAVITY_IMAGE: mar-antigravity-qualification:ci
+      MAR_GROK_IMAGE: mar-normalization-qualification:ci
+      MAR_ANTIGRAVITY_IMAGE: mar-normalization-qualification:ci
     steps:
       - &checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -111,12 +111,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for attempt in 1 2 3 4; do
-            timeout -k 5s 45s gh release download v1.14.2 --repo conn-castle/agent-layer --pattern al-linux-amd64 --output "$RUNNER_TEMP/al" --clobber && break
+            timeout -k 5s 45s gh release download v1.14.3 --repo conn-castle/agent-layer --pattern al-linux-amd64 --output "$RUNNER_TEMP/al" --clobber && break
             [ "$attempt" -lt 4 ] || exit 1
             sleep "$((1 << (attempt - 1)))"
           done
           unset GH_TOKEN
-          echo "542e4452ce646cdd718f835ff05f551d3a74d0030d0df1368bbaabc81d83bb01  $RUNNER_TEMP/al" | sha256sum --check
+          echo "3c5e7b0df34e19b0ca36e0ffb3ff5bb195748eaa952516a84b04b5c28069b473  $RUNNER_TEMP/al" | sha256sum --check
           chmod 0555 "$RUNNER_TEMP/al"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - &verify-rds-ca
@@ -142,28 +142,6 @@ jobs:
           load: true
           cache-from: type=gha,scope=qualification-codex
           cache-to: type=gha,mode=max,scope=qualification-codex,repository=${{ github.repository }},ghtoken=${{ github.token }}
-      - name: Build grok qualification image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile
-          platforms: linux/amd64
-          target: runtime-base
-          tags: ${{ env.MAR_GROK_IMAGE }}
-          load: true
-          cache-from: type=gha,scope=qualification-grok
-          cache-to: type=gha,mode=max,scope=qualification-grok,repository=${{ github.repository }},ghtoken=${{ github.token }}
-      - name: Build antigravity qualification image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile
-          target: runtime-base
-          platforms: linux/amd64
-          load: true
-          tags: ${{ env.MAR_ANTIGRAVITY_IMAGE }}
-          cache-from: type=gha,scope=qualification-antigravity
-          cache-to: type=gha,mode=max,scope=qualification-antigravity,repository=${{ github.repository }},ghtoken=${{ github.token }}
       # No local part runs the trusted image. Building it here, cache only, is
       # the trusted build gate; a release then builds it again to publish it.
       - name: Build trusted qualification image
@@ -356,7 +334,7 @@ jobs:
       actions: read
     env:
       MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
-      MAR_MUSE_IMAGE: mar-muse-qualification:ci
+      MAR_MUSE_IMAGE: mar-normalization-qualification:ci
     steps:
       - *checkout
       - *release-runner-images
@@ -383,17 +361,6 @@ jobs:
           tags: ${{ env.MAR_NORMALIZATION_IMAGE }}
           load: true
           cache-from: type=gha,scope=qualification-codex
-      - name: Build muse qualification image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: docker/Dockerfile
-          platforms: linux/amd64
-          target: runtime-base
-          tags: ${{ env.MAR_MUSE_IMAGE }}
-          load: true
-          cache-from: type=gha,scope=qualification-muse
-          cache-to: type=gha,mode=max,scope=qualification-muse,repository=${{ github.repository }},ghtoken=${{ github.token }}
       - name: Release qualification build cache
         timeout-minutes: 5
         env:

@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lt "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
@@ -325,7 +326,7 @@ func (m ZipMigration) rebind(ctx context.Context) (err error) {
 		return e
 	}
 	if slices.Contains(committed, lifecycle.StackStatus) {
-		b.Origin = strings.TrimRight(outputs(lifecycle)["LifecycleUrl"], "/")
+		b.Origin = strings.TrimRight(cfnstack.Outputs(lifecycle)["LifecycleUrl"], "/")
 		if b.ReplayFunction, e = m.Replay(ctx); e != nil {
 			return e
 		}
@@ -335,8 +336,8 @@ func (m ZipMigration) rebind(ctx context.Context) (err error) {
 		return e
 	}
 	if slices.Contains(committed, application.StackStatus) {
-		b.ManagementOrigin = strings.TrimRight(outputs(application)["ManagementUrl"], "/")
-		b.WebhookOrigin = strings.TrimRight(outputs(application)["WebhookUrl"], "/")
+		b.ManagementOrigin = strings.TrimRight(cfnstack.Outputs(application)["ManagementUrl"], "/")
+		b.WebhookOrigin = strings.TrimRight(cfnstack.Outputs(application)["WebhookUrl"], "/")
 	}
 	if *b == st.Binding {
 		return nil
@@ -418,7 +419,7 @@ func MigrateToZip(a *AWS, archives install.LambdaArchives, worker string, moved 
 			if e = a.keepImages(ctx, assets, bundle.AssetsTemplate); e != nil {
 				return fmt.Errorf("could not stop release images from expiring: %w", e)
 			}
-			return prepareArtifacts(ctx, a.Config, bundle, archives, outputs(assets)["Bucket"], st.Binding.Account, outputs(assets)["RepositoryUri"], func(message string) error {
+			return prepareArtifacts(ctx, a.Config, bundle, archives, cfnstack.Outputs(assets)["Bucket"], st.Binding.Account, cfnstack.Outputs(assets)["RepositoryUri"], func(message string) error {
 				report(message)
 				return nil
 			})
@@ -429,7 +430,7 @@ func MigrateToZip(a *AWS, archives install.LambdaArchives, worker string, moved 
 				return e
 			}
 			policy := mustJSON(map[string]any{"Version": "2012-10-17", "Statement": []any{map[string]any{"Effect": "Allow",
-				"Action": []string{"s3:GetObject", "s3:GetObjectVersion"}, "Resource": "arn:aws:s3:::" + outputs(assets)["Bucket"] + "/lambda-code/*"}}})
+				"Action": []string{"s3:GetObject", "s3:GetObjectVersion"}, "Resource": "arn:aws:s3:::" + cfnstack.Outputs(assets)["Bucket"] + "/lambda-code/*"}}})
 			_, e = iam.NewFromConfig(a.Config).PutRolePolicy(ctx, &iam.PutRolePolicyInput{RoleName: a.deploymentRoleName(), PolicyName: aws.String(temporaryPolicy), PolicyDocument: aws.String(string(policy))})
 			return e
 		},

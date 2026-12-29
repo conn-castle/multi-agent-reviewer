@@ -1,11 +1,18 @@
 import {
+  cancellationReasons,
+  conditionalFailure,
+  getItem,
+  key,
+  queryItems,
+  transact,
+  type Item,
+} from "./dynamodb.ts";
+import { dynamoClient } from "./aws-clients.ts";
+import {
   DeleteItemCommand,
-  DynamoDBClient,
-  GetItemCommand,
-  QueryCommand,
+  type DynamoDBClient,
   TransactWriteItemsCommand,
   UpdateItemCommand,
-  type AttributeValue,
   type TransactWriteItem,
 } from "@aws-sdk/client-dynamodb";
 import { randomUUID } from "node:crypto";
@@ -23,55 +30,128 @@ import {
   type AcquisitionAttribution,
 } from "./marketing-analytics.ts";
 
-type Item = Record<string, AttributeValue>;
-const key = (pk: string, sk: string) => ({ pk: { S: pk }, sk: { S: sk } });
-function text(item: Item, field: string): string {
+type Source = "account" | "billing";
+function text(item: Item, field: string, source: Source = "account"): string {
   const value = item[field]?.S;
-  if (value === undefined) throw new Error("Invalid saved account record.");
+  if (value === undefined)
+    throw new Error(
+      source === "account"
+        ? "Invalid saved account record."
+        : `Missing text field: ${field}`,
+    );
   return value;
 }
-function number(item: Item, field: string): number {
+function number(item: Item, field: string, source: Source): number {
   const value = Number(item[field]?.N);
   if (!Number.isSafeInteger(value) || value < 0)
-    throw new Error("Invalid saved account number.");
+    throw new Error(
+      source === "account"
+        ? "Invalid saved account number."
+        : `Invalid number field: ${field}`,
+    );
   return value;
 }
-function accountFrom(item: Item): AccountRecord {
+export function accountFrom(
+  item: Item,
+  source: Source = "account",
+): AccountRecord {
   return {
-    id: text(item, "id"),
-    owner: text(item, "owner"),
-    revision: number(item, "revision"),
-    createdAt: text(item, "createdAt"),
+    id: text(item, "id", source),
+    owner: text(item, "owner", source),
+    revision: number(item, "revision", source),
+    createdAt: text(item, "createdAt", source),
   };
 }
-function profileFrom(item: Item): GitHubAccount {
+
+export async function readWorkspace(
+  client: DynamoDBClient,
+  table: string,
+  source: Source,
+  load: () => Promise<AccountRecord>,
+  byId: (id: string) => Promise<AccountRecord>,
+): Promise<AccountWorkspace> {
+  // Each page is consistent individually. Check the revision across all pages.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const account = await load();
+    const github = await queryItems(
+      client,
+      table,
+      `account/${account.id}`,
+      { prefix: "github/" },
+      (item) => ({
+        id: number(item, "id", source),
+        login: text(item, "login", source),
+        name: item.name?.S ?? null,
+        email: item.email?.S ?? null,
+      }),
+    );
+    const latest = await byId(account.id);
+    if (latest.revision === account.revision) {
+      github.sort((a, b) => a.login.localeCompare(b.login));
+      return { account, github };
+    }
+  }
+  return accountConflict();
+}
+
+export function revisionUpdate(
+  table: string,
+  account: AccountRecord,
+): TransactWriteItem {
   return {
-    id: number(item, "id"),
-    login: text(item, "login"),
-    name: item.name?.S ?? null,
-    email: item.email?.S ?? null,
+    Update: {
+      TableName: table,
+      Key: key(`account/${account.id}`, "account"),
+      ConditionExpression: "#owner = :owner AND revision = :revision",
+      UpdateExpression: "SET revision = revision + :one",
+      ExpressionAttributeNames: {
+        "#owner": "owner",
+      },
+      ExpressionAttributeValues: {
+        ":owner": { S: account.owner },
+        ":revision": { N: String(account.revision) },
+        ":one": { N: "1" },
+      },
+    },
   };
 }
-function conditionalFailure(error: unknown) {
-  if (!(error instanceof Error)) return false;
-  if (error.name === "ConditionalCheckFailedException") return true;
-  if (error.name !== "TransactionCanceledException") return false;
-  const reasons = (
-    error as Error & { CancellationReasons?: { Code?: string }[] }
-  ).CancellationReasons;
-  return Boolean(
-    reasons?.some((reason) => reason.Code === "ConditionalCheckFailed"),
-  );
+
+export function putProfile(
+  table: string,
+  accountId: string,
+  profile: GitHubAccount,
+): TransactWriteItem {
+  return {
+    Put: {
+      TableName: table,
+      ConditionExpression: "attribute_not_exists(pk)",
+      Item: {
+        ...key(`account/${accountId}`, `github/${profile.id}`),
+        id: { N: String(profile.id) },
+        login: { S: profile.login },
+        ...(profile.name === null ? {} : { name: { S: profile.name } }),
+        ...(profile.email === null ? {} : { email: { S: profile.email } }),
+      },
+    },
+  };
 }
+
+export function deleteProfile(
+  table: string,
+  accountId: string,
+  id: number,
+): TransactWriteItem {
+  return {
+    Delete: {
+      TableName: table,
+      Key: key(`account/${accountId}`, `github/${id}`),
+      ConditionExpression: "attribute_exists(pk)",
+    },
+  };
+}
+
 function creationConflict(error: unknown) {
-  if (
-    !(error instanceof Error) ||
-    error.name !== "TransactionCanceledException"
-  )
-    return undefined;
-  const reasons = (
-    error as Error & { CancellationReasons?: { Code?: string }[] }
-  ).CancellationReasons;
+  const reasons = cancellationReasons(error);
   if (
     !reasons?.length ||
     !reasons.every((reason) =>
@@ -149,16 +229,8 @@ export class DynamoAccountStore implements AccountStore {
     this.client = client;
     this.table = table;
   }
-  private async get(pk: string, sk: string) {
-    return (
-      await this.client.send(
-        new GetItemCommand({
-          TableName: this.table,
-          Key: key(pk, sk),
-          ConsistentRead: true,
-        }),
-      )
-    ).Item;
+  private get(pk: string, sk: string) {
+    return getItem(this.client, this.table, pk, sk);
   }
   async ownerAccount(owner: string): Promise<AccountRecord> {
     const mapping = await this.get(`owner/${owner}`, "account");
@@ -225,36 +297,14 @@ export class DynamoAccountStore implements AccountStore {
       }
     }
   }
-  async workspace(owner: string): Promise<AccountWorkspace> {
-    // Query pages are consistent individually. The revision guards the entire
-    // snapshot against concurrent assignment changes between pages.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const account = await this.ownerAccount(owner);
-      const github: GitHubAccount[] = [];
-      let cursor: Item | undefined;
-      do {
-        const page = await this.client.send(
-          new QueryCommand({
-            TableName: this.table,
-            ConsistentRead: true,
-            KeyConditionExpression: "pk = :pk AND begins_with(sk, :prefix)",
-            ExpressionAttributeValues: {
-              ":pk": { S: `account/${account.id}` },
-              ":prefix": { S: "github/" },
-            },
-            ExclusiveStartKey: cursor,
-          }),
-        );
-        github.push(...(page.Items ?? []).map(profileFrom));
-        cursor = page.LastEvaluatedKey;
-      } while (cursor);
-      const latest = await this.account(account.id);
-      if (latest.revision === account.revision) {
-        github.sort((a, b) => a.login.localeCompare(b.login));
-        return { account, github };
-      }
-    }
-    return accountConflict();
+  workspace(owner: string) {
+    return readWorkspace(
+      this.client,
+      this.table,
+      "account",
+      () => this.ownerAccount(owner),
+      (id) => this.account(id),
+    );
   }
   async account(id: string): Promise<AccountRecord> {
     const item = await this.get(`account/${id}`, "account");
@@ -310,36 +360,8 @@ export class DynamoAccountStore implements AccountStore {
       Object.fromEntries(Object.entries(item).map(([k, v]) => [k, v.S])),
     );
   }
-  private revisionUpdate(account: AccountRecord): TransactWriteItem {
-    return {
-      Update: {
-        TableName: this.table,
-        Key: key(`account/${account.id}`, "account"),
-        ConditionExpression: "#owner = :owner AND revision = :revision",
-        UpdateExpression: "SET revision = revision + :one",
-        ExpressionAttributeNames: {
-          "#owner": "owner",
-        },
-        ExpressionAttributeValues: {
-          ":owner": { S: account.owner },
-          ":revision": { N: String(account.revision) },
-          ":one": { N: "1" },
-        },
-      },
-    };
-  }
-  private async mutate(items: TransactWriteItem[]) {
-    try {
-      await this.client.send(
-        new TransactWriteItemsCommand({
-          ClientRequestToken: randomUUID(),
-          TransactItems: items,
-        }),
-      );
-    } catch (error) {
-      if (conditionalFailure(error)) accountConflict();
-      throw error;
-    }
+  private mutate(items: TransactWriteItem[]) {
+    return transact(this.client, items, accountConflict);
   }
   private async billingConditionCheck(
     accountId: string,
@@ -405,62 +427,29 @@ export class DynamoAccountStore implements AccountStore {
   async add(account: AccountRecord, profile: GitHubAccount) {
     const billingCheck = await this.billingConditionCheck(account.id);
     await this.mutate([
-      this.revisionUpdate(account),
+      revisionUpdate(this.table, account),
       billingCheck,
-      {
-        Put: {
-          TableName: this.table,
-          ConditionExpression: "attribute_not_exists(pk)",
-          Item: {
-            ...key(`account/${account.id}`, `github/${profile.id}`),
-            id: { N: String(profile.id) },
-            login: { S: profile.login },
-            ...(profile.name === null ? {} : { name: { S: profile.name } }),
-            ...(profile.email === null ? {} : { email: { S: profile.email } }),
-          },
-        },
-      },
+      putProfile(this.table, account.id, profile),
     ]);
   }
   async remove(account: AccountRecord, id: number) {
     const billingCheck = await this.billingConditionCheck(account.id);
     await this.mutate([
-      this.revisionUpdate(account),
+      revisionUpdate(this.table, account),
       billingCheck,
-      {
-        Delete: {
-          TableName: this.table,
-          Key: key(`account/${account.id}`, `github/${id}`),
-          ConditionExpression: "attribute_exists(pk)",
-        },
-      },
+      deleteProfile(this.table, account.id, id),
     ]);
   }
   private async queryKeys(pk: string, prefix?: string) {
-    const keys: { pk: string; sk: string }[] = [];
-    let cursor: Item | undefined;
-    do {
-      const page = await this.client.send(
-        new QueryCommand({
-          TableName: this.table,
-          ConsistentRead: true,
-          KeyConditionExpression:
-            "pk = :pk" + (prefix ? " AND begins_with(sk, :prefix)" : ""),
-          ExpressionAttributeValues: {
-            ":pk": { S: pk },
-            ...(prefix ? { ":prefix": { S: prefix } } : {}),
-          },
-          ProjectionExpression: "pk, sk",
-          ExclusiveStartKey: cursor,
-        }),
-      );
-      for (const item of page.Items ?? []) {
-        if (item.pk?.S && item.sk?.S)
-          keys.push({ pk: item.pk.S, sk: item.sk.S });
-      }
-      cursor = page.LastEvaluatedKey;
-    } while (cursor);
-    return keys;
+    const keys = await queryItems(
+      this.client,
+      this.table,
+      pk,
+      { prefix, projection: "pk, sk" },
+      (item) =>
+        item.pk?.S && item.sk?.S ? { pk: item.pk.S, sk: item.sk.S } : null,
+    );
+    return keys.filter((item) => item !== null);
   }
   async deleteAccount(
     account: AccountRecord,
@@ -536,40 +525,30 @@ export class DynamoAccountStore implements AccountStore {
 
     await beforeDelete?.();
 
-    try {
-      await this.client.send(
-        new TransactWriteItemsCommand({
-          ClientRequestToken: randomUUID(),
-          TransactItems: [
-            {
-              Delete: {
-                TableName: this.table,
-                Key: key(`owner/${account.owner}`, "account"),
-                ConditionExpression: "id = :id",
-                ExpressionAttributeValues: {
-                  ":id": { S: account.id },
-                },
-              },
-            },
-            {
-              Delete: {
-                TableName: this.table,
-                Key: key(`account/${account.id}`, "account"),
-                ConditionExpression: "#owner = :owner AND revision = :revision",
-                ExpressionAttributeNames: { "#owner": "owner" },
-                ExpressionAttributeValues: {
-                  ":owner": { S: account.owner },
-                  ":revision": { N: String(account.revision) },
-                },
-              },
-            },
-          ],
-        }),
-      );
-    } catch (error) {
-      if (conditionalFailure(error)) accountConflict();
-      throw error;
-    }
+    await this.mutate([
+      {
+        Delete: {
+          TableName: this.table,
+          Key: key(`owner/${account.owner}`, "account"),
+          ConditionExpression: "id = :id",
+          ExpressionAttributeValues: {
+            ":id": { S: account.id },
+          },
+        },
+      },
+      {
+        Delete: {
+          TableName: this.table,
+          Key: key(`account/${account.id}`, "account"),
+          ConditionExpression: "#owner = :owner AND revision = :revision",
+          ExpressionAttributeNames: { "#owner": "owner" },
+          ExpressionAttributeValues: {
+            ":owner": { S: account.owner },
+            ":revision": { N: String(account.revision) },
+          },
+        },
+      },
+    ]);
 
     const toDelete: { pk: string; sk: string }[] = [];
     for (const item of await this.queryKeys(`account/${account.id}`)) {
@@ -665,13 +644,6 @@ export function accountStore(): DynamoAccountStore {
   const table = process.env.MAR_ACCOUNT_TABLE;
   if (!region || !table)
     throw new Error("Website account storage is not configured.");
-  store = new DynamoAccountStore(
-    new DynamoDBClient({
-      region,
-      maxAttempts: 2,
-      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-    }),
-    table,
-  );
+  store = new DynamoAccountStore(dynamoClient(region), table);
   return store;
 }

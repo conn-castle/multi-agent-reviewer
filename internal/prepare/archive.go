@@ -33,11 +33,6 @@ func packUnstable(err error) bool {
 		errors.Is(err, tar.ErrWriteTooLong)
 }
 
-// PackCheckout writes a gzip tar of checkout without following links.
-func PackCheckout(checkout, dest string) error {
-	return PackCheckoutContext(context.Background(), checkout, dest)
-}
-
 // PackCheckoutContext stops local archival when trusted orchestration cancels.
 func PackCheckoutContext(ctx context.Context, checkout, dest string) error {
 	absCheckout, err := filepath.Abs(checkout)

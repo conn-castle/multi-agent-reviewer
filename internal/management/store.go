@@ -172,7 +172,6 @@ type LicenseCache struct {
 type LicenseCacheStore interface {
 	GetLicenseCache(ctx context.Context) (LicenseCache, string, error)
 	PutLicenseCache(ctx context.Context, beforeRaw string, after LicenseCache) error
-	DeleteLicenseCache(ctx context.Context) error
 }
 
 func (s DynamoStore) GetLicenseCache(ctx context.Context) (LicenseCache, string, error) {
@@ -226,17 +225,6 @@ func (s DynamoStore) PutLicenseCache(ctx context.Context, beforeRaw string, afte
 	}
 	if err != nil {
 		return failure.Wrap("license cache write failed", err)
-	}
-	return nil
-}
-
-func (s DynamoStore) DeleteLicenseCache(ctx context.Context) error {
-	_, err := s.API.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-		TableName: aws.String(s.Table),
-		Key:       key("licensing", "cache"),
-	})
-	if err != nil {
-		return failure.Wrap("license cache removal failed", err)
 	}
 	return nil
 }

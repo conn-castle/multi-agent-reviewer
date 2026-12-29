@@ -197,17 +197,6 @@ func (h *Handoff) Publish(ctx context.Context, checkpoint Checkpoint) error {
 	return nil
 }
 
-func (h *Handoff) TakeCheckpoint(ctx context.Context) (Checkpoint, bool, error) {
-	checkpoint, found, err := h.PeekCheckpoint(ctx)
-	if err != nil || !found {
-		return checkpoint, found, err
-	}
-	if err := h.delete(ctx, h.binding.CheckpointParameter); err != nil {
-		return Checkpoint{}, false, err
-	}
-	return checkpoint, true, nil
-}
-
 // PeekCheckpoint allows an authenticated UI to resume an approval without
 // consuming the native task's checkpoint on the first page refresh.
 func (h *Handoff) PeekCheckpoint(ctx context.Context) (Checkpoint, bool, error) {

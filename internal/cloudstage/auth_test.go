@@ -211,7 +211,7 @@ func TestAuthObserverParsesCodexDeviceInstructionsAcrossWrites(t *testing.T) {
 	if _, err := observer.Write([]byte("\n")); err != nil {
 		t.Fatal(err)
 	}
-	checkpoint, found, err := handoff.TakeCheckpoint(context.Background())
+	checkpoint, found, err := handoff.PeekCheckpoint(context.Background())
 	if err != nil || !found || checkpoint.Code != "ABCD-EFGHI" || checkpoint.URL != codexDeviceURL {
 		t.Fatalf("checkpoint=%+v found=%v err=%v", checkpoint, found, err)
 	}
@@ -228,7 +228,7 @@ func TestAuthObserverParsesPinnedGrokDeviceInstructions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkpoint, found, err := handoff.TakeCheckpoint(context.Background())
+	checkpoint, found, err := handoff.PeekCheckpoint(context.Background())
 	if err != nil || !found || checkpoint.Code != "ABCD-EFGH" || checkpoint.URL != "https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH" {
 		t.Fatalf("checkpoint=%+v found=%v err=%v", checkpoint, found, err)
 	}
@@ -245,7 +245,7 @@ func TestAuthObserverParsesPinnedMuseDeviceInstructions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkpoint, found, err := handoff.TakeCheckpoint(context.Background())
+	checkpoint, found, err := handoff.PeekCheckpoint(context.Background())
 	if err != nil || !found || checkpoint.Code != "ABCD-EFGH" || checkpoint.URL != "https://auth.meta.com/oauth/device/?code=ABCD-EFGH" {
 		t.Fatalf("checkpoint=%+v found=%v err=%v", checkpoint, found, err)
 	}
@@ -482,7 +482,7 @@ func TestAntigravityAuthRunsInteractivePTYAndPublishesAtomicToken(t *testing.T) 
 	defer cancel()
 	go func() {
 		for ctx.Err() == nil {
-			if _, found, _ := handoff.TakeCheckpoint(ctx); found {
+			if _, found, _ := handoff.PeekCheckpoint(ctx); found {
 				_ = handoff.PutResponse(ctx, "code-part#state-part")
 				return
 			}

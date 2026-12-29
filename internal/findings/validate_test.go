@@ -9,67 +9,50 @@ import (
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestRevalidateRequiresCanonicalBytes(t *testing.T) {
-	raw := []byte(`{
-  "overall_markdown": "Needs a small fix.",
-  "event": "COMMENT",
-  "inline_comments": [
-    {"body": "Valid addition note.", "path": "file.go", "line": 2, "side": "RIGHT"}
-  ]
-}`)
-	canonical, err := Canonicalize(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := Revalidate(canonical.Canonical)
+	canonical := storedOutput(t, "Needs a small fix.", "Valid addition note.")
+	got, err := RevalidateAttempt(canonical, Attribution{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Event != EventComment || len(got.InlineComments) != 1 {
 		t.Fatalf("%+v", got)
 	}
-	tweaked := append([]byte{}, canonical.Canonical...)
-	tweaked[len(tweaked)-2] = ' '
-	if _, err := Revalidate(tweaked); reviewer.Classify(err) != reviewer.InvalidOutput {
+	tweaked := append(canonical, ' ')
+	if _, err := RevalidateAttempt(tweaked, Attribution{}); reviewer.Classify(err) != reviewer.InvalidOutput {
 		t.Fatalf("non-canonical bytes class=%s err=%v", reviewer.Classify(err), err)
 	}
 }
 
-func TestCanonicalizeRejectsMarkerSentinel(t *testing.T) {
+func TestRevalidateRejectsMarkerSentinel(t *testing.T) {
 	raw := []byte(`{"overall_markdown":"Looks good. ` + MarkerSentinel + `","event":"COMMENT","inline_comments":[]}`)
-	if _, err := Canonicalize(raw); reviewer.Classify(err) != reviewer.InvalidOutput {
+	if _, err := RevalidateAttempt(raw, Attribution{}); reviewer.Classify(err) != reviewer.InvalidOutput || reviewer.FailureMessage(err) != sentinelMessage {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 	}
 }
 
-func TestCanonicalizePreservesCommentLocations(t *testing.T) {
-	raw := []byte(`{"overall_markdown":"Overall unchanged.","event":"COMMENT","inline_comments":[{"body":"Check previous navigation.","path":"src/components/human/ReviewDetail.tsx","line":149,"side":"RIGHT"},{"body":"Check old implementation.","path":"old.go","line":99,"side":"LEFT"}]}`)
-	result, err := Canonicalize(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Review.OverallMarkdown != "Overall unchanged." {
-		t.Fatalf("overall rewritten: %s", result.Review.OverallMarkdown)
-	}
+func TestRevalidatePreservesCommentLocations(t *testing.T) {
 	want := []InlineComment{
 		{Body: "Check previous navigation.", Path: "src/components/human/ReviewDetail.tsx", Line: 149, Side: SideRight},
 		{Body: "Check old implementation.", Path: "old.go", Line: 99, Side: SideLeft},
 	}
-	if !reflect.DeepEqual(result.Review.InlineComments, want) {
-		t.Fatalf("comments changed: %+v", result.Review.InlineComments)
-	}
-	stored, err := Revalidate(result.Canonical)
+	raw := testevidence.IndentedJSON(t, Review{OverallMarkdown: "Overall unchanged.", Event: EventComment, InlineComments: want})
+	result, err := RevalidateAttempt(raw, Attribution{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(stored, result.Review) {
-		t.Fatalf("stored review changed: %+v", stored)
+	if result.OverallMarkdown != "Overall unchanged." {
+		t.Fatalf("overall rewritten: %s", result.OverallMarkdown)
+	}
+	if !reflect.DeepEqual(result.InlineComments, want) {
+		t.Fatalf("comments changed: %+v", result.InlineComments)
 	}
 }
 
-func TestCanonicalizeRejectsUnknownFieldsTrailingJSONAndBadValues(t *testing.T) {
+func TestRevalidateRejectsUnknownFieldsTrailingJSONAndBadValues(t *testing.T) {
 	cases := []string{
 		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[],"extra":true}`,
 		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[]}{"overall_markdown":"no","event":"COMMENT","inline_comments":[]}`,
@@ -89,51 +72,51 @@ func TestCanonicalizeRejectsUnknownFieldsTrailingJSONAndBadValues(t *testing.T) 
 		`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"x","path":"","line":1,"side":"RIGHT"}]}`,
 	}
 	for _, raw := range cases {
-		if _, err := Canonicalize([]byte(raw)); reviewer.Classify(err) != reviewer.InvalidOutput {
+		if _, err := RevalidateAttempt([]byte(raw), Attribution{}); reviewer.Classify(err) != reviewer.InvalidOutput || strings.HasSuffix(reviewer.FailureMessage(err), "normalized output is not canonical") {
 			t.Fatalf("raw=%s class=%s err=%v", raw, reviewer.Classify(err), err)
 		}
 	}
 }
 
-func TestCanonicalizeReportsControlCharactersAndInvalidPathErrors(t *testing.T) {
+func TestRevalidateReportsControlCharactersAndInvalidPathErrors(t *testing.T) {
 
-	_, err := Canonicalize([]byte(`{"overall_markdown":"bad\u001b[2J","event":"COMMENT","inline_comments":[]}`))
+	_, err := RevalidateAttempt([]byte(`{"overall_markdown":"bad\u001b[2J","event":"COMMENT","inline_comments":[]}`), Attribution{})
 	if err == nil || !strings.Contains(err.Error(), "overall markdown contains control characters") {
 		t.Fatalf("expected control character error, got: %v", err)
 	}
 
-	_, err = Canonicalize([]byte(`{"overall_markdown":"bad\u009b[2J","event":"COMMENT","inline_comments":[]}`))
+	_, err = RevalidateAttempt([]byte(`{"overall_markdown":"bad\u009b[2J","event":"COMMENT","inline_comments":[]}`), Attribution{})
 	if err == nil || !strings.Contains(err.Error(), "overall markdown contains control characters") {
 		t.Fatalf("expected C1 control character error for U+009B, got: %v", err)
 	}
 
-	_, err = Canonicalize([]byte(`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"bad\u0007","path":"file.go","line":1,"side":"RIGHT"}]}`))
+	_, err = RevalidateAttempt([]byte(`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"bad\u0007","path":"file.go","line":1,"side":"RIGHT"}]}`), Attribution{})
 	if err == nil || !strings.Contains(err.Error(), "inline comment body contains control characters") {
 		t.Fatalf("expected control character error, got: %v", err)
 	}
 
-	_, err = Canonicalize([]byte(`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"bad\u009b","path":"file.go","line":1,"side":"RIGHT"}]}`))
+	_, err = RevalidateAttempt([]byte(`{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"bad\u009b","path":"file.go","line":1,"side":"RIGHT"}]}`), Attribution{})
 	if err == nil || !strings.Contains(err.Error(), "inline comment body contains control characters") {
 		t.Fatalf("expected C1 control character error for U+009B in inline body, got: %v", err)
 	}
 
 	for _, badPath := range []string{"/absolute", "../traversal", "a/../b", ".", "..", ""} {
 		raw := `{"overall_markdown":"ok","event":"COMMENT","inline_comments":[{"body":"ok","path":"` + badPath + `","line":1,"side":"RIGHT"}]}`
-		_, err = Canonicalize([]byte(raw))
+		_, err = RevalidateAttempt([]byte(raw), Attribution{})
 		if reviewer.Classify(err) != reviewer.InvalidOutput || !strings.Contains(err.Error(), "inline comment path is invalid") {
 			t.Fatalf("badPath=%q class=%s err=%v", badPath, reviewer.Classify(err), err)
 		}
 	}
 }
 
-func TestCanonicalizeAcceptsAllowedWhitespaceAndUnicodeAboveC1(t *testing.T) {
-	raw := []byte("{\n  \"overall_markdown\": \"Line 1\\twith tab\\r\\nand newline.\\nUnicode: caf\\u00e9 \\u00a0 non-breaking space \\ud83d\\udc4d\",\n  \"event\": \"COMMENT\",\n  \"inline_comments\": [\n    {\"body\": \"Valid \\t \\r\\n caf\\u00e9 \\ud83d\\udc4d\", \"path\": \"file.go\", \"line\": 2, \"side\": \"RIGHT\"}\n  ]\n}")
-	result, err := Canonicalize(raw)
+func TestRevalidateAcceptsAllowedWhitespaceAndUnicodeAboveC1(t *testing.T) {
+	raw := storedOutput(t, "Line 1\twith tab\r\nand newline.\nUnicode: café \u00a0 non-breaking space 👍", "Valid \t \r\n café")
+	result, err := RevalidateAttempt(raw, Attribution{})
 	if err != nil {
 		t.Fatalf("unexpected error for valid Unicode and allowed whitespace: %v", err)
 	}
-	if len(result.Review.InlineComments) != 1 {
-		t.Fatalf("expected 1 accepted inline comment, got %d", len(result.Review.InlineComments))
+	if len(result.InlineComments) != 1 {
+		t.Fatalf("expected 1 accepted inline comment, got %d", len(result.InlineComments))
 	}
 }
 
@@ -238,7 +221,7 @@ func TestCredentialInModelJSONDetectsShallowNesting(t *testing.T) {
 	}
 }
 
-func TestCanonicalizeRescansCanonicalOutput(t *testing.T) {
+func TestRevalidateRejectsCredentials(t *testing.T) {
 	raw := []byte(`{
   "overall_markdown": "Looks fine.",
   "event": "COMMENT",
@@ -246,7 +229,7 @@ func TestCanonicalizeRescansCanonicalOutput(t *testing.T) {
     {"body": "token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA", "path": "missing.go", "line": 1, "side": "RIGHT"}
   ]
 }`)
-	_, err := Canonicalize(raw)
+	_, err := RevalidateAttempt(raw, Attribution{})
 	if reviewer.Classify(err) != reviewer.CredentialDetected {
 		t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 	}
@@ -256,10 +239,10 @@ func TestRevalidateUsesTheOverallBodyLimit(t *testing.T) {
 	// The limit is written out so a changed production limit fails here:
 	// 65535 GitHub body bytes minus the 2048-byte publication reserve.
 	const limit = 63487
-	if _, err := Revalidate(storedOutput(t, strings.Repeat("x", limit), "Body.")); err != nil {
+	if _, err := RevalidateAttempt(storedOutput(t, strings.Repeat("x", limit), "Body."), Attribution{}); err != nil {
 		t.Fatalf("stored review at the limit was rejected: %v", err)
 	}
-	_, err := Revalidate(storedOutput(t, strings.Repeat("x", limit+1), "Body."))
+	_, err := RevalidateAttempt(storedOutput(t, strings.Repeat("x", limit+1), "Body."), Attribution{})
 	if reviewer.Classify(err) != reviewer.InvalidOutput {
 		t.Fatalf("stored review over the limit: err=%v, want %s", err, reviewer.InvalidOutput)
 	}

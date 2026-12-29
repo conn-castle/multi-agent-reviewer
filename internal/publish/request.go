@@ -1,7 +1,6 @@
 package publish
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -46,30 +45,6 @@ type ProviderAttemptRef struct {
 
 func (p ProviderAttemptRef) ReviewerKey() string {
 	return manifests.ReviewerKey(p.Provider, p.ReviewerID)
-}
-
-// EncodeRequest writes a retryable publication request.
-func EncodeRequest(req Request) ([]byte, error) {
-	if err := ValidateRequest(req); err != nil {
-		return nil, err
-	}
-	raw, err := json.MarshalIndent(req, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("publication request could not be encoded")
-	}
-	return append(raw, '\n'), nil
-}
-
-// DecodeRequest strictly decodes a publication request.
-func DecodeRequest(raw []byte) (Request, error) {
-	var req Request
-	if err := manifests.DecodeJSON(raw, &req); err != nil {
-		return Request{}, fail("request", "publication request is invalid")
-	}
-	if err := ValidateRequest(req); err != nil {
-		return Request{}, err
-	}
-	return req, nil
 }
 
 // ValidateRequest checks identities only. Repository identity comes from S3.

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -45,13 +44,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 	if loaded.Size != req.RunManifest.SizeBytes || loaded.SHA256 != req.RunManifest.SHA256 {
 		return verified{}, s3OrVerify(artifacts.ErrIntegrity, "run manifest could not be verified")
 	}
-	run, err := decodeRunManifest(loaded.Raw)
-	if err != nil {
-		return verified{}, err
-	}
-	if run.RunID != req.RunID {
-		return verified{}, fail("verify", "run manifest identity is invalid")
-	}
+	run := loaded.Manifest
 	if err := matchProviderOrder(run.ReviewerIDs(), req.ProviderAttempts); err != nil {
 		return verified{}, err
 	}
@@ -178,7 +171,7 @@ func requireCurrentReview(review findings.Review, run prepare.Manifest, provider
 // Only the guidance sentence is required. During an upgrade, Consolidate
 // may have used the general guidance or the wording from an earlier release.
 func hasAvailabilityLine(overall string, run prepare.Manifest, provider manifests.ProviderAttempt) bool {
-	source := providerSource(run, provider, nil)
+	source := stage.ProviderSource(run, provider, nil)
 	if strings.Contains(overall, source.UnavailableSentence()) {
 		return true
 	}
@@ -197,74 +190,6 @@ var earlierOutcomeText = map[string]string{
 	"invalid_output":           "provider returned unusable output — ask the operator to inspect the retained diagnostics",
 	"native_failed":            "provider process failed — ask the operator to inspect its logs",
 	"invalid_request":          "failed — ask the operator to inspect the execution logs",
-}
-
-// providerSource mirrors the consolidation stage's source: the model selection
-// comes from run.AttemptSelection, so an attempt that failed before resolving
-// its settings is named by the run's configured selection, never a guess.
-func providerSource(run prepare.Manifest, provider manifests.ProviderAttempt, body []byte) findings.ProviderSource {
-	model, reasoning, intensity := run.AttemptSelection(provider)
-	return findings.ProviderSource{
-		ReviewerID:      provider.ReviewerID,
-		Label:           run.AttemptLabel(provider),
-		Reasoning:       reasoning,
-		ReviewIntensity: intensity,
-		Model:           model,
-		Attempt:         provider.ProviderAttemptID,
-		Provider:        provider.Provider,
-		Classification:  provider.Classification,
-		Failure:         provider.Failure,
-		Body:            body,
-	}
-}
-
-func decodeRunManifest(raw []byte) (prepare.Manifest, error) {
-	var run prepare.Manifest
-	if err := manifests.DecodeJSON(raw, &run); err != nil {
-		return prepare.Manifest{}, fail("verify", "run manifest is not JSON")
-	}
-	if run.SchemaVersion != manifests.RunManifestSchema {
-		return prepare.Manifest{}, fail("verify", "run manifest schema is invalid")
-	}
-	if !artifacts.ValidID(run.RunID) {
-		return prepare.Manifest{}, fail("verify", "run manifest identity is invalid")
-	}
-	if strings.TrimSpace(run.Repository.Owner) == "" || strings.TrimSpace(run.Repository.Name) == "" || run.Repository.ID < 1 {
-		return prepare.Manifest{}, fail("verify", "run manifest repository is invalid")
-	}
-	if run.PullRequest < 1 {
-		return prepare.Manifest{}, fail("verify", "run manifest pull request is invalid")
-	}
-	if !validCommit(run.BaseCommit) || !validCommit(run.HeadCommit) || !validCommit(run.MergeBaseCommit) {
-		return prepare.Manifest{}, fail("verify", "run manifest commits are invalid")
-	}
-	if _, err := reviewer.SelectIDs(run.ProviderIDs()); err != nil {
-		return prepare.Manifest{}, fail("verify", "run manifest providers are invalid")
-	}
-	if _, err := time.Parse(time.RFC3339, run.PreparedAt); err != nil {
-		return prepare.Manifest{}, fail("verify", "run manifest timestamp is invalid")
-	}
-	seen := map[string]struct{}{}
-	hasCheckout, hasDiff := false, false
-	for _, art := range run.Artifacts {
-		if artifacts.ValidRelativePath(art.Path) != nil || art.SizeBytes < 0 || !artifacts.ValidSHA256(art.SHA256) {
-			return prepare.Manifest{}, fail("verify", "run manifest artifact metadata is invalid")
-		}
-		if _, dup := seen[art.Path]; dup {
-			return prepare.Manifest{}, fail("verify", "run manifest lists duplicate artifact paths")
-		}
-		seen[art.Path] = struct{}{}
-		switch art.Path {
-		case "checkout.tar.gz":
-			hasCheckout = true
-		case "diff.patch":
-			hasDiff = true
-		}
-	}
-	if !hasCheckout || !hasDiff {
-		return prepare.Manifest{}, fail("verify", "run manifest is missing required input")
-	}
-	return run, nil
 }
 
 func matchProviderOrder(selected []string, refs []ProviderAttemptRef) error {
@@ -419,7 +344,7 @@ func verifyNormalizations(ctx context.Context, store artifacts.Store, req Reques
 		}
 		key := m.ReviewerKey()
 		output := commit.Findings
-		normalized, err := findings.ValidateNormalizationForInstruction(providerSource(run, provider, natives[i]), output, m.Instruction.Version)
+		normalized, err := findings.ValidateNormalizationForInstruction(stage.ProviderSource(run, provider, natives[i]), output, m.Instruction.Version)
 		if err != nil {
 			return nil, fail("verify", "normalization output failed revalidation")
 		}

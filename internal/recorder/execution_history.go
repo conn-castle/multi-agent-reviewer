@@ -17,6 +17,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewhistory"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewrecord"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 // ExecutionHistory holds what an end record needs from one execution's
@@ -263,7 +264,7 @@ func (h *ExecutionHistory) eventFacts(e types.HistoryEvent) (eventFacts, bool) {
 		return eventFacts{}, false
 	}
 	var result ecscompletion.Result
-	if artifacts.DecodeRecord([]byte(*d.Output), &result) != nil || !canonicalTask(h.cluster, result.TaskARN) ||
+	if artifacts.DecodeRecord([]byte(*d.Output), &result) != nil || !taskproof.CanonicalTask(h.cluster, result.TaskARN) ||
 		!artifacts.ValidSHA256(result.ResultSHA256) || !artifacts.ValidID(result.RunID) || logctx.Token(result.Stage) == "" {
 		return unread, true
 	}

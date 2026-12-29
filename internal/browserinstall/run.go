@@ -28,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
@@ -219,7 +220,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if lookupErr == nil {
 			return failure.New("AWS did not establish application absence; refusing initial identity adoption")
 		}
-		if lookupErr != nil && !missingStack(lookupErr) {
+		if lookupErr != nil && !cfnstack.Missing(lookupErr) {
 			return failure.Wrap(fmt.Sprintf("existing application could not be inspected (%T)", lookupErr), lookupErr)
 		}
 		owned = true
@@ -283,11 +284,11 @@ func Run(ctx context.Context, opts Options) (result error) {
 			if cache.Bucket != opts.CacheBucket || cache.Release != opts.ReleaseID || cache.WorkerSHA != opts.WorkerSHA || cache.ManifestKey == "" || cache.ReleaseSHA != opts.ReleaseSHA {
 				return failure.New("cached installation does not match the requested release")
 			}
-			application, err := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
-			if err != nil && !missingStack(err) {
+			application, err := cfnstack.Describe(ctx, cfn, "MultiAgentReviewer")
+			if err != nil && !cfnstack.Missing(err) {
 				return failure.Wrap(fmt.Sprintf("existing application could not be inspected (%T)", err), err)
 			}
-			if output(application, "ManagementUrl") != "" && output(application, "WebhookUrl") != "" {
+			if cfnstack.Outputs(application)["ManagementUrl"] != "" && cfnstack.Outputs(application)["WebhookUrl"] != "" {
 				attempt := githubonboarding.BrowserAttempt{Digest: githubonboarding.SetupDigest(opts.SetupToken), Expires: time.Now().Add(24 * time.Hour).Unix()}
 				if err = writeAttempt(ctx, p, attempt); err != nil {
 					return err
@@ -317,7 +318,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 						return err
 					}
 				}
-				return saveBootstrapResult(ctx, p, opts.Callback.RequestID, output(application, "ManagementUrl"), opts.SetupToken)
+				return saveBootstrapResult(ctx, p, opts.Callback.RequestID, cfnstack.Outputs(application)["ManagementUrl"], opts.SetupToken)
 			}
 
 		} else if !errors.Is(cacheErr, management.ErrMissing) {
@@ -407,11 +408,11 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if err = progress("connect_github", "AWS endpoints are ready. Choose your GitHub App owner and connect GitHub."); err != nil {
 			return err
 		}
-		application, err := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
+		application, err := cfnstack.Describe(ctx, cfn, "MultiAgentReviewer")
 		if err != nil {
 			return failure.Wrap(fmt.Sprintf("application stack could not be read (%T)", err), err)
 		}
-		return saveBootstrapResult(ctx, p, opts.Callback.RequestID, output(application, "ManagementUrl"), opts.SetupToken)
+		return saveBootstrapResult(ctx, p, opts.Callback.RequestID, cfnstack.Outputs(application)["ManagementUrl"], opts.SetupToken)
 	}
 	cache, err := readCache(ctx, p)
 	if err != nil {
@@ -524,11 +525,11 @@ func Run(ctx context.Context, opts Options) (result error) {
 	if err := progress("linking_account", "AWS resources are ready. Securely linking the original MAR account."); err != nil {
 		return err
 	}
-	application, err := cfn.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
+	application, err := cfnstack.Describe(ctx, cfn, "MultiAgentReviewer")
 	if err != nil {
 		return failure.Wrap(fmt.Sprintf("application stack could not be read (%T)", err), err)
 	}
-	table := output(application, "ManagementAuthTable")
+	table := cfnstack.Outputs(application)["ManagementAuthTable"]
 	if table == "" {
 		return failure.New("the installation's account connection storage is missing")
 	}
@@ -643,18 +644,6 @@ func writeProgress(ctx context.Context, p githubonboarding.Parameters, release, 
 	return err
 }
 
-func output(result *cloudformation.DescribeStacksOutput, key string) string {
-	if result == nil || len(result.Stacks) != 1 {
-		return ""
-	}
-	for _, o := range result.Stacks[0].Outputs {
-		if aws.ToString(o.OutputKey) == key {
-			return aws.ToString(o.OutputValue)
-		}
-	}
-	return ""
-}
-
 // Persist verified endpoint readiness for installation progress.
 // Only the private starter responds to CloudFormation; workers never do.
 func saveBootstrapResult(ctx context.Context, p management.Parameters, requestID, managementURL, token string) error {
@@ -751,11 +740,6 @@ func writeAttempt(ctx context.Context, p management.Parameters, next githubonboa
 		return err
 	}
 	return githubonboarding.WriteSetup(ctx, p, "attempt", next, err == nil)
-}
-
-func missingStack(err error) bool {
-	var api smithy.APIError
-	return errors.As(err, &api) && api.ErrorCode() == "ValidationError" && strings.Contains(api.ErrorMessage(), "does not exist")
 }
 
 // Only the trusted preflight/installer can read this write-once secret. Public

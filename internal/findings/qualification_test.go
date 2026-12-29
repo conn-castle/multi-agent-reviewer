@@ -173,7 +173,7 @@ func testPR24Qualification(t *testing.T, native bool) {
 			}
 		}
 	}
-	payload, err := publish.Render("qualifypr24grok01", strings.Repeat("a", 40), grouped.Final.Review)
+	payload, err := publish.RenderAttempt("qualifypr24grok01", strings.Repeat("a", 40), findings.Attribution{}, grouped.Final.Review)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,3 +1,4 @@
+import { readBoundedBody } from "./request-body.ts";
 import { AccountError, type AccountRecord } from "./account.ts";
 import { data, json, sameOrigin } from "./license-http.ts";
 import { requestOrigin } from "./request-origin.ts";
@@ -50,42 +51,20 @@ export async function readRawWebhookBody(
   request: Request,
   maximum = MAX_WEBHOOK_BYTES,
 ): Promise<Buffer> {
-  if (!request.body) return Buffer.alloc(0);
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    void reader.cancel();
-  }, 10_000);
-  try {
-    while (true) {
-      const result = await reader.read();
-      if (timedOut) {
-        throw new AccountError(
-          408,
-          "request_timeout",
-          "The webhook payload took too long to arrive.",
-        );
-      }
-      if (result.done) break;
-      length += result.value.byteLength;
-      if (length > maximum) {
-        await reader.cancel();
-        throw new AccountError(
-          413,
-          "request_too_large",
-          "The webhook payload is too large.",
-        );
-      }
-      chunks.push(result.value);
-    }
-  } finally {
-    clearTimeout(timer);
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks);
+  const body = await readBoundedBody(request, maximum, 10_000);
+  if (body === 408)
+    throw new AccountError(
+      408,
+      "request_timeout",
+      "The webhook payload took too long to arrive.",
+    );
+  if (body === 413)
+    throw new AccountError(
+      413,
+      "request_too_large",
+      "The webhook payload is too large.",
+    );
+  return body;
 }
 
 const KNOWN_BILLING_ROUTES = new Map<string, "GET" | "POST">([
