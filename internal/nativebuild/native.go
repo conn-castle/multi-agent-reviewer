@@ -5,7 +5,6 @@ package nativebuild
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,15 +13,11 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/ecrpublic"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacode"
@@ -33,7 +28,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
-	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/moby/client"
 )
 
@@ -53,95 +47,10 @@ type ImageIdentity struct {
 	LocalID  string   `json:"local_id,omitempty"`
 }
 
-var (
-	publicAliasPattern                   = regexp.MustCompile(`^[a-z][a-z0-9]+([._-][a-z0-9]+)*$`)
-	digestPattern                        = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
-	registryTransport  http.RoundTripper = remote.DefaultTransport
-)
+var registryTransport http.RoundTripper = remote.DefaultTransport
 
 func fail(reason, message string, cause error) error {
 	return &install.Error{Reason: reason, Message: message, Cause: cause}
-}
-
-func awsFailure(ctx context.Context, reason, message, service, operation, target string, err error) error {
-	cause := artifacts.ServiceFailure(ctx, service, operation, target, err)
-	d, _ := artifacts.ServiceDetails(cause)
-	return &install.Error{Reason: reason, Message: fmt.Sprintf("%s (%s)", message, d.Code), Cause: cause}
-}
-
-func publicImageAlias(source, target string) (string, bool) {
-	ref, err := name.NewDigest(source, name.StrictValidation)
-	if err != nil || source != ref.Name() || !digestPattern.MatchString(ref.DigestStr()) {
-		return "", false
-	}
-	parts := strings.Split(source, "/")
-	if len(parts) != 4 || parts[0] != "public.ecr.aws" || parts[2] != "mar" || parts[3] != target+"@"+ref.DigestStr() {
-		return "", false
-	}
-	if len(parts[1]) < 2 || len(parts[1]) > 50 || !publicAliasPattern.MatchString(parts[1]) {
-		return "", false
-	}
-	return parts[1], true
-}
-
-func publicECRAuthenticator(ctx context.Context, cfg aws.Config) (authn.Authenticator, error) {
-	result, err := ecrpublic.NewFromConfig(cfg, func(o *ecrpublic.Options) { o.Region = "us-east-1" }).GetAuthorizationToken(ctx, &ecrpublic.GetAuthorizationTokenInput{})
-	if err != nil {
-		return nil, awsFailure(ctx, "public_ecr_authorization_failed", "authorize ECR Public in us-east-1; allow ecr-public:GetAuthorizationToken and sts:GetServiceBearerToken for your AWS credentials", "ECR Public", "GetAuthorizationToken", "registry", err)
-	}
-	if result == nil || result.AuthorizationData == nil {
-		return nil, fail("public_ecr_authorization_failed", "ECR Public returned no authorization token", nil)
-	}
-	raw, err := base64.StdEncoding.DecodeString(aws.ToString(result.AuthorizationData.AuthorizationToken))
-	user, token, ok := strings.Cut(string(raw), ":")
-	if err != nil || !ok || user != "AWS" || token == "" {
-		return nil, fail("public_ecr_authorization_failed", "ECR Public returned an invalid authorization token", nil)
-	}
-	return authn.FromConfig(authn.AuthConfig{Username: user, Password: token}), nil
-}
-
-func readImage(ctx context.Context, source string, auth authn.Authenticator) (v1.Image, error) {
-	ref, err := name.NewDigest(source, name.StrictValidation)
-	if err != nil {
-		return nil, fail("image_reference_invalid", "invalid release image reference", nil)
-	}
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(registryTransport))
-	if err != nil {
-		return nil, registryError("image_read_failed", "source", "read_image", "read release image", err)
-	}
-	media, err := img.MediaType()
-	if err != nil {
-		return nil, registryError("image_read_failed", "source", "read_manifest", "read release manifest", err)
-	}
-	if media != types.DockerManifestSchema2 {
-		return nil, fail("image_platform", "release image must be a Docker schema2 single-platform manifest", nil)
-	}
-	digest, err := img.Digest()
-	if err != nil || digest.String() != ref.DigestStr() {
-		return nil, fail("image_platform", "release image digest does not match; a single-platform image is required", err)
-	}
-	cfg, err := img.ConfigFile()
-	if err != nil {
-		return nil, registryError("image_read_failed", "source", "read_config", "read image configuration", err)
-	}
-	if cfg.OS != "linux" || cfg.Architecture != "amd64" {
-		return nil, fail("image_platform", "release image must be linux/amd64", nil)
-	}
-	return img, nil
-}
-
-func registryError(reason, registry, operation, label string, err error) error {
-	e := &install.Error{Registry: registry, RegistryOperation: operation, Cause: err}
-	var re *transport.Error
-	switch {
-	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
-		e.Reason, e.Message = "local_wait_interrupted", label+": interrupted"
-	case errors.As(err, &re):
-		e.Reason, e.Message, e.HTTPStatus = reason, fmt.Sprintf("%s: registry HTTP %d; check package access and credentials", label, re.StatusCode), re.StatusCode
-	default:
-		e.Reason, e.Message = reason, label+": registry transport failed; check network connectivity and registry availability"
-	}
-	return e
 }
 
 func imageIdentity(img v1.Image) (ImageIdentity, error) {
@@ -216,7 +125,7 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 		pins := NativePins{WorkerSHA: hex.EncodeToString(hash.Sum(nil)), NativeTools: recipe, NativeRecipe: recipe.ID(), Images: bases, PreparedImages: map[string]string{}, LambdaCode: map[string]install.CodeIdentity{}}
 		alias := ""
 		for _, p := range install.Targets {
-			a, ok := publicImageAlias(bases[p], p)
+			a, ok := install.PublicImageAlias(bases[p], p)
 			if !ok || alias != "" && alias != a {
 				return errors.New("expected canonical published base pins")
 			}
@@ -232,12 +141,12 @@ func RunNativeEngineering(ctx context.Context, args []string) error {
 		if err != nil {
 			return fail("aws_config_unavailable", "load AWS credentials for ECR Public native-pin reads", err)
 		}
-		sourceAuth, err := publicECRAuthenticator(ctx, cfg)
+		sourceAuth, err := install.PublicECRAuthenticator(ctx, cfg)
 		if err != nil {
 			return err
 		}
 		for _, p := range install.NativeTargets {
-			img, err := readImage(ctx, bases[p], sourceAuth)
+			img, err := install.ReadImage(ctx, bases[p], sourceAuth, registryTransport)
 			if err != nil {
 				return err
 			}
