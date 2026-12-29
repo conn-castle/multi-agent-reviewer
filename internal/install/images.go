@@ -24,12 +24,13 @@ func readImage(ctx context.Context, source string, auth authn.Authenticator) (v1
 }
 
 // ReadImage verifies a release image's digest, manifest format and platform.
-func ReadImage(ctx context.Context, source string, auth authn.Authenticator, transport http.RoundTripper) (v1.Image, error) {
+// The caller must supply a non-nil registry transport.
+func ReadImage(ctx context.Context, source string, auth authn.Authenticator, rt http.RoundTripper) (v1.Image, error) {
 	ref, err := name.NewDigest(source, name.StrictValidation)
 	if err != nil {
 		return nil, fail("image_reference_invalid", "invalid release image reference", nil)
 	}
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(transport))
+	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(rt))
 	if err != nil {
 		return nil, registryError("image_read_failed", "source", "read_image", "read release image", err)
 	}

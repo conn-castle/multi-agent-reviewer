@@ -266,8 +266,6 @@ func runChangeSet(ctx context.Context, u updateAPI, stack *types.Stack, id strin
 	if protect {
 		prefix, plan, prepare = "protect-history", "history deletion protection plan", "prepare history deletion protection update"
 	}
-	bootstrap, setup := u.(*bootstrapCloud)
-	bootstrapCompletion := setup && aws.ToString(stack.StackName) == "MultiAgentReviewer" && isBootstrap(stack) && releaseID(stack) == id && bootstrap.release == id
 	// Stable for a retried plan, different after an intervening stack operation.
 	sum := sha256.Sum256([]byte(prefix + id + aws.ToString(stack.StackId) + StackRevision(stack)))
 	name := fmt.Sprintf("mar-%x", sum)
@@ -301,13 +299,15 @@ func runChangeSet(ctx context.Context, u updateAPI, stack *types.Stack, id strin
 		case <-time.After(5 * time.Second):
 		}
 	}
-	if protect && (aws.ToString(change.ChangeSetId) == "" || aws.ToString(change.StackId) != aws.ToString(stack.StackId)) {
-		return planFailure(fail("change_set_mismatch", "history deletion protection plan does not match the application stack", nil))
-	}
-	if aws.ToString(change.ChangeSetId) == "" {
-		return planFailure(fail("change_set_invalid", "CloudFormation returned an update plan without an ID; retry setup", nil))
-	}
-	if aws.ToString(change.StackId) != aws.ToString(stack.StackId) {
+	missingID := aws.ToString(change.ChangeSetId) == ""
+	wrongStack := aws.ToString(change.StackId) != aws.ToString(stack.StackId)
+	if missingID || wrongStack {
+		if protect {
+			return planFailure(fail("change_set_mismatch", "history deletion protection plan does not match the application stack", nil))
+		}
+		if missingID {
+			return planFailure(fail("change_set_invalid", "CloudFormation returned an update plan without an ID; retry setup", nil))
+		}
 		return planFailure(fail("change_set_mismatch", "update plan does not match the requested stack/release", nil))
 	}
 	// A rejected executable plan must not remain available for a console/API
@@ -399,6 +399,10 @@ func runChangeSet(ctx context.Context, u updateAPI, stack *types.Stack, id strin
 		}
 		return planFailure(fail("change_set_failed", "CloudFormation could not plan the update; nothing was changed. Check the stack's change set events in CloudFormation, then retry", nil))
 	}
+	execute := func() error {
+		_, err := u.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId, ClientRequestToken: aws.String(name), DisableRollback: aws.Bool(false)})
+		return err
+	}
 	if protect {
 		if err = safeSetupChanges(changes, false); err != nil {
 			return rejectPlan(err)
@@ -410,7 +414,7 @@ func runChangeSet(ctx context.Context, u updateAPI, stack *types.Stack, id strin
 			if change.Status != types.ChangeSetStatusCreateComplete || change.ExecutionStatus != types.ExecutionStatusAvailable {
 				return planFailure(fail("change_set_not_executable", "history deletion protection plan is not executable; inspect CloudFormation", nil))
 			}
-			if _, err = u.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId, ClientRequestToken: aws.String(name), DisableRollback: aws.Bool(false)}); err != nil {
+			if err = execute(); err != nil {
 				return planFailure(awsFailure(ctx, "change_set_execute_unconfirmed", "AWS did not confirm that turning on deletion protection for review history started; retry setup to check", "CloudFormation", "ExecuteChangeSet", name, err))
 			}
 		}
@@ -423,6 +427,8 @@ func runChangeSet(ctx context.Context, u updateAPI, stack *types.Stack, id strin
 		}
 		return nil
 	}
+	bootstrap, setup := u.(*bootstrapCloud)
+	bootstrapCompletion := setup && aws.ToString(stack.StackName) == "MultiAgentReviewer" && isBootstrap(stack) && releaseID(stack) == id && bootstrap.release == id
 	if change.Status == types.ChangeSetStatusCreateComplete && executionObserved(change.ExecutionStatus) {
 		if !firstExecuting {
 			if err := safeSetupChanges(changes, bootstrapCompletion); err != nil {
@@ -470,7 +476,7 @@ func runChangeSet(ctx context.Context, u updateAPI, stack *types.Stack, id strin
 		}
 	}
 	logctx.Phase(ctx, "apply_change_set", "stack", logctx.CloudFormationID(aws.ToString(stack.StackId)), "change_set", logctx.CloudFormationID(aws.ToString(change.ChangeSetId)), "release_id", logctx.Token(id))
-	_, err = u.ExecuteChangeSet(ctx, &cloudformation.ExecuteChangeSetInput{StackName: stack.StackId, ChangeSetName: change.ChangeSetId, ClientRequestToken: aws.String(name), DisableRollback: aws.Bool(false)})
+	err = execute()
 	if err == nil {
 		slog.InfoContext(ctx, "stack_apply_receipt", "operation", "apply_change_set", "outcome", "accepted", "stack", logctx.CloudFormationID(aws.ToString(stack.StackId)),
 			"change_set", logctx.CloudFormationID(aws.ToString(change.ChangeSetId)), "release_id", logctx.Token(id))

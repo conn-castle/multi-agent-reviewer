@@ -33,7 +33,7 @@ func Missing(err error) bool {
 }
 
 func Managed(stack *types.Stack) bool {
-	return slices.ContainsFunc(stack.Tags, func(tag types.Tag) bool {
+	return stack != nil && slices.ContainsFunc(stack.Tags, func(tag types.Tag) bool {
 		return aws.ToString(tag.Key) == "mar:managed-by" && aws.ToString(tag.Value) == "mar"
 	})
 }
@@ -49,10 +49,13 @@ func Outputs(stack *types.Stack) map[string]string {
 	return values
 }
 
+// Parameters is empty for a nil stack.
 func Parameters(stack *types.Stack) map[string]string {
 	values := map[string]string{}
-	for _, p := range stack.Parameters {
-		values[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
+	if stack != nil {
+		for _, p := range stack.Parameters {
+			values[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
+		}
 	}
 	return values
 }
