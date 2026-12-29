@@ -403,6 +403,13 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 	connectCodex(t, f)
 	gate := func(ctx context.Context) (bool, error) { return barrier.Open(ctx, "admission_open") }
 	checked := func(context.Context) (bool, error) { return true, nil } // closed after the check
+	asked := false
+	closing := func(ctx context.Context) (bool, error) { // closed once checked
+		if asked = !asked; asked {
+			return true, nil
+		}
+		return gate(ctx)
+	}
 	unreadable, expired := errors.New("gate unreadable"), modelcatalog.RefreshWindow
 	for _, step := range []struct {
 		name     string
@@ -422,7 +429,8 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 		{"reopened at once", 0, true, gate, nil, true, 2, true},
 		{"manual, paused after the check again", modelcatalog.MaxAge - expired - time.Minute, false, checked, maintenance.ErrPaused, true, 2, false},
 		{"still paused", expired / 2, false, gate, nil, true, 2, false},
-		{"reopened at expiry", expired / 2, true, gate, nil, true, 3, false},
+		{"manual, paused after the check at expiry", expired / 2, false, closing, maintenance.ErrPaused, true, 2, false},
+		{"reopened at expiry", 0, true, gate, nil, true, 3, false},
 		{"never reported", expired, true, gate, nil, false, 3, false},
 		{"next day", modelcatalog.MaxAge, true, gate, nil, true, 4, false},
 		{"paused while running", 0, false, checked, nil, true, 4, false},

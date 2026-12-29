@@ -263,6 +263,18 @@ func (s closeBeforeClaim) TransactWriteItems(ctx context.Context, in *dynamodb.T
 	}
 	return s.API.TransactWriteItems(ctx, in, options...)
 }
+
+// afterListing runs once Drain has listed the open writers.
+type afterListing struct {
+	maintenance.API
+	run func()
+}
+
+func (s afterListing) Query(ctx context.Context, in *dynamodb.QueryInput, options ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error) {
+	out, e := s.API.Query(ctx, in, options...)
+	s.run()
+	return out, e
+}
 func TestAdmissionClosureFencesPreparedLaunchWithoutLeaseOrNativeListing(t *testing.T) {
 	store, api := localStore(t)
 	ctx := context.Background()
@@ -288,7 +300,19 @@ func TestAdmissionClosureFencesPreparedLaunchWithoutLeaseOrNativeListing(t *test
 	if _, e := barrier.StartExecution(ctx, sfn.NewFromConfig(syntheticConfig(server.URL)), request); e == nil {
 		t.Fatal("admission closure failed to fence launch")
 	}
-	if done, _, e := (&AWS{Store: store}).Drain(ctx); e != nil || !done {
+	// A replacement that found the launch still prepared must not settle it
+	// between Drain's listing and its rejection.
+	fence, e := store.Barrier().FenceExecution(ctx, request)
+	if e != nil || len(fence) == 0 {
+		t.Fatalf("prepared launch has no fence: %v", e)
+	}
+	draining := store
+	draining.API = afterListing{API: api, run: func() {
+		if _, e := api.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: fence}); !maintenance.Conflict(e) {
+			t.Errorf("fence after admission closed: %v", e)
+		}
+	}}
+	if done, _, e := (&AWS{Store: draining}).Drain(ctx); e != nil || !done {
 		t.Fatalf("unlaunched prepared registration trapped drain: %v %v", done, e)
 	}
 	writers, e := store.Barrier().Writers(ctx)

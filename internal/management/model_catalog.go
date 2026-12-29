@@ -59,6 +59,18 @@ func (c *ModelCatalog) execution(job modelcatalog.Job) (*sfn.StartExecutionInput
 	input, err := json.Marshal(job)
 	return &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(job.ID), Input: aws.String(string(input))}, err
 }
+
+// admitted returns maintenance.ErrPaused while an update refuses new workflows.
+func (c *ModelCatalog) admitted(ctx context.Context) error {
+	if c.Open == nil {
+		return nil
+	}
+	open, err := c.Open(ctx)
+	if err == nil && !open {
+		err = maintenance.ErrPaused
+	}
+	return err
+}
 func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, trigger bool) (catalogView, error) {
 	view := catalogView{Provider: p}
 	now := c.now()
@@ -143,14 +155,8 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		}
 		// While an update waits for running work, a claim could be saved but
 		// its workflow could not start.
-		if c.Open != nil {
-			open, err := c.Open(ctx)
-			if err != nil {
-				return view, err
-			}
-			if !open {
-				return view, maintenance.ErrPaused
-			}
+		if err := c.admitted(ctx); err != nil {
+			return view, err
 		}
 		token := make([]byte, 16)
 		if _, err := rand.Read(token); err != nil {
@@ -160,6 +166,10 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		logctx.Phase(logctx.With(ctx, logctx.Provider, p, "refresh_id", job.ID), "claim_catalog_refresh")
 		claimed, created, err := c.Store.Begin(ctx, job, raw, unlaunched, fence...)
 		if errors.Is(err, modelcatalog.ErrConflict) {
+			// The fence also conflicts if an update has just closed admission.
+			if err := c.admitted(ctx); err != nil {
+				return view, err
+			}
 			// Join a matching winner even if its request died before launch.
 			// StartExecution's exact name/input makes that launch idempotent.
 			claimed, err = c.Store.Load(ctx, p)
