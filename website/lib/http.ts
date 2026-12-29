@@ -88,9 +88,7 @@ export function serviceErrors(
     retryAfter(failure) {
       if (failure.status !== 429) return;
       const short =
-        operation === "claim" ||
-        failure.code === "connection_busy" ||
-        failure.code === "claim_limit";
+        failure.code === "connection_busy" || failure.code === "claim_limit";
       return failure.retryAfter ?? (short ? 2 : 60);
     },
     log: (failure, requestId) => ({
