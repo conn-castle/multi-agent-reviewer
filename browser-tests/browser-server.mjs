@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { workspaceFixture, lifecycleFixture, processes } from './go-fixture.mjs';
+import { workspaceFixture, lifecycleFixture, processes } from './screenshots/fixtures.mjs';
 
 export function browserServer(name, ready) {
   const lifecycle = name === 'lifecycle';

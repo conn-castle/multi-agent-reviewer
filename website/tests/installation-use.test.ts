@@ -1,9 +1,4 @@
-import {
-  installationRelease,
-  origin,
-  licenseRequest,
-  providerKey,
-} from "./installation-fixture.ts";
+import { installationRelease, providerKey } from "./installation-fixture.ts";
 import {
   dynamoTable,
   skipDynamo,
@@ -62,7 +57,7 @@ test(
     const dependencies = {
       store: new LicenseStore(client, table, () => now),
       now: () => now,
-      origin,
+      origin: "https://multiagentreviewer.com",
       account: (id: string) => accounts.account(id),
       delivery: {
         encrypt: async (s: string) => s,
@@ -89,20 +84,24 @@ test(
       },
     };
     let service = new Licensing(dependencies);
+    const origin = "https://multiagentreviewer.com";
     const request = (
       path: string,
       body?: unknown,
       credential?: string,
       extra: Record<string, string> = {},
     ) =>
-      licenseRequest(
-        path,
-        body === undefined ? "GET" : "POST",
-        "203.0.113.25",
-        body,
-        credential,
-        extra,
-      );
+      new Request(origin + path, {
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          origin,
+          "content-type": "application/json",
+          "x-forwarded-for": "203.0.113.25",
+          ...(credential ? { authorization: `Bearer ${credential}` } : {}),
+          ...extra,
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
     const machine = (req: Request) => handleLicense(req, async () => service);
     const manage = (
       body?: unknown,

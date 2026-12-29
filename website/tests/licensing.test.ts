@@ -1,8 +1,6 @@
 import {
   installationRelease,
   downloadFixture,
-  origin,
-  licenseRequest,
   providerKey,
 } from "./installation-fixture.ts";
 import {
@@ -110,8 +108,9 @@ test(
         return accounts.account(id);
       },
       now: () => now,
-      origin,
+      origin: "https://multiagentreviewer.com",
     });
+    const origin = "https://multiagentreviewer.com";
     const request = (
       path: string,
       method = "GET",
@@ -119,14 +118,17 @@ test(
       credential?: string,
       headers: Record<string, string> = {},
     ) =>
-      licenseRequest(
-        path,
+      new Request(origin + path, {
         method,
-        "forged, 203.0.113.12",
-        value,
-        credential,
-        headers,
-      );
+        ...(value === undefined ? {} : { body: JSON.stringify(value) }),
+        headers: {
+          origin,
+          "content-type": "application/json",
+          "x-forwarded-for": "forged, 203.0.113.12",
+          ...(credential ? { authorization: `Bearer ${credential}` } : {}),
+          ...headers,
+        },
+      });
     const call = (
       path: string,
       method = "GET",

@@ -62,25 +62,3 @@ export function providerKey(link: Link, secret: string) {
     expired: false,
   };
 }
-
-export const origin = "https://multiagentreviewer.com";
-export function licenseRequest(
-  path: string,
-  method: string,
-  forwardedFor: string,
-  value?: unknown,
-  credential?: string,
-  headers?: Record<string, string>,
-) {
-  return new Request(origin + path, {
-    method,
-    ...(value === undefined ? {} : { body: JSON.stringify(value) }),
-    headers: {
-      origin,
-      "content-type": "application/json",
-      "x-forwarded-for": forwardedFor,
-      ...(credential ? { authorization: `Bearer ${credential}` } : {}),
-      ...headers,
-    },
-  });
-}

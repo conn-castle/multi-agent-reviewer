@@ -33,9 +33,8 @@ const hash = (value: string) =>
 test(
   "destination reservations and narrow installation reports preserve ownership, ordering, renewal and concurrency across real storage",
   { skip: skipDynamo },
-  async (t) => {
+  async () => {
     const { client, table } = await dynamoTable("installation-status", 1);
-    t.after(() => client.destroy());
     configureDynamo(table);
     let now = Date.now();
     let owner: string | null = "report-owner";
