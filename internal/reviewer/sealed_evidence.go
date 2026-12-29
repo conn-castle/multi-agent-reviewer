@@ -4,12 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"os"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
@@ -18,7 +14,6 @@ import (
 
 const LocalCaptureFile = "capture.json"
 const SealedCaptureDrainTimeout = 45 * time.Second
-const CapturePartPutMax = 45 * time.Second
 
 // SealedCaptureConfig is shared by steps. Prefix ends in /output for a remote
 // capture. Local capture atomically publishes full parts and a private handoff.
@@ -249,99 +244,4 @@ func (s SealedEvidence) Validate() error {
 		return fmt.Errorf("capture retained size is invalid")
 	}
 	return nil
-}
-
-// ReadLocalCapture reads the terminal handoff and screens its metadata. The
-// caller screens the final part with the same context used for the full parts.
-func ReadLocalCapture(dir string) (SealedEvidence, error) {
-	var capture SealedEvidence
-	body, err := ReadLocalCaptureFile(dir, LocalCaptureFile, 2*agentoutput.MaxPartBytes)
-	if err != nil {
-		return capture, err
-	}
-	if err := artifacts.DecodeRecord(body, &capture); err != nil {
-		return capture, errors.New("invalid local capture handoff")
-	}
-	if err := capture.Validate(); err != nil {
-		return capture, err
-	}
-	metadata, err := json.Marshal(capture.Metadata)
-	if err != nil || !SafeDiagnostic(metadata) {
-		return capture, errors.New("unsafe local capture metadata")
-	}
-	return capture, nil
-}
-
-// LocalCaptureScreen reassembles split records for the host credential check.
-// A full part ending inside a record waits for the remaining fragments before
-// it can be uploaded. At most one record needs to be buffered.
-type LocalCaptureScreen struct {
-	pending     agentoutput.ScreenedRecord
-	pendingPart int
-	lastPart    int
-}
-
-// Check returns the highest part sequence cleared for upload. Parts must be
-// checked in sequence when a record continues from a previous part.
-func (s *LocalCaptureScreen) Check(part agentoutput.SealedPart) (int, error) {
-	for _, record := range part.Records {
-		if record.Continued != (s.pendingPart != 0) {
-			return 0, errors.New("local capture record is missing a continuation")
-		}
-		if record.Continued {
-			p := &s.pending
-			if part.Sequence != s.lastPart+1 || record.Sequence != p.Sequence+1 ||
-				record.Stream != p.Stream || record.Call != p.Call || record.Invocation != p.Invocation ||
-				record.Redacted != p.Redacted || !record.Time.Equal(p.Time) || record.ElapsedMS != p.ElapsedMS {
-				return 0, errors.New("local capture continuation identity is invalid")
-			}
-			if len(record.Data) > TransportLimitBytes-len(p.Data) {
-				return 0, errors.New("local capture continuation exceeds screening limit")
-			}
-			p.Data = append(p.Data, record.Data...)
-			p.Sequence = record.Sequence
-			if record.Continues {
-				continue
-			}
-			record.Data = p.Data
-			s.pending = agentoutput.ScreenedRecord{}
-			s.pendingPart = 0
-		} else if record.Continues {
-			s.pending = record
-			s.pending.Data = bytes.Clone(record.Data)
-			s.pendingPart = part.Sequence
-			continue
-		}
-		if !SafeDiagnostic(record.Data) {
-			return 0, errors.New("unsafe local capture part")
-		}
-	}
-	s.lastPart = part.Sequence
-	if s.pendingPart != 0 {
-		return s.pendingPart - 1, nil
-	}
-	return part.Sequence, nil
-}
-
-func ReadLocalCaptureFile(dir, name string, limit int64) ([]byte, error) {
-	d, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer d.Close()
-	fd, err := syscall.Openat(int(d.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, errors.New("invalid local capture file")
-	}
-	body, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(body)) > limit {
-		return nil, errors.New("local capture file exceeds limit or could not be read")
-	}
-	return body, nil
 }
