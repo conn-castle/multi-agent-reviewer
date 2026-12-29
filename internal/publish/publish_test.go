@@ -528,11 +528,7 @@ func TestVerifyRejectsCanonicalByteMismatch(t *testing.T) {
 
 func TestPublishPreservesInlineLocations(t *testing.T) {
 	fx := newFixture(t)
-	canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":"Mixed findings.","event":"COMMENT","inline_comments":[{"body":"On the hunk.","path":"README","line":1,"side":"RIGHT"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.replaceConsolidated(canonical.Canonical)
+	fx.replaceConsolidated(reviewBytes(t, "Mixed findings.", findings.InlineComment{Body: "On the hunk.", Path: "README", Line: 1, Side: findings.SideRight}))
 	pub := &FakePublisher{Login: "publisher"}
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub}); err != nil {
 		t.Fatal(err)
@@ -548,11 +544,7 @@ func TestPublishPreservesInlineLocations(t *testing.T) {
 
 func TestPublishPreservesOffDiffInlineLocation(t *testing.T) {
 	fx := newFixture(t)
-	canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"COMMENT","inline_comments":[{"body":"bad","path":"README","line":99,"side":"RIGHT"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.replaceConsolidated(canonical.Canonical)
+	fx.replaceConsolidated(reviewBytes(t, "Looks good.", findings.InlineComment{Body: "bad", Path: "README", Line: 99, Side: findings.SideRight}))
 	pub := &FakePublisher{Login: "publisher"}
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub}); err != nil {
 		t.Fatal(err)
@@ -569,12 +561,7 @@ func TestPublishPreservesOffDiffInlineLocation(t *testing.T) {
 
 func TestPublishReportsPublisherRejectionWithoutSubstitute(t *testing.T) {
 	fx := newFixture(t)
-	raw := []byte(`{"overall_markdown":"Check navigation.","event":"COMMENT","inline_comments":[{"body":"Check previous navigation.","path":"README","line":99,"side":"RIGHT"}]}`)
-	canonical, err := findings.Canonicalize(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.replaceConsolidated(canonical.Canonical)
+	fx.replaceConsolidated(reviewBytes(t, "Check navigation.", findings.InlineComment{Body: "Check previous navigation.", Path: "README", Line: 99, Side: findings.SideRight}))
 	rejected := errors.New("GitHub rejected the review location")
 	pub := &FakePublisher{Login: "publisher", CreateErr: rejected}
 	db := NewMemoryDB()
@@ -627,11 +614,7 @@ func newFixture(t *testing.T) *fixture {
 `),
 	}
 	fx.normalized = normalizeFindings(t, fx.native, `{"kind":"finding","start_index":0,"end_index":13,"body":"useful review","comment":"### Useful review\n\nThe native review reports a useful issue."}`)
-	canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":"1 of 1 reviewer completed. 1 finding consolidated into 1 comment (0 inline, 1 general).\n\n### Useful review\n\nThe native review reports a useful issue.","event":"COMMENT","inline_comments":[]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.canonical = append([]byte(nil), canonical.Canonical...)
+	fx.canonical = reviewBytes(t, "1 of 1 reviewer completed. 1 finding consolidated into 1 comment (0 inline, 1 general).\n\n### Useful review\n\nThe native review reports a useful issue.")
 	fx.run = prepare.Manifest{
 		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             fx.runID,
@@ -1076,4 +1059,12 @@ func TestVerifiedArtifactIntegrityFailureNamesResultPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func reviewBytes(t *testing.T, overall string, comments ...findings.InlineComment) []byte {
+	t.Helper()
+	if comments == nil {
+		comments = []findings.InlineComment{}
+	}
+	return testevidence.IndentedJSON(t, findings.Review{OverallMarkdown: overall, Event: findings.EventComment, InlineComments: comments})
 }

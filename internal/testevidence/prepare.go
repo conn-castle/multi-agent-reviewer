@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"io"
 	"testing"
 )
 
@@ -42,4 +43,33 @@ func ManifestPrefix(t testing.TB, schema string, manifest any) []byte {
 		Schema   string `json:"schema_version"`
 		Manifest any    `json:"manifest"`
 	}{schema, manifest})
+}
+
+// ReadGzip reads a fixture for inspection or mutation, including call logs
+// that the streaming result readers discard after verification.
+func ReadGzip[T any](body []byte) (T, error) {
+	var value T
+	z, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return value, err
+	}
+	defer z.Close()
+	raw, err := io.ReadAll(z)
+	if err != nil {
+		return value, err
+	}
+	err = json.Unmarshal(raw, &value)
+	return value, err
+}
+
+// IndentedJSON matches the stored review and call log format, including the final newline.
+func IndentedJSON(t testing.TB, value any) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(value); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }

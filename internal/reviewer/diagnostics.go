@@ -338,6 +338,13 @@ func (c *evidenceCapture) admitDiagnosticFiles(s *diagnosticScope, invocation in
 	}
 }
 
+func (c *evidenceCapture) countDiagnosticEntry() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.diagnosticEntries++
+	return c.diagnosticEntries <= diagnosticEntryLimit
+}
+
 func (c *evidenceCapture) diagnosticNames(s *diagnosticScope, dir *os.File) []string {
 	if s.source.Pattern == nil {
 		return []string{filepath.Base(s.source.Path)}
@@ -363,11 +370,7 @@ func (c *evidenceCapture) diagnosticNames(s *diagnosticScope, dir *os.File) []st
 	for _, entry := range entries {
 		name := entry.Name()
 		if !s.names[name] {
-			c.mu.Lock()
-			c.diagnosticEntries++
-			exceeded := c.diagnosticEntries > diagnosticEntryLimit
-			c.mu.Unlock()
-			if exceeded {
+			if !c.countDiagnosticEntry() {
 				s.gap("native diagnostic cumulative directory entry limit exceeded")
 				s.disabled = true
 				return nil
@@ -560,4 +563,116 @@ func (c *evidenceCapture) closeDiagnosticScopes(scopes []*diagnosticScope) {
 		}
 		s.root.Close()
 	}
+}
+
+var sessionDatePart = []*regexp.Regexp{regexp.MustCompile(`^[0-9]{4}$`), regexp.MustCompile(`^[0-9]{2}$`), regexp.MustCompile(`^[0-9]{2}$`)}
+
+// followSessions walks only provider-owned paths under pinned directories.
+// Stop discovering on a gap, but always drain previously admitted scopes.
+func (c *evidenceCapture) followSessions(home, base, provider string) func() {
+	prefix := "native Muse session "
+	openGap := prefix + "directory could not be opened safely"
+	entryGap := prefix + "directory limit exceeded"
+	sourceGap := prefix + "source limit exceeded"
+	if provider == Codex {
+		prefix = "native Codex session "
+		openGap = prefix + "directory changed or could not be opened safely"
+		entryGap = "native diagnostic cumulative directory entry limit exceeded"
+		sourceGap = "native diagnostic source limit exceeded"
+	}
+	root, err := openDiagnosticRoot(home)
+	gap := func(reason string) { c.mu.Lock(); defer c.mu.Unlock(); c.gap(reason) }
+	if err != nil {
+		gap(prefix + "root could not be opened safely")
+		return func() {}
+	}
+	tree := &diagnosticScope{root: root, dirs: map[string]*os.File{}, gap: gap}
+	var scopes []*diagnosticScope
+	seen := map[string]bool{}
+	disabled := false
+	scan := func(final bool) {
+		var visit func(string, int)
+		visit = func(path string, depth int) {
+			if disabled {
+				return
+			}
+			dir, err := tree.directoryAt(path)
+			if err != nil {
+				if !os.IsNotExist(err) {
+					gap(openGap)
+					disabled = true
+				}
+				return
+			}
+			if _, err := dir.Seek(0, io.SeekStart); err != nil {
+				gap(prefix + "directory rewind failed")
+				disabled = true
+				return
+			}
+			entries, err := dir.ReadDir(diagnosticEntryLimit + 1)
+			if (err != nil && !errors.Is(err, io.EOF)) || len(entries) > diagnosticEntryLimit {
+				gap(prefix + "directory entry limit or read failure")
+				disabled = true
+				return
+			}
+			if provider == Muse {
+				// Keep admission before any unsafe sibling reproducible.
+				sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+			}
+			for _, entry := range entries {
+				name := entry.Name()
+				next := filepath.Join(path, name)
+				sessionFile := provider == Muse && depth >= 4 && name == "session.jsonl"
+				if depth < len(sessionDatePart) {
+					if !sessionDatePart[depth].MatchString(name) {
+						continue
+					}
+				} else if !sessionFile && name != "subagent" && !codexThreadID.MatchString(name) {
+					continue
+				}
+				// Codex scopes select rollouts in a day directory. Muse
+				// scopes pin individual files below a thread directory.
+				day := provider == Codex && depth == len(sessionDatePart)-1
+				first := !seen[next]
+				if first {
+					seen[next] = true
+					if !sessionFile && (!c.countDiagnosticEntry() || depth >= 12) {
+						gap(entryGap)
+						disabled = true
+						return
+					}
+				}
+				if !day && !sessionFile {
+					visit(next, depth+1)
+					continue
+				}
+				if !first {
+					continue
+				}
+				if len(scopes) >= diagnosticFileLimit {
+					gap(sourceGap)
+					disabled = true
+					return
+				}
+				src := DiagnosticSource{Root: home, Path: next}
+				if day {
+					src.Stream, src.Pattern, src.Optional, src.codexReview = "diagnostic", codexRolloutName, true, true
+				} else {
+					src.Stream = fmt.Sprintf("muse-session-%d", len(scopes)+1)
+				}
+				scopes = append(scopes, c.openDiagnosticScopes([]DiagnosticSource{src}, 0)...)
+			}
+		}
+		visit(base, 0)
+		for _, s := range scopes {
+			c.scanDiagnosticScope(s, 0, final)
+		}
+	}
+	return followDiagnosticScans(scan, func() {
+		c.closeDiagnosticScopes(scopes)
+		for _, d := range tree.dirs {
+			d.Close()
+		}
+		root.Close()
+	})
 }

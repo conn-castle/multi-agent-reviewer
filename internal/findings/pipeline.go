@@ -318,10 +318,6 @@ func encodeCallLog(log []CallRecord) ([]byte, error) {
 	return raw, nil
 }
 
-func EncodeCallLog(log []CallRecord) ([]byte, error) {
-	return encodeCallLog(log)
-}
-
 // ReadCallLog visits one bounded log record at a time in chronological order.
 func ReadCallLog(body io.Reader, visit func(CallRecord, int) error) error {
 	d := json.NewDecoder(body)

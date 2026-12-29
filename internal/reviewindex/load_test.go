@@ -40,6 +40,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -712,7 +713,7 @@ func TestRedrivenNormalizeLaunchAttribution(t *testing.T) {
 			case "callback":
 				digest = callDigest(t, s, "extract", req)
 			case "result task":
-				result, err := manifests.DecodeNormalizeResult(storedBytes(t, s, key))
+				result, err := testevidence.ReadGzip[manifests.NormalizeResult](storedBytes(t, s, key))
 				if err != nil {
 					t.Fatal(err)
 				}
