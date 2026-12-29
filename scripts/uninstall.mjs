@@ -1,7 +1,19 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
+import {
+  awsCLI as runAwsCLI,
+  createNotFoundHandlers,
+  defaultSleep,
+  getCallerIdentity,
+  listStackResources,
+  validateRegionAndAccount,
+  waitUntilAbsent,
+} from "./aws-cli.mjs";
+
+export function awsCLI(args, { region, profile } = {}) {
+  return runAwsCLI(args, { region, profile, useTimeout: true });
+}
 
 const STACKS = {
   setup: "MultiAgentReviewerSetup",
@@ -22,78 +34,18 @@ const LIFECYCLE_WORKFLOW = "MultiAgentReviewerLifecycle";
 const LIFECYCLE_TABLE = "MultiAgentReviewerLifecycle";
 const SSM_PREFIX = "/multi-agent-reviewer";
 
-const NOT_FOUND_CODES = new Set([
-  "ResourceNotFoundException",
-  "ResourceNotFound",
+const { isNotFound, ignoreSyncNotFound } = createNotFoundHandlers([
   "NoSuchEntity",
   "NoSuchBucket",
   "QueueDoesNotExist",
   "AWS.SimpleQueueService.NonExistentQueue",
   "RepositoryNotFoundException",
-  "DBClusterNotFound",
-  "DBClusterNotFoundFault",
-  "DBClusterSnapshotNotFound",
-  "DBClusterSnapshotNotFoundFault",
-  "DBInstanceNotFound",
-  "DBInstanceNotFoundFault",
   "DBSubnetGroupNotFoundFault",
   "FileSystemNotFound",
   "MountTargetNotFound",
   "StateMachineDoesNotExist",
   "ParameterNotFound",
 ]);
-
-function defaultSleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export function awsCLI(args, { region, profile } = {}) {
-  try {
-    const cliArgs = [
-      "-k",
-      "5s",
-      "60s",
-      "aws",
-      ...args,
-      "--output",
-      "json",
-      "--no-cli-pager",
-    ];
-    if (region) cliArgs.push("--region", region);
-    if (profile) cliArgs.push("--profile", profile);
-    const raw = execFileSync("timeout", cliArgs, {
-      encoding: "utf8",
-      timeout: 65000,
-      maxBuffer: 16 << 20,
-      env: {
-        ...process.env,
-        AWS_MAX_ATTEMPTS: "2",
-        AWS_CLI_AUTO_PROMPT: "off",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const trimmed = String(raw ?? "").trim();
-    return trimmed ? JSON.parse(trimmed) : {};
-  } catch (error) {
-    const stderr = String(error?.stderr ?? "");
-    const code = stderr.match(/An error occurred \(([A-Za-z0-9._-]+)\)/)?.[1];
-    const message = stderr.split("\n").find((line) => line.trim()) || error.message;
-    const err = new Error(
-      `AWS ${args[0]} ${args[1]} failed${code ? ` (${code})` : ""}: ${message}`,
-    );
-    err.awsCode = code;
-    err.stderr = stderr;
-    throw err;
-  }
-}
-
-function isNotFound(error, ...extraPatterns) {
-  if (!error) return false;
-  if (error.awsCode && NOT_FOUND_CODES.has(error.awsCode)) return true;
-  const text = `${error.message ?? ""} ${error.stderr ?? ""}`;
-  if (error.awsCode === "ValidationError" && /does not exist/i.test(text)) return true;
-  return extraPatterns.some((pattern) => pattern.test(text));
-}
 
 async function ignoreMissing(fn, ...extraPatterns) {
   try {
@@ -127,12 +79,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
   if (values["final-snapshot-id"] && values["skip-final-snapshot"]) {
     throw new Error("Specify either --final-snapshot-id or --skip-final-snapshot, not both");
   }
-  if (!values.region || !/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(values.region)) {
-    throw new Error("--region is required and must be a valid AWS region");
-  }
-  if (values.account !== undefined && !/^\d{12}$/.test(values.account)) {
-    throw new Error("--account must be a 12-digit AWS account ID");
-  }
+  validateRegionAndAccount(values);
   if (
     values["role-arn"] !== undefined &&
     !/^arn:aws[a-z-]*:iam::\d{12}:role\/[A-Za-z0-9_+=,.@\/-]+$/.test(values["role-arn"])
@@ -163,24 +110,11 @@ function describeStackSafe(call, stackName) {
   return out?.Stacks?.[0] ?? null;
 }
 
-function listStackResourcesSafe(call, stackName) {
-  const resources = [];
-  let nextToken;
-  do {
-    const args = ["cloudformation", "list-stack-resources", "--stack-name", stackName];
-    if (nextToken) args.push("--next-token", nextToken);
-    const out = call(args);
-    resources.push(...(out?.StackResourceSummaries ?? []));
-    nextToken = out?.NextToken;
-  } while (nextToken);
-  return resources;
-}
-
 function snapshotStack(call, stackName) {
   try {
     const stack = describeStackSafe(call, stackName);
     if (!stack) return { exists: false, stack: null, resources: [] };
-    const resources = listStackResourcesSafe(call, stackName);
+    const resources = listStackResources(call, stackName);
     return { exists: true, stack, resources };
   } catch (error) {
     if (isNotFound(error)) return { exists: false, stack: null, resources: [] };
@@ -213,15 +147,6 @@ function listSsmParameters(call, path) {
 }
 
 const FAILED_STACK_STATUS = /^(?:CREATE_FAILED|UPDATE_FAILED|DELETE_FAILED|ROLLBACK_FAILED|UPDATE_ROLLBACK_FAILED|IMPORT_ROLLBACK_FAILED)$/;
-
-async function waitUntilAbsent(checkFn, description, { sleep, maxAttempts = 60, intervalMs = 5000 }) {
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const stillPresent = await checkFn(attempt);
-    if (!stillPresent) return;
-    if (attempt + 1 < maxAttempts) await sleep(intervalMs);
-  }
-  throw new Error(`Timed out waiting for ${description} deletion`);
-}
 
 async function waitStackDeleted(call, stackName, initialStatus = "", deps) {
   const maxAttempts = deps.maxAttempts ?? 60;
@@ -305,15 +230,6 @@ function stopStateMachineExecutions(call, arn) {
     nextToken = out.nextToken;
   } while (nextToken);
   return stopped;
-}
-
-function ignoreSyncNotFound(fn, ...extraPatterns) {
-  try {
-    return fn();
-  } catch (error) {
-    if (isNotFound(error, ...extraPatterns)) return null;
-    throw error;
-  }
 }
 
 function stopCodeBuildBuilds(call, projectName) {
@@ -841,7 +757,7 @@ async function deleteStack(call, stackName, snapshot, roleArn, deps) {
     }
     let resources = [];
     try {
-      resources = listStackResourcesSafe(call, stackName);
+      resources = listStackResources(call, stackName);
     } catch (listError) {
       if (isNotFound(listError)) return;
       throw error;
@@ -918,7 +834,7 @@ async function deleteStack(call, stackName, snapshot, roleArn, deps) {
         }
         let retryFailed = [];
         try {
-          retryFailed = listStackResourcesSafe(call, stackName).filter(
+          retryFailed = listStackResources(call, stackName).filter(
             (r) => r.ResourceStatus === "DELETE_FAILED",
           );
         } catch (listErr) {
@@ -1486,13 +1402,8 @@ export async function uninstall(options, deps = {}) {
     rolePropagateDelayMs: deps.rolePropagateDelayMs ?? 5000,
   };
 
-  const identity = call(["sts", "get-caller-identity"]);
-  const account = identity?.Account;
-  if (!account) throw new Error("Could not determine AWS account ID from sts get-caller-identity");
-  const partition = String(identity?.Arn ?? "").split(":")[1] || "aws";
-  if (options.account && account !== options.account) {
-    throw new Error(`Connected AWS account ${account} does not match expected --account ${options.account}`);
-  }
+  const { Account: account, Arn } = getCallerIdentity(call, options.account);
+  const partition = String(Arn ?? "").split(":")[1] || "aws";
 
   const snapshots = {
     setup: snapshotStack(call, STACKS.setup),

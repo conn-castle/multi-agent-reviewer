@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -178,14 +179,43 @@ func TestBundleRejectsIncompleteOrMutableRelease(t *testing.T) {
 	}
 }
 
+func TestStackLookup(t *testing.T) {
+	stack := types.Stack{
+		Tags:       []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}},
+		Outputs:    []types.Output{{OutputKey: aws.String("Bucket"), OutputValue: aws.String("assets")}},
+		Parameters: []types.Parameter{releaseParameter(testNew)},
+	}
+	for _, stacks := range [][]types.Stack{{}, {stack}, {stack, stack}} {
+		got, err := cfnstack.Describe(t.Context(), &fakeCFN{describeStacks: stacks}, "MarAssets")
+		if err != nil || (got != nil) != (len(stacks) == 1) {
+			t.Fatalf("%d stacks: %v, %v", len(stacks), got, err)
+		}
+		if got == nil {
+			if cfnstack.Managed(got) || len(cfnstack.Outputs(got)) != 0 || len(cfnstack.Parameters(got)) != 0 {
+				t.Fatal("missing stack supplied installation data")
+			}
+		} else if !cfnstack.Managed(got) || cfnstack.Outputs(got)["Bucket"] != "assets" || cfnstack.Parameters(got)["ReleaseID"] != testNew {
+			t.Fatal("lost stack data")
+		}
+	}
+	denied := &smithy.GenericAPIError{Code: "AccessDenied", Message: "Stack does not exist"}
+	if got, err := cfnstack.Describe(t.Context(), &fakeCFN{describeError: denied}, "MarAssets"); got != nil || err != denied || cfnstack.Missing(err) {
+		t.Fatalf("access denial lost: %v, %v", got, err)
+	}
+}
+
 type fakeCFN struct {
-	stack         *types.Stack
-	creates       int
-	describeError error
-	createError   error
+	describeStacks []types.Stack
+	stack          *types.Stack
+	creates        int
+	describeError  error
+	createError    error
 }
 
 func (f *fakeCFN) DescribeStacks(_ context.Context, _ *cloudformation.DescribeStacksInput, _ ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error) {
+	if f.describeStacks != nil {
+		return &cloudformation.DescribeStacksOutput{Stacks: f.describeStacks}, nil
+	}
 	if f.describeError != nil {
 		return nil, f.describeError
 	}

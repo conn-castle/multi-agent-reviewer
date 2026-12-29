@@ -1,21 +1,22 @@
+import {
+  installationRelease,
+  downloadFixture,
+} from "./installation-fixture.ts";
+import {
+  dynamoTable,
+  skipDynamo,
+  configureDynamo,
+} from "./dynamodb-fixture.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  CreateTableCommand,
-  DynamoDBClient,
-  ScanCommand,
-} from "@aws-sdk/client-dynamodb";
+import { ScanCommand } from "@aws-sdk/client-dynamodb";
 import { updateNotice } from "../lib/installation-details.ts";
 import { LicenseStore, change } from "../lib/license-store.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
-import { installationDownloads } from "../lib/installation-downloads-aws.ts";
-import {
-  handleInstallationDownload,
-  type InstallationRelease,
-} from "../lib/installation-downloads.ts";
+import { handleInstallationDownload } from "../lib/installation-downloads.ts";
 import {
   handleInstallationStatus,
   statusToken,
@@ -27,81 +28,24 @@ import {
   safely,
 } from "../lib/license-http.ts";
 import { DownloadRenewals, renewalProof } from "../lib/download-renewal.ts";
-const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT;
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 test(
   "destination reservations and narrow installation reports preserve ownership, ordering, renewal and concurrency across real storage",
-  { skip: endpoint ? false : "Requires disposable loopback DynamoDB." },
+  { skip: skipDynamo },
   async () => {
-    assert.ok(
-      ["127.0.0.1", "localhost", "[::1]"].includes(new URL(endpoint!).hostname),
-    );
-    const table = `mar-installation-status-${randomUUID()}`;
-    Object.assign(process.env, {
-      MAR_AWS_REGION: "us-east-1",
-      MAR_ACCOUNT_TABLE: table,
-      AWS_ENDPOINT_URL_DYNAMODB: endpoint,
-      AWS_ACCESS_KEY_ID: "synthetic",
-      AWS_SECRET_ACCESS_KEY: "synthetic",
-      AWS_EC2_METADATA_DISABLED: "true",
-    });
-    const client = new DynamoDBClient({
-      endpoint,
-      region: "us-east-1",
-      maxAttempts: 1,
-      credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
-    });
-    await client.send(
-      new CreateTableCommand({
-        TableName: table,
-        BillingMode: "PAY_PER_REQUEST",
-        AttributeDefinitions: [
-          { AttributeName: "pk", AttributeType: "S" },
-          { AttributeName: "sk", AttributeType: "S" },
-        ],
-        KeySchema: [
-          { AttributeName: "pk", KeyType: "HASH" },
-          { AttributeName: "sk", KeyType: "RANGE" },
-        ],
-      }),
-    );
+    const { client, table } = await dynamoTable("installation-status", 1);
+    configureDynamo(table);
     let now = Date.now();
     let owner: string | null = "report-owner";
     const account = (
       await new DynamoAccountStore(client, table).workspace(owner)
     ).account;
     const store = new LicenseStore(client, table, () => now);
-    const release: InstallationRelease = {
-      installer_interface: 5,
-      version: "v1.2.3",
-      release_id: "a".repeat(64),
-      template_url: "https://release.s3.amazonaws.com/starter.json",
-      qualified: true,
-      artifacts: {
-        worker: {
-          key: "releases/v1.2.3/worker",
-          version: "worker",
-          sha256: "b".repeat(64),
-          bytes: 100,
-        },
-        release: {
-          key: "releases/v1.2.3/bundle",
-          version: "bundle",
-          sha256: "c".repeat(64),
-          bytes: 1000,
-        },
-      },
-    };
+    const release = installationRelease();
     const deps = {
-      ...installationDownloads(),
+      ...downloadFixture(account, release, () => now),
       owner: async () => owner,
-      account: async () => account,
-      now: () => now,
-      limit: async () => {},
-      release: async () => release,
-      profileReady: async () => {},
-      profile: async () => ({ id: 77, login: "administrator", type: "User" }),
     };
     const body = {
       use: "commercial",

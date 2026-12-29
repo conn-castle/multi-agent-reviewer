@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/google/go-containerregistry/pkg/authn"
 )
 
@@ -210,7 +211,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return fail("bootstrap_baseline_mismatch", "the saved setup records are for a different installation or MAR release; keep the saved setup records and check the original installation", nil)
 		}
 		for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
-			value := stackOutputs(existing)[key]
+			value := cfnstack.Outputs(existing)[key]
 			if value != "" && strings.TrimRight(value, "/") != strings.TrimRight(baseline.Outputs[key], "/") {
 				return fail("bootstrap_endpoint_changed", "the saved dashboard address, webhook address or sign-in table does not match the application stack; keep the saved setup records and check the original installation", nil)
 			}
@@ -223,7 +224,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return fail("bootstrap_baseline_missing", "another setup created the application while this one was running; retry the original setup", nil)
 		}
 		for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
-			if stackOutputs(bootstrapBaseline)[key] == "" {
+			if cfnstack.Outputs(bootstrapBaseline)[key] == "" {
 				return fail("bootstrap_baseline_missing", "the application stack is missing its dashboard address, webhook address or sign-in table; retry the original setup", nil)
 			}
 		}
@@ -332,7 +333,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	source := func() (authn.Authenticator, error) {
 		if sourceAuth == nil {
 			var e error
-			sourceAuth, e = publicECRAuthenticator(prepareCtx, cfg)
+			sourceAuth, e = PublicECRAuthenticator(prepareCtx, cfg)
 			if e != nil {
 				return nil, e
 			}
@@ -398,7 +399,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			if e != nil {
 				return e
 			}
-			if retained == nil || existingLifecycle != nil && aws.ToString(retained.StackId) != aws.ToString(existingLifecycle.StackId) || releaseID(retained) != bundleID || stackOutputs(retained)["ReleaseID"] != bundleID {
+			if retained == nil || existingLifecycle != nil && aws.ToString(retained.StackId) != aws.ToString(existingLifecycle.StackId) || releaseID(retained) != bundleID || cfnstack.Outputs(retained)["ReleaseID"] != bundleID {
 				return fail("lifecycle_catalog_unverified", "the MultiAgentReviewerLifecycle stack was replaced or changed during setup; keep it and check it in CloudFormation before retrying", nil)
 			}
 			if e = checkStack(retained, bundleID); e != nil {
@@ -507,14 +508,8 @@ func checkAssetBindings(assets, application *cfntypes.Stack) error {
 	if assets == nil {
 		return fail("assets_stack_missing", "the application exists but its MarAssets storage stack is missing, so MAR stopped to protect existing data", nil)
 	}
-	outputs := map[string]string{}
-	for _, value := range assets.Outputs {
-		outputs[aws.ToString(value.OutputKey)] = aws.ToString(value.OutputValue)
-	}
-	parameters := map[string]string{}
-	for _, value := range application.Parameters {
-		parameters[aws.ToString(value.ParameterKey)] = aws.ToString(value.ParameterValue)
-	}
+	outputs := cfnstack.Outputs(assets)
+	parameters := cfnstack.Parameters(application)
 	if outputs["Bucket"] == "" || outputs["RepositoryName"] == "" || parameters["ArtifactsBucket"] != outputs["Bucket"] || parameters["ImageRepositoryName"] != outputs["RepositoryName"] {
 		return fail("storage_binding_mismatch", "the application uses different storage than the MarAssets stack, so MAR stopped to protect existing data", nil)
 	}

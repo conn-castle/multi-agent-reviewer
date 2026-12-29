@@ -1,85 +1,8 @@
 import { test, expect } from "@playwright/test";
-import { spawn } from "node:child_process";
-import { mkdtempSync, createWriteStream, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { browserServer } from './browser-server.mjs';
 
-const root = resolve(import.meta.dirname, "..");
-let child, origin, log, directory;
-test.beforeAll(async () => {
-  directory = mkdtempSync(join(tmpdir(), "setup-browser-"));
-  log = createWriteStream(join(directory, "server.log"));
-  child = spawn(
-    "go",
-    [
-      "test",
-      "-tags=browserfixture",
-      "./internal/management",
-      "-run",
-      "^TestWorkspaceBrowserServer$",
-      "-count=1",
-      "-timeout=5m",
-      "-v",
-    ],
-    {
-      cwd: root,
-      env: {
-        ...process.env,
-        MAR_WORKSPACE_BROWSER_SERVER: "1",
-        MAR_WORKSPACE_BROWSER_FRESH: "1",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  origin = await new Promise((done, reject) => {
-    let output = "";
-    const timer = setTimeout(
-      () =>
-        reject(
-          new Error(
-            "Dashboard handler fixture did not start within 45 seconds",
-          ),
-        ),
-      45000,
-    );
-    child.stdout.on("data", (chunk) => {
-      log.write(chunk);
-      output = (output + chunk).slice(-10000);
-      const match = output.match(
-        /WORKSPACE_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+)/,
-      );
-      if (match) {
-        clearTimeout(timer);
-        done(match[1]);
-      }
-    });
-    child.stderr.on("data", (chunk) => log.write(chunk));
-    child.once("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Dashboard fixture exited before startup (${code})`));
-    });
-  });
-});
-test.afterAll(async () => {
-  if (origin) await fetch(origin + "/__fixture__/stop").catch(() => {});
-  if (child && child.exitCode === null)
-    await new Promise((done) => {
-      const timer = setTimeout(() => {
-        child.kill("SIGTERM");
-        done();
-      }, 5000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        done();
-      });
-    });
-  if (log) await new Promise((done) => log.end(done));
-  if (directory) rmSync(directory, { recursive: true, force: true });
-});
+let origin;
+browserServer('setup', url => { origin = url; });
 
 test.describe.configure({ mode: "serial" });
 

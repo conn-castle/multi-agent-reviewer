@@ -12,7 +12,7 @@ import (
 
 // ECR Public's authorization API exists in us-east-1 regardless of destination.
 // Use the customer's configured credential chain; anonymous fallback is forbidden.
-func publicECRAuthenticator(ctx context.Context, cfg aws.Config) (authn.Authenticator, error) {
+func PublicECRAuthenticator(ctx context.Context, cfg aws.Config) (authn.Authenticator, error) {
 	result, err := ecrpublic.NewFromConfig(cfg, func(o *ecrpublic.Options) { o.Region = "us-east-1" }).GetAuthorizationToken(ctx, &ecrpublic.GetAuthorizationTokenInput{})
 	if err != nil {
 		return nil, awsFailure(ctx, "public_ecr_authorization_failed", "authorize ECR Public in us-east-1; allow ecr-public:GetAuthorizationToken and sts:GetServiceBearerToken for your AWS credentials", "ECR Public", "GetAuthorizationToken", "registry", err)

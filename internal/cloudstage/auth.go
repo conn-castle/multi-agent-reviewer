@@ -16,6 +16,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
+	"github.com/creack/pty"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
@@ -372,6 +373,101 @@ func attachAuthProcessGroupCancel(ctx context.Context, cmd *exec.Cmd) {
 			}
 		})
 		return cancelErr
+	}
+}
+
+type ptyRead struct {
+	body []byte
+	err  error
+}
+
+type authResponse struct {
+	value string
+	err   error
+}
+
+type authPTY struct {
+	terminal  *os.File
+	cancel    context.CancelFunc
+	reads     <-chan ptyRead
+	waited    <-chan error
+	responses <-chan authResponse
+}
+
+func startAuthPTY(ctx context.Context, h *authhandoff.Handoff, path string, env []string, dir string, credential *syscall.Credential, cols uint16, signal syscall.Signal, args ...string) (*authPTY, error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	cmd := exec.CommandContext(runCtx, path, args...)
+	cmd.Env, cmd.Dir = env, dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: credential}
+	cmd.WaitDelay = authWaitHangDelay
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		logctx.StopRequested(ctx, "sign_in_ended", "native_process")
+		err := syscall.Kill(-cmd.Process.Pid, signal)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	terminal, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: cols})
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	h.Progress(ctx, "native_started")
+	reads := make(chan ptyRead, 1)
+	go readPTY(runCtx, terminal, reads)
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	responses := make(chan authResponse, 1)
+	go func() {
+		value, err := h.WaitResponse(runCtx)
+		responses <- authResponse{value: value, err: err}
+	}()
+	return &authPTY{terminal: terminal, cancel: cancel, reads: reads, waited: waited, responses: responses}, nil
+}
+
+// stop waits for the native process before the caller persists credentials.
+func (s *authPTY) stop() bool {
+	s.cancel()
+	if s.waited == nil {
+		return true
+	}
+	waited := s.waited
+	s.waited = nil
+	select {
+	case <-waited:
+		return true
+	case <-time.After(5 * time.Second):
+		return false
+	}
+}
+
+func (s *authPTY) close() {
+	s.stop()
+	s.terminal.Close()
+}
+
+func readPTY(ctx context.Context, terminal *os.File, out chan<- ptyRead) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := terminal.Read(buf)
+		if n > 0 {
+			select {
+			case out <- ptyRead{body: append([]byte(nil), buf[:n]...)}:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if err != nil {
+			select {
+			case out <- ptyRead{err: err}:
+			case <-ctx.Done():
+			}
+			return
+		}
 	}
 }
 

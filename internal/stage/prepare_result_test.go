@@ -52,6 +52,9 @@ func TestLoadRunRejectsInvalidPrepareResults(t *testing.T) {
 		{name: "trailing gzip", message: "trailing data", body: func(t *testing.T, valid []byte) []byte {
 			return append(valid, compress(t, nil)...)
 		}},
+		{name: "unknown manifest field", message: "run manifest was not valid JSON", change: func(r *prepareResult) {
+			r.Manifest = bytes.Replace(r.Manifest, []byte("{"), []byte(`{"unknown":true,`), 1)
+		}},
 		{name: "wrong diff", message: "diff failed checksum", change: func(r *prepareResult) { r.Diff = []byte("changed diff") }, cause: artifacts.ErrIntegrity},
 		{name: "large diff", message: "diff exceeds size limit", change: func(r *prepareResult) {
 			r.Diff = make([]byte, findings.DiffLimitBytes+1)

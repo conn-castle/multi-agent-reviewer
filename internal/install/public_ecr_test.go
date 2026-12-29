@@ -38,7 +38,7 @@ func TestPublicECRAuthenticationUsesCustomerCredentialsInUSEast1AndFailsClosed(t
 					options.(*ecrpublic.Options).BaseEndpoint = aws.String(server.URL)
 				}
 			}}}
-			auth, err := publicECRAuthenticator(context.Background(), cfg)
+			auth, err := PublicECRAuthenticator(context.Background(), cfg)
 			if calls != 1 {
 				t.Fatalf("calls=%d", calls)
 			}

@@ -47,7 +47,9 @@ func TestLocalServicesPublication(t *testing.T) {
 	if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := postgres.Open(ctx, dsn)
+	openCtx, cancelOpen := context.WithTimeout(ctx, 5*time.Second)
+	db, err := postgres.OpenWithResume(openCtx, dsn, nil)
+	cancelOpen()
 	if err != nil {
 		t.Fatal(err)
 	}

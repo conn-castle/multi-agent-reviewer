@@ -1,25 +1,9 @@
 import { test, expect } from '@playwright/test';
-import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, createWriteStream, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-const root=resolve(import.meta.dirname,'..');
-let child,origin,log,fixtureExit,directory,customArtifacts;
-test.beforeAll(async()=>{
- customArtifacts=process.env.MAR_LIFECYCLE_BROWSER_ARTIFACT_DIR;
- const artifacts=customArtifacts||tmpdir();mkdirSync(artifacts,{recursive:true});
- directory=mkdtempSync(join(artifacts,'lifecycle-browser-'));log=createWriteStream(join(directory,'server.log'));
- child=spawn('timeout',['-k','30s','270s','go','test','-tags=browserfixture','./internal/lifecycle','-run','^TestLifecycleBrowserServer$','-count=1','-timeout=4m','-v'],{cwd:root,env:{...process.env,MAR_LIFECYCLE_BROWSER_SERVER:'1'},stdio:['ignore','pipe','pipe']});
- fixtureExit=new Promise(done=>child.once('close',(code,signal)=>done({code,signal})));
- origin=await new Promise((done,reject)=>{let output='';const timer=setTimeout(()=>reject(Error('Lifecycle fixture startup timed out')),45000);child.stdout.on('data',chunk=>{log.write(chunk);output+=chunk;const match=output.match(/LIFECYCLE_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+)/);if(match){clearTimeout(timer);done(match[1]);}});child.stderr.on('data',chunk=>log.write(chunk));child.once('error',reject);child.once('exit',code=>{clearTimeout(timer);reject(Error('Lifecycle fixture exited '+code));});});
-});
-test.afterAll(async()=>{
- test.setTimeout(45000);
- try {if(origin)await fetch(origin+'/__fixture__/stop',{signal:AbortSignal.timeout(5000)});}
- finally {
-  if(child){if(!origin&&child.exitCode===null)child.kill('SIGTERM');const timer=setTimeout(()=>child.kill('SIGTERM'),10000);try{const result=await fixtureExit;expect(result.code,'fixture process must stop and join').toBe(0);}finally{clearTimeout(timer);if(log)await new Promise(done=>log.end(done));if(!customArtifacts&&directory)rmSync(directory,{recursive:true,force:true});}}
- }
-});
+import { browserServer } from './browser-server.mjs';
+
+let origin;
+browserServer('lifecycle', url => { origin = url; });
+
 async function fixture(path){const r=await fetch(origin+'/__fixture__/'+path);expect(r.ok,await r.text()).toBeTruthy();}
 const steps=['Prepare','Pause reviews','Back up','Update','Check','Resume'];
 async function current(page){return page.locator('[aria-current="step"]');}

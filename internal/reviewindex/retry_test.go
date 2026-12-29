@@ -14,6 +14,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestNormalizeECSRetryAttribution(t *testing.T) {
@@ -130,7 +131,7 @@ func TestNormalizeECSRetryAttribution(t *testing.T) {
 				terminal := w.event(types.HistoryEventTypeTaskSucceeded, previous)
 				request := normalizeFixture(t, s, i, work)
 				if tc.resultTask != "" {
-					result, err := manifests.DecodeNormalizeResult(storedBytes(t, s, key))
+					result, err := testevidence.ReadGzip[manifests.NormalizeResult](storedBytes(t, s, key))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -215,7 +216,7 @@ func TestNormalizeRetryConflictsWithAnotherSchedulesLaunchEvidence(t *testing.T)
 
 	task := taskARN(21)
 	museKey := runKey(i.RunID, manifests.NormalizeResultPath(muse.ReviewerKey(), i.ConsolidationAttemptID))
-	result, err := manifests.DecodeNormalizeResult(storedBytes(t, s, museKey))
+	result, err := testevidence.ReadGzip[manifests.NormalizeResult](storedBytes(t, s, museKey))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +272,7 @@ func TestConsolidateECSRetryMatchesTaskTiming(t *testing.T) {
 	i := completeRun(t, s)
 	task := taskARN(30)
 	key := runKey(i.RunID, manifests.ConsolidateResultPath(i.ConsolidationAttemptID))
-	result, err := manifests.DecodeConsolidateResult(storedBytes(t, s, key))
+	result, err := testevidence.ReadGzip[manifests.ConsolidateResult](storedBytes(t, s, key))
 	if err != nil {
 		t.Fatal(err)
 	}

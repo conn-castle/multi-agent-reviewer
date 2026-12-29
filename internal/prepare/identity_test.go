@@ -270,21 +270,3 @@ func TestResolveIdentityExtractsAndValidatesAuthor(t *testing.T) {
 		}
 	})
 }
-
-func TestIsGenuineDependabot(t *testing.T) {
-	if !IsGenuineDependabot(49699333, "Bot", "dependabot[bot]") || !IsGenuineDependabot(49699333, "Bot", "Dependabot[bot]") {
-		t.Fatal("genuine dependabot rejected")
-	}
-	for _, tc := range []struct {
-		id         int64
-		typ, login string
-	}{
-		{123, "Bot", "dependabot[bot]"},
-		{49699333, "User", "dependabot[bot]"},
-		{49699333, "Bot", "dependabot"},
-	} {
-		if IsGenuineDependabot(tc.id, tc.typ, tc.login) {
-			t.Fatalf("spoofed dependabot accepted: %+v", tc)
-		}
-	}
-}

@@ -22,7 +22,7 @@ const museUsageChild = "22345678-1234-1234-1234-123456789abc"
 // Exercise accounting through the native process/evidence boundary, including
 // session discovery, record screening, final drain and persisted index totals.
 func TestMuseUsageEvidence(t *testing.T) {
-	for _, mode := range []string{"complete", "missing child", "missing usage", "missing counter", "unfinished call", "duplicate", "conflict", "overflow", "redacted", "capture gap", "workflow child", "missing workflow child", "missing lifecycle child", "redacted child link", "invalid child link", "unreconciled", "child summary", "child summary before completion", "unfinished parent with child summary", "child summary with child records", "invalid summary owner", "same-session owner", "child owner parent session", "unknown per-call owner", "malformed main owner", "workflow child registration before", "workflow child registration after", "workflow child registration missing", "workflow child registration unrelated", "workflow owner parent stream"} {
+	for _, mode := range []string{"complete", "missing child", "missing usage", "missing counter", "unfinished call", "duplicate", "conflict", "overflow", "redacted", "capture gap", "gap before session", "workflow child", "missing workflow child", "missing lifecycle child", "redacted child link", "invalid child link", "unreconciled", "child summary", "child summary before completion", "unfinished parent with child summary", "child summary with child records", "invalid summary owner", "same-session owner", "child owner parent session", "unknown per-call owner", "malformed main owner", "workflow child registration before", "workflow child registration after", "workflow child registration missing", "workflow child registration unrelated", "workflow owner parent stream"} {
 		t.Run(mode, func(t *testing.T) {
 			home, output := t.TempDir(), t.TempDir()
 			childSession := museUsageChild
@@ -177,6 +177,12 @@ func TestMuseUsageEvidence(t *testing.T) {
 				spec.Evidence.Model, spec.Evidence.Reasoning = "fixture-model", "high"
 				spec.Evidence.Sealed = &SealedCaptureConfig{Identity: testCaptureIdentity(), Result: &sealed}
 			}
+			if mode == "gap before session" {
+				// A UUID directory sorts before session.jsonl in the same thread.
+				if err := os.Symlink(home, filepath.Join(filepath.Dir(path), childSession)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if mode == "capture gap" {
 				// The unsafe sibling sorts after the real session, so discovery
 				// admits that session before the gap disables further discovery.
@@ -203,7 +209,7 @@ func TestMuseUsageEvidence(t *testing.T) {
 			switch mode {
 			case "missing child", "capture gap", "missing workflow child", "missing lifecycle child", "redacted child link", "child summary", "child summary before completion":
 				want = "partial"
-			case "missing usage", "redacted", "unfinished call", "unreconciled", "unfinished parent with child summary":
+			case "gap before session", "missing usage", "redacted", "unfinished call", "unreconciled", "unfinished parent with child summary":
 				want = "unavailable"
 			case "workflow child registration missing", "workflow child registration unrelated", "workflow owner parent stream", "conflict", "overflow", "missing counter", "invalid child link", "invalid summary owner", "child owner parent session", "unknown per-call owner", "malformed main owner":
 				want = "invalid"
@@ -248,7 +254,7 @@ func TestMuseUsageEvidence(t *testing.T) {
 			if reason != "" && !containsArg(u.Reasons, reason) || mode == "unreconciled" && (u.Observed != nil || u.RequestCount != 0) {
 				t.Fatalf("usage=%+v; want reason %s", u, reason)
 			}
-			if mode == "capture gap" && (index.Complete || len(index.Gaps) == 0 || !containsArg(u.Reasons, "capture_incomplete")) {
+			if (mode == "capture gap" || mode == "gap before session") && (index.Complete || len(index.Gaps) == 0 || !containsArg(u.Reasons, "capture_incomplete")) {
 				t.Fatalf("unsafe discovery did not preserve an explicit capture gap: complete=%v gaps=%v usage=%+v", index.Complete, index.Gaps, u)
 			}
 			n := int64(1)

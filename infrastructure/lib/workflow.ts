@@ -13,6 +13,7 @@ import * as sfn from "aws-cdk-lib/aws-stepfunctions";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
+import { grantEcsRunTaskSync } from "./iam";
 import { GoFunction, type LambdaPackage } from "./lambda-code";
 import { reviewRecorder } from "./recorder";
 import type { ImageTarget } from "./stack";
@@ -961,43 +962,15 @@ function stateMachine(
   const role = new iam.Role(scope, `${id}Role`, {
     assumedBy: new iam.ServicePrincipal("states.amazonaws.com"),
   });
-  const defs = [
-    opts.prepare.definition,
-    opts.normalization.definition,
-    opts.consolidation.definition,
-    opts.publish.definition,
-    ...Object.values(opts.reviewTasks).map((task) => task.definition),
-    ...Object.values(opts.normalizationTasks ?? {}).map(
-      (task) => task.definition,
-    ),
-    ...Object.values(opts.consolidationTasks ?? {}).map(
-      (task) => task.definition,
-    ),
-  ];
-  for (const def of defs) {
-    def.grantRun(role);
-  }
-  role.addToPrincipalPolicy(
-    new iam.PolicyStatement({
-      actions: ["events:PutTargets", "events:PutRule", "events:DescribeRule"],
-      resources: [
-        cdk.Stack.of(scope).formatArn({
-          service: "events",
-          resource: "rule",
-          resourceName: "StepFunctionsGetEventsForECSTaskRule",
-        }),
-      ],
-    }),
-  );
-  role.addToPrincipalPolicy(
-    new iam.PolicyStatement({
-      actions: ["ecs:DescribeTasks", "ecs:StopTask"],
-      resources: ["*"],
-      conditions: {
-        ArnEquals: { "ecs:cluster": opts.cluster.clusterArn },
-      },
-    }),
-  );
+  grantEcsRunTaskSync(role, opts.cluster, [
+    opts.prepare,
+    opts.normalization,
+    opts.consolidation,
+    opts.publish,
+    ...Object.values(opts.reviewTasks),
+    ...Object.values(opts.normalizationTasks ?? {}),
+    ...Object.values(opts.consolidationTasks ?? {}),
+  ]);
 
   const definition = reviewDefinition(scope, id, opts);
   opts.reporting.grantSendMessages(role);

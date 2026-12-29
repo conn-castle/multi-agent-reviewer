@@ -1,12 +1,13 @@
+import type { TransactWriteItem } from "@aws-sdk/client-dynamodb";
 import {
-  DynamoDBClient,
-  GetItemCommand,
-  QueryCommand,
-  TransactWriteItemsCommand,
-  type AttributeValue,
-  type TransactWriteItem,
-} from "@aws-sdk/client-dynamodb";
-import { randomUUID } from "node:crypto";
+  accountFrom,
+  deleteProfile,
+  putProfile,
+  readWorkspace,
+  revisionUpdate,
+} from "./account-store.ts";
+import { getItem, queryPage, type Item } from "./dynamodb.ts";
+import { VersionedStore, type Lease, type Stored } from "./versioned-store.ts";
 import {
   AccountError,
   accountConflict,
@@ -24,82 +25,8 @@ import type {
   WebhookEventRecord,
 } from "./stripe-types.ts";
 
-type Item = Record<string, AttributeValue>;
-
-export type Stored<T> = {
-  pk: string;
-  sk: string;
-  version: number;
-  data: T;
-};
-
-export type BillingLease = Stored<{ token: string; until: number }> & {
-  afterUnlock: Array<() => Promise<void>>;
-};
-
-const key = (pk: string, sk: string) => ({ pk: { S: pk }, sk: { S: sk } });
-
-function decodeStored<T>(item: Item): Stored<T> {
-  const version = Number(item.version?.N);
-  if (
-    !item.pk?.S ||
-    !item.sk?.S ||
-    !item.data?.S ||
-    !Number.isSafeInteger(version)
-  ) {
-    throw new Error("Invalid billing store record.");
-  }
-  return {
-    pk: item.pk.S,
-    sk: item.sk.S,
-    version,
-    data: JSON.parse(item.data.S) as T,
-  };
-}
-
-function textAttr(item: Item, field: string): string {
-  const value = item[field]?.S;
-  if (value === undefined) throw new Error(`Missing text field: ${field}`);
-  return value;
-}
-
-function numberAttr(item: Item, field: string): number {
-  const value = Number(item[field]?.N);
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`Invalid number field: ${field}`);
-  }
-  return value;
-}
-
-function accountFrom(item: Item): AccountRecord {
-  return {
-    id: textAttr(item, "id"),
-    owner: textAttr(item, "owner"),
-    revision: numberAttr(item, "revision"),
-    createdAt: textAttr(item, "createdAt"),
-  };
-}
-
-function profileFrom(item: Item): GitHubAccount {
-  return {
-    id: numberAttr(item, "id"),
-    login: textAttr(item, "login"),
-    name: item.name?.S ?? null,
-    email: item.email?.S ?? null,
-  };
-}
-
-function isConditionalFailure(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  if (error.name === "ConditionalCheckFailedException") return true;
-  if (error.name !== "TransactionCanceledException") return false;
-  const reasons = (
-    error as Error & { CancellationReasons?: { Code?: string }[] }
-  ).CancellationReasons;
-  return Boolean(
-    reasons?.some((reason) => reason.Code === "ConditionalCheckFailed"),
-  );
-}
+export type { Stored };
+export type BillingLease = Lease & { afterUnlock: Array<() => Promise<void>> };
 
 function billingBusy(): never {
   throw new AccountError(
@@ -110,204 +37,25 @@ function billingBusy(): never {
   );
 }
 
-export class StripeBillingStore {
-  readonly client: DynamoDBClient;
-  readonly table: string;
-  readonly now: () => number;
-
-  constructor(
-    client: DynamoDBClient,
-    table: string,
-    now: () => number = Date.now,
-  ) {
-    this.client = client;
-    this.table = table;
-    this.now = now;
-  }
-
-  private async getItem(pk: string, sk: string): Promise<Item | undefined> {
-    const result = await this.client.send(
-      new GetItemCommand({
-        TableName: this.table,
-        Key: key(pk, sk),
-        ConsistentRead: true,
-      }),
-    );
-    return result.Item;
-  }
-
-  async getStored<T>(pk: string, sk = "value"): Promise<Stored<T> | null> {
-    const item = await this.getItem(pk, sk);
-    return item ? decodeStored<T>(item) : null;
-  }
-
-  async listStored<T>(
-    pk: string,
-    prefix = "",
-    limit?: number,
-  ): Promise<Stored<T>[]> {
-    const records: Stored<T>[] = [];
-    let cursor: Item | undefined;
-    do {
-      const page = await this.client.send(
-        new QueryCommand({
-          TableName: this.table,
-          ConsistentRead: true,
-          KeyConditionExpression:
-            "pk = :pk" + (prefix ? " AND begins_with(sk, :prefix)" : ""),
-          ExpressionAttributeValues: {
-            ":pk": { S: pk },
-            ...(prefix ? { ":prefix": { S: prefix } } : {}),
-          },
-          Limit: limit ? limit - records.length : 100,
-          ExclusiveStartKey: cursor,
-        }),
-      );
-      records.push(...(page.Items ?? []).map((item) => decodeStored<T>(item)));
-      cursor = page.LastEvaluatedKey;
-    } while (cursor && (!limit || records.length < limit));
-    return records;
-  }
-
-  private leaseConditionCheck(lease: BillingLease): TransactWriteItem {
-    return {
-      ConditionCheck: {
-        TableName: this.table,
-        Key: key(lease.pk, lease.sk),
-        ConditionExpression: "#data = :data AND leaseUntil > :now",
-        ExpressionAttributeNames: { "#data": "data" },
-        ExpressionAttributeValues: {
-          ":data": { S: JSON.stringify(lease.data) },
-          ":now": { N: String(this.now()) },
-        },
-      },
-    };
-  }
-
-  private versionedPut<T>(
-    pk: string,
-    sk: string,
-    data: T,
-    before: Stored<T> | null,
-    extraAttrs: Record<string, AttributeValue> = {},
-  ): TransactWriteItem {
-    return {
-      Put: {
-        TableName: this.table,
-        ConditionExpression: before
-          ? "version = :version"
-          : "attribute_not_exists(pk)",
-        ...(before
-          ? {
-              ExpressionAttributeValues: {
-                ":version": { N: String(before.version) },
-              },
-            }
-          : {}),
-        Item: {
-          ...key(pk, sk),
-          version: { N: String((before?.version ?? -1) + 1) },
-          data: { S: JSON.stringify(data) },
-          ...extraAttrs,
-        },
-      },
-    };
-  }
-
-  private versionedDelete<T>(
-    pk: string,
-    sk: string,
-    before: Stored<T>,
-  ): TransactWriteItem {
-    return {
-      Delete: {
-        TableName: this.table,
-        Key: key(pk, sk),
-        ConditionExpression: "version = :version",
-        ExpressionAttributeValues: {
-          ":version": { N: String(before.version) },
-        },
-      },
-    };
-  }
-
-  private async transact(
-    items: TransactWriteItem[],
-    lease?: BillingLease,
-    onConflict: () => never = accountConflict,
-  ) {
-    try {
-      await this.client.send(
-        new TransactWriteItemsCommand({
-          ClientRequestToken: randomUUID(),
-          TransactItems: [
-            ...(lease ? [this.leaseConditionCheck(lease)] : []),
-            ...items,
-          ],
-        }),
-      );
-    } catch (error) {
-      if (isConditionalFailure(error)) onConflict();
-      throw error;
-    }
-  }
+export class StripeBillingStore extends VersionedStore {
+  protected readonly invalidRecord = "Invalid billing store record.";
+  protected readonly onConflict = accountConflict;
 
   async withBillingLock<T>(
     accountId: string,
     run: (lease: BillingLease) => Promise<T>,
   ): Promise<T> {
-    const pk = `billing-lock/${accountId}`;
-    const previous = await this.getStored<{ token: string; until: number }>(pk);
-    const nowMs = this.now();
-    if (previous && previous.data.until > nowMs) billingBusy();
-
-    const leaseData = { token: randomUUID(), until: nowMs + 120_000 };
-    const lease: BillingLease = {
-      pk,
-      sk: "value",
-      version: (previous?.version ?? -1) + 1,
-      data: leaseData,
-      afterUnlock: [],
-    };
-
+    const afterUnlock: BillingLease["afterUnlock"] = [];
     try {
-      await this.transact(
-        [
-          this.versionedPut(pk, "value", leaseData, previous, {
-            leaseUntil: { N: String(leaseData.until) },
-          }),
-        ],
-        undefined,
+      return await this.withLease(
+        `billing-lock/${accountId}`,
+        this.now,
         billingBusy,
+        "billing_lock_release_failed",
+        (lease) => run({ ...lease, afterUnlock }),
       );
-    } catch (error) {
-      if (error instanceof AccountError && error.status === 429) throw error;
-      throw error;
-    }
-
-    try {
-      return await run(lease);
     } finally {
-      try {
-        const released = { ...leaseData, until: 0 };
-        await this.transact([
-          this.versionedPut(pk, "value", released, lease, {
-            leaseUntil: { N: "0" },
-          }),
-        ]);
-      } catch (error) {
-        if (!(error instanceof AccountError && error.status === 409)) {
-          console.error(
-            JSON.stringify({
-              level: "error",
-              event: "billing_lock_release_failed",
-              lease_expires_at: new Date(lease.data.until).toISOString(),
-              ...licenseFailureDetails(error),
-            }),
-          );
-        }
-      }
-      for (const callback of lease.afterUnlock) {
+      for (const callback of afterUnlock) {
         try {
           await callback();
         } catch (error) {
@@ -323,58 +71,26 @@ export class StripeBillingStore {
     }
   }
 
-  async assertLeaseHeld(lease: BillingLease): Promise<void> {
-    const current = await this.getStored<{ token: string; until: number }>(
-      lease.pk,
-    );
-    if (
-      !current ||
-      current.data.token !== lease.data.token ||
-      lease.data.until - this.now() < 10_000
-    ) {
-      billingBusy();
-    }
+  assertLeaseHeld(lease: BillingLease) {
+    return this.checkLease(lease, 10_000, billingBusy);
   }
 
   async getAccount(accountId: string): Promise<AccountRecord> {
-    const item = await this.getItem(`account/${accountId}`, "account");
+    const item = await getItem(
+      this.client,
+      this.table,
+      `account/${accountId}`,
+      "account",
+    );
     if (!item) {
       throw new Error("The licensing account record is missing.");
     }
-    return accountFrom(item);
+    return accountFrom(item, "billing");
   }
 
-  async getWorkspaceByAccountId(accountId: string): Promise<{
-    account: AccountRecord;
-    github: GitHubAccount[];
-  }> {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const account = await this.getAccount(accountId);
-      const github: GitHubAccount[] = [];
-      let cursor: Item | undefined;
-      do {
-        const page = await this.client.send(
-          new QueryCommand({
-            TableName: this.table,
-            ConsistentRead: true,
-            KeyConditionExpression: "pk = :pk AND begins_with(sk, :prefix)",
-            ExpressionAttributeValues: {
-              ":pk": { S: `account/${accountId}` },
-              ":prefix": { S: "github/" },
-            },
-            ExclusiveStartKey: cursor,
-          }),
-        );
-        github.push(...(page.Items ?? []).map(profileFrom));
-        cursor = page.LastEvaluatedKey;
-      } while (cursor);
-      const latest = await this.getAccount(accountId);
-      if (latest.revision === account.revision) {
-        github.sort((a, b) => a.login.localeCompare(b.login));
-        return { account, github };
-      }
-    }
-    return accountConflict();
+  getWorkspaceByAccountId(accountId: string) {
+    const load = () => this.getAccount(accountId);
+    return readWorkspace(this.client, this.table, "billing", load, load);
   }
 
   async getTrial(accountId: string): Promise<AccountTrial> {
@@ -561,7 +277,7 @@ export class StripeBillingStore {
       op.status === "succeeded" ||
       op.status === "failed" ||
       op.status === "expired";
-    const extra: Record<string, AttributeValue> = terminal
+    const extra: Item = terminal
       ? {
           expiresAt: {
             N: String(Math.ceil((op.updatedAtMs + 90 * 86_400_000) / 1000)),
@@ -716,51 +432,10 @@ export class StripeBillingStore {
     deletePendingSeat?: Stored<PendingSeatRecord>;
   }): Promise<Stored<AccountBillingRecord>> {
     const items: TransactWriteItem[] = [
-      {
-        Update: {
-          TableName: this.table,
-          Key: key(`account/${params.account.id}`, "account"),
-          ConditionExpression: "#owner = :owner AND revision = :revision",
-          UpdateExpression: "SET revision = revision + :one",
-          ExpressionAttributeNames: { "#owner": "owner" },
-          ExpressionAttributeValues: {
-            ":owner": { S: params.account.owner },
-            ":revision": { N: String(params.account.revision) },
-            ":one": { N: "1" },
-          },
-        },
-      },
+      revisionUpdate(this.table, params.account),
       params.mode === "add"
-        ? {
-            Put: {
-              TableName: this.table,
-              ConditionExpression: "attribute_not_exists(pk)",
-              Item: {
-                ...key(
-                  `account/${params.account.id}`,
-                  `github/${params.githubAccount.id}`,
-                ),
-                id: { N: String(params.githubAccount.id) },
-                login: { S: params.githubAccount.login },
-                ...(params.githubAccount.name === null
-                  ? {}
-                  : { name: { S: params.githubAccount.name } }),
-                ...(params.githubAccount.email === null
-                  ? {}
-                  : { email: { S: params.githubAccount.email } }),
-              },
-            },
-          }
-        : {
-            Delete: {
-              TableName: this.table,
-              Key: key(
-                `account/${params.account.id}`,
-                `github/${params.githubAccount.id}`,
-              ),
-              ConditionExpression: "attribute_exists(pk)",
-            },
-          },
+        ? putProfile(this.table, params.account.id, params.githubAccount)
+        : deleteProfile(this.table, params.account.id, params.githubAccount.id),
       this.versionedPut(
         `account/${params.billing.accountId}`,
         "billing",
@@ -894,40 +569,18 @@ export class StripeBillingStore {
       if (!promo.alreadySelected) {
         if (!bumpedRevision) {
           currentAccount = promo.account;
-          items.push({
-            Update: {
-              TableName: this.table,
-              Key: key(`account/${promo.account.id}`, "account"),
-              ConditionExpression: "#owner = :owner AND revision = :revision",
-              UpdateExpression: "SET revision = revision + :one",
-              ExpressionAttributeNames: { "#owner": "owner" },
-              ExpressionAttributeValues: {
-                ":owner": { S: promo.account.owner },
-                ":revision": { N: String(promo.account.revision) },
-                ":one": { N: "1" },
-              },
-            },
-          });
+          items.push(revisionUpdate(this.table, promo.account));
           bumpedRevision = true;
         } else if (currentAccount && currentAccount.id !== promo.account.id) {
           throw new Error("Cross-account seat promotion is not allowed.");
         }
-        const profile = promo.pending.data.githubAccount;
-        items.push({
-          Put: {
-            TableName: this.table,
-            ConditionExpression: "attribute_not_exists(pk)",
-            Item: {
-              ...key(`account/${promo.account.id}`, `github/${profile.id}`),
-              id: { N: String(profile.id) },
-              login: { S: profile.login },
-              ...(profile.name === null ? {} : { name: { S: profile.name } }),
-              ...(profile.email === null
-                ? {}
-                : { email: { S: profile.email } }),
-            },
-          },
-        });
+        items.push(
+          putProfile(
+            this.table,
+            promo.account.id,
+            promo.pending.data.githubAccount,
+          ),
+        );
       }
       items.push(
         this.versionedDelete(promo.pending.pk, promo.pending.sk, promo.pending),
@@ -1094,24 +747,18 @@ export class StripeBillingStore {
 
   async listActiveBillingPage(options?: {
     limit?: number;
-    cursor?: Record<string, AttributeValue>;
+    cursor?: Item;
   }): Promise<{
     items: Stored<ActiveBillingEntry>[];
-    nextCursor?: Record<string, AttributeValue>;
+    nextCursor?: Item;
   }> {
-    const page = await this.client.send(
-      new QueryCommand({
-        TableName: this.table,
-        ConsistentRead: true,
-        KeyConditionExpression: "pk = :pk",
-        ExpressionAttributeValues: { ":pk": { S: "billing-active" } },
-        Limit: options?.limit ?? 100,
-        ExclusiveStartKey: options?.cursor,
-      }),
-    );
+    const page = await queryPage(this.client, this.table, "billing-active", {
+      limit: options?.limit ?? 100,
+      cursor: options?.cursor,
+    });
     return {
       items: (page.Items ?? []).map((item) =>
-        decodeStored<ActiveBillingEntry>(item),
+        this.decodeStored<ActiveBillingEntry>(item),
       ),
       nextCursor: page.LastEvaluatedKey,
     };

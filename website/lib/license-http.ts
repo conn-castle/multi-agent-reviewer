@@ -1,3 +1,4 @@
+import { readBoundedBody } from "./request-body.ts";
 import {
   isDashboardURL,
   isInstalledGitHubAccount,
@@ -39,37 +40,12 @@ const bad = (): never =>
     "The request is incomplete or contains unsupported information.",
   );
 async function bytes(request: Request, maximum = 4096) {
-  if (!request.body) return Buffer.alloc(0);
-  const reader = request.body!.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0,
-    timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    void reader.cancel();
-  }, 10_000);
-  try {
-    while (true) {
-      const result = await reader.read();
-      if (timedOut)
-        reject(
-          408,
-          "request_timeout",
-          "The request body took too long to arrive.",
-        );
-      if (result.done) break;
-      length += result.value.length;
-      if (length > maximum) {
-        await reader.cancel();
-        reject(413, "request_too_large", "The request is too large.");
-      }
-      chunks.push(result.value);
-    }
-  } finally {
-    clearTimeout(timer);
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks);
+  const body = await readBoundedBody(request, maximum, 10_000);
+  if (body === 408)
+    reject(408, "request_timeout", "The request body took too long to arrive.");
+  if (body === 413)
+    reject(413, "request_too_large", "The request is too large.");
+  return body;
 }
 export async function data(
   request: Request,

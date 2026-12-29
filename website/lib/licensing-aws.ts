@@ -1,4 +1,5 @@
-import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { awsOptions, memoizeDynamo } from "./aws-clients.ts";
+import type { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { KMSClient, EncryptCommand, DecryptCommand } from "@aws-sdk/client-kms";
 import { authenticationConfigured } from "./auth.ts";
 import { accountStore } from "./account-store.ts";
@@ -8,6 +9,7 @@ import { billingLicenseForAccount } from "./stripe-aws.ts";
 import {
   Licensing,
   scopes,
+  type Delivery,
   type Keys,
   type Link,
   type ProviderKey,
@@ -186,34 +188,53 @@ export class ClerkKeys implements Keys {
   }
 }
 
-let awsClients:
-  | {
-      key: string;
-      db: DynamoDBClient;
-      kms: KMSClient;
-    }
-  | undefined;
+const licensingClients = memoizeDynamo<{
+  db: DynamoDBClient;
+  kms: KMSClient;
+}>();
 
 function clients(region: string) {
-  const key = JSON.stringify([
+  return licensingClients(
     region,
-    process.env.AWS_ENDPOINT_URL ?? "",
-    process.env.AWS_ENDPOINT_URL_DYNAMODB ?? "",
     process.env.AWS_ENDPOINT_URL_KMS ?? "",
-  ]);
-  if (!awsClients || awsClients.key !== key) {
-    const options = {
-      region,
-      maxAttempts: 2,
-      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-    };
-    awsClients = {
-      key,
-      db: new DynamoDBClient(options),
-      kms: new KMSClient(options),
-    };
-  }
-  return awsClients;
+    (db) => ({
+      db,
+      kms: new KMSClient(awsOptions(region)),
+    }),
+  );
+}
+
+function kmsDelivery(
+  kms: KMSClient,
+  keyId: string,
+  context: (id: string) => Record<string, string>,
+  encryptError: string,
+  decryptError: string,
+): Delivery {
+  return {
+    async encrypt(secret, id) {
+      const result = await kms.send(
+        new EncryptCommand({
+          KeyId: keyId,
+          Plaintext: Buffer.from(secret),
+          EncryptionContext: context(id),
+        }),
+      );
+      if (!result.CiphertextBlob) throw new Error(encryptError);
+      return Buffer.from(result.CiphertextBlob).toString("base64");
+    },
+    async decrypt(encrypted, id) {
+      const result = await kms.send(
+        new DecryptCommand({
+          KeyId: keyId,
+          CiphertextBlob: Buffer.from(encrypted, "base64"),
+          EncryptionContext: context(id),
+        }),
+      );
+      if (!result.Plaintext) throw new Error(decryptError);
+      return Buffer.from(result.Plaintext).toString();
+    },
+  };
 }
 
 let service: { key: string; value: Licensing } | undefined;
@@ -233,38 +254,19 @@ export async function licensing() {
     process.env.CLERK_SECRET_KEY ?? "",
   ]);
   if (service && service.key === key) return service.value;
-  const kms = aws.kms;
+  const { db, kms } = aws.value;
   service = {
     key,
     value: new Licensing({
-      store: new LicenseStore(aws.db, table),
+      store: new LicenseStore(db, table),
       keys: new ClerkKeys(process.env.CLERK_SECRET_KEY!),
-      delivery: {
-        async encrypt(secret, link) {
-          const result = await kms.send(
-            new EncryptCommand({
-              KeyId: keyId,
-              Plaintext: Buffer.from(secret),
-              EncryptionContext: { purpose: "mar-installation-delivery", link },
-            }),
-          );
-          if (!result.CiphertextBlob)
-            throw new Error("KMS did not encrypt installation delivery.");
-          return Buffer.from(result.CiphertextBlob).toString("base64");
-        },
-        async decrypt(encrypted, link) {
-          const result = await kms.send(
-            new DecryptCommand({
-              KeyId: keyId,
-              CiphertextBlob: Buffer.from(encrypted, "base64"),
-              EncryptionContext: { purpose: "mar-installation-delivery", link },
-            }),
-          );
-          if (!result.Plaintext)
-            throw new Error("KMS did not decrypt installation delivery.");
-          return Buffer.from(result.Plaintext).toString();
-        },
-      },
+      delivery: kmsDelivery(
+        kms,
+        keyId,
+        (link) => ({ purpose: "mar-installation-delivery", link }),
+        "KMS did not encrypt installation delivery.",
+        "KMS did not decrypt installation delivery.",
+      ),
       account: (id) => accountStore().account(id),
       billing: billingLicenseForAccount,
       onTrialStarted: (accountId) =>
@@ -305,38 +307,19 @@ export async function downloadRenewals() {
   const { DownloadRenewals } = await import("./download-renewal.ts");
   const { installationDownloads } =
     await import("./installation-downloads-aws.ts");
-  const kms = aws.kms;
+  const { db, kms } = aws.value;
   renewals = {
     key,
     value: new DownloadRenewals(
-      new LicenseStore(aws.db, table),
+      new LicenseStore(db, table),
       installationDownloads(),
-      {
-        async encrypt(secret, request) {
-          const result = await kms.send(
-            new EncryptCommand({
-              KeyId: keyId,
-              Plaintext: Buffer.from(secret),
-              EncryptionContext: { purpose: "mar-download-renewal", request },
-            }),
-          );
-          if (!result.CiphertextBlob)
-            throw new Error("Download delivery encryption failed.");
-          return Buffer.from(result.CiphertextBlob).toString("base64");
-        },
-        async decrypt(secret, request) {
-          const result = await kms.send(
-            new DecryptCommand({
-              KeyId: keyId,
-              CiphertextBlob: Buffer.from(secret, "base64"),
-              EncryptionContext: { purpose: "mar-download-renewal", request },
-            }),
-          );
-          if (!result.Plaintext)
-            throw new Error("Download delivery decryption failed.");
-          return Buffer.from(result.Plaintext).toString();
-        },
-      },
+      kmsDelivery(
+        kms,
+        keyId,
+        (request) => ({ purpose: "mar-download-renewal", request }),
+        "Download delivery encryption failed.",
+        "Download delivery decryption failed.",
+      ),
     ),
   };
   return renewals.value;

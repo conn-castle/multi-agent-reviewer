@@ -12,6 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestSealedInventoryReadAndIssueOnce(t *testing.T) {
@@ -69,15 +70,13 @@ func TestFindingsProjectionDoesNotRetainCallLogs(t *testing.T) {
 	_, inputHash := artifacts.HashBytes([]byte("fixture input"))
 	for _, op := range []findings.Operation{findings.OpNormalize, findings.OpConsolidate} {
 		t.Run(string(op), func(t *testing.T) {
-			log, err := findings.EncodeCallLog([]findings.CallRecord{{
+			log := testevidence.IndentedJSON(t, []findings.CallRecord{{
 				Agent: "codex", Operation: string(op), Sequence: 1, Input: "fixture input", InputSHA256: inputHash,
 			}})
-			if err != nil {
-				t.Fatal(err)
-			}
 			size, sum := artifacts.HashBytes(log)
 			pin := &manifests.RetainedObject{Path: "call-log", SizeBytes: size, SHA256: sum}
 			var body []byte
+			var err error
 			var a attempt
 			if op == findings.OpNormalize {
 				m := manifests.NormalizationAttempt{SchemaVersion: manifests.NormalizationAttemptSchema, RunID: run,
