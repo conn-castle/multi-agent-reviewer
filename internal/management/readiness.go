@@ -14,6 +14,11 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
+type Repository = githubonboarding.Repository
+type InstallationStatus = githubonboarding.InstallationStatus
+
+const MaxListedRepositories = githubonboarding.MaxListedRepositories
+
 func reviewAccount(s InstallationStatus, checkFailed bool) string {
 	if s.Disconnected {
 		return "GitHub App disconnected"
@@ -249,8 +254,7 @@ func (h Handler) readinessProviders(ctx context.Context, p *workspaceReadiness) 
 // carry GitHub or SDK text.
 func readinessMessage(summary string, err error) string {
 	action := "Retry shortly; if it persists, ask your AWS operator to inspect the management logs."
-	var state *githubonboarding.Error
-	if errors.As(err, &state) {
+	if state, ok := errors.AsType[*githubonboarding.Error](err); ok {
 		action = state.ReadinessAction()
 	}
 	var authored reviewer.AuthoredFailure
@@ -263,8 +267,8 @@ func readinessMessage(summary string, err error) string {
 
 // listNotReady records a verified installation whose repository list is not
 // fully usable: no repository chosen, a list the check ran out of time to
-// finish, or one longer than githubonboarding.MaxListedRepositories. Each waits
-// on a choice or a reload, not on the operator (WARN).
+// finish, or one longer than MaxListedRepositories. Each waits on a choice
+// or a reload, not on the operator (WARN).
 func listNotReady(ctx context.Context, readinessReason string, status InstallationStatus) {
 	slog.WarnContext(ctx, "management_readiness_not_ready", "reason", "readiness_github", "readiness_reason", readinessReason, "response_status", 200,
 		"repositories_listed", len(status.Repositories), "repositories_total", status.Total)

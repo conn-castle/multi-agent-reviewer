@@ -33,7 +33,7 @@ type lifecycleOutput struct {
 	Replay           string `json:"replay"`
 }
 
-func readLifecycle(ctx context.Context, p managementconfig.Parameters) (lifecycleOutput, error) {
+func readLifecycle(ctx context.Context, p management.Parameters) (lifecycleOutput, error) {
 	var out lifecycleOutput
 	value, e := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/lifecycle/outputs")})
 	if e != nil {
@@ -51,7 +51,7 @@ func readLifecycle(ctx context.Context, p managementconfig.Parameters) (lifecycl
 // A new binding has admission closed and writers open. With ready true, it
 // completes setup from the confirmed schema receipt and sets both gates open.
 // Completed bindings are only validated.
-func BindLifecycle(ctx context.Context, cfg aws.Config, p managementconfig.Parameters, b install.Bundle, ready bool) error {
+func BindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters, b install.Bundle, ready bool) error {
 	controls, e := readLifecycle(ctx, p)
 	if e != nil {
 		return e
@@ -156,7 +156,7 @@ func BindLifecycle(ctx context.Context, cfg aws.Config, p managementconfig.Param
 			return e
 		}
 	}
-	record := lifecycleruntime.OAuth{ConfigParameter: managementconfig.ConfigParameter, Config: managementconfig.Config{Owner: oauth.Owner}, Origin: binding.Origin, Generation: oauth.Generation}
+	record := lifecycleruntime.OAuth{ConfigParameter: managementconfig.ConfigParameter, Config: management.Config{Owner: oauth.Owner}, Origin: binding.Origin, Generation: oauth.Generation}
 	raw, _ := json.Marshal(record)
 	_, e = p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String("/multi-agent-reviewer/lifecycle/oauth"), Value: aws.String(string(raw)), Type: st.ParameterTypeSecureString, Overwrite: aws.Bool(false)})
 	var exists *st.ParameterAlreadyExists
@@ -187,7 +187,7 @@ func stackID(ctx context.Context, cfn *cloudformation.Client, name string) (stri
 	return id, nil
 }
 
-func reportLifecycle(ctx context.Context, cfg aws.Config, p managementconfig.Parameters, connection *management.LicenseConnection) error {
+func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters, connection *management.LicenseConnection) error {
 	controls, e := readLifecycle(ctx, p)
 	if e != nil {
 		return e

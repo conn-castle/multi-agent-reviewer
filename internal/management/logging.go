@@ -55,8 +55,7 @@ func managementReason(err error) (string, bool) {
 	if errors.As(err, &e) && e.reason != "" {
 		return e.reason, true
 	}
-	var config *managementconfig.Error
-	if errors.As(err, &config) {
+	if config, ok := errors.AsType[*managementconfig.Error](err); ok {
 		return config.Reason, true
 	}
 	var g *GitHubError
@@ -127,12 +126,12 @@ func failureAttrs(fallback string, err error) []any {
 		if code := logctx.Token(g.OAuthError); code != "" {
 			attrs = append(attrs, "github_error", code)
 		}
-	} else if operation, status, requestID, ok := githubCallOf(err); ok {
-		attrs = append(attrs, "github_operation", operation)
-		if status > 0 {
-			attrs = append(attrs, "github_status", status)
+	} else if call, ok := errors.AsType[*githubonboarding.Error](err); ok && call.Operation != "" {
+		attrs = append(attrs, "github_operation", call.Operation)
+		if call.HTTPStatus > 0 {
+			attrs = append(attrs, "github_status", call.HTTPStatus)
 		}
-		if id := logctx.Token(requestID); id != "" {
+		if id := logctx.Token(call.GitHubRequestID); id != "" {
 			attrs = append(attrs, "github_request_id", id)
 		}
 	}
@@ -174,8 +173,8 @@ func operationFailed(ctx context.Context, status int, fallback string, err error
 // a state that needs an operator stays one Error and this record, at Info,
 // only ties it to the page.
 func readinessFailed(ctx context.Context, status int, fallback string, err error, attrs ...any) {
-	var state *githubonboarding.Error
-	if !errors.As(err, &state) {
+	state, ok := errors.AsType[*githubonboarding.Error](err)
+	if !ok {
 		operationFailed(ctx, status, fallback, err, attrs...)
 		return
 	}

@@ -1155,7 +1155,7 @@ func TestRepositoryListReadinessStatesAreLoggedAndNamed(t *testing.T) {
 	}{
 		{"no repositories", "no_repositories", "Choose at least one repository for the GitHub App.", "", InstallationStatus{}},
 		{"list incomplete", "list_incomplete", "1 repository loaded; reload to finish the list", "", InstallationStatus{Repositories: listed, Total: 2, Incomplete: true}},
-		{"list truncated", "list_truncated", fmt.Sprintf("1500 repositories authorized; this page lists only the first %d", githubonboarding.MaxListedRepositories), "reload", InstallationStatus{Repositories: make([]Repository, githubonboarding.MaxListedRepositories), Total: 1500, Incomplete: true, Truncated: true}},
+		{"list truncated", "list_truncated", fmt.Sprintf("1500 repositories authorized; this page lists only the first %d", MaxListedRepositories), "reload", InstallationStatus{Repositories: make([]Repository, MaxListedRepositories), Total: 1500, Incomplete: true, Truncated: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _ := connectionFixture(t)
@@ -1196,7 +1196,7 @@ func TestSettingsForATruncatedRepositoryListNameTheLimit(t *testing.T) {
 	}
 	owner := f.login(t)
 	page := f.request("GET", "/settings", nil, owner)
-	if !strings.Contains(html.UnescapeString(page.Body.String()), fmt.Sprintf("can access more repositories than this page lists (%d)", githubonboarding.MaxListedRepositories)) {
+	if !strings.Contains(html.UnescapeString(page.Body.String()), fmt.Sprintf("can access more repositories than this page lists (%d)", MaxListedRepositories)) {
 		t.Fatalf("settings page lacks the list limit notice:\n%s", page.Body.String())
 	}
 	token := csrf(t, page)
@@ -1210,10 +1210,10 @@ func TestSettingsForATruncatedRepositoryListNameTheLimit(t *testing.T) {
 		logs := captureLogs(t)
 		w := f.request(tc.method, tc.path, tc.form, owner)
 		body := html.UnescapeString(w.Body.String())
-		if w.Code != 503 || !strings.Contains(body, fmt.Sprintf("more than %d repositories", githubonboarding.MaxListedRepositories)) || strings.Contains(body, "Retry shortly") {
+		if w.Code != 503 || !strings.Contains(body, fmt.Sprintf("more than %d repositories", MaxListedRepositories)) || strings.Contains(body, "Retry shortly") {
 			t.Fatalf("%s %s: %d\n%s", tc.method, tc.path, w.Code, body)
 		}
-		assertFields(t, logs.find("management_readiness_not_ready", "repository_list_truncated"), map[string]any{"level": "WARN", "readiness_reason": "list_truncated", "response_status": 503, "action": tc.action, "max_listed_repositories": githubonboarding.MaxListedRepositories})
+		assertFields(t, logs.find("management_readiness_not_ready", "repository_list_truncated"), map[string]any{"level": "WARN", "readiness_reason": "list_truncated", "response_status": 503, "action": tc.action, "max_listed_repositories": MaxListedRepositories})
 		logs.none("management_operation_failed")
 	}
 	if store.saves != 0 {

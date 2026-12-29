@@ -33,22 +33,15 @@ type InstallationBuild struct {
 	Requested int64  `json:"requested"`
 }
 
-// SavedBuild is a stored build and the exact stored value that guards its
-// replacement. Build is nil when the record holds none.
-type SavedBuild struct {
-	Build  *InstallationBuild
-	Stored string
-}
-
 // ErrBuildExists reports that another request saved its build first.
 var ErrBuildExists = errors.New("installation build already exists")
 
-// BuildStore keeps the latest build of each release and phase. LoadBuild
-// returns managementconfig.ErrMissing when there is none. SaveBuild creates the
-// record when before is nil and otherwise replaces only that exact record.
+// BuildStore tracks one execution per release and phase. LoadBuild returns
+// the exact stored value for conditional replacement, or managementconfig.ErrMissing
+// for an absent record. SaveBuild creates a record only when before is empty.
 type BuildStore interface {
-	LoadBuild(ctx context.Context, release, phase string) (SavedBuild, error)
-	SaveBuild(ctx context.Context, before *SavedBuild, next InstallationBuild) error
+	LoadBuild(ctx context.Context, release, phase string) (*InstallationBuild, string, error)
+	SaveBuild(ctx context.Context, before string, next InstallationBuild) error
 }
 
 func workflow(ctx context.Context, p Parameters) (string, error) {
@@ -89,13 +82,12 @@ func StartBrowserBuild(ctx context.Context, client BrowserBuilds, p Parameters, 
 	if err != nil {
 		return err
 	}
-	current, err := store.LoadBuild(ctx, release, phase)
+	saved, before, err := store.LoadBuild(ctx, release, phase)
 	missing := errors.Is(err, managementconfig.ErrMissing)
 	if err != nil && !missing {
 		return err
 	}
 	if !missing {
-		saved := current.Build
 		if !validBuildRecord(saved, machine, release, phase) {
 			return fail("setup_workflow_invalid", "Saved installation execution is invalid", nil)
 		}
@@ -135,28 +127,25 @@ func StartBrowserBuild(ctx context.Context, client BrowserBuilds, p Parameters, 
 	token := hex.EncodeToString(random[:])
 	name := phase + "-" + token
 	next := InstallationBuild{ID: strings.Replace(machine, ":stateMachine:", ":execution:", 1) + ":" + name, Request: token, Release: release, Phase: phase, Requested: time.Now().Unix()}
-	var before *SavedBuild
-	if !missing {
-		before = &current
-	}
 	err = store.SaveBuild(ctx, before, next)
 	if errors.Is(err, ErrBuildExists) {
 		// Another tab saved the next execution first. Submit that same name
 		// and input, which Step Functions reuses while the execution runs.
-		winner, readErr := store.LoadBuild(ctx, release, phase)
+		winner, _, readErr := store.LoadBuild(ctx, release, phase)
 		if readErr != nil {
 			return fail("setup_build_busy", "Another installation start is being recorded. Refresh and retry this same step", readErr)
 		}
-		if !validBuildRecord(winner.Build, machine, release, phase) {
+		if !validBuildRecord(winner, machine, release, phase) {
 			return fail("setup_workflow_invalid", "Saved installation execution is invalid", nil)
 		}
-		return submitBuild(ctx, client, machine, *winner.Build)
+		return submitBuild(ctx, client, machine, *winner)
 	}
 	if err != nil {
 		return fail("setup_build_busy", "Another installation start is being recorded. Refresh and retry this same step", err)
 	}
 	return submitBuild(ctx, client, machine, next)
 }
+
 func submitBuild(ctx context.Context, client BrowserBuilds, machine string, saved InstallationBuild) error {
 	input, _ := json.Marshal(map[string]any{"env": []map[string]string{{"Name": "MAR_BROWSER_PHASE", "Value": saved.Phase, "Type": "PLAINTEXT"}, {"Name": "MAR_INSTALL_EXECUTION", "Value": saved.ID, "Type": "PLAINTEXT"}}})
 	logctx.Phase(logctx.With(ctx, "release_id", logctx.Token(saved.Release), "execution_arn", logctx.ExecutionFor(machine, saved.Phase+"-"+saved.Request)), "launch_browser_setup_workflow")
@@ -238,14 +227,13 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 	}
 	pending := int64(0)
 	for _, phase := range []string{"github", "complete"} {
-		record, err := store.LoadBuild(ctx, release, phase)
+		attempt, _, err := store.LoadBuild(ctx, release, phase)
 		if errors.Is(err, managementconfig.ErrMissing) {
 			continue
 		}
 		if err != nil {
 			return BuildStatus{}, err
 		}
-		attempt := record.Build
 		if attempt == nil || attempt.Release != release || attempt.Phase != phase {
 			return BuildStatus{}, fail("setup_workflow_invalid", "Saved installation execution is invalid", nil)
 		}
@@ -262,9 +250,9 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 		var absent *types.ExecutionDoesNotExist
 		if errors.As(err, &absent) {
 			for _, phase := range []string{"github", "complete"} {
-				r, e := store.LoadBuild(ctx, release, phase)
-				if e == nil && r.Build != nil && r.Build.ID == id && r.Build.Requested > pending {
-					pending = r.Build.Requested
+				r, _, e := store.LoadBuild(ctx, release, phase)
+				if e == nil && r != nil && r.ID == id && r.Requested > pending {
+					pending = r.Requested
 				}
 			}
 			continue

@@ -26,10 +26,10 @@ import (
 )
 
 type OAuth struct {
-	ConfigParameter string                  `json:"config_parameter"`
-	Config          managementconfig.Config `json:"config"`
-	Origin          string                  `json:"origin"`
-	Generation      string                  `json:"app_generation"`
+	ConfigParameter string            `json:"config_parameter"`
+	Config          management.Config `json:"config"`
+	Origin          string            `json:"origin"`
+	Generation      string            `json:"app_generation"`
 }
 
 const oauthParameter = "/multi-agent-reviewer/lifecycle/oauth"
@@ -249,11 +249,11 @@ func Handler(mode string, cfg aws.Config, getenv func(string) string) (any, erro
 			c.Generation = base64.RawURLEncoding.EncodeToString(sum[:])
 			store := authStore{Private: management.DynamoStore{API: a.Dynamo, Table: a.Store.Table}, Grants: management.DynamoStore{API: a.Dynamo, Table: st.Binding.AppTable}, Generation: oauth.Generation}
 			page := lifecycle.HTTP{Controller: a.Controller(machine), Pending: a.Store.PendingCount, Target: func(ctx context.Context) (lifecycle.Candidate, error) { return a.Catalog.Latest(ctx, st.Binding) }}
-			h := management.Handler{Store: store, GitHub: management.NewGitHub(), Config: func(context.Context) (managementconfig.Config, error) { return c, nil }, Onboarding: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h := management.Handler{Store: store, GitHub: management.NewGitHub(), Config: func(context.Context) (management.Config, error) { return c, nil }, Onboarding: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !githubonboarding.ServeSetupStyle(w, r) {
 					http.NotFound(w, r)
 				}
-			}), PrivatePage: func(w http.ResponseWriter, r *http.Request, _ managementconfig.Config, session management.Record) {
+			}), PrivatePage: func(w http.ResponseWriter, r *http.Request, _ management.Config, session management.Record) {
 				page.Serve(w, r, lifecycle.Actor{ID: session.User.ID, Login: session.User.Login, CSRF: session.CSRF})
 			}}
 			h.ServeHTTP(w, r)

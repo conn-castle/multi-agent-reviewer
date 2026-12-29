@@ -15,22 +15,19 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
-// Contracts owned by the packages that write them, under the names management
-// uses throughout.
 type (
-	User               = managementconfig.User
-	Config             = managementconfig.Config
-	Parameters         = managementconfig.Parameters
-	InstallationStatus = githubonboarding.InstallationStatus
-	Repository         = githubonboarding.Repository
+	InstallationBuild = githubonboarding.InstallationBuild
+	User              = managementconfig.User
+	Config            = managementconfig.Config
+	Parameters        = managementconfig.Parameters
 )
 
 var ErrMissing = managementconfig.ErrMissing
 var ErrExists = errors.New("record already exists")
 
 type Record struct {
-	ReviewStart       *ReviewStart                        `json:"review_start,omitempty"`
-	InstallationBuild *githubonboarding.InstallationBuild `json:"installation_build,omitempty"`
+	ReviewStart       *ReviewStart       `json:"review_start,omitempty"`
+	InstallationBuild *InstallationBuild `json:"installation_build,omitempty"`
 	stored            string
 	User              User               `json:"user"`
 	Generation        string             `json:"generation"`
@@ -143,19 +140,19 @@ func (s DynamoStore) Create(ctx context.Context, pk, sk string, r Record) error 
 func installationBuildKey(release string) string { return "installation-build:" + release }
 
 // LoadBuild implements githubonboarding.BuildStore.
-func (s DynamoStore) LoadBuild(ctx context.Context, release, phase string) (githubonboarding.SavedBuild, error) {
+func (s DynamoStore) LoadBuild(ctx context.Context, release, phase string) (*InstallationBuild, string, error) {
 	r, err := s.Get(ctx, installationBuildKey(release), phase)
-	return githubonboarding.SavedBuild{Build: r.InstallationBuild, Stored: r.stored}, err
+	return r.InstallationBuild, r.stored, err
 }
 
 // SaveBuild implements githubonboarding.BuildStore.
-func (s DynamoStore) SaveBuild(ctx context.Context, before *githubonboarding.SavedBuild, next githubonboarding.InstallationBuild) error {
+func (s DynamoStore) SaveBuild(ctx context.Context, before string, next InstallationBuild) error {
 	pk, after := installationBuildKey(next.Release), Record{InstallationBuild: &next}
 	var err error
-	if before == nil {
+	if before == "" {
 		err = s.Create(ctx, pk, next.Phase, after)
 	} else {
-		err = s.Replace(ctx, pk, next.Phase, Record{InstallationBuild: before.Build, stored: before.Stored}, after)
+		err = s.Replace(ctx, pk, next.Phase, Record{stored: before}, after)
 	}
 	if errors.Is(err, ErrExists) {
 		return githubonboarding.ErrBuildExists

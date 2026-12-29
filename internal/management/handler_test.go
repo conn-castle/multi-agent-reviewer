@@ -374,9 +374,16 @@ func TestLockedAndInvalidInputs(t *testing.T) {
 	if w := f.request("POST", "/auth/login", nil); w.Code != 503 || !strings.Contains(w.Body.String(), "installation is locked") {
 		t.Fatal("unconfigured install was claimable")
 	}
-	for _, name := range []string{"", "@alice", "a@b.com", "../alice", "https://github.com/alice", "a--b", "-alice"} {
-		if _, err := f.h.GitHub.Lookup(context.Background(), name); err == nil {
-			t.Fatalf("accepted %q", name)
+	for _, name := range []string{"a", "conn-castle", strings.Repeat("a", 39)} {
+		user := User{ID: 1, Type: "User", Login: name}
+		if !user.Valid() {
+			t.Fatalf("rejected GitHub login %q", name)
+		}
+	}
+	for _, name := range []string{"", "@alice", "a@b.com", "../alice", "https://github.com/alice", "a--b", "-alice", "acme-", "my_org", ".github", "acme/repo", "acme\n", strings.Repeat("a", 40)} {
+		_, err := f.h.GitHub.Lookup(context.Background(), name)
+		if gh, ok := errors.AsType[*GitHubError](err); !ok || gh.Reason != "username_invalid" {
+			t.Fatalf("invalid GitHub login %q: %v", name, err)
 		}
 	}
 	if _, err := f.h.GitHub.Lookup(context.Background(), "org"); err == nil {

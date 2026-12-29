@@ -135,7 +135,8 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		return management.Handler{}, &startupError{reason: "auth_table_unset", message: "the management sign-in table is not configured"}
 	}
 	machine := getenv("MAR_CODEX_AUTH_MACHINE")
-	if machine == "" && getenv("MAR_BOOTSTRAP") != "1" {
+	bootstrap := getenv("MAR_BOOTSTRAP") == "1"
+	if machine == "" && !bootstrap {
 		return management.Handler{}, &startupError{reason: "codex_machine_unset", message: "Codex connection workflow is not configured"}
 	}
 	if reviewMachine != "" && lifecycleTable == "" {
@@ -144,14 +145,32 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	p := ssm.NewFromConfig(cfg)
 	appDynamo := dynamodb.NewFromConfig(cfg)
 	store := management.DynamoStore{API: appDynamo, Table: table}
+	executions := sfn.NewFromConfig(cfg)
+	installation := githubonboarding.Installation{Parameters: p, Workflow: executions, Builds: store}
+	client := githubonboarding.Client{}
+	onboarding := &githubonboarding.Handler{Parameters: p, GitHub: client}
+	// The final AWS update replaces bootstrap before it reports completion.
+	// Keep following the installer workflow read-only after the replacement.
+	setup := &githubonboarding.BrowserSetup{Parameters: p, Status: installation.Status, Final: !bootstrap}
+	h := management.Handler{
+		Store: store, GitHub: management.NewGitHub(), Bootstrap: bootstrap,
+		Installation: installation, Onboarding: onboarding, Setup: setup,
+		Config: func(ctx context.Context) (management.Config, error) { return managementconfig.LoadConfig(ctx, p) },
+	}
+	if bootstrap {
+		onboarding.Status = installation.Status
+		setup.Start = installation.ConnectGitHub
+		return h, nil
+	}
 	machines := map[string]string{}
 	for _, provider := range reviewsettings.Providers {
 		machines[provider] = getenv("MAR_" + strings.ToUpper(provider) + "_AUTH_MACHINE")
 	}
 	appID, _ := strconv.ParseInt(getenv("MAR_GITHUB_APP_ID"), 10, 64)
 	installationID, _ := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
-	h := management.Handler{Store: store, Readiness: githubonboarding.Client{}.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (managementconfig.Config, error) { return managementconfig.LoadConfig(ctx, p) }}
-	if lifecycleTable != "" && getenv("MAR_BOOTSTRAP") != "1" {
+	h.Readiness = client.InstallationCheck(p, appID, installationID)
+	h.Connections = &management.Connections{Store: store, Executions: executions, Parameters: p, Machine: machine, Machines: machines}
+	if lifecycleTable != "" {
 		h.Lifecycle = &lifecycle.AWS{
 			Store:   lifecycle.Store{API: dynamodb.NewFromConfig(rawCfg), Table: lifecycleTable},
 			Catalog: lifecycle.Catalog{URL: getenv("MAR_CATALOG_URL")},
@@ -162,23 +181,9 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 			return e
 		}
 	}
-	installation := githubonboarding.Installation{Parameters: p, Workflow: sfn.NewFromConfig(cfg), Builds: store}
-	h.Installation = installation
-	if getenv("MAR_BOOTSTRAP") == "1" {
-		h.Bootstrap = true
-		h.Onboarding = githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}, Status: installation.Status}
-		h.Setup = githubonboarding.BrowserSetup{Parameters: p, Status: installation.Status, Start: installation.ConnectGitHub}
-		h.Connections = nil
-		h.Readiness = nil
-		return h, nil
-	}
-	// The final AWS update replaces bootstrap before it reports completion;
-	// the installation page keeps reporting that work, read-only.
-	h.Setup = githubonboarding.BrowserSetup{Parameters: p, Status: installation.Status, Final: true}
 	h.Settings = reviewsettings.DynamoStore{API: store.API, Table: table}
 	if reviewMachine != "" {
 		artifactsStore := &artifacts.S3{Client: s3.NewFromConfig(cfg)}
-		executions := sfn.NewFromConfig(cfg)
 		githubHTTP := management.NewGitHub().HTTP
 		pulls := &management.PullClient{AppID: appID, InstallationID: installationID, HTTP: githubHTTP, PrivateKey: func(ctx context.Context) (string, error) {
 			out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(getenv("MAR_GITHUB_PRIVATE_KEY_PARAMETER")), WithDecryption: aws.Bool(true)})
@@ -194,7 +199,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		h.Reviews.Claims = &reviewprogress.DynamoStore{API: appDynamo, Table: table}
 	}
 	if machine := getenv("MAR_CATALOG_MACHINE"); machine != "" {
-		h.Catalog = &management.ModelCatalog{Store: modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Connections: h.Connections, Executions: sfn.NewFromConfig(cfg), Machine: machine, Images: func(ctx context.Context) (map[string]string, error) {
+		h.Catalog = &management.ModelCatalog{Store: modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Connections: h.Connections, Executions: executions, Machine: machine, Images: func(ctx context.Context) (map[string]string, error) {
 			snapshot, err := hosted.LoadDeployment(ctx, p, deployment.Parameter)
 			return snapshot.Images, err
 		}}

@@ -54,6 +54,11 @@ const (
 
 var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9._-]{0,99}$`)
 
+// ValidOwner reports whether owner is a valid GitHub user or organization name.
+func ValidOwner(owner string) bool {
+	return identifier.ValidGitHubOwner(owner)
+}
+
 // ValidRepository reports whether name is a valid GitHub repository name
 // (excluding "." and ".." path traversal segments and leading "-").
 func ValidRepository(name string) bool {
@@ -189,7 +194,7 @@ func (c Client) mint(ctx context.Context, repository, privateKey string, permiss
 
 // Validate establishes the immutable connection boundary before HTTP work.
 func (c Config) Validate(repository string) error {
-	if !identifier.ValidGitHubOwner(c.Owner) || !ValidRepository(repository) || c.AppID <= 0 || c.AppID > 1_000_000_000 || c.InstallationID <= 0 || c.InstallationID > 9_000_000_000_000_000_000 {
+	if !ValidOwner(c.Owner) || !ValidRepository(repository) || c.AppID <= 0 || c.AppID > 1_000_000_000 || c.InstallationID <= 0 || c.InstallationID > 9_000_000_000_000_000_000 {
 		return ErrMintConfiguration
 	}
 	return nil

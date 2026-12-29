@@ -45,35 +45,31 @@ func (i Installation) Status(ctx context.Context) (BuildStatus, error) {
 	return BrowserBuildStatus(ctx, i.Workflow, i.Parameters, i.Builds, identity.Release)
 }
 
-// GitHubConnected reports whether GitHub is connected for the approved release.
-func (i Installation) GitHubConnected(ctx context.Context) (bool, error) {
+// connection checks the marker against the release approved in AWS.
+func (i Installation) connection(ctx context.Context) (string, bool, error) {
 	identity, err := i.identity(ctx)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	return i.connected(ctx, identity.Release)
-}
-
-func (i Installation) connected(ctx context.Context, release string) (bool, error) {
 	var connected string
-	err := ReadSetup(ctx, i.Parameters, "github-connected", &connected)
+	err = ReadSetup(ctx, i.Parameters, "github-connected", &connected)
 	if errors.Is(err, managementconfig.ErrMissing) {
-		return false, nil
+		return identity.Release, false, nil
 	}
-	return err == nil && connected == release, err
+	return identity.Release, connected == identity.Release, err
 }
 
-// ConnectGitHub starts or resumes the installer's GitHub phase unless GitHub is
-// already connected for the approved release.
+func (i Installation) GitHubConnected(ctx context.Context) (bool, error) {
+	_, connected, err := i.connection(ctx)
+	return connected, err
+}
+
 func (i Installation) ConnectGitHub(ctx context.Context) error {
-	identity, err := i.identity(ctx)
-	if err != nil {
+	release, connected, err := i.connection(ctx)
+	if err != nil || connected {
 		return err
 	}
-	if connected, err := i.connected(ctx, identity.Release); err != nil || connected {
-		return err
-	}
-	return StartBrowserBuild(ctx, i.Workflow, i.Parameters, i.Builds, identity.Release, "github")
+	return StartBrowserBuild(ctx, i.Workflow, i.Parameters, i.Builds, release, "github")
 }
 
 // Finish records the administrator's confirmation and starts the final AWS work.

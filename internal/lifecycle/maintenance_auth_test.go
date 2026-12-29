@@ -17,7 +17,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
-	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 func TestFreshDashboardOAuthStillWritesEphemeralStateDuringClosedMaintenance(t *testing.T) {
@@ -33,8 +32,8 @@ func TestFreshDashboardOAuthStillWritesEphemeralStateDuringClosedMaintenance(t *
 	t.Setenv("MAR_AUTH_TABLE", store.Table)
 	cfg := aws.Config{APIOptions: []func(*middleware.Stack) error{awsbody.HideWriterTo}, Region: "us-east-1", BaseEndpoint: aws.String(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), Credentials: credentials.NewStaticCredentialsProvider("test", "test", "")}
 	auth := management.DynamoStore{API: dynamodb.NewFromConfig(maintenance.Configure(cfg, store.Table)), Table: store.Table}
-	config := managementconfig.Config{Origin: "https://dashboard.test", ClientID: "synthetic-client", ClientSecret: "synthetic-secret", Owner: managementconfig.User{ID: 1, Login: "owner", Type: "User"}, Generation: strings.Repeat("g", 43)}
-	h := management.Handler{Store: auth, GitHub: management.NewGitHub(), Config: func(context.Context) (managementconfig.Config, error) { return config, nil }}
+	config := management.Config{Origin: "https://dashboard.test", ClientID: "synthetic-client", ClientSecret: "synthetic-secret", Owner: management.User{ID: 1, Login: "owner", Type: "User"}, Generation: strings.Repeat("g", 43)}
+	h := management.Handler{Store: auth, GitHub: management.NewGitHub(), Config: func(context.Context) (management.Config, error) { return config, nil }}
 	handler := maintenance.Wrap(management.FunctionURL(h), cfg, store.Table)
 	request := events.LambdaFunctionURLRequest{RawPath: "/auth/login", Headers: map[string]string{"origin": config.Origin, "content-type": "application/x-www-form-urlencoded"}, RequestContext: events.LambdaFunctionURLRequestContext{DomainName: "dashboard.test", HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "POST", Path: "/auth/login", SourceIP: "127.0.0.1"}}}
 	raw, _ := json.Marshal(request)

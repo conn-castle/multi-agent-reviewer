@@ -14,8 +14,6 @@ import (
 	"testing"
 
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
@@ -251,16 +249,6 @@ func TestWorkspaceNewStartReportsUnverifiedPullWithoutFreezing(t *testing.T) {
 	}
 }
 
-type absentParameters struct {
-	Parameters
-	gets int
-}
-
-func (p *absentParameters) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	p.gets++
-	return nil, &ssmtypes.ParameterNotFound{}
-}
-
 func TestWorkspaceRefusedPreparationLeavesNoWorkOrWriter(t *testing.T) {
 	for name, tc := range map[string]struct {
 		reviewers, reads int
@@ -272,7 +260,7 @@ func TestWorkspaceRefusedPreparationLeavesNoWorkOrWriter(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f, _, _, store, form, post := liveStartFixture(t)
 			client, native, starts := nativeReentryClient(t, false, false)
-			parameter := &absentParameters{}
+			parameter := &fakeParameters{absent: true}
 			f.h.Lifecycle, f.h.Reviews.Executions, f.h.Reviews.Parameters = native, client, parameter
 			doc := reviewsettings.Empty()
 			reviewer, _ := doc.Defaults.FindInstance("claude")

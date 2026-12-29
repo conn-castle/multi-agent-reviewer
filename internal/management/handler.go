@@ -82,18 +82,13 @@ func renderBootstrap(ctx context.Context, w http.ResponseWriter, c Config, s Rec
 const sessionCookie = "__Host-mar-session"
 const flowCookie = "__Host-mar-flow"
 
-// Installation is this AWS installation's browser setup state
-// (githubonboarding.Installation).
+// Installation provides the setup state and actions used by the dashboard.
 type Installation interface {
-	// Identity is the approved identity shown to a signed-in administrator.
 	Identity(context.Context) (branding.Installation, error)
-	// SetupIdentity is the same identity for a browser that holds the setup
-	// cookie, and empty for any other.
+	// SetupIdentity requires a valid setup cookie instead of a signed-in session.
 	SetupIdentity(*http.Request) (branding.Installation, error)
 	GitHubConnected(context.Context) (bool, error)
-	// Finish starts the final AWS work the administrator confirmed.
 	Finish(context.Context) error
-	// Complete reports whether that work is done, with its progress message.
 	Complete(context.Context) (bool, string, error)
 }
 
