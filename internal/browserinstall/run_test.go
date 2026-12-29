@@ -28,8 +28,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -783,23 +784,29 @@ func TestCleanupInstallerRoleUsesSignedDeleteRolePolicyAndHandlesErrors(t *testi
 		status   int
 		body     string
 		useIAM   bool
-		wantWarn bool
+		wantWarn string
 	}{
-		{"deleted", http.StatusOK, `<DeleteRolePolicyResponse/>`, true, false},
-		{"already absent", http.StatusNotFound, `<ErrorResponse><Error><Code>NoSuchEntity</Code><Message>Policy not found</Message></Error></ErrorResponse>`, false, false},
-		{"access denied", http.StatusForbidden, `<ErrorResponse><Error><Code>AccessDenied</Code><Message>SECRET_CREDENTIAL_DETAIL</Message></Error></ErrorResponse>`, false, true},
+		{"deleted", http.StatusOK, `<DeleteRolePolicyResponse/>`, true, ""},
+		{"already absent", http.StatusNotFound, `<ErrorResponse><Error><Code>NoSuchEntity</Code><Message>Policy not found</Message></Error></ErrorResponse>`, false, ""},
+		{"access denied", http.StatusForbidden, `<ErrorResponse><Error><Code>AccessDenied</Code><Message>SECRET_CREDENTIAL_DETAIL</Message></Error></ErrorResponse>`, false, `"reason":"iam_rejected","http_status":403,"error_code":"AccessDenied"`},
+		{"unavailable is not retried", http.StatusServiceUnavailable, `<ErrorResponse><Error><Code>ServiceUnavailable</Code></Error></ErrorResponse>`, false, `"reason":"iam_rejected","http_status":503,"error_code":"ServiceUnavailable"`},
+		{"connection dropped", 0, "", false, `"reason":"transport_failed","error_type":"*url.Error"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var authHeader, roleName, policyName, action, version string
+			var path, authHeader, roleName, policyName, action, version string
 			var calls int
-			iamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			iamServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
+				path = r.URL.Path
 				authHeader = r.Header.Get("Authorization")
 				_ = r.ParseForm()
 				action = r.Form.Get("Action")
 				roleName = r.Form.Get("RoleName")
 				policyName = r.Form.Get("PolicyName")
 				version = r.Form.Get("Version")
+				if tc.status == 0 {
+					panic(http.ErrAbortHandler)
+				}
 				w.Header().Set("Content-Type", "text/xml")
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
@@ -807,25 +814,26 @@ func TestCleanupInstallerRoleUsesSignedDeleteRolePolicyAndHandlesErrors(t *testi
 			defer iamServer.Close()
 
 			if tc.useIAM {
-				t.Setenv("AWS_ENDPOINT_URL_IAM", iamServer.URL)
+				t.Setenv("AWS_ENDPOINT_URL_IAM", " "+iamServer.URL+"/iam ")
 				t.Setenv("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
 			} else {
-				t.Setenv("AWS_ENDPOINT_URL_IAM", "")
-				t.Setenv("AWS_ENDPOINT_URL", iamServer.URL)
+				t.Setenv("AWS_ENDPOINT_URL_IAM", " ")
+				t.Setenv("AWS_ENDPOINT_URL", iamServer.URL+"/iam/")
 			}
 			var logs bytes.Buffer
 			origLogger := slog.Default()
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			t.Cleanup(func() { slog.SetDefault(origLogger) })
 
-			cfg := aws.Config{
-				Region:      "us-west-2",
-				Credentials: credentials.NewStaticCredentialsProvider("synthetic", "synthetic", ""),
-				HTTPClient:  iamServer.Client(),
+			cfg, err := awsbody.LoadConfig(context.Background(), config.WithRegion("us-west-2"), config.WithHTTPClient(iamServer.Client()),
+				config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("synthetic", "synthetic", "")))
+			if err != nil {
+				t.Fatal(err)
 			}
 			cleanupInstallerRole(context.Background(), cfg)
-			if calls != 1 {
-				t.Fatalf("calls = %d, want 1", calls)
+			iamServer.Close() // Wait for the handler even when it dropped the connection.
+			if calls != 1 || path != "/iam/" {
+				t.Fatalf("calls = %d to %q, want 1 to /iam/; logs %s", calls, path, logs.String())
 			}
 			if action != "DeleteRolePolicy" || roleName != "MultiAgentReviewerInstallation" || policyName != "CustomerInstallation" || version != "2010-05-08" {
 				t.Fatalf("unexpected IAM params: action=%q role=%q policy=%q version=%q", action, roleName, policyName, version)
@@ -833,8 +841,8 @@ func TestCleanupInstallerRoleUsesSignedDeleteRolePolicyAndHandlesErrors(t *testi
 			if !strings.Contains(authHeader, "/us-east-1/iam/aws4_request") {
 				t.Fatalf("IAM request not SigV4 signed for us-east-1/iam: %q", authHeader)
 			}
-			if tc.wantWarn {
-				if !strings.Contains(logs.String(), `"level":"WARN"`) || !strings.Contains(logs.String(), `"error_code":"AccessDenied"`) {
+			if tc.wantWarn != "" {
+				if !strings.Contains(logs.String(), `"level":"WARN"`) || !strings.Contains(logs.String(), tc.wantWarn) {
 					t.Fatalf("expected sanitized WARN log, got %s", logs.String())
 				}
 				if strings.Contains(logs.String(), "SECRET_CREDENTIAL_DETAIL") {
