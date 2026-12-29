@@ -112,7 +112,7 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 		if e != nil {
 			return middleware.InitializeOutput{}, middleware.Metadata{}, e
 		}
-		reentry = read("launch_state") == "pending" || read("launch_state") == "uncertain" || read("launch_state") == "launched" || read("launch_state") == "finished"
+		reentry = mayHaveLaunched(priorItem)
 		if reentry {
 			if read("launch_request") != w.Request || read("pin") != w.Pin || read("native") != w.Native {
 				return middleware.InitializeOutput{}, middleware.Metadata{}, errors.New("native re-entry differs from the retained exact request")
@@ -194,13 +194,11 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 			if readErr != nil {
 				return middleware.InitializeOutput{}, middleware.Metadata{}, readErr
 			}
-			if len(winnerItem) > 0 {
-				if state, ok := winnerItem["launch_state"].(*dt.AttributeValueMemberS); ok && (state.Value == "pending" || state.Value == "uncertain" || state.Value == "launched" || state.Value == "finished") {
-					if attempt+1 == maxLaunchClaimAttempts {
-						return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native launch claim conflicted repeatedly (%s); inspect retained registration before retrying: %w", w.ID, ErrConflict)
-					}
-					continue
+			if mayHaveLaunched(winnerItem) {
+				if attempt+1 == maxLaunchClaimAttempts {
+					return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native launch claim conflicted repeatedly (%s); inspect retained registration before retrying: %w", w.ID, ErrConflict)
 				}
+				continue
 			}
 			return middleware.InitializeOutput{}, middleware.Metadata{}, fmt.Errorf("native launch is already registered or unconfirmed (%s); inspect the retained exact launch request and native identity before retrying", w.ID)
 		}
@@ -342,6 +340,20 @@ func (s Store) runLaunch(ctx context.Context, input any, invoke func(context.Con
 		return out, metadata, fmt.Errorf("native launch remains unconfirmed (%s); exact request and native identity are retained; inspect native launch/stop evidence before retrying: %w", w.ID, launchErrOrUnknown(launchErr))
 	}
 	return out, metadata, launchErr
+}
+
+// mayHaveLaunched reports whether a registration's request was, or could have
+// been, sent and not rejected. A prepared request was never sent.
+func mayHaveLaunched(item map[string]dt.AttributeValue) bool {
+	state, ok := item["launch_state"].(*dt.AttributeValueMemberS)
+	return ok && (state.Value == "pending" || state.Value == "uncertain" || state.Value == "launched" || state.Value == "finished")
+}
+
+// ExecutionLaunched reports whether the named workflow may have started. It is
+// false only when no start was sent or AWS rejected it.
+func (s Store) ExecutionLaunched(ctx context.Context, machine, name string) (bool, error) {
+	_, item, e := s.getWriterOrFinished(ctx, ExecutionWriterID(executionIdentity(machine, name)))
+	return mayHaveLaunched(item), e
 }
 func launchErrOrUnknown(e error) error {
 	if e != nil {

@@ -18,7 +18,6 @@ import (
 )
 
 type catalogFixtureStore struct {
-	modelcatalog.Store
 	current     modelcatalog.Catalog
 	connection  string
 	completions int
@@ -33,7 +32,7 @@ func (s *catalogFixtureStore) Load(context.Context, string) (modelcatalog.Catalo
 func (s *catalogFixtureStore) Connection(context.Context, string) (string, error) {
 	return s.connection, nil
 }
-func (s *catalogFixtureStore) Begin(context.Context, modelcatalog.Job, string) (modelcatalog.Catalog, bool, error) {
+func (s *catalogFixtureStore) Begin(context.Context, modelcatalog.Job, string, string) (modelcatalog.Catalog, bool, error) {
 	panic("worker must not allocate a claim")
 }
 func (s *catalogFixtureStore) Complete(ctx context.Context, _ modelcatalog.Job, c *modelcatalog.Choices, reason string, _ time.Time) error {

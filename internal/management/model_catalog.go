@@ -28,11 +28,19 @@ type ModelCatalog struct {
 	Executions  CatalogExecutions
 	Machine     string
 	Images      func(context.Context) (map[string]string, error)
-	// Open reports whether an update currently allows new workflows; nil
-	// when the installation has no update controls.
-	Open func(context.Context) (bool, error)
-	Now  func() time.Time
+	// Open reports whether an update currently allows new workflows, and
+	// Launched whether a claim's workflow may have started. Both are nil when
+	// the installation has no update controls.
+	Open     func(context.Context) (bool, error)
+	Launched func(ctx context.Context, job string) (bool, error)
+	Now      func() time.Time
 }
+
+// launchGrace outlasts the 30-second Management invocation that made a claim,
+// which may still be about to launch it. A younger claim is joined instead of
+// replaced, and has most of its window left.
+const launchGrace = time.Minute
+
 type catalogView struct {
 	Provider   string   `json:"provider"`
 	Models     []string `json:"models"`
@@ -100,7 +108,15 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		raw = string(encoded)
 	}
 	binding := modelcatalog.ConnectionHash(raw)
-	if cached.Pending != nil && !cached.Active(now) && !cached.Deferred() {
+	unlaunched := false
+	if c.Launched != nil && cached.Pending != nil {
+		launched, err := c.Launched(ctx, cached.Pending.ID)
+		if err != nil {
+			return view, err
+		}
+		unlaunched = !launched
+	}
+	if cached.Pending != nil && !cached.Active(now) && !unlaunched {
 		if err := c.Store.Complete(ctx, *cached.Pending, nil, "refresh_expired", now); err != nil && !errors.Is(err, modelcatalog.ErrConflict) {
 			return view, err
 		}
@@ -109,10 +125,10 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 			return view, err
 		}
 	}
-	if force || cached.NeedsRefresh(image, binding, now) {
+	if force || unlaunched || cached.NeedsRefresh(image, binding, now) {
 		// A failed attempt is visible until a manual retry or the next daily run;
 		// settings-page polling must not continuously retry a failed provider.
-		recentFailure := cached.Error != "" && !cached.Deferred() && cached.Attempted >= now.Add(-modelcatalog.MaxAge).Unix() && cached.AttemptImage == image && cached.AttemptConnection == binding
+		recentFailure := cached.Error != "" && cached.Attempted >= now.Add(-modelcatalog.MaxAge).Unix() && cached.AttemptImage == image && cached.AttemptConnection == binding
 		if !force && recentFailure {
 			return catalogStatus(p, cached, now), nil
 		}
@@ -127,13 +143,20 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 				return view, maintenance.ErrPaused
 			}
 		}
+		// An update can refuse a claim's launch and use up its time. Replace it
+		// to get the full window. If its workflow still starts, the worker finds
+		// the claim gone and does nothing.
+		replace := ""
+		if unlaunched && now.Unix() >= cached.Pending.Started+int64(launchGrace/time.Second) {
+			replace = cached.Pending.ID
+		}
 		token := make([]byte, 16)
 		if _, err := rand.Read(token); err != nil {
 			return view, err
 		}
 		job := modelcatalog.Job{Provider: p, ID: hex.EncodeToString(token), Image: image, Connection: binding, Started: now.Unix(), Expires: now.Add(modelcatalog.RefreshWindow).Unix()}
 		logctx.Phase(logctx.With(ctx, logctx.Provider, p, "refresh_id", job.ID), "claim_catalog_refresh")
-		claimed, created, err := c.Store.Begin(ctx, job, raw)
+		claimed, created, err := c.Store.Begin(ctx, job, raw, replace)
 		if errors.Is(err, modelcatalog.ErrConflict) {
 			// Join a matching winner even if its request died before launch.
 			// StartExecution's exact name/input makes that launch idempotent.
@@ -159,16 +182,9 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		_, err = c.Executions.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(c.Machine), Name: aws.String(job.ID), Input: aws.String(string(input))})
 		var exists *sfntypes.ExecutionAlreadyExists
 		if err != nil && !errors.As(err, &exists) {
-			if errors.Is(err, maintenance.ErrPaused) {
-				// Admission closed after the check above. Without this mark the
-				// claim would expire as a failed attempt and block the refresh
-				// after reopening. A conflict means the claim is already settled.
-				if e := c.Store.Defer(ctx, job, raw); e != nil && !errors.Is(e, modelcatalog.ErrConflict) {
-					err = e
-				}
-			}
 			// A transport error can follow a successful start. Retrying the exact
-			// execution name/input safely joins that same launch; never mint a new job.
+			// execution name/input safely joins that same launch; never mint a new
+			// job unless the launch registration shows this one never started.
 			return view, fail("model_catalog_launch_failed", "Model refresh could not be confirmed. Retry safely to confirm the same refresh.", err)
 		}
 		cached = claimed

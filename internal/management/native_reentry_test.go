@@ -383,19 +383,24 @@ func TestModelCatalogReentersMatchingNativeJobThroughConfiguredSDK(t *testing.T)
 }
 
 // Early and duplicate automatic refreshes neither fail nor launch while an
-// update holds the real admission gate, even when it closes after the check;
-// the first one after reopening launches once, however old the refused claim.
-// A launched refresh that never reports is still a failure, not retried. One
-// still running when a failed update reopens is joined, not launched again.
+// update holds the real admission gate, even when it closes after the check.
+// Reopening launches once with a usable window, however old the refused claim,
+// so a result after the refused claim's deadline is saved. That includes a
+// manual refresh, whose request failed, of recent choices. A launched refresh
+// that never reports is still a failure, not retried. One still running when a
+// failed update reopens is joined, not launched again.
 func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	addCatalog(f, cloud)
 	client, native, starts := nativeReentryClient(t, false, false)
-	catalog := modelcatalog.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+	catalog, barrier := modelcatalog.DynamoStore{API: native.Dynamo, Table: native.Store.Table}, native.Store.Barrier()
 	f.h.Connections.Store = DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 	f.h.Catalog.Store, f.h.Catalog.Executions = catalog, client
+	f.h.Catalog.Launched = func(ctx context.Context, job string) (bool, error) {
+		return barrier.ExecutionLaunched(ctx, f.h.Catalog.Machine, job)
+	}
 	connectCodex(t, f)
-	gate := func(ctx context.Context) (bool, error) { return native.Store.Barrier().Open(ctx, "admission_open") }
+	gate := func(ctx context.Context) (bool, error) { return barrier.Open(ctx, "admission_open") }
 	checked := func(context.Context) (bool, error) { return true, nil } // closed after the check
 	unreadable, expired := errors.New("gate unreadable"), modelcatalog.RefreshWindow
 	for _, step := range []struct {
@@ -406,23 +411,28 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 		failure  error
 		claimed  bool
 		starts   int32
+		saved    bool // two seconds later
 	}{
-		{"paused", expired, false, gate, nil, false, 0},
-		{"gate unreadable", expired, false, func(context.Context) (bool, error) { return false, unreadable }, unreadable, false, 0},
-		{"paused after the check", expired, false, checked, nil, true, 0},
-		{"still paused", expired, false, gate, nil, true, 0},
-		{"reopened", expired, true, gate, nil, true, 1},
-		{"never reported", expired, true, gate, nil, false, 1},
-		{"next day", modelcatalog.MaxAge, true, gate, nil, true, 2},
-		{"paused while running", 0, false, checked, nil, true, 2},
-		{"reopened while running", 0, true, gate, nil, true, 2},
+		{"paused", expired, false, gate, nil, false, 0, false},
+		{"gate unreadable", expired, false, func(context.Context) (bool, error) { return false, unreadable }, unreadable, false, 0, false},
+		{"paused after the check", expired, false, checked, nil, true, 0, false},
+		{"reopened just before expiry", expired - time.Second, true, gate, nil, true, 1, true},
+		{"manual, paused after the check", time.Hour, false, checked, maintenance.ErrPaused, true, 1, false},
+		{"reopened at once", time.Second, true, gate, nil, true, 2, true},
+		{"manual, paused after the check again", modelcatalog.MaxAge - expired - time.Minute, false, checked, maintenance.ErrPaused, true, 2, false},
+		{"still paused", expired / 2, false, gate, nil, true, 2, false},
+		{"reopened at expiry", expired / 2, true, gate, nil, true, 3, false},
+		{"never reported", expired, true, gate, nil, false, 3, false},
+		{"next day", modelcatalog.MaxAge, true, gate, nil, true, 4, false},
+		{"paused while running", 0, false, checked, nil, true, 4, false},
+		{"reopened while running", expired - time.Second, true, gate, nil, true, 4, false},
 	} {
 		f.now = f.now.Add(step.after)
 		before, e := native.Store.Read(t.Context())
 		if e != nil {
 			t.Fatal(e)
 		}
-		after := before
+		after, launched := before, starts.Load()
 		after.AdmissionOpen = step.reopened
 		if e = native.Store.Save(t.Context(), before, after); e != nil {
 			t.Fatal(e)
@@ -430,7 +440,12 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 		f.h.Catalog.Open = step.open
 		logs := captureLogs(t)
 		for range 2 {
-			if _, e = Invocation(f.h)(t.Context(), []byte(`{"operation":"catalog_refresh"}`)); !errors.Is(e, step.failure) {
+			if strings.HasPrefix(step.name, "manual") {
+				_, e = f.h.Catalog.Views(t.Context(), true, true)
+			} else {
+				_, e = Invocation(f.h)(t.Context(), []byte(`{"operation":"catalog_refresh"}`))
+			}
+			if !errors.Is(e, step.failure) {
 				t.Fatalf("%s: %v", step.name, e)
 			}
 		}
@@ -438,8 +453,15 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 			logs.none("model_catalog_request_failed")
 		}
 		current, e := catalog.Load(t.Context(), "codex")
-		if (current.Pending != nil) != step.claimed || starts.Load() != step.starts {
+		if (current.Pending != nil) != step.claimed || starts.Load() != step.starts || starts.Load() > launched && current.Pending.Expires < f.now.Add(expired-launchGrace).Unix() {
 			t.Fatalf("%s: starts=%d catalog=%+v %v", step.name, starts.Load(), current, e)
+		}
+		if step.saved {
+			f.now = f.now.Add(2 * time.Second)
+			e = catalog.Complete(t.Context(), *current.Pending, &modelcatalog.Choices{Models: []string{"gpt"}, Efforts: []string{"high"}}, "", f.now)
+			if current, _ = catalog.Load(t.Context(), "codex"); e != nil || current.Updated != f.now.Unix() || current.Error != "" {
+				t.Fatalf("%s: late result lost: %+v %v", step.name, current, e)
+			}
 		}
 	}
 }

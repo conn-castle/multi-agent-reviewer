@@ -25,7 +25,6 @@ import (
 )
 
 type catalogMemory struct {
-	modelcatalog.Store
 	rows map[string]modelcatalog.Catalog
 }
 
@@ -36,7 +35,7 @@ func (s *catalogMemory) Load(_ context.Context, p string) (modelcatalog.Catalog,
 	}
 	return c, nil
 }
-func (s *catalogMemory) Begin(_ context.Context, j modelcatalog.Job, _ string) (modelcatalog.Catalog, bool, error) {
+func (s *catalogMemory) Begin(_ context.Context, j modelcatalog.Job, _, _ string) (modelcatalog.Catalog, bool, error) {
 	c := s.rows[j.Provider]
 	if c.Active(time.Unix(j.Started, 0)) && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
 		return c, false, nil
@@ -142,10 +141,10 @@ func TestModelRefreshAuthorizationDeduplicationAndFailureRetry(t *testing.T) {
 
 type racingCatalogStore struct{ *catalogMemory }
 
-func (s racingCatalogStore) Begin(ctx context.Context, job modelcatalog.Job, raw string) (modelcatalog.Catalog, bool, error) {
+func (s racingCatalogStore) Begin(ctx context.Context, job modelcatalog.Job, raw, replace string) (modelcatalog.Catalog, bool, error) {
 	// A competing request claimed the same binding and died before launch.
 	job.ID = strings.Repeat("e", 32)
-	if _, _, err := s.catalogMemory.Begin(ctx, job, raw); err != nil {
+	if _, _, err := s.catalogMemory.Begin(ctx, job, raw, replace); err != nil {
 		return modelcatalog.Catalog{}, false, err
 	}
 	return modelcatalog.Catalog{}, false, modelcatalog.ErrConflict

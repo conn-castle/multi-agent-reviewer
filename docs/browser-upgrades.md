@@ -385,6 +385,9 @@ writes Info `catalog_refresh_decision` with `outcome=deferred` and
 `reason=update_in_progress` for each provider that needed one. Whenever an
 update reopens reviews, including after a failure, it wakes `Replay`, which
 starts one refresh of every connected provider whose choices are out of date.
+A refresh the pause caught between its claim and its launch, including a manual
+one, starts then with at least nine minutes to finish. One that may already have
+launched keeps its claim and deadline.
 If that wake fails (`lifecycle_kick_replay_failed`), the daily refresh is the
 backstop. Any other refresh failure, during an update or not, still writes
 `model_catalog_request_failed` and fails the `Management` invocation.

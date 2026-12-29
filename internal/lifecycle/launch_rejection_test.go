@@ -73,6 +73,9 @@ func TestConfiguredExecutionRejectionDoesNotBlockDrain(t *testing.T) {
 			if row["launch_state"] != "rejected" || row["rejection_code"] != code || !strings.Contains(row["launch_request"], "exact-input") || row["pin"] == "" {
 				t.Fatalf("no authoritative exact rejection receipt: %+v", row)
 			}
+			if launched, e := store.Barrier().ExecutionLaunched(context.Background(), machine, "rejected"); launched || e != nil {
+				t.Fatalf("rejected execution reported as launched: %v %v", launched, e)
+			}
 			writers, e := store.Barrier().Writers(context.Background())
 			if e != nil || len(writers) != 0 {
 				t.Fatalf("nonlaunched execution kept drain blocked: %+v %v", writers, e)

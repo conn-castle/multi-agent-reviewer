@@ -19,8 +19,9 @@ type API interface {
 }
 type Store interface {
 	Load(context.Context, string) (Catalog, error)
-	Begin(context.Context, Job, string) (Catalog, bool, error)
-	Defer(context.Context, Job, string) error
+	// Begin claims a refresh, or joins the active claim for the same image and
+	// connection unless replace names it.
+	Begin(ctx context.Context, job Job, connection, replace string) (Catalog, bool, error)
 	Complete(context.Context, Job, *Choices, string, time.Time) error
 }
 type DynamoStore struct {
@@ -113,7 +114,7 @@ func (s DynamoStore) write(ctx context.Context, provider, before, connection str
 	}
 	return nil
 }
-func (s DynamoStore) Begin(ctx context.Context, j Job, connection string) (Catalog, bool, error) {
+func (s DynamoStore) Begin(ctx context.Context, j Job, connection, replace string) (Catalog, bool, error) {
 	if j.Validate() != nil || ConnectionHash(connection) != j.Connection {
 		return Catalog{}, false, failure.New("model catalog connection binding is invalid")
 	}
@@ -121,7 +122,7 @@ func (s DynamoStore) Begin(ctx context.Context, j Job, connection string) (Catal
 	if err != nil && !errors.Is(err, ErrMissing) {
 		return c, false, err
 	}
-	if c.Active(time.Unix(j.Started, 0)) && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
+	if c.Active(time.Unix(j.Started, 0)) && c.Pending.ID != replace && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
 		return c, false, nil
 	}
 	c.Pending = &j
@@ -132,23 +133,6 @@ func (s DynamoStore) Begin(ctx context.Context, j Job, connection string) (Catal
 		return c, false, err
 	}
 	return c, true, nil
-}
-
-// Defer records that an update refused the claim's launch. The claim stays
-// pending, because another request may have launched it before the update
-// closed admission, and an update that fails early reopens admission without
-// waiting for that workflow. Until the claim expires, a later refresh joins it
-// under the same ID.
-func (s DynamoStore) Defer(ctx context.Context, j Job, connection string) error {
-	c, raw, err := s.load(ctx, j.Provider)
-	if err != nil {
-		return err
-	}
-	if c.Pending == nil || *c.Pending != j {
-		return ErrConflict
-	}
-	c.Error = launchDeferred
-	return s.write(ctx, j.Provider, raw, connection, c)
 }
 func (s DynamoStore) Complete(ctx context.Context, j Job, choices *Choices, reason string, now time.Time) error {
 	if err := j.Validate(); err != nil {

@@ -79,14 +79,8 @@ func ConnectionHash(data string) string {
 	sum := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(sum[:])
 }
-
-// launchDeferred is the Error of a pending claim whose launch an update
-// refused. Its expiry is not a failed attempt: the next refresh replaces it.
-const launchDeferred = "launch_deferred"
-
-func (c Catalog) Deferred() bool { return c.Error == launchDeferred }
 func (c Catalog) NeedsRefresh(image, connection string, now time.Time) bool {
-	return c.Deferred() || c.Updated == 0 || c.Image != image || c.Connection != connection || now.Unix()-c.Updated >= int64(MaxAge/time.Second)
+	return c.Updated == 0 || c.Image != image || c.Connection != connection || now.Unix()-c.Updated >= int64(MaxAge/time.Second)
 }
 func (c Catalog) Active(now time.Time) bool {
 	return c.Pending != nil && now.Unix() < c.Pending.Expires

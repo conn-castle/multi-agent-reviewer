@@ -69,7 +69,7 @@ func TestCatalogRefreshRetainsSuccessAndRejectsStaleWriters(t *testing.T) {
 	s, d, j := fixture()
 	ctx := context.Background()
 	original := Choices{Models: []string{"opus[1m]", "claude-haiku-5-5"}, Efforts: []string{"high"}, CLI: "2.1"}
-	if _, _, err := s.Begin(ctx, j, d.rows["connection:claude"]); err != nil {
+	if _, _, err := s.Begin(ctx, j, d.rows["connection:claude"], ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Complete(ctx, j, &original, "", time.Unix(1100, 0)); err != nil {
@@ -79,7 +79,7 @@ func TestCatalogRefreshRetainsSuccessAndRejectsStaleWriters(t *testing.T) {
 	retry.ID = strings.Repeat("c", 32)
 	retry.Started = 1200
 	retry.Expires = 1800
-	if _, _, err := s.Begin(ctx, retry, d.rows["connection:claude"]); err != nil {
+	if _, _, err := s.Begin(ctx, retry, d.rows["connection:claude"], ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Complete(ctx, retry, nil, "discovery_failed", time.Unix(1300, 0)); err != nil {
@@ -96,7 +96,7 @@ func TestCatalogRefreshRetainsSuccessAndRejectsStaleWriters(t *testing.T) {
 func TestConcurrentReconnectCannotPublishDiscovery(t *testing.T) {
 	s, d, j := fixture()
 	ctx := context.Background()
-	if _, _, err := s.Begin(ctx, j, d.rows["connection:claude"]); err != nil {
+	if _, _, err := s.Begin(ctx, j, d.rows["connection:claude"], ""); err != nil {
 		t.Fatal(err)
 	}
 	d.beforeWrite = func() { d.rows["connection:claude"] = "connected account two" }
@@ -115,7 +115,7 @@ func TestSupersededConnectionRetiresOnlyItsOwnClaim(t *testing.T) {
 		t.Run(map[bool]string{false: "old claim", true: "new claim"}[replacementClaim], func(t *testing.T) {
 			s, d, job := fixture()
 			ctx := context.Background()
-			if _, _, err := s.Begin(ctx, job, d.rows["connection:claude"]); err != nil {
+			if _, _, err := s.Begin(ctx, job, d.rows["connection:claude"], ""); err != nil {
 				t.Fatal(err)
 			}
 			d.rows["connection:claude"] = "reconnected account"
@@ -123,7 +123,7 @@ func TestSupersededConnectionRetiresOnlyItsOwnClaim(t *testing.T) {
 				newJob := job
 				newJob.ID = strings.Repeat("e", 32)
 				newJob.Connection = ConnectionHash(d.rows["connection:claude"])
-				if _, _, err := s.Begin(ctx, newJob, d.rows["connection:claude"]); err != nil {
+				if _, _, err := s.Begin(ctx, newJob, d.rows["connection:claude"], ""); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -169,15 +169,15 @@ func TestCatalogStorageFailuresNeverReportAClaimOrPublication(t *testing.T) {
 	api := &unavailableDatabase{database: *db, readErr: failure}
 	store := DynamoStore{API: api, Table: "auth"}
 	ctx := context.Background()
-	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"]); !errors.Is(err, failure) {
+	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"], ""); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
 	api.readErr, api.writeErr = nil, failure
-	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"]); !errors.Is(err, failure) {
+	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"], ""); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
 	api.writeErr = nil
-	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"]); err != nil {
+	if _, _, err := store.Begin(ctx, job, db.rows["connection:claude"], ""); err != nil {
 		t.Fatal(err)
 	}
 	api.writeErr = failure
@@ -197,14 +197,14 @@ func TestCatalogStorageFailuresNeverReportAClaimOrPublication(t *testing.T) {
 func TestRefreshDeduplicatesAndExpiresWithoutAcceptingLateSuccess(t *testing.T) {
 	s, d, j := fixture()
 	ctx := context.Background()
-	if _, new, err := s.Begin(ctx, j, d.rows["connection:claude"]); err != nil || !new {
+	if _, new, err := s.Begin(ctx, j, d.rows["connection:claude"], ""); err != nil || !new {
 		t.Fatal(new, err)
 	}
 	duplicate := j
 	duplicate.ID = strings.Repeat("d", 32)
 	duplicate.Started++
 	duplicate.Expires++
-	joined, new, err := s.Begin(ctx, duplicate, d.rows["connection:claude"])
+	joined, new, err := s.Begin(ctx, duplicate, d.rows["connection:claude"], "")
 	if err != nil || new || joined.Pending.ID != j.ID {
 		t.Fatal(joined, new, err)
 	}
@@ -215,34 +215,6 @@ func TestRefreshDeduplicatesAndExpiresWithoutAcceptingLateSuccess(t *testing.T) 
 	cached, _ := s.Load(ctx, "claude")
 	if cached.Updated != 0 || cached.Pending != nil || cached.Error != "refresh_expired" || cached.AttemptConnection != j.Connection {
 		t.Fatalf("late success accepted: %+v", cached)
-	}
-}
-func TestDeferredClaimIsJoinedUntilItExpires(t *testing.T) {
-	for _, expired := range []bool{false, true} {
-		s, d, j := fixture()
-		ctx, connection := context.Background(), d.rows["connection:claude"]
-		if _, _, err := s.Begin(ctx, j, connection); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Defer(ctx, j, connection); err != nil {
-			t.Fatal(err)
-		}
-		next, window := j, j.Expires-j.Started
-		next.ID = strings.Repeat("d", 32)
-		if expired {
-			next.Started, next.Expires = j.Expires, j.Expires+window
-		}
-		c, claimed, err := s.Begin(ctx, next, connection)
-		if err != nil || claimed != expired || (c.Pending.ID == next.ID) != expired {
-			t.Fatalf("expired=%v: claimed=%v %+v %v", expired, claimed, c.Pending, err)
-		}
-		// The workflow that holds the claim, first or replacement, saves its result.
-		if err := s.Complete(ctx, *c.Pending, &Choices{Models: []string{"haiku"}, Efforts: []string{"high"}}, "", time.Unix(c.Pending.Started+1, 0)); err != nil {
-			t.Fatal(err)
-		}
-		if c, err = s.Load(ctx, "claude"); err != nil || c.Error != "" || c.Updated == 0 {
-			t.Fatalf("expired=%v: %+v %v", expired, c, err)
-		}
 	}
 }
 func TestMalformedCatalogAndIdentifiersFailExplicitly(t *testing.T) {
@@ -277,7 +249,7 @@ func TestTransientTransactionContentionDoesNotStrandRefresh(t *testing.T) {
 	_, db, job := fixture()
 	api := &contendedDatabase{database: *db, conflicts: 1}
 	store := DynamoStore{API: api, Table: "auth"}
-	if _, _, err := store.Begin(context.Background(), job, db.rows["connection:claude"]); err != nil {
+	if _, _, err := store.Begin(context.Background(), job, db.rows["connection:claude"], ""); err != nil {
 		t.Fatal(err)
 	}
 	cached, err := store.Load(context.Background(), "claude")
