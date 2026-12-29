@@ -186,11 +186,7 @@ func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
 			if strings.Contains(scenario, "missing") {
 				// Frozen metadata is not launch proof: no native start or writer
 				// exists for this request, which can be retained while paused.
-				doc, err := f.h.Settings.Load(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				record, err := f.h.freezeReview(ctx, Repository{ID: 42, Name: "acme/widget"}, 7, doc)
+				record, err := f.h.freezeReview(ctx, Repository{ID: 42, Name: "acme/widget"}, 7, f.h.Settings.(*settingsMemory).doc)
 				if err != nil {
 					t.Fatal(err)
 				}

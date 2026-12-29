@@ -274,35 +274,39 @@ func (h Handler) reviewStartAllowed(ctx context.Context, installation *Installat
 	linked, accountMessage := h.accountLink(ctx)
 	installed, installationMessage := h.installationStatus(ctx)
 	if p.Ready && linked && installed {
-		return p.doc, ""
+		return p.settings, ""
 	}
+	return nil, reviewNotReadyMessage(p, linked, accountMessage, installed, installationMessage)
+}
+
+func reviewNotReadyMessage(p workspaceReadiness, linked bool, accountMessage string, installed bool, installationMessage string) string {
 	if !installed {
 		if installationMessage != "" {
-			return nil, installationMessage
+			return installationMessage
 		}
-		return nil, "Finish installation before starting a review."
+		return "Finish installation before starting a review."
 	}
 	if p.ProviderMessage != "" {
-		return nil, p.ProviderMessage
+		return p.ProviderMessage
 	}
 	for _, provider := range p.Providers {
 		if provider.Required && !provider.Connected {
 			if provider.Message != "" {
-				return nil, provider.Name + " is required and is not connected. " + provider.Message
+				return provider.Name + " is required and is not connected. " + provider.Message
 			}
-			return nil, provider.Name + " is required and is not connected."
+			return provider.Name + " is required and is not connected."
 		}
 	}
 	if !linked {
 		if accountMessage != "" {
-			return nil, accountMessage
+			return accountMessage
 		}
-		return nil, "Connect your MAR account before starting a review."
+		return "Connect your MAR account before starting a review."
 	}
 	if p.GitHubMessage != "" {
-		return nil, p.GitHubMessage
+		return p.GitHubMessage
 	}
-	return nil, "Review setup needs attention before a review can start."
+	return "Review setup needs attention before a review can start."
 }
 
 func (h Handler) freezeReview(ctx context.Context, repo Repository, pull int, doc reviewsettings.Document) (Record, error) {

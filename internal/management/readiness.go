@@ -82,33 +82,18 @@ type workspaceReadiness struct {
 	GitHubFailed bool
 	Ready        bool
 
-	doc     *reviewsettings.Document
-	loadErr error
-}
-
-// A snapshot still needs settings when the GitHub check ended early.
-func (p *workspaceReadiness) loadSettings(ctx context.Context, store reviewsettings.Store) {
-	if p.doc != nil || p.loadErr != nil {
-		return
-	}
-	if store == nil {
-		p.loadErr = fail("settings_unconfigured", "review settings are not configured", nil)
-		return
-	}
-	doc, err := store.Load(ctx)
-	if err != nil {
-		p.loadErr = err
-		return
-	}
-	p.doc = &doc
+	// settings is the saved document these checks used, once loaded.
+	settings *reviewsettings.Document
 }
 
 func (h Handler) readiness(ctx context.Context, p *page) {
 	p.workspaceReadiness = h.evaluateReadiness(ctx, nil, nil)
 }
 
-func (h Handler) evaluateReadiness(ctx context.Context, installation *InstallationStatus, doc *reviewsettings.Document) workspaceReadiness {
-	var p workspaceReadiness
+// evaluateReadiness reuses an installation or settings document the caller
+// has already verified for this attempt instead of reading it again.
+func (h Handler) evaluateReadiness(ctx context.Context, installation *InstallationStatus, doc *reviewsettings.Document) (p workspaceReadiness) {
+	p.settings = doc
 	providerCtx, providerCancel := context.WithTimeout(ctx, 12*time.Second)
 	defer providerCancel()
 	type result struct {
@@ -140,43 +125,36 @@ func (h Handler) evaluateReadiness(ctx context.Context, installation *Installati
 		r := <-results
 		p.Providers[r.index] = r.view
 	}
+	check := h.Readiness
 	if installation != nil {
-		p.GitHubChecked = true
-		p.Installation = *installation
-	} else if h.Readiness == nil {
+		check = func(context.Context) (InstallationStatus, error) { return *installation, nil }
+	}
+	if check == nil {
 		p.GitHubMessage = "GitHub access has not been checked."
 		p.Ready = false
-		return p
-	} else {
-		githubCtx, githubCancel := context.WithTimeout(ctx, 8*time.Second)
-		defer githubCancel()
-		var err error
-		p.GitHubChecked = true
-		p.Installation, err = h.Readiness(githubCtx)
-		if err != nil {
-			// The readiness check logs its own identities and cause; this record
-			// correlates it with the request that displayed the degraded state.
-			readinessFailed(ctx, 200, "readiness_github", err)
-			p.GitHubMessage = readinessMessage("GitHub access needs attention", err)
-			p.GitHubFailed = true
-			p.Ready = false
-			return p
-		}
+		return
+	}
+	githubCtx, githubCancel := context.WithTimeout(ctx, 8*time.Second)
+	defer githubCancel()
+	var err error
+	p.GitHubChecked = true
+	p.Installation, err = check(githubCtx)
+	if err != nil {
+		// The readiness check logs its own identities and cause; this record
+		// correlates it with the request that displayed the degraded state.
+		readinessFailed(ctx, 200, "readiness_github", err)
+		p.GitHubMessage = readinessMessage("GitHub access needs attention", err)
+		p.GitHubFailed = true
+		p.Ready = false
+		return
 	}
 	if p.Installation.Total < 1 {
 		listNotReady(ctx, "no_repositories", p.Installation)
 		p.GitHubMessage = "Choose at least one repository for the GitHub App."
 		p.Ready = false
-		return p
+		return
 	}
-	p.doc = doc
-	p.loadSettings(ctx, h.Settings)
-	var required map[string]bool
-	var settingsMessage string
-	settingsErr := p.loadErr
-	if settingsErr == nil {
-		required, settingsMessage, settingsErr = readinessProviders(p.Installation, *p.doc)
-	}
+	required, settingsMessage, settingsErr := h.readinessProviders(ctx, &p)
 	if settingsErr != nil {
 		readinessFailed(ctx, 200, "settings_load", settingsErr)
 		p.ProviderMessage = "Review settings could not be checked. Retry shortly; if it persists, ask your AWS operator to inspect the management logs."
@@ -198,7 +176,7 @@ func (h Handler) evaluateReadiness(ctx context.Context, installation *Installati
 	if p.Installation.Truncated {
 		listNotReady(ctx, "list_truncated", p.Installation)
 		p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized; this page lists only the first %d", p.Installation.Total, len(p.Installation.Repositories))
-		return p
+		return
 	}
 	if p.Installation.Incomplete {
 		listNotReady(ctx, "list_incomplete", p.Installation)
@@ -207,7 +185,7 @@ func (h Handler) evaluateReadiness(ctx context.Context, installation *Installati
 			p.GitHubMessage = "GitHub access verified · 1 repository loaded; reload to finish the list"
 		}
 		p.Ready = false
-		return p
+		return
 	}
 	p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized", p.Installation.Total)
 	if p.Installation.Total == 1 {
@@ -219,7 +197,18 @@ func (h Handler) evaluateReadiness(ctx context.Context, installation *Installati
 // The workspace covers installation defaults and the effective reviewer lists
 // of the authorized repositories and the selected agents for both controlled
 // stages. Disabled reviewer instances do not require a sign-in.
-func readinessProviders(installation InstallationStatus, doc reviewsettings.Document) (map[string]bool, string, error) {
+func (h Handler) readinessProviders(ctx context.Context, p *workspaceReadiness) (map[string]bool, string, error) {
+	if h.Settings == nil {
+		return nil, "", fail("settings_unconfigured", "review settings are not configured", nil)
+	}
+	if p.settings == nil {
+		doc, err := h.Settings.Load(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		p.settings = &doc
+	}
+	doc, installation := p.settings, p.Installation
 	if err := doc.Defaults.Validate(); err != nil {
 		return nil, "", err
 	}

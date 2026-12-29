@@ -357,14 +357,11 @@ func TestWorkspaceFreezesCheckedRevisionPerAttempt(t *testing.T) {
 			t.Fatalf("%d attempts: %d %s checks=%d loads=%d", attempts, code, body, *checks, store.loads)
 		}
 		input, err := cloudstage.DecodeExecutionInput([]byte(*cloud.starts[0].Input))
-		if err != nil {
-			t.Fatal(err)
+		if err == nil {
+			err = cloudstage.HydrateExecution(t.Context(), artifacts, &input)
 		}
-		if err := cloudstage.HydrateExecution(t.Context(), artifacts, &input); err != nil {
-			t.Fatal(err)
-		}
-		if input.Settings == nil || input.Settings.Revision != 10+int64(attempts-1) {
-			t.Fatalf("%d attempts: frozen settings %+v", attempts, input.Settings)
+		if err != nil || input.Settings == nil || input.Settings.Revision != 10+int64(attempts-1) {
+			t.Fatalf("%d attempts: frozen settings %+v, err=%v", attempts, input.Settings, err)
 		}
 	}
 }

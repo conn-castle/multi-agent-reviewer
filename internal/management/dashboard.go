@@ -13,24 +13,25 @@ import (
 
 // The workspace summarizes saved connection metadata without creating a link,
 // delivering a credential, or starting an installation/review on a page read.
-func (h Handler) accountLink(ctx context.Context) (bool, string) {
-	if h.Licensing == nil {
-		return false, "Not connected to a MAR account."
+func (h Handler) accountLink(ctx context.Context) (linked bool, message string) {
+	message = "Not connected to a MAR account."
+	if h.Licensing != nil {
+		saved, err := h.Licensing.Store.Get(ctx, "licensing", "state")
+		switch {
+		case errors.Is(err, ErrMissing):
+		case err != nil || saved.License == nil:
+			slog.WarnContext(ctx, "management_account_summary_failed", "reason", "connection_state_unavailable")
+			message = "MAR account connection could not be checked. Open its connection page to retry."
+		case saved.License.Connection == "connected":
+			linked = true
+			message = "Connected to your MAR account."
+		case saved.License.Pending != nil:
+			message = "MAR account approval is pending. Open the connection page to continue."
+		case saved.License.Connection == "disconnected":
+			message = "Disconnected from your MAR account. Open the connection page to reconnect."
+		}
 	}
-	saved, err := h.Licensing.Store.Get(ctx, "licensing", "state")
-	switch {
-	case errors.Is(err, ErrMissing):
-	case err != nil || saved.License == nil:
-		slog.WarnContext(ctx, "management_account_summary_failed", "reason", "connection_state_unavailable")
-		return false, "MAR account connection could not be checked. Open its connection page to retry."
-	case saved.License.Connection == "connected":
-		return true, "Connected to your MAR account."
-	case saved.License.Pending != nil:
-		return false, "MAR account approval is pending. Open the connection page to continue."
-	case saved.License.Connection == "disconnected":
-		return false, "Disconnected from your MAR account. Open the connection page to reconnect."
-	}
-	return false, "Not connected to a MAR account."
+	return linked, message
 }
 
 func (h Handler) dashboardNext(ctx context.Context, p *page) {
