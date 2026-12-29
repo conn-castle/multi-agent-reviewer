@@ -80,12 +80,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
   if (values["final-snapshot-id"] && values["skip-final-snapshot"]) {
     throw new Error("Specify either --final-snapshot-id or --skip-final-snapshot, not both");
   }
-  if (!values.region || !/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(values.region)) {
-    throw new Error("--region is required and must be a valid AWS region");
-  }
-  if (values.account !== undefined && !/^\d{12}$/.test(values.account)) {
-    throw new Error("--account must be a 12-digit AWS account ID");
-  }
+  validateRegionAndAccount(values);
   if (
     values["role-arn"] !== undefined &&
     !/^arn:aws[a-z-]*:iam::\d{12}:role\/[A-Za-z0-9_+=,.@\/-]+$/.test(values["role-arn"])
