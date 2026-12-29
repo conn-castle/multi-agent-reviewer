@@ -1,8 +1,8 @@
 // Server-only OAuth application credentials. Never use a website user's tokens.
 import { randomUUID } from "node:crypto";
-import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { AccountError } from "./account.ts";
 import { isGitHubUsername } from "./identifiers.ts";
+import { secureStringLoader } from "./secure-string.ts";
 
 export const githubOAuthClientID = "Ov23li0TX4SVLsZcnvo7";
 export const validGitHubOAuthSecret = (value: unknown): value is string =>
@@ -39,53 +39,24 @@ const configuration = () =>
     "github_configuration",
     "MAR public profile authentication is unavailable. Contact MAR support.",
   );
-let credential:
-  | {
-      client: string;
-      parameter: string;
-      region: string;
-      secret: string;
-      until: number;
-    }
-  | undefined;
+// Failed reads are not backed off, so a retry always sees corrected credentials.
+const loadOAuthSecret = secureStringLoader({
+  parse(value) {
+    if (!validGitHubOAuthSecret(value)) throw configuration();
+    return value;
+  },
+});
 export async function profileCredentials() {
   const client = process.env.MAR_GITHUB_OAUTH_CLIENT_ID;
   const parameter = process.env.MAR_GITHUB_OAUTH_SECRET_PARAMETER;
   const region = process.env.MAR_AWS_REGION;
   if (client !== githubOAuthClientID || !parameter?.startsWith("/") || !region)
     throw configuration();
-  if (
-    credential?.client === client &&
-    credential.parameter === parameter &&
-    credential.region === region &&
-    credential.until > Date.now()
-  )
-    return credential;
-  const ssm = new SSMClient({
-    region,
-    maxAttempts: 2,
-    requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-  });
   try {
-    const result = await ssm.send(
-      new GetParameterCommand({ Name: parameter, WithDecryption: true }),
-    );
-    const secret = result.Parameter?.Value;
-    if (
-      result.Parameter?.Type !== "SecureString" ||
-      !validGitHubOAuthSecret(secret)
-    )
-      throw configuration();
-    credential = {
-      client,
-      parameter,
-      region,
-      secret,
-      until: Date.now() + 60_000,
-    };
-    return credential;
+    return { client, secret: await loadOAuthSecret(parameter, region) };
   } catch (error) {
-    if (error instanceof ProfileError) throw error;
+    // Concurrent callers share a read, but each error needs its own request ID.
+    if (error instanceof ProfileError) throw configuration();
     const detail = error as {
       name?: string;
       code?: string;
@@ -143,8 +114,6 @@ export async function profileCredentials() {
         60,
       );
     throw configuration();
-  } finally {
-    ssm.destroy();
   }
 }
 async function boundedProfileJSON(response: Response) {

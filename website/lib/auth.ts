@@ -1,44 +1,22 @@
+import { awsFailureDetails, secureStringLoader } from "./secure-string.ts";
+
 export function clerkClientConfigured() {
   return Boolean(process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY);
 }
-
-let loading: Promise<void> | undefined;
-let unavailableUntil = 0;
 
 // The proxy's per-request decision, forwarded as a server-only request
 // header: "ready" only when clerkMiddleware ran for this request.
 export const authenticationDecisionHeader = "x-mar-authentication";
 
-async function loadSecret() {
-  let client: import("@aws-sdk/client-ssm").SSMClient | undefined;
-  let operation = "configure_client";
-  try {
-    const { GetParameterCommand, SSMClient } =
-      await import("@aws-sdk/client-ssm");
-    const region = process.env.MAR_AWS_REGION;
-    if (!region) throw new Error("The website AWS region is not configured.");
-    client = new SSMClient({
-      region,
-      maxAttempts: 2,
-      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-    });
-    operation = "read_parameter";
-    const result = await client.send(
-      new GetParameterCommand({
-        Name: process.env.MAR_CLERK_SECRET_PARAMETER,
-        WithDecryption: true,
-      }),
-    );
-    operation = "validate_parameter";
-    const key = result.Parameter?.Value;
-    if (
-      result.Parameter?.Type !== "SecureString" ||
-      !key ||
-      !/^sk_(live|test)_\S+$/.test(key)
-    )
+const loadClerkSecret = secureStringLoader({
+  // process.env.CLERK_SECRET_KEY keeps the validated key.
+  ttlMs: 0,
+  unavailable: "Website authentication is temporarily unavailable.",
+  parse(key, step) {
+    if (!key || !/^sk_(live|test)_\S+$/.test(key))
       throw new Error("The website Clerk credential is invalid.");
     const environment = key.startsWith("sk_live_") ? "live" : "test";
-    operation = "validate_environment";
+    step("validate_environment");
     if (
       !process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY?.startsWith(
         `pk_${environment}_`,
@@ -46,19 +24,15 @@ async function loadSecret() {
     )
       throw new Error("The website Clerk keys use different environments.");
     process.env.CLERK_SECRET_KEY = key;
-  } catch (error) {
-    const metadata =
-      error && typeof error === "object" && "$metadata" in error
-        ? (error.$metadata as { requestId?: string })
-        : undefined;
-    const errorName = error instanceof Error ? error.name : "UnknownError";
+    return key;
+  },
+  failure(error, operation) {
     console.error(
       JSON.stringify({
         level: "error",
         event: "website_auth_configuration_failed",
         operation,
-        error_name: errorName,
-        aws_request_id: metadata?.requestId,
+        ...awsFailureDetails(error),
         credential_sources: {
           environment: Boolean(
             process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY,
@@ -72,11 +46,9 @@ async function loadSecret() {
         },
       }),
     );
-    throw new Error("Website authentication could not be configured.");
-  } finally {
-    client?.destroy();
-  }
-}
+    return new Error("Website authentication could not be configured.");
+  },
+});
 
 export async function authenticationConfigured() {
   if (!clerkClientConfigured()) return false;
@@ -86,18 +58,14 @@ export async function authenticationConfigured() {
     !process.env.CLERK_SECRET_KEY
   ) {
     // Amplify supplies compute credentials during requests, not server startup.
-    // Deduplicate concurrent cold requests and retain only the validated key.
-    if (Date.now() < unavailableUntil) return false;
-    loading ??= loadSecret()
-      .catch(() => {
-        // Keep public rendering available without hammering an unavailable
-        // dependency; loadSecret already emitted the sanitized ERROR.
-        unavailableUntil = Date.now() + 5000;
-      })
-      .finally(() => {
-        loading = undefined;
-      });
-    await loading;
+    try {
+      await loadClerkSecret(
+        process.env.MAR_CLERK_SECRET_PARAMETER,
+        process.env.MAR_AWS_REGION,
+      );
+    } catch {
+      // The loader logged the failure. Public rendering can continue.
+    }
   }
   return Boolean(process.env.CLERK_SECRET_KEY);
 }

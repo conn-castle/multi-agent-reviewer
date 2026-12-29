@@ -1,8 +1,8 @@
-import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
+import { memoizeDynamo } from "../lib/aws-clients.ts";
 import { licenseFailureDetails } from "../lib/license-errors.ts";
 import { LicenseStore, change, type Saved } from "../lib/license-store.ts";
 import { licensing } from "../lib/licensing-aws.ts";
+import { secureStringLoader } from "../lib/secure-string.ts";
 import { reconcileBillingAccounts } from "../lib/stripe-aws.ts";
 import type { ReconcileSummary } from "../lib/stripe-types.ts";
 
@@ -11,8 +11,6 @@ export const DEFAULT_RECONCILE_STALE_AGE_MS = 30 * 60_000;
 export const INCIDENT_PK = "license-monitor";
 export const INCIDENT_SK = "incident";
 
-const SECRET_CACHE_TTL_MS = 60_000;
-const NEGATIVE_BACKOFF_MS = 5_000;
 const VALID_SYNTHETIC_KEY = /^[A-Za-z0-9_.-]{20,512}$/;
 
 export type LicenseMonitorSignal =
@@ -58,22 +56,25 @@ export type LicenseMaintenanceRunResult = {
   syntheticResult: SyntheticProbeResult;
 };
 
-type CachedSyntheticKey = {
-  parameter: string;
-  region: string;
-  value: string;
-  until: number;
-};
-
-let syntheticKeyCache: CachedSyntheticKey | undefined;
-let syntheticKeyUnavailableUntil = 0;
-let syntheticKeyLoading: Promise<string> | undefined;
-
-export function resetSyntheticKeyCache() {
-  syntheticKeyCache = undefined;
-  syntheticKeyUnavailableUntil = 0;
-  syntheticKeyLoading = undefined;
-}
+const readSyntheticKey = secureStringLoader({
+  unavailable: "Synthetic license key is temporarily unavailable.",
+  parse(value) {
+    if (!value || !VALID_SYNTHETIC_KEY.test(value))
+      throw new Error("Synthetic license key SSM parameter is invalid.");
+    return value;
+  },
+  failure(error, operation) {
+    console.error(
+      JSON.stringify({
+        level: "error",
+        event: "synthetic_license_key_load_failed",
+        operation,
+        ...licenseFailureDetails(error),
+      }),
+    );
+    return new Error("Synthetic license key parameter is unavailable.");
+  },
+});
 
 function isLoopbackHost(hostname: string): boolean {
   return (
@@ -97,105 +98,20 @@ function parseMonitorUrl(raw: string | undefined): URL | null {
   }
 }
 
-export async function loadSyntheticLicenseKey(options?: {
-  directKey?: string;
-  parameter?: string;
-  region?: string;
-  ssmClient?: SSMClient;
-  now?: () => number;
-}): Promise<string> {
-  const direct = options?.directKey ?? process.env.MAR_SYNTHETIC_LICENSE_KEY;
+export async function loadSyntheticLicenseKey(): Promise<string> {
+  const direct = process.env.MAR_SYNTHETIC_LICENSE_KEY;
   if (direct) {
     if (!VALID_SYNTHETIC_KEY.test(direct)) {
       throw new Error("Configured MAR_SYNTHETIC_LICENSE_KEY is invalid.");
     }
     return direct;
   }
-  const parameter =
-    options?.parameter ?? process.env.MAR_SYNTHETIC_LICENSE_KEY_PARAMETER;
-  const region = options?.region ?? process.env.MAR_AWS_REGION;
+  const parameter = process.env.MAR_SYNTHETIC_LICENSE_KEY_PARAMETER;
+  const region = process.env.MAR_AWS_REGION;
   if (!parameter?.startsWith("/") || !region) {
     throw new Error("Synthetic license key parameter is not configured.");
   }
-  const now = (options?.now ?? Date.now)();
-  if (
-    !options?.ssmClient &&
-    syntheticKeyCache &&
-    syntheticKeyCache.parameter === parameter &&
-    syntheticKeyCache.region === region &&
-    syntheticKeyCache.until > now
-  ) {
-    return syntheticKeyCache.value;
-  }
-  if (!options?.ssmClient && now < syntheticKeyUnavailableUntil) {
-    throw new Error("Synthetic license key is temporarily unavailable.");
-  }
-
-  const load = async () => {
-    const ownClient = !options?.ssmClient;
-    const client =
-      options?.ssmClient ??
-      new SSMClient({
-        region,
-        maxAttempts: 2,
-        requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-      });
-    let operation = "read_parameter";
-    try {
-      const result = await client.send(
-        new GetParameterCommand({
-          Name: parameter,
-          WithDecryption: true,
-        }),
-      );
-      operation = "validate_parameter";
-      const value = result.Parameter?.Value;
-      if (
-        result.Parameter?.Type !== "SecureString" ||
-        !value ||
-        !VALID_SYNTHETIC_KEY.test(value)
-      ) {
-        throw new Error("Synthetic license key SSM parameter is invalid.");
-      }
-      return value;
-    } catch (error) {
-      console.error(
-        JSON.stringify({
-          level: "error",
-          event: "synthetic_license_key_load_failed",
-          operation,
-          ...licenseFailureDetails(error),
-        }),
-      );
-      throw new Error("Synthetic license key parameter is unavailable.");
-    } finally {
-      if (ownClient) client.destroy();
-    }
-  };
-
-  if (options?.ssmClient) {
-    return load();
-  }
-
-  syntheticKeyLoading ??= load()
-    .then((value) => {
-      syntheticKeyCache = {
-        parameter,
-        region,
-        value,
-        until: (options?.now ?? Date.now)() + SECRET_CACHE_TTL_MS,
-      };
-      return value;
-    })
-    .catch((error) => {
-      syntheticKeyUnavailableUntil =
-        (options?.now ?? Date.now)() + NEGATIVE_BACKOFF_MS;
-      throw error;
-    })
-    .finally(() => {
-      syntheticKeyLoading = undefined;
-    });
-  return syntheticKeyLoading;
+  return readSyntheticKey(parameter, region);
 }
 
 export async function probeSyntheticLicense(options?: {
@@ -213,7 +129,7 @@ export async function probeSyntheticLicense(options?: {
 
   let key: string;
   try {
-    key = await (options?.getKey ?? (() => loadSyntheticLicenseKey()))();
+    key = await (options?.getKey ?? loadSyntheticLicenseKey)();
   } catch {
     return { ok: false, reason: "synthetic_key_unavailable" };
   }
@@ -386,26 +302,7 @@ export async function runLicenseMaintenance(
   return { incident, cleanupResult, reconcileSummary, syntheticResult };
 }
 
-let workerClient: { key: string; db: DynamoDBClient } | undefined;
-
-function getWorkerClient(region: string): DynamoDBClient {
-  const key = JSON.stringify([
-    region,
-    process.env.AWS_ENDPOINT_URL ?? "",
-    process.env.AWS_ENDPOINT_URL_DYNAMODB ?? "",
-  ]);
-  if (!workerClient || workerClient.key !== key) {
-    workerClient = {
-      key,
-      db: new DynamoDBClient({
-        region,
-        maxAttempts: 2,
-        requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-      }),
-    };
-  }
-  return workerClient.db;
-}
+const workerStore = memoizeDynamo<LicenseStore>();
 
 function parseReconcileStaleAgeMs(): number {
   const raw =
@@ -424,7 +321,11 @@ export async function handler() {
   if (!region || !table) {
     throw new Error("License maintenance storage is not configured.");
   }
-  const store = new LicenseStore(getWorkerClient(region), table);
+  const store = workerStore(
+    region,
+    table,
+    (db) => new LicenseStore(db, table),
+  ).value;
 
   try {
     const result = await runLicenseMaintenance({

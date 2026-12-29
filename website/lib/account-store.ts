@@ -7,7 +7,7 @@ import {
   transact,
   type Item,
 } from "./dynamodb.ts";
-import { dynamoClient } from "./aws-clients.ts";
+import { memoizeDynamo } from "./aws-clients.ts";
 import {
   DeleteItemCommand,
   type DynamoDBClient,
@@ -637,13 +637,12 @@ export class DynamoAccountStore implements AccountStore {
   }
 }
 
-let store: DynamoAccountStore | undefined;
+const accountStores = memoizeDynamo<DynamoAccountStore>();
 export function accountStore(): DynamoAccountStore {
-  if (store) return store;
   const region = process.env.MAR_AWS_REGION;
   const table = process.env.MAR_ACCOUNT_TABLE;
   if (!region || !table)
     throw new Error("Website account storage is not configured.");
-  store = new DynamoAccountStore(dynamoClient(region), table);
-  return store;
+  return accountStores(region, table, (db) => new DynamoAccountStore(db, table))
+    .value;
 }

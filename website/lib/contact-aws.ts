@@ -1,4 +1,4 @@
-import { awsOptions, dynamoClient } from "./aws-clients.ts";
+import { awsOptions, memoizeDynamo } from "./aws-clients.ts";
 import { createHash } from "node:crypto";
 import {
   type DynamoDBClient,
@@ -8,7 +8,10 @@ import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import type { ContactDependencies } from "./contact";
 import { trustedClientAddress } from "./client-address.ts";
 
-let clients: { dynamodb: DynamoDBClient; ses: SESv2Client } | undefined;
+const contactClients = memoizeDynamo<{
+  dynamodb: DynamoDBClient;
+  ses: SESv2Client;
+}>();
 
 export async function loadContactDependencies(
   request: Request,
@@ -22,11 +25,14 @@ export async function loadContactDependencies(
 
   const clientAddress = trustedClientAddress(request);
 
-  clients ??= {
-    dynamodb: dynamoClient(region),
-    ses: new SESv2Client({ ...awsOptions(region), maxAttempts: 1 }),
-  };
-  const { dynamodb, ses } = clients;
+  const { dynamodb, ses } = contactClients(
+    region,
+    process.env.AWS_ENDPOINT_URL_SESV2 ?? "",
+    (db) => ({
+      dynamodb: db,
+      ses: new SESv2Client({ ...awsOptions(region), maxAttempts: 1 }),
+    }),
+  ).value;
   return {
     clientAddress,
     rateLimit: {

@@ -9,7 +9,7 @@ import {
   QueryCommand,
   TransactWriteItemsCommand,
 } from "@aws-sdk/client-dynamodb";
-import { SSMClient } from "@aws-sdk/client-ssm";
+import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { LicenseStore, change, type Saved } from "../lib/license-store.ts";
 import { StripeBillingService } from "../lib/stripe-billing.ts";
 import {
@@ -18,7 +18,6 @@ import {
   handler,
   loadSyntheticLicenseKey,
   probeSyntheticLicense,
-  resetSyntheticKeyCache,
   runLicenseMaintenance,
   type LicenseMonitorIncident,
 } from "../scripts/license-maintenance.ts";
@@ -404,58 +403,54 @@ test("probeSyntheticLicense validates status, no-store, commercial trial_not_sta
   }
 });
 
-test("loadSyntheticLicenseKey uses SSM WithDecryption", async () => {
-  resetSyntheticKeyCache();
-  const ssmCalls: Array<{ Name?: string; WithDecryption?: boolean }> = [];
-
-  const awsServer = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString());
-    res.setHeader("content-type", "application/x-amz-json-1.1");
-    if (req.headers["x-amz-target"] === "AmazonSSM.GetParameter") {
-      ssmCalls.push(body);
-      res.end(
-        JSON.stringify({
-          Parameter: {
-            Type: "SecureString",
-            Value: "ak_live_synthetic_probe_key_9876543210",
-          },
-        }),
-      );
-      return;
-    }
-    res.writeHead(400);
-    res.end("{}");
+test("loadSyntheticLicenseKey shares decrypted reads, expires them and backs off after a failure", async (t) => {
+  const original = process.env;
+  t.after(() => {
+    process.env = original;
   });
-  awsServer.listen(0, "127.0.0.1");
-  await once(awsServer, "listening");
-  const addr = awsServer.address();
-  assert.ok(addr && typeof addr !== "string");
-  const awsEndpoint = `http://127.0.0.1:${addr.port}`;
+  process.env = {
+    NODE_ENV: "test",
+    MAR_AWS_REGION: "us-east-1",
+    MAR_SYNTHETIC_LICENSE_KEY_PARAMETER: "/mar/synthetic-license-key",
+  };
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const errors: string[] = [];
+  t.mock.method(console, "error", (message: string) => errors.push(message));
+  let type = "SecureString";
+  const value = "ak_live_synthetic_probe_key_9876543210";
+  const send = t.mock.method(
+    SSMClient.prototype,
+    "send",
+    async (_command: unknown) => ({ Parameter: { Type: type, Value: value } }),
+  );
+  const load = () =>
+    Promise.all([loadSyntheticLicenseKey(), loadSyntheticLicenseKey()]);
 
-  const ssm = new SSMClient({
-    endpoint: awsEndpoint,
-    region: "us-east-1",
-    credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
+  assert.deepEqual(await load(), [value, value]);
+  const command = send.mock.calls[0].arguments[0];
+  assert.ok(command instanceof GetParameterCommand);
+  assert.deepEqual(command.input, {
+    Name: "/mar/synthetic-license-key",
+    WithDecryption: true,
   });
-  try {
-    const key = await loadSyntheticLicenseKey({
-      parameter: "/mar/website/production/synthetic-license-key",
-      region: "us-east-1",
-      ssmClient: ssm,
-    });
-    assert.equal(key, "ak_live_synthetic_probe_key_9876543210");
-    assert.deepEqual(ssmCalls, [
-      {
-        Name: "/mar/website/production/synthetic-license-key",
-        WithDecryption: true,
-      },
-    ]);
-  } finally {
-    ssm.destroy();
-    await new Promise<void>((resolve) => awsServer.close(() => resolve()));
-  }
+  now += 59_999;
+  assert.deepEqual(await load(), [value, value]);
+  assert.equal(send.mock.callCount(), 1);
+
+  now += 1;
+  type = "String";
+  await assert.rejects(load(), /parameter is unavailable/);
+  now += 4_999;
+  await assert.rejects(load(), /temporarily unavailable/);
+  assert.equal(send.mock.callCount(), 2);
+  assert.equal(errors.length, 1);
+  assert.equal(JSON.parse(errors[0]).operation, "validate_parameter");
+
+  now += 1;
+  type = "SecureString";
+  assert.deepEqual(await load(), [value, value]);
+  assert.equal(send.mock.callCount(), 3);
 });
 
 test(

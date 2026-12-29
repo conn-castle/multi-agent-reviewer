@@ -181,7 +181,16 @@ test("runtime credential resolution requires the configured SecureString and nev
   assert.equal(reads, 5);
   process.env.MAR_AWS_REGION = "us-west-2";
   type = "String";
-  await assert.rejects(profileCredentials(), ProfileError);
+  const failures = await Promise.allSettled([
+    profileCredentials(),
+    profileCredentials(),
+  ]);
+  const requestIds = failures.map((result) => {
+    assert.ok(result.status === "rejected");
+    assert.ok(result.reason instanceof ProfileError);
+    return result.reason.requestId;
+  });
+  assert.notEqual(requestIds[0], requestIds[1]);
   assert.equal(reads, 6);
 });
 
