@@ -83,6 +83,9 @@ func TestUpdatePageShowsSixStepsAndCurrentStep(t *testing.T) {
 		!(freshnessIdx < whatIdx && whatIdx < detailsIdx && detailsIdx < optionsIdx) {
 		t.Fatalf("#update-freshness must precede all <details> sections: %s", pauseBody)
 	}
+	if !strings.Contains(pauseBody, "AWS Backup deletes the pre-update backups after 7 days.") {
+		t.Fatalf("update page misstates how long pre-update backups are kept: %s", pauseBody)
+	}
 	if _, e := h.updater.Worker(context.Background(), h.input("backup")); e != nil {
 		t.Fatal(e)
 	}

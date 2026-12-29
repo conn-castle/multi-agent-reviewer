@@ -632,8 +632,8 @@ func TestUpdateRunsSixStepsInOrderAndUpdatesEveryStackIncludingItsOwn(t *testing
 	}
 	resources := []string{}
 	for _, in := range h.cloud.backupCalls {
-		if aws.ToInt64(in.Lifecycle.DeleteAfterDays) != 30 || aws.ToString(in.BackupVaultName) != "PreUpdateVault" || aws.ToString(in.IdempotencyToken) == "" {
-			t.Fatalf("backup is not a 30-day AWS Backup job: %+v", in)
+		if aws.ToInt64(in.Lifecycle.DeleteAfterDays) != 7 || aws.ToString(in.BackupVaultName) != "PreUpdateVault" || aws.ToString(in.IdempotencyToken) == "" {
+			t.Fatalf("backup is not a 7-day AWS Backup job: %+v", in)
 		}
 		resources = append(resources, aws.ToString(in.ResourceArn))
 	}
@@ -1141,7 +1141,7 @@ func TestWaitingStepsStopFifteenMinutesAfterTheUpdateStarted(t *testing.T) {
 			}
 			st := h.state()
 			want := map[string]string{"prepare": "was still running after its 15-minute limit", "queue": "waited 5 minutes in CodeBuild's queue without starting", "pause": "A review was still running 15 minutes after the update started", "backup": "The backups were still running 30 minutes after backups started"}[waiting]
-			if !st.AdmissionOpen || st.Operation.Phase != "failed" || !strings.Contains(st.Operation.Failure, want) || !strings.Contains(st.Operation.Failure, "Reviews were reopened") || (waiting == "backup") == strings.Contains(st.Operation.Failure, "Nothing was changed") || (waiting == "backup") != strings.Contains(st.Operation.Failure, "expire on their own after 30 days") {
+			if !st.AdmissionOpen || st.Operation.Phase != "failed" || !strings.Contains(st.Operation.Failure, want) || !strings.Contains(st.Operation.Failure, "Reviews were reopened") || (waiting == "backup") == strings.Contains(st.Operation.Failure, "Nothing was changed") || (waiting == "backup") != strings.Contains(st.Operation.Failure, "expire on their own after 7 days") {
 				t.Fatalf("waiting %s: open=%v %q", waiting, st.AdmissionOpen, st.Operation.Failure)
 			}
 			if len(h.cloud.changeSets) != 0 || len(h.cloud.executed()) != 0 {
@@ -1357,7 +1357,7 @@ func TestUpdateStopsBeforeChangingAnythingOnceFifteenMinutesHavePassed(t *testin
 				t.Fatalf("late %s: open=%v %q", late, st.AdmissionOpen, st.Operation.Failure)
 			}
 			backedUp := i >= 3
-			if backedUp != strings.Contains(st.Operation.Failure, "expire on their own after 30 days") || backedUp == strings.Contains(st.Operation.Failure, "Nothing was changed") {
+			if backedUp != strings.Contains(st.Operation.Failure, "expire on their own after 7 days") || backedUp == strings.Contains(st.Operation.Failure, "Nothing was changed") {
 				t.Fatalf("message misstates the backups: %q", st.Operation.Failure)
 			}
 		})

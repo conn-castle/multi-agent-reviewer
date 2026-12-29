@@ -123,7 +123,9 @@ complete. See [How the update waits](#how-the-update-waits).
    cluster and the `ManagementAuth` settings table together, into the lifecycle
    stack's retained `mar-preupd-*` vault (or legacy `mar-preupdate-*` vault on
    upgraded installations). Each recovery point is deleted by
-   AWS Backup after 30 days. Both must complete before any change set runs.
+   AWS Backup after 7 days. The installed release's updater takes these backups
+   before it replaces itself, so an update from v0.1.0 or earlier still keeps
+   them for 30 days. Both must complete before any change set runs.
    While they run, MAR checks each change set as CloudFormation finishes it and
    refuses the update if one would remove or replace a data store: an Aurora
    cluster, DynamoDB table, S3 bucket, EFS file system, KMS key, backup vault,
@@ -305,7 +307,7 @@ checks pass and records the new release only if every stack is at it.
   update, the update stops this way, and the page names what it was waiting for.
   Pause does not close admission, Back up does not start backups and Update does
   not start a stack after that point; backups already started expire on their own
-  after 30 days. AWS Backup runs one backup or copy job per resource at a time, so
+  after 7 days. AWS Backup runs one backup or copy job per resource at a time, so
   an attempt started while the previous attempt's backups still run has to
   wait for them. AWS documents that such a job can fail with "Backup job failed
   because there was a running job for the same resource" or wait to start; it

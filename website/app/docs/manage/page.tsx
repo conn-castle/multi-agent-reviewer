@@ -159,12 +159,12 @@ export default function ManageGuide() {
           To start an available update, sign in with GitHub as the installation
           owner and choose <strong>Start update</strong>. MAR prepares the
           release images, pauses new reviews, lets active work finish, backs up
-          Aurora review history and <code>ManagementAuth</code> settings for 30
-          days via AWS Backup, refuses any CloudFormation change set that would
-          remove or replace stateful data stores or change the installation’s
-          web addresses, applies stack changes, and runs any forward-only
-          backward-compatible database schema migration during{" "}
-          <strong>Check</strong>.
+          Aurora review history and <code>ManagementAuth</code> settings for 7
+          days via AWS Backup (30 days when updating from v0.1.0 or earlier),
+          refuses any CloudFormation change set that would remove or replace
+          stateful data stores or change the installation’s web addresses,
+          applies stack changes, and runs any forward-only backward-compatible
+          database schema migration during <strong>Check</strong>.
         </li>
         <li>
           Follow the checks on the update page. If verification fails and the
