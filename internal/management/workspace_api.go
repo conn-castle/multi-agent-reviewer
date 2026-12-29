@@ -186,23 +186,16 @@ func (h Handler) workspaceState(ctx context.Context, c Config, session Record, p
 	if h.Settings == nil {
 		return nil, &workspaceFailure{503, "settings_unconfigured", "Review settings are unavailable in this installation.", nil}
 	}
-	doc, err := h.Settings.Load(ctx)
-	if err != nil {
-		return nil, &workspaceFailure{503, "workspace_settings_unavailable", "Saved review settings could not be read. Retry shortly.", err}
-	}
-	installed, installationMessage := true, "The application infrastructure is deployed in your AWS account."
-	if h.InstallationComplete != nil {
-		var err error
-		installed, installationMessage, err = h.InstallationComplete(ctx)
+	// Readiness loads settings unless its GitHub check ended early.
+	doc := p.settings
+	if doc == nil {
+		loaded, err := h.Settings.Load(ctx)
 		if err != nil {
-			operationFailed(ctx, 503, "workspace_installation_status_failed", err)
-			installed = false
-			installationMessage = "Installation status could not be confirmed. Open installation progress to retry."
-			if errors.Is(err, ErrInstallationProgressMissing) {
-				installationMessage = ErrInstallationProgressMissing.Error()
-			}
+			return nil, &workspaceFailure{503, "workspace_settings_unavailable", "Saved review settings could not be read. Retry shortly.", err}
 		}
+		doc = &loaded
 	}
+	installed, installationMessage := h.installationStatus(ctx)
 	repositories := make([]workspaceRepository, 0, len(p.Installation.Repositories))
 	for _, repository := range p.Installation.Repositories {
 		id := strconv.FormatInt(repository.ID, 10)

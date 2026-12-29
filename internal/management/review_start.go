@@ -21,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
 type ReviewStart struct {
@@ -128,13 +129,19 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 		// Same predicate as the workspace snapshot's ready flag. A frozen
 		// request skips it and is confirmed exactly, including after this
 		// state changes. This is not billing or usage admission.
-		if message, ok := h.reviewStartAllowed(r.Context()); !ok {
+		// Only the first attempt can use the installation checked before the loop.
+		var checked *InstallationStatus
+		if attempt == 0 {
+			checked = &installation
+		}
+		doc, message := h.reviewStartAllowed(r.Context(), checked, nil)
+		if doc == nil {
 			workspaceError(r, w, 409, "review_not_ready", message)
 			return
 		}
 		verified = &current
 		var next Record
-		next, err = h.freezeReview(r.Context(), repos[index], pull)
+		next, err = h.freezeReview(r.Context(), repos[index], pull, *doc)
 		if err == nil {
 			err = h.Store.Create(r.Context(), pk, requestID, next)
 			if errors.Is(err, ErrExists) {
@@ -262,30 +269,17 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 // reviewStartAllowed reports whether a new review may be frozen. It reuses
 // readiness, the MAR account link and installation completion; it does not
 // invent a second definition of workspace readiness.
-func (h Handler) reviewStartAllowed(ctx context.Context) (string, bool) {
-	p := page{}
-	h.readiness(ctx, &p)
-	h.dashboardNext(ctx, &p)
-	installed, installationMessage := true, ""
-	if h.InstallationComplete != nil {
-		var err error
-		installed, installationMessage, err = h.InstallationComplete(ctx)
-		if err != nil {
-			operationFailed(ctx, 503, "workspace_installation_status_failed", err)
-			installed = false
-			installationMessage = "Installation status could not be confirmed. Open installation progress to retry."
-			if errors.Is(err, ErrInstallationProgressMissing) {
-				installationMessage = ErrInstallationProgressMissing.Error()
-			}
-		}
+func (h Handler) reviewStartAllowed(ctx context.Context, installation *InstallationStatus, doc *reviewsettings.Document) (*reviewsettings.Document, string) {
+	p := h.evaluateReadiness(ctx, installation, doc)
+	linked, accountMessage := h.accountLink(ctx)
+	installed, installationMessage := h.installationStatus(ctx)
+	if p.Ready && linked && installed {
+		return p.settings, ""
 	}
-	if p.Ready && p.AccountLinked && installed {
-		return "", true
-	}
-	return reviewNotReadyMessage(p, installed, installationMessage), false
+	return nil, reviewNotReadyMessage(p, linked, accountMessage, installed, installationMessage)
 }
 
-func reviewNotReadyMessage(p page, installed bool, installationMessage string) string {
+func reviewNotReadyMessage(p workspaceReadiness, linked bool, accountMessage string, installed bool, installationMessage string) string {
 	if !installed {
 		if installationMessage != "" {
 			return installationMessage
@@ -303,9 +297,9 @@ func reviewNotReadyMessage(p page, installed bool, installationMessage string) s
 			return provider.Name + " is required and is not connected."
 		}
 	}
-	if !p.AccountLinked {
-		if p.AccountConnection != "" {
-			return p.AccountConnection
+	if !linked {
+		if accountMessage != "" {
+			return accountMessage
 		}
 		return "Connect your MAR account before starting a review."
 	}
@@ -315,17 +309,13 @@ func reviewNotReadyMessage(p page, installed bool, installationMessage string) s
 	return "Review setup needs attention before a review can start."
 }
 
-func (h Handler) freezeReview(ctx context.Context, repo Repository, pull int) (Record, error) {
-	return h.freezeReviewMode(ctx, repo, pull, false)
+func (h Handler) freezeReview(ctx context.Context, repo Repository, pull int, doc reviewsettings.Document) (Record, error) {
+	return h.freezeReviewMode(ctx, repo, pull, doc, false)
 }
 
-func (h Handler) freezeReviewMode(ctx context.Context, repo Repository, pull int, automatic bool, epochs ...int64) (Record, error) {
+func (h Handler) freezeReviewMode(ctx context.Context, repo Repository, pull int, doc reviewsettings.Document, automatic bool, epochs ...int64) (Record, error) {
 	if h.Lifecycle == nil {
 		return Record{}, errors.New("review lifecycle storage is not configured")
-	}
-	doc, err := h.Settings.Load(ctx)
-	if err != nil {
-		return Record{}, err
 	}
 	settings, err := doc.Resolve(repo.ID)
 	if err != nil {

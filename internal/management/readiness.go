@@ -71,7 +71,29 @@ func (s InstallationStatus) RecoveryURL() string {
 	return s.SettingsURL
 }
 
+type workspaceReadiness struct {
+	Providers       []connectionView
+	Installation    InstallationStatus
+	GitHubChecked   bool
+	GitHubMessage   string
+	ProviderMessage string
+	// GitHubFailed marks a GitHub readiness failure, whose installation
+	// settings link (when known) is where the owner fixes it.
+	GitHubFailed bool
+	Ready        bool
+
+	// settings is the saved document these checks used, once loaded.
+	settings *reviewsettings.Document
+}
+
 func (h Handler) readiness(ctx context.Context, p *page) {
+	p.workspaceReadiness = h.evaluateReadiness(ctx, nil, nil)
+}
+
+// evaluateReadiness reuses an installation or settings document the caller
+// has already verified for this attempt instead of reading it again.
+func (h Handler) evaluateReadiness(ctx context.Context, installation *InstallationStatus, doc *reviewsettings.Document) (p workspaceReadiness) {
+	p.settings = doc
 	providerCtx, providerCancel := context.WithTimeout(ctx, 12*time.Second)
 	defer providerCancel()
 	type result struct {
@@ -103,7 +125,11 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 		r := <-results
 		p.Providers[r.index] = r.view
 	}
-	if h.Readiness == nil {
+	check := h.Readiness
+	if installation != nil {
+		check = func(context.Context) (InstallationStatus, error) { return *installation, nil }
+	}
+	if check == nil {
 		p.GitHubMessage = "GitHub access has not been checked."
 		p.Ready = false
 		return
@@ -112,7 +138,7 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 	defer githubCancel()
 	var err error
 	p.GitHubChecked = true
-	p.Installation, err = h.Readiness(githubCtx)
+	p.Installation, err = check(githubCtx)
 	if err != nil {
 		// The readiness check logs its own identities and cause; this record
 		// correlates it with the request that displayed the degraded state.
@@ -128,7 +154,7 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 		p.Ready = false
 		return
 	}
-	required, settingsMessage, settingsErr := h.readinessProviders(ctx, p.Installation)
+	required, settingsMessage, settingsErr := h.readinessProviders(ctx, &p)
 	if settingsErr != nil {
 		readinessFailed(ctx, 200, "settings_load", settingsErr)
 		p.ProviderMessage = "Review settings could not be checked. Retry shortly; if it persists, ask your AWS operator to inspect the management logs."
@@ -165,19 +191,24 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 	if p.Installation.Total == 1 {
 		p.GitHubMessage = "GitHub access verified · 1 repository authorized"
 	}
+	return p
 }
 
 // The workspace covers installation defaults and the effective reviewer lists
 // of the authorized repositories and the selected agents for both controlled
 // stages. Disabled reviewer instances do not require a sign-in.
-func (h Handler) readinessProviders(ctx context.Context, installation InstallationStatus) (map[string]bool, string, error) {
+func (h Handler) readinessProviders(ctx context.Context, p *workspaceReadiness) (map[string]bool, string, error) {
 	if h.Settings == nil {
 		return nil, "", fail("settings_unconfigured", "review settings are not configured", nil)
 	}
-	doc, err := h.Settings.Load(ctx)
-	if err != nil {
-		return nil, "", err
+	if p.settings == nil {
+		doc, err := h.Settings.Load(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		p.settings = &doc
 	}
+	doc, installation := p.settings, p.Installation
 	if err := doc.Defaults.Validate(); err != nil {
 		return nil, "", err
 	}
@@ -273,4 +304,19 @@ func readinessMessage(summary string, err error) string {
 func listNotReady(ctx context.Context, readinessReason string, status InstallationStatus) {
 	slog.WarnContext(ctx, "management_readiness_not_ready", "reason", "readiness_github", "readiness_reason", readinessReason, "response_status", 200,
 		"repositories_listed", len(status.Repositories), "repositories_total", status.Total)
+}
+
+func (h Handler) installationStatus(ctx context.Context) (bool, string) {
+	if h.InstallationComplete == nil {
+		return true, "The application infrastructure is deployed in your AWS account."
+	}
+	installed, message, err := h.InstallationComplete(ctx)
+	if err == nil {
+		return installed, message
+	}
+	operationFailed(ctx, 503, "workspace_installation_status_failed", err)
+	if errors.Is(err, ErrInstallationProgressMissing) {
+		return false, ErrInstallationProgressMissing.Error()
+	}
+	return false, "Installation status could not be confirmed. Open installation progress to retry."
 }

@@ -237,6 +237,22 @@ func TestWorkspaceSettingsRetainOriginCSRFAndDuplicateFieldChecks(t *testing.T) 
 	}
 }
 
+func TestWorkspaceLoadsSettingsOncePerSnapshot(t *testing.T) {
+	f, _ := connectionFixture(t)
+	cookie := f.login(t)
+	store := f.h.Settings.(*settingsMemory)
+	// A failed GitHub check ends readiness before it loads settings.
+	for _, github := range []error{nil, errors.New("offline")} {
+		f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{Total: 1}, github }
+		for _, path := range []string{"/", "/api/workspace"} {
+			store.loads = 0
+			if response := f.request("GET", path, nil, cookie); response.Code != 200 || store.loads != 1 {
+				t.Fatalf("GitHub error %v, GET %s: status=%d settings loads=%d", github, path, response.Code, store.loads)
+			}
+		}
+	}
+}
+
 func TestWorkspaceShellEmbedsTheAPISnapshotOnceAndEscapesIt(t *testing.T) {
 	f, _ := connectionFixture(t)
 	checks := 0

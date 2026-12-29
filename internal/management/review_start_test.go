@@ -15,6 +15,7 @@ import (
 
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
@@ -324,6 +325,44 @@ func setAccountConnection(t *testing.T, f *fixture, connection string) {
 	after.License = &state
 	if err := f.store.Replace(context.Background(), "licensing", "state", before, after); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Simulate a settings edit after provider requirements have been checked.
+func trackReviewChecks(h *Handler) (*settingsMemory, *int) {
+	store := h.Settings.(*settingsMemory)
+	store.loads = 0
+	ready, checks := h.Readiness, 0
+	h.Readiness = func(ctx context.Context) (InstallationStatus, error) {
+		checks++
+		return ready(ctx)
+	}
+	h.InstallationComplete = func(context.Context) (bool, string, error) {
+		store.doc.Revision++
+		return true, "", nil
+	}
+	return store, &checks
+}
+
+func TestWorkspaceFreezesCheckedRevisionPerAttempt(t *testing.T) {
+	for _, attempts := range []int{1, 2} {
+		f, cloud, _, artifacts, form, post := liveStartFixture(t)
+		if attempts == 2 {
+			f.h.Store = &pausedReviewWrites{Store: f.store, reopen: true}
+		}
+		store, checks := trackReviewChecks(&f.h)
+		store.doc.Revision = 10
+		code, _, body := post(form("52345678-1234-4234-8234-123456789abc"))
+		if code != 200 || len(cloud.starts) != 1 || *checks != attempts || store.loads != attempts {
+			t.Fatalf("%d attempts: %d %s checks=%d loads=%d", attempts, code, body, *checks, store.loads)
+		}
+		input, err := cloudstage.DecodeExecutionInput([]byte(*cloud.starts[0].Input))
+		if err == nil {
+			err = cloudstage.HydrateExecution(t.Context(), artifacts, &input)
+		}
+		if err != nil || input.Settings == nil || input.Settings.Revision != 10+int64(attempts-1) {
+			t.Fatalf("%d attempts: frozen settings %+v, err=%v", attempts, input.Settings, err)
+		}
 	}
 }
 

@@ -259,9 +259,10 @@ func TestManualIntentReplaysSavedRepoSettingsOnlyForAuthorizedSender(t *testing.
 	if err := f.h.Settings.Save(ctx, doc, doc.Revision); err != nil {
 		t.Fatal(err)
 	}
+	settings, checks := trackReviewChecks(&f.h)
 	res, err := f.h.ReplayIntent(ctx, intent, state.AdmissionEpoch)
-	if err != nil || res.Skipped || res.RunID == "" || len(cloud.starts) != 1 {
-		t.Fatalf("granted administrator: %+v, err=%v starts=%d", res, err, len(cloud.starts))
+	if err != nil || res.Skipped || res.RunID == "" || len(cloud.starts) != 1 || *checks != 1 || settings.loads != 1 {
+		t.Fatalf("granted administrator: %+v, err=%v starts=%d GitHub checks=%d settings loads=%d", res, err, len(cloud.starts), *checks, settings.loads)
 	}
 	input, err := cloudstage.DecodeExecutionInput([]byte(aws.ToString(cloud.starts[0].Input)))
 	if err != nil {
@@ -270,7 +271,7 @@ func TestManualIntentReplaysSavedRepoSettingsOnlyForAuthorizedSender(t *testing.
 	if err := cloudstage.HydrateExecution(ctx, store, &input); err != nil {
 		t.Fatal(err)
 	}
-	if input.Automatic || input.Settings == nil || input.Settings.Settings.NormalizeSelection() != normalize {
+	if input.Automatic || input.Settings == nil || input.Settings.Revision != doc.Revision+1 || input.Settings.Settings.NormalizeSelection() != normalize {
 		t.Fatalf("expected manual review with saved repository settings: automatic=%t settings=%+v", input.Automatic, input.Settings)
 	}
 }
