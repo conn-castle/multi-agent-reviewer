@@ -13,34 +13,35 @@ import (
 
 // The workspace summarizes saved connection metadata without creating a link,
 // delivering a credential, or starting an installation/review on a page read.
-func (h Handler) dashboardNext(ctx context.Context, p *page) {
-	p.AccountConnection = "Not connected to a MAR account."
-	linked := false
-	if h.Licensing != nil {
-		saved, err := h.Licensing.Store.Get(ctx, "licensing", "state")
-		switch {
-		case errors.Is(err, ErrMissing):
-		case err != nil || saved.License == nil:
-			slog.WarnContext(ctx, "management_account_summary_failed", "reason", "connection_state_unavailable")
-			p.AccountConnection = "MAR account connection could not be checked. Open its connection page to retry."
-		case saved.License.Connection == "connected":
-			linked = true
-			p.AccountConnection = "Connected to your MAR account."
-			p.AccountLinked = true
-
-		case saved.License.Pending != nil:
-			p.AccountConnection = "MAR account approval is pending. Open the connection page to continue."
-		case saved.License.Connection == "disconnected":
-			p.AccountConnection = "Disconnected from your MAR account. Open the connection page to reconnect."
-		}
+func (h Handler) accountLink(ctx context.Context) (bool, string) {
+	if h.Licensing == nil {
+		return false, "Not connected to a MAR account."
 	}
+	saved, err := h.Licensing.Store.Get(ctx, "licensing", "state")
+	switch {
+	case errors.Is(err, ErrMissing):
+	case err != nil || saved.License == nil:
+		slog.WarnContext(ctx, "management_account_summary_failed", "reason", "connection_state_unavailable")
+		return false, "MAR account connection could not be checked. Open its connection page to retry."
+	case saved.License.Connection == "connected":
+		return true, "Connected to your MAR account."
+	case saved.License.Pending != nil:
+		return false, "MAR account approval is pending. Open the connection page to continue."
+	case saved.License.Connection == "disconnected":
+		return false, "Disconnected from your MAR account. Open the connection page to reconnect."
+	}
+	return false, "Not connected to a MAR account."
+}
+
+func (h Handler) dashboardNext(ctx context.Context, p *page) {
+	p.AccountLinked, p.AccountConnection = h.accountLink(ctx)
 	p.NextTitle, p.NextAction, p.NextURL = "Connect your review providers.", "Start with the providers marked Required below. Sign in to each account so MAR can run your selected agents.", "#review-connections"
 	if p.GitHubFailed || p.Installation.Total == 0 {
 		p.NextTitle, p.NextAction, p.NextURL = "Check GitHub repository access.", p.GitHubMessage, "#review-connections"
 	} else if p.ProviderMessage != "" {
 		p.NextTitle, p.NextAction, p.NextURL = "Check your review settings.", p.ProviderMessage, "/settings"
 	} else if p.Ready {
-		if !linked {
+		if !p.AccountLinked {
 			if p.User.ID == p.Owner.ID {
 				p.NextTitle, p.NextAction, p.NextURL = "Connect your MAR account.", "Your required provider sign-ins are saved. Link this installation to your MAR account next.", "/license"
 			} else {
@@ -52,7 +53,7 @@ func (h Handler) dashboardNext(ctx context.Context, p *page) {
 	}
 }
 
-// Display reporting is separate from dashboardNext, which also runs during
+// Display reporting is separate from accountLink, which also runs during
 // review admission. It never starts a review or changes account readiness.
 func (h Handler) reportInstallationDetails(ctx context.Context, p *page) {
 	p.Update = h.installationUpdateSummary(ctx, 2*time.Second)

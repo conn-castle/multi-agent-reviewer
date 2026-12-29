@@ -71,7 +71,44 @@ func (s InstallationStatus) RecoveryURL() string {
 	return s.SettingsURL
 }
 
+type workspaceReadiness struct {
+	Providers       []connectionView
+	Installation    InstallationStatus
+	GitHubChecked   bool
+	GitHubMessage   string
+	ProviderMessage string
+	// GitHubFailed marks a GitHub readiness failure, whose installation
+	// settings link (when known) is where the owner fixes it.
+	GitHubFailed bool
+	Ready        bool
+
+	doc     *reviewsettings.Document
+	loadErr error
+}
+
+// A snapshot still needs settings when the GitHub check ended early.
+func (p *workspaceReadiness) loadSettings(ctx context.Context, store reviewsettings.Store) {
+	if p.doc != nil || p.loadErr != nil {
+		return
+	}
+	if store == nil {
+		p.loadErr = fail("settings_unconfigured", "review settings are not configured", nil)
+		return
+	}
+	doc, err := store.Load(ctx)
+	if err != nil {
+		p.loadErr = err
+		return
+	}
+	p.doc = &doc
+}
+
 func (h Handler) readiness(ctx context.Context, p *page) {
+	p.workspaceReadiness = h.evaluateReadiness(ctx, nil, nil)
+}
+
+func (h Handler) evaluateReadiness(ctx context.Context, installation *InstallationStatus, doc *reviewsettings.Document) workspaceReadiness {
+	var p workspaceReadiness
 	providerCtx, providerCancel := context.WithTimeout(ctx, 12*time.Second)
 	defer providerCancel()
 	type result struct {
@@ -103,32 +140,43 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 		r := <-results
 		p.Providers[r.index] = r.view
 	}
-	if h.Readiness == nil {
+	if installation != nil {
+		p.GitHubChecked = true
+		p.Installation = *installation
+	} else if h.Readiness == nil {
 		p.GitHubMessage = "GitHub access has not been checked."
 		p.Ready = false
-		return
-	}
-	githubCtx, githubCancel := context.WithTimeout(ctx, 8*time.Second)
-	defer githubCancel()
-	var err error
-	p.GitHubChecked = true
-	p.Installation, err = h.Readiness(githubCtx)
-	if err != nil {
-		// The readiness check logs its own identities and cause; this record
-		// correlates it with the request that displayed the degraded state.
-		readinessFailed(ctx, 200, "readiness_github", err)
-		p.GitHubMessage = readinessMessage("GitHub access needs attention", err)
-		p.GitHubFailed = true
-		p.Ready = false
-		return
+		return p
+	} else {
+		githubCtx, githubCancel := context.WithTimeout(ctx, 8*time.Second)
+		defer githubCancel()
+		var err error
+		p.GitHubChecked = true
+		p.Installation, err = h.Readiness(githubCtx)
+		if err != nil {
+			// The readiness check logs its own identities and cause; this record
+			// correlates it with the request that displayed the degraded state.
+			readinessFailed(ctx, 200, "readiness_github", err)
+			p.GitHubMessage = readinessMessage("GitHub access needs attention", err)
+			p.GitHubFailed = true
+			p.Ready = false
+			return p
+		}
 	}
 	if p.Installation.Total < 1 {
 		listNotReady(ctx, "no_repositories", p.Installation)
 		p.GitHubMessage = "Choose at least one repository for the GitHub App."
 		p.Ready = false
-		return
+		return p
 	}
-	required, settingsMessage, settingsErr := h.readinessProviders(ctx, p.Installation)
+	p.doc = doc
+	p.loadSettings(ctx, h.Settings)
+	var required map[string]bool
+	var settingsMessage string
+	settingsErr := p.loadErr
+	if settingsErr == nil {
+		required, settingsMessage, settingsErr = readinessProviders(p.Installation, *p.doc)
+	}
 	if settingsErr != nil {
 		readinessFailed(ctx, 200, "settings_load", settingsErr)
 		p.ProviderMessage = "Review settings could not be checked. Retry shortly; if it persists, ask your AWS operator to inspect the management logs."
@@ -150,7 +198,7 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 	if p.Installation.Truncated {
 		listNotReady(ctx, "list_truncated", p.Installation)
 		p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized; this page lists only the first %d", p.Installation.Total, len(p.Installation.Repositories))
-		return
+		return p
 	}
 	if p.Installation.Incomplete {
 		listNotReady(ctx, "list_incomplete", p.Installation)
@@ -159,25 +207,19 @@ func (h Handler) readiness(ctx context.Context, p *page) {
 			p.GitHubMessage = "GitHub access verified · 1 repository loaded; reload to finish the list"
 		}
 		p.Ready = false
-		return
+		return p
 	}
 	p.GitHubMessage = fmt.Sprintf("GitHub access verified · %d repositories authorized", p.Installation.Total)
 	if p.Installation.Total == 1 {
 		p.GitHubMessage = "GitHub access verified · 1 repository authorized"
 	}
+	return p
 }
 
 // The workspace covers installation defaults and the effective reviewer lists
 // of the authorized repositories and the selected agents for both controlled
 // stages. Disabled reviewer instances do not require a sign-in.
-func (h Handler) readinessProviders(ctx context.Context, installation InstallationStatus) (map[string]bool, string, error) {
-	if h.Settings == nil {
-		return nil, "", fail("settings_unconfigured", "review settings are not configured", nil)
-	}
-	doc, err := h.Settings.Load(ctx)
-	if err != nil {
-		return nil, "", err
-	}
+func readinessProviders(installation InstallationStatus, doc reviewsettings.Document) (map[string]bool, string, error) {
 	if err := doc.Defaults.Validate(); err != nil {
 		return nil, "", err
 	}
@@ -273,4 +315,19 @@ func readinessMessage(summary string, err error) string {
 func listNotReady(ctx context.Context, readinessReason string, status InstallationStatus) {
 	slog.WarnContext(ctx, "management_readiness_not_ready", "reason", "readiness_github", "readiness_reason", readinessReason, "response_status", 200,
 		"repositories_listed", len(status.Repositories), "repositories_total", status.Total)
+}
+
+func (h Handler) installationStatus(ctx context.Context) (bool, string) {
+	if h.InstallationComplete == nil {
+		return true, "The application infrastructure is deployed in your AWS account."
+	}
+	installed, message, err := h.InstallationComplete(ctx)
+	if err == nil {
+		return installed, message
+	}
+	operationFailed(ctx, 503, "workspace_installation_status_failed", err)
+	if errors.Is(err, ErrInstallationProgressMissing) {
+		return false, ErrInstallationProgressMissing.Error()
+	}
+	return false, "Installation status could not be confirmed. Open installation progress to retry."
 }

@@ -237,6 +237,28 @@ func TestWorkspaceSettingsRetainOriginCSRFAndDuplicateFieldChecks(t *testing.T) 
 	}
 }
 
+func TestWorkspaceLoadsSettingsOncePerSnapshot(t *testing.T) {
+	f, _ := connectionFixture(t)
+	cookie := f.login(t)
+	store := f.h.Settings.(*settingsMemory)
+	for _, tc := range []struct {
+		name  string
+		total int
+		err   error
+	}{{"ready", 1, nil}, {"empty", 0, nil}, {"failed", 0, errors.New("offline")}} {
+		f.h.Readiness = func(context.Context) (InstallationStatus, error) {
+			return InstallationStatus{Total: tc.total}, tc.err
+		}
+		for _, path := range []string{"/", "/api/workspace"} {
+			store.loads = 0
+			response := f.request("GET", path, nil, cookie)
+			if response.Code != 200 || store.loads != 1 || (path == "/" && !strings.Contains(response.Body.String(), `id="workspace-bootstrap"`)) {
+				t.Fatalf("%s GET %s: status=%d settings loads=%d", tc.name, path, response.Code, store.loads)
+			}
+		}
+	}
+}
+
 func TestWorkspaceShellEmbedsTheAPISnapshotOnceAndEscapesIt(t *testing.T) {
 	f, _ := connectionFixture(t)
 	checks := 0
@@ -279,12 +301,6 @@ func TestWorkspaceShellEmbedsTheAPISnapshotOnceAndEscapesIt(t *testing.T) {
 	}
 }
 
-type unreadableSettings struct{ settingsMemory }
-
-func (*unreadableSettings) Load(context.Context) (reviewsettings.Document, error) {
-	return reviewsettings.Document{}, errors.New("settings table unavailable")
-}
-
 type unlistableGrants struct{ *memoryStore }
 
 func (unlistableGrants) List(context.Context, string) ([]Record, error) {
@@ -311,11 +327,12 @@ func TestWorkspaceSnapshotAndSaveReportDependencyFailures(t *testing.T) {
 		t.Fatalf("grant failure: %d %v", code, body)
 	}
 	f.h.Store = f.store
-	f.h.Settings = &unreadableSettings{}
-	if code, body := read(); code != 503 || body["error"] != "workspace_settings_unavailable" {
-		t.Fatalf("settings failure: %d %v", code, body)
+	store.loads = 0
+	store.loadErr = errors.New("settings table unavailable")
+	if code, body := read(); code != 503 || body["error"] != "workspace_settings_unavailable" || store.loads != 1 {
+		t.Fatalf("settings failure: %d %v loads=%d", code, body, store.loads)
 	}
-	f.h.Settings = store
+	store.loadErr = nil
 	// A save that loses a concurrent write is a conflict; any other storage
 	// failure is unconfirmed. Neither changes the saved settings.
 	config := workspaceDefaults(store.doc.Defaults)

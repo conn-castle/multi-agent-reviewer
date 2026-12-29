@@ -186,7 +186,11 @@ func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
 			if strings.Contains(scenario, "missing") {
 				// Frozen metadata is not launch proof: no native start or writer
 				// exists for this request, which can be retained while paused.
-				record, err := f.h.freezeReview(ctx, Repository{ID: 42, Name: "acme/widget"}, 7)
+				doc, err := f.h.Settings.Load(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record, err := f.h.freezeReview(ctx, Repository{ID: 42, Name: "acme/widget"}, 7, doc)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1294,13 +1298,16 @@ func TestConfirmedOriginalUsesSubsequentlyProvenAdmission(t *testing.T) {
 
 type pausedReviewWrites struct {
 	Store
+	reopen  bool
 	creates int
 }
 
 func (s *pausedReviewWrites) Create(ctx context.Context, pk, sk string, record Record) error {
 	if strings.HasPrefix(pk, "review-start:") {
 		s.creates++
-		return maintenance.ErrPaused
+		if !s.reopen || s.creates == 1 {
+			return maintenance.ErrPaused
+		}
 	}
 	return s.Store.Create(ctx, pk, sk, record)
 }

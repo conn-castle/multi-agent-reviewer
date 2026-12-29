@@ -207,7 +207,8 @@ func TestAntigravityConflictingEffortIsRejected(t *testing.T) {
 }
 
 type settingsMemory struct {
-	doc reviewsettings.Document
+	loads int
+	doc   reviewsettings.Document
 	// attempts counts every Save call; saves counts the ones that stored.
 	attempts, saves int
 	err             error
@@ -215,6 +216,7 @@ type settingsMemory struct {
 }
 
 func (s *settingsMemory) Load(context.Context) (reviewsettings.Document, error) {
+	s.loads++
 	if s.loadErr != nil {
 		return reviewsettings.Document{}, s.loadErr
 	}

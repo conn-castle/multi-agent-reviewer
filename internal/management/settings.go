@@ -244,7 +244,7 @@ func (h Handler) loadSettingsRepositories(ctx context.Context, w http.ResponseWr
 		status = http.StatusBadGateway
 	}
 	readinessFailed(ctx, status, "repository_access_unverified", err)
-	render(ctx, w, status, page{Title: "Unable to continue", Message: message, Installation: installation})
+	render(ctx, w, status, page{Title: "Unable to continue", Message: message, workspaceReadiness: workspaceReadiness{Installation: installation}})
 	return false
 }
 
