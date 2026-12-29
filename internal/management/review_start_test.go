@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
@@ -249,6 +251,16 @@ func TestWorkspaceNewStartReportsUnverifiedPullWithoutFreezing(t *testing.T) {
 	}
 }
 
+type absentParameters struct {
+	Parameters
+	gets int
+}
+
+func (p *absentParameters) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	p.gets++
+	return nil, &ssmtypes.ParameterNotFound{}
+}
+
 func TestWorkspaceRefusedPreparationLeavesNoWorkOrWriter(t *testing.T) {
 	for name, tc := range map[string]struct {
 		reviewers, reads int
@@ -260,7 +272,7 @@ func TestWorkspaceRefusedPreparationLeavesNoWorkOrWriter(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f, _, _, store, form, post := liveStartFixture(t)
 			client, native, starts := nativeReentryClient(t, false, false)
-			parameter := &fakeParameters{absent: true}
+			parameter := &absentParameters{}
 			f.h.Lifecycle, f.h.Reviews.Executions, f.h.Reviews.Parameters = native, client, parameter
 			doc := reviewsettings.Empty()
 			reviewer, _ := doc.Defaults.FindInstance("claude")
@@ -337,10 +349,10 @@ func trackReviewChecks(h *Handler) (*settingsMemory, *int) {
 		checks++
 		return ready(ctx)
 	}
-	h.InstallationComplete = func(context.Context) (bool, string, error) {
+	h.Installation = &fakeInstallation{complete: func(context.Context) (bool, string, error) {
 		store.doc.Revision++
 		return true, "", nil
-	}
+	}}
 	return store, &checks
 }
 
@@ -438,7 +450,7 @@ func TestWorkspaceNewStartRejectsInstallationFailuresBeforeFreezing(t *testing.T
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f, cloud, _, store, form, post := liveStartFixture(t)
-			f.h.InstallationComplete = tc.install
+			f.h.Installation = &fakeInstallation{complete: tc.install}
 			code, _, body := post(form(tc.request))
 			if code != 409 || !strings.Contains(body, "review_not_ready") || !strings.Contains(body, tc.message) || (tc.absent != "" && strings.Contains(body, tc.absent)) {
 				t.Fatalf("%s: %d %s", tc.name, code, body)

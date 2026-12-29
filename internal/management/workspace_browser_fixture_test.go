@@ -34,9 +34,7 @@ func TestWorkspaceBrowserServer(t *testing.T) {
 	}
 	f, cloud := connectionFixture(t)
 	const accountNumber = "000000000000"
-	f.h.Installation = func(context.Context) (branding.Installation, error) {
-		return branding.Installation{Account: accountNumber, Region: "us-east-1", Administrator: f.config.Owner.Login}, nil
-	}
+	f.h.Installation = &fakeInstallation{identity: branding.Installation{Account: accountNumber, Region: "us-east-1", Administrator: f.config.Owner.Login}}
 	const orgSettings = "https://github.com/organizations/acme/settings/installations/42"
 	permissionsURL := "https://github.com/settings/apps/mar-test/permissions"
 	var unknownPermissionsURL string

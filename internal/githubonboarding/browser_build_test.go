@@ -16,44 +16,34 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
-type buildStore struct{ records map[string]management.Record }
+type buildStore struct{ records map[string]SavedBuild }
 
 type concurrentBuildStore struct {
 	*buildStore
-	winner management.Record
+	winner InstallationBuild
 }
 
-func (s *concurrentBuildStore) Replace(_ context.Context, pk, sk string, _, _ management.Record) error {
-	s.records[pk+"/"+sk] = s.winner
-	return management.ErrExists
+func (s *concurrentBuildStore) SaveBuild(_ context.Context, _ *SavedBuild, next InstallationBuild) error {
+	s.records[next.Phase] = SavedBuild{Build: &s.winner, Stored: s.winner.ID}
+	return ErrBuildExists
 }
 
-func (s *buildStore) Get(_ context.Context, pk, sk string) (management.Record, error) {
-	r, ok := s.records[pk+"/"+sk]
+func (s *buildStore) LoadBuild(_ context.Context, _, phase string) (SavedBuild, error) {
+	saved, ok := s.records[phase]
 	if !ok {
-		return r, management.ErrMissing
+		return saved, managementconfig.ErrMissing
 	}
-	return r, nil
+	return saved, nil
 }
-func (s *buildStore) Create(_ context.Context, pk, sk string, r management.Record) error {
-	k := pk + "/" + sk
-	if _, ok := s.records[k]; ok {
-		return management.ErrExists
+func (s *buildStore) SaveBuild(_ context.Context, before *SavedBuild, next InstallationBuild) error {
+	current, exists := s.records[next.Phase]
+	if exists != (before != nil) || exists && before.Stored != current.Stored {
+		return ErrBuildExists
 	}
-	s.records[k] = r
-	return nil
-}
-func (s *buildStore) Replace(_ context.Context, pk, sk string, before, after management.Record) error {
-	k := pk + "/" + sk
-	a, _ := json.Marshal(s.records[k])
-	b, _ := json.Marshal(before)
-	if string(a) != string(b) {
-		return management.ErrExists
-	}
-	s.records[k] = after
+	s.records[next.Phase] = SavedBuild{Build: &next, Stored: next.ID}
 	return nil
 }
 
@@ -118,7 +108,7 @@ func (b *buildAPI) DescribeExecution(_ context.Context, in *sfn.DescribeExecutio
 func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(t *testing.T) {
 	ctx := context.Background()
 	release := strings.Repeat("a", 64)
-	store := &buildStore{records: map[string]management.Record{}}
+	store := &buildStore{records: map[string]SavedBuild{}}
 	raw, _ := json.Marshal(testInstallMachine)
 	p := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
 	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}, failResponse: true}
@@ -175,7 +165,7 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing.T) {
 	ctx := context.Background()
 	release := strings.Repeat("a", 64)
-	store := &buildStore{records: map[string]management.Record{}}
+	store := &buildStore{records: map[string]SavedBuild{}}
 	raw, _ := json.Marshal(testInstallMachine)
 	p := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
 	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}, beforeAcceptance: true}
@@ -183,10 +173,8 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 	if err := StartBrowserBuild(ctx, api, p, store, release, "complete"); err == nil {
 		t.Fatal("undelivered request reported success")
 	}
-	key := buildKey(release) + "/complete"
-	record := store.records[key]
-	record.InstallationBuild.Requested = time.Now().Add(-time.Hour).Unix()
-	store.records[key] = record
+	saved := store.records["complete"].Build
+	saved.Requested = time.Now().Add(-time.Hour).Unix()
 	if status, err := BrowserBuildStatus(ctx, api, p, store, release); err != nil || status != (BuildStatus{State: "START_UNCONFIRMED"}) {
 		t.Fatalf("unconfirmed work hidden: %+v %v", status, err)
 	}
@@ -201,7 +189,7 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 		t.Fatalf("want one confirmed workflow start, got %v", records)
 	}
 	r := records[0]
-	if _, hasStatus := r["workflow_status"]; hasStatus || r["level"] != "INFO" || r["phase"] != "complete" || r["execution_arn"] != record.InstallationBuild.ID || r["reused"] != false {
+	if _, hasStatus := r["workflow_status"]; hasStatus || r["level"] != "INFO" || r["phase"] != "complete" || r["execution_arn"] != saved.ID || r["reused"] != false {
 		t.Fatalf("wrong fresh start record: %v", r)
 	}
 }
@@ -209,7 +197,7 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 func TestBrowserBuildResumesAnApprovalCheckpointWithoutRepeatingCompletedWork(t *testing.T) {
 	ctx := context.Background()
 	release := strings.Repeat("a", 64)
-	store := &buildStore{records: map[string]management.Record{}}
+	store := &buildStore{records: map[string]SavedBuild{}}
 	p := &memoryParameters{values: map[string]string{}}
 	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}}
 	if err := WriteSetup(ctx, p, "workflow", testInstallMachine, true); err != nil {
@@ -223,7 +211,7 @@ func TestBrowserBuildResumesAnApprovalCheckpointWithoutRepeatingCompletedWork(t 
 	}
 	checkpoint := func(phase string) {
 		t.Helper()
-		id := store.records[buildKey(release)+"/github"].InstallationBuild.ID
+		id := store.records["github"].Build.ID
 		if err := WriteSetup(ctx, p, "progress", BrowserProgress{Phase: phase, Execution: id, Release: release}, true); err != nil {
 			t.Fatal(err)
 		}
@@ -235,7 +223,7 @@ func TestBrowserBuildResumesAnApprovalCheckpointWithoutRepeatingCompletedWork(t 
 		if phase == AwaitingAppApproval {
 			request := strings.Repeat("b", 64)
 			winnerID := strings.Replace(testInstallMachine, ":stateMachine:", ":execution:", 1) + ":github-" + request
-			concurrent := &concurrentBuildStore{buildStore: store, winner: management.Record{InstallationBuild: &management.InstallationBuild{ID: winnerID, Request: request, Release: release, Phase: "github"}}}
+			concurrent := &concurrentBuildStore{buildStore: store, winner: InstallationBuild{ID: winnerID, Request: request, Release: release, Phase: "github"}}
 			if err := StartBrowserBuild(ctx, api, p, concurrent, release, "github"); err != nil {
 				t.Fatal(err)
 			}
@@ -261,7 +249,7 @@ func TestBrowserBuildAllowsOnlyTheInstallationWorkflow(t *testing.T) {
 			raw, _ := json.Marshal(machine)
 			p := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
 			api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}}
-			err := StartBrowserBuild(context.Background(), api, p, &buildStore{records: map[string]management.Record{}}, strings.Repeat("a", 64), "github")
+			err := StartBrowserBuild(context.Background(), api, p, &buildStore{records: map[string]SavedBuild{}}, strings.Repeat("a", 64), "github")
 			if name != "MultiAgentReviewerInstaller" {
 				if err == nil || len(api.names) != 0 {
 					t.Fatalf("unrelated workflow accepted: %v", err)
@@ -311,7 +299,7 @@ func TestBrowserRecoveryUsesNativeWorkflowHistory(t *testing.T) {
 			if tc.name == "older active renewal despite newer completed work" {
 				api.history[0].StartDate = aws.Time(now.Add(-2 * time.Hour))
 			}
-			store := &buildStore{records: map[string]management.Record{}}
+			store := &buildStore{records: map[string]SavedBuild{}}
 			h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Status: func(ctx context.Context) (BuildStatus, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://customer.example/setup", nil))
@@ -343,14 +331,14 @@ func TestUnconfirmedBrowserStartReconcilesSameExecutionThroughHTTP(t *testing.T)
 	now := time.Now()
 	release := strings.Repeat("a", 64)
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
-	for key, value := range map[string]any{"workflow": testInstallMachine, "identity": BrowserIdentity{Release: release, Admin: management.User{ID: 77, Login: "admin", Type: "User"}}, "selection": Owner{ID: 42, Login: "org", Type: "Organization"}, "progress": BrowserProgress{Phase: "connecting_github", Release: release}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}} {
+	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	for key, value := range map[string]any{"workflow": testInstallMachine, "identity": BrowserIdentity{Release: release, Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}}, "selection": Owner{ID: 42, Login: "org", Type: "Organization"}, "progress": BrowserProgress{Phase: "connecting_github", Release: release}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}} {
 		if err := WriteSetup(ctx, p, key, value, false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}, beforeAcceptance: true}
-	store := &buildStore{records: map[string]management.Record{}}
+	store := &buildStore{records: map[string]SavedBuild{}}
 	start := func(ctx context.Context) error { return StartBrowserBuild(ctx, api, p, store, release, "github") }
 	if err := start(ctx); err == nil {
 		t.Fatal("test did not leave an unconfirmed request")
@@ -399,10 +387,10 @@ func TestFinishSetupEstimateFollowsTheRunningExecution(t *testing.T) {
 	now := time.Date(2026, 10, 23, 13, 0, 0, 0, time.UTC)
 	release, token := strings.Repeat("a", 64), strings.Repeat("s", 43)
 	prefix := strings.Replace(testInstallMachine, ":stateMachine:", ":execution:", 1) + ":"
-	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for key, value := range map[string]any{
 		"workflow":  testInstallMachine,
-		"identity":  BrowserIdentity{Admin: management.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
+		"identity":  BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
 		"attempt":   BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(24 * time.Hour).Unix()},
 		"selection": Owner{ID: 42, Login: "example-org", Type: "Organization"},
 		"complete":  release,
@@ -415,7 +403,7 @@ func TestFinishSetupEstimateFollowsTheRunningExecution(t *testing.T) {
 	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{
 		prefix + "complete-1": {ExecutionArn: aws.String(prefix + "complete-1"), StartDate: aws.Time(now.Add(-time.Hour)), Status: types.ExecutionStatusFailed},
 	}}
-	store := &buildStore{records: map[string]management.Record{}}
+	store := &buildStore{records: map[string]SavedBuild{}}
 	clock := now
 	h := BrowserSetup{Parameters: p, Now: func() time.Time { return clock }, Status: func(ctx context.Context) (BuildStatus, error) { return BrowserBuildStatus(ctx, api, p, store, release) }}
 	get := func() string {
@@ -460,5 +448,83 @@ func TestFinishSetupEstimateFollowsTheRunningExecution(t *testing.T) {
 	}
 	if body := get(); !strings.Contains(body, "Your AWS resources are ready.") || strings.Contains(body, `id="finish-estimate"`) || strings.Contains(body, "spinner") {
 		t.Fatalf("completed setup kept an estimate: %s", body)
+	}
+}
+
+func setupInstallation(t *testing.T, api *buildAPI, values map[string]any) (Installation, *connectSSM, *buildStore) {
+	t.Helper()
+	p, store := &connectSSM{values: map[string]string{}}, &buildStore{records: map[string]SavedBuild{}}
+	for key, value := range values {
+		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return Installation{Parameters: p, Workflow: api, Builds: store}, p, store
+}
+
+func TestInstallationCompletionOutlivesInstallerHistory(t *testing.T) {
+	release := strings.Repeat("a", 64)
+	execution := strings.Replace(testInstallMachine, ":stateMachine:", ":execution:", 1) + ":complete-1"
+	unavailable := errors.New("service unavailable")
+	for _, tc := range []struct {
+		name, phase string
+		status      types.ExecutionStatus
+		listError   error
+		unconfirmed bool
+		want        bool
+		err         error
+	}{
+		{name: "setup progress is missing", err: ErrInstallationProgressMissing},
+		{name: "succeeded with completed record", phase: "complete", status: types.ExecutionStatusSucceeded, want: true},
+		{name: "closed history expired", phase: "complete", want: true},
+		{name: "installer workflow removed", phase: "complete", listError: &types.StateMachineDoesNotExist{}, want: true},
+		{name: "newer installer work running", phase: "complete", status: types.ExecutionStatusRunning},
+		{name: "newer start unconfirmed", phase: "complete", unconfirmed: true},
+		{name: "newer installer attempt failed", phase: "complete", status: types.ExecutionStatusFailed},
+		{name: "expired history before completion", phase: "github"},
+		{name: "workflow status unreadable", phase: "complete", listError: unavailable, err: unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}, listError: tc.listError}
+			if tc.status != "" {
+				api.history = []types.ExecutionListItem{{ExecutionArn: aws.String(execution), StartDate: aws.Time(time.Now()), Status: tc.status}}
+			}
+			values := map[string]any{"workflow": testInstallMachine, "identity": BrowserIdentity{Release: release}}
+			if tc.phase != "" {
+				values["progress"] = BrowserProgress{Phase: tc.phase, Message: "Progress message"}
+			}
+			installation, _, store := setupInstallation(t, api, values)
+			if tc.unconfirmed {
+				store.records["complete"] = SavedBuild{Build: &InstallationBuild{ID: execution, Release: release, Phase: "complete", Requested: time.Now().Unix()}}
+			}
+			got, message, err := installation.Complete(context.Background())
+			if got != tc.want || !errors.Is(err, tc.err) || err == nil && message != "Progress message" {
+				t.Fatalf("complete=%v message=%q err=%v", got, message, err)
+			}
+		})
+	}
+}
+
+func TestFinishRequiresTheApprovedOwnerAndConnectedRelease(t *testing.T) {
+	release := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, connected string
+		owner           int64
+		starts          int
+	}{
+		{"approved", release, 77, 1},
+		{"another owner", release, 78, 0},
+		{"another release connected", strings.Repeat("b", 64), 77, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}}
+			installation, p, _ := setupInstallation(t, api, map[string]any{"workflow": testInstallMachine, "identity": BrowserIdentity{Release: release, Admin: managementconfig.User{ID: 77}}, "github-connected": tc.connected})
+			p.values[managementconfig.OutputsParameter] = `{"url":"https://customer.example"}`
+			p.values[managementconfig.ConfigParameter] = fmt.Sprintf(`{"client_id":"id","client_secret":"secret","owner":{"id":%d,"login":"admin","type":"User"},"generation":%q}`, tc.owner, strings.Repeat("g", 43))
+			err := installation.Finish(context.Background())
+			if (err == nil) != (tc.starts == 1) || len(api.names) != tc.starts || (p.values[SetupPrefix+"complete"] != "") != (tc.starts == 1) {
+				t.Fatalf("err=%v starts=%v confirmation=%q", err, api.names, p.values[SetupPrefix+"complete"])
+			}
+		})
 	}
 }

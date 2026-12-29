@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 const licensePrefix = "/multi-agent-reviewer/license/"
@@ -1318,7 +1319,7 @@ func (p *LicenseConnection) ReportDetails(ctx context.Context, account licensing
 	if r.License == nil || r.License.Connection != "connected" || r.License.KeyAttempt == "" {
 		return fail("installation_details_unlinked", "Connect this installation to your MAR account before reporting its details.", nil)
 	}
-	origin, err := LoadOrigin(ctx, p.Parameters)
+	origin, err := managementconfig.LoadOrigin(ctx, p.Parameters)
 	if err != nil {
 		return err
 	}

@@ -16,12 +16,20 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 var progressHost = regexp.MustCompile(`^[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws$`)
+var profileErrorCode = regexp.MustCompile(`^[a-z_]{1,64}$`)
+var profileRequestID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,100}$`)
 
-func (h BrowserSetup) organization(ctx context.Context, login, release string) (management.User, string, error) {
+// invalidOrganization explains an organization name the administrator must
+// correct, unlike a lookup that could not be completed.
+type invalidOrganization string
+
+func (e invalidOrganization) Error() string { return string(e) }
+
+func (h BrowserSetup) organization(ctx context.Context, login, release string) (managementconfig.User, string, error) {
 	var c struct {
 		Installation string `json:"installation"`
 		Release      string `json:"release"`
@@ -29,17 +37,17 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 	}
 	err := ReadSetup(ctx, h.Parameters, "control", &c)
 	if err != nil {
-		return management.User{}, "", err
+		return managementconfig.User{}, "", err
 	}
 	if c.Installation == "" || c.Release != release {
-		return management.User{}, "", errors.New("Public profile controls do not match the approved release; inspect AWS setup records")
+		return managementconfig.User{}, "", errors.New("Public profile controls do not match the approved release; inspect AWS setup records")
 	}
 	var recovery string
 	if u, err := url.Parse(c.ProgressURL); err == nil && u.Scheme == "https" && progressHost.MatchString(u.Host) && u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Path == "" || u.Path == "/") {
 		recovery = u.String()
 	}
 	if !identifier.ValidGitHubLogin(login) {
-		return management.User{}, "", &management.GitHubError{Reason: "username_invalid", Message: "Check the organization name: enter one public GitHub organization name, not an email or URL"}
+		return managementconfig.User{}, "", invalidOrganization("Check the organization name: enter one public GitHub organization name, not an email or URL")
 	}
 	var grant struct {
 		Token        string `json:"token"`
@@ -52,26 +60,26 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 	// A recreated setup's starter marker has no locally known deadline. MAR's
 	// grant check decides it; a 401 below asks for renewal. Others must be live.
 	unknownDeadline := err == nil && grant.Initial && grant.Expires == 0
-	if errors.Is(err, management.ErrMissing) || (err == nil && !unknownDeadline && grant.Expires <= h.now().Unix()) {
-		return management.User{}, recovery, errors.New("Temporary public-profile access expired. Open installation progress and Renew download access, then return to this setup page")
+	if errors.Is(err, managementconfig.ErrMissing) || (err == nil && !unknownDeadline && grant.Expires <= h.now().Unix()) {
+		return managementconfig.User{}, recovery, errors.New("Temporary public-profile access expired. Open installation progress and Renew download access, then return to this setup page")
 	}
 	if err != nil {
-		return management.User{}, recovery, err
+		return managementconfig.User{}, recovery, err
 	}
-	if grant.Installation != c.Installation || grant.Release != release || !regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`).MatchString(grant.Token) {
-		return management.User{}, recovery, errors.New("Temporary public-profile access does not match this installation; renew it through installation progress")
+	if grant.Installation != c.Installation || grant.Release != release || !statePattern.MatchString(grant.Token) {
+		return managementconfig.User{}, recovery, errors.New("Temporary public-profile access does not match this installation; renew it through installation progress")
 	}
 	raw, _ := json.Marshal(map[string]string{"installation_id": c.Installation, "release_id": release, "organization_login": login})
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://multiagentreviewer.com/api/installation-downloads/profile", bytes.NewReader(raw))
 	if err != nil {
-		return management.User{}, recovery, err
+		return managementconfig.User{}, recovery, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+grant.Token)
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(req)
 	if err != nil {
-		return management.User{}, recovery, errors.New("MAR public-profile lookup is temporarily unavailable. Retry shortly; AWS setup is retained")
+		return managementconfig.User{}, recovery, errors.New("MAR public-profile lookup is temporarily unavailable. Retry shortly; AWS setup is retained")
 	}
 	defer response.Body.Close()
 	var profile struct {
@@ -99,16 +107,16 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 				reason = "profile_response_too_large"
 			}
 			slog.WarnContext(ctx, "browser_setup_public_profile_failed", "service_http_status", response.StatusCode, "reason", reason, logctx.CauseOf(cause).Attr())
-			return management.User{}, recovery, errors.New("MAR public-profile lookup is temporarily unavailable. Retry shortly; AWS setup is retained")
+			return managementconfig.User{}, recovery, errors.New("MAR public-profile lookup is temporarily unavailable. Retry shortly; AWS setup is retained")
 		}
-		return management.User{}, recovery, errors.New("MAR returned an invalid public profile; contact MAR support")
+		return managementconfig.User{}, recovery, errors.New("MAR returned an invalid public profile; contact MAR support")
 	}
 	if response.StatusCode != http.StatusOK {
 		fields := []any{"service_http_status", response.StatusCode}
-		if regexp.MustCompile(`^[a-z_]{1,64}$`).MatchString(profile.Error) {
+		if profileErrorCode.MatchString(profile.Error) {
 			fields = append(fields, "reason", profile.Error)
 		}
-		if regexp.MustCompile(`^[a-zA-Z0-9_-]{1,100}$`).MatchString(profile.RequestID) {
+		if profileRequestID.MatchString(profile.RequestID) {
 			fields = append(fields, "service_request_id", profile.RequestID)
 		}
 		slog.WarnContext(ctx, "browser_setup_public_profile_failed", fields...)
@@ -120,15 +128,15 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 			message = "MAR public-profile authentication is unavailable. Contact MAR support, then retry; AWS setup is retained"
 		}
 		if profile.Error == "github_not_found" || profile.Error == "github_type" || profile.Error == "github_account" {
-			return management.User{}, "", &management.GitHubError{Reason: profile.Error, Message: "Check and correct the organization name. Choose an existing public GitHub organization, rather than a personal or bot account"}
+			return managementconfig.User{}, "", invalidOrganization("Check and correct the organization name. Choose an existing public GitHub organization, rather than a personal or bot account")
 		}
 		if delay, err := strconv.Atoi(response.Header.Get("Retry-After")); err == nil && delay > 0 && delay <= 86400 {
 			message += ". Retry no earlier than " + h.now().Add(time.Duration(delay)*time.Second).UTC().Format(time.RFC3339)
 		}
-		return management.User{}, recovery, errors.New(message)
+		return managementconfig.User{}, recovery, errors.New(message)
 	}
 	if profile.ID <= 0 || profile.ID > 9007199254740991 || profile.Type != "Organization" || !identifier.ValidGitHubLogin(profile.Login) || !strings.EqualFold(profile.Login, login) || profile.Installation != c.Installation || profile.Release != release || profile.Expires <= h.now().Unix() || (!unknownDeadline && profile.Expires > grant.Expires) {
-		return management.User{}, recovery, errors.New("MAR returned a public organization inconsistent with the requested name, type or installation; selection is blocked")
+		return managementconfig.User{}, recovery, errors.New("MAR returned a public organization inconsistent with the requested name, type or installation; selection is blocked")
 	}
-	return management.User{ID: profile.ID, Login: profile.Login, Type: profile.Type}, "", nil
+	return managementconfig.User{ID: profile.ID, Login: profile.Login, Type: profile.Type}, "", nil
 }

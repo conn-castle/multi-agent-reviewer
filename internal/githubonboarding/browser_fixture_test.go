@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 func TestWriteBrowserSetupFixture(t *testing.T) {
@@ -26,7 +26,7 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	identity := BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: management.User{ID: 77, Login: "approved-admin", Type: "User"}, Release: strings.Repeat("a", 64)}
+	identity := BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: managementconfig.User{ID: 77, Login: "approved-admin", Type: "User"}, Release: strings.Repeat("a", 64)}
 	if raw := os.Getenv("MAR_BROWSER_FIXTURE_IDENTITY"); raw != "" {
 		var selected struct {
 			Account, Region, Administrator string
@@ -35,7 +35,7 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &selected); err != nil {
 			t.Fatal(err)
 		}
-		identity.Account, identity.Region, identity.Admin = selected.Account, selected.Region, management.User{ID: selected.AdminID, Login: selected.Administrator, Type: "User"}
+		identity.Account, identity.Region, identity.Admin = selected.Account, selected.Region, managementconfig.User{ID: selected.AdminID, Login: selected.Administrator, Type: "User"}
 	}
 	t.Setenv("AWS_REGION", identity.Region)
 	selectedOwner := Owner{ID: 42, Login: "example-org", Type: "Organization"}
@@ -44,7 +44,7 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 	}
 	now := time.Now()
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for key, value := range map[string]any{"identity": identity, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}, "progress": BrowserProgress{Phase: "connect_github", Message: "Connect GitHub"}} {
 		if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
 			t.Fatal(err)

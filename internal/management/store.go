@@ -10,23 +10,27 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
-var ErrMissing = errors.New("record not found")
+// Contracts owned by the packages that write them, under the names management
+// uses throughout.
+type (
+	User               = managementconfig.User
+	Config             = managementconfig.Config
+	Parameters         = managementconfig.Parameters
+	InstallationStatus = githubonboarding.InstallationStatus
+	Repository         = githubonboarding.Repository
+)
+
+var ErrMissing = managementconfig.ErrMissing
 var ErrExists = errors.New("record already exists")
 
-type InstallationBuild struct {
-	ID        string `json:"id"`
-	Request   string `json:"request"`
-	Release   string `json:"release"`
-	Phase     string `json:"phase"`
-	Requested int64  `json:"requested"`
-}
-
 type Record struct {
-	ReviewStart       *ReviewStart       `json:"review_start,omitempty"`
-	InstallationBuild *InstallationBuild `json:"installation_build,omitempty"`
+	ReviewStart       *ReviewStart                        `json:"review_start,omitempty"`
+	InstallationBuild *githubonboarding.InstallationBuild `json:"installation_build,omitempty"`
 	stored            string
 	User              User               `json:"user"`
 	Generation        string             `json:"generation"`
@@ -134,6 +138,29 @@ func (s DynamoStore) Create(ctx context.Context, pk, sk string, r Record) error 
 		return failure.Wrap("auth record write failed", err)
 	}
 	return nil
+}
+
+func installationBuildKey(release string) string { return "installation-build:" + release }
+
+// LoadBuild implements githubonboarding.BuildStore.
+func (s DynamoStore) LoadBuild(ctx context.Context, release, phase string) (githubonboarding.SavedBuild, error) {
+	r, err := s.Get(ctx, installationBuildKey(release), phase)
+	return githubonboarding.SavedBuild{Build: r.InstallationBuild, Stored: r.stored}, err
+}
+
+// SaveBuild implements githubonboarding.BuildStore.
+func (s DynamoStore) SaveBuild(ctx context.Context, before *githubonboarding.SavedBuild, next githubonboarding.InstallationBuild) error {
+	pk, after := installationBuildKey(next.Release), Record{InstallationBuild: &next}
+	var err error
+	if before == nil {
+		err = s.Create(ctx, pk, next.Phase, after)
+	} else {
+		err = s.Replace(ctx, pk, next.Phase, Record{InstallationBuild: before.Build, stored: before.Stored}, after)
+	}
+	if errors.Is(err, ErrExists) {
+		return githubonboarding.ErrBuildExists
+	}
+	return err
 }
 
 // Take consumes a record atomically, so concurrent callbacks cannot both use it.

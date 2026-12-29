@@ -9,23 +9,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
-	"math"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
-
-type User struct {
-	ID    int64  `json:"id"`
-	Login string `json:"login"`
-	Type  string `json:"type"`
-}
 
 func secret() string {
 	var b [32]byte
@@ -54,10 +46,6 @@ func NewGitHub() GitHub {
 // MAR message and never contains GitHub response text.
 type GitHubError struct {
 	Upstream bool
-	// RetryAfter is the minimum wait before retrying: GitHub's parsed timing,
-	// or one minute for a rate limit without timing. Never the raw header.
-	// RetryUnrepresentable means GitHub's valid timing exceeds Duration's range.
-	RetryAfter time.Duration
 	// OperatorAction marks a rejection the visitor sees as a client outcome
 	// but only an operator can repair (GitHub rejecting this installation's
 	// OAuth client configuration), so it is logged at ERROR.
@@ -74,31 +62,11 @@ func (e *GitHubError) Error() string    { return e.Message }
 func (e *GitHubError) Unwrap() error    { return e.Cause }
 func (e *GitHubError) AuthoredFailure() {}
 
-// GitHubCall is implemented by another package's MAR-authored error that
-// describes one failed GitHub API call (such as the GitHub App readiness
-// check's). operation is empty when the failure was not a GitHub call; status
-// is 0 when no response arrived. requestID is already sanitized.
-type GitHubCall interface {
-	GitHubCall() (operation string, status int, requestID string)
-}
-
-// ReadinessFailure is implemented by the GitHub readiness check's
-// MAR-authored error, which management cannot import. ReadinessReason is the
-// check's stable category, ReadinessLevel the log level its state warrants
-// (INFO for setup in progress, WARN for a choice the GitHub owner must change,
-// ERROR for a broken state that needs operator action), and ReadinessAction
-// the step that unblocks it, written for the administrator reading the page.
-type ReadinessFailure interface {
-	ReadinessReason() string
-	ReadinessLevel() slog.Level
-	ReadinessAction() string
-}
-
 // githubCallOf returns the failed GitHub call described by err, if any.
 func githubCallOf(err error) (operation string, status int, requestID string, ok bool) {
-	var call GitHubCall
-	if errors.As(err, &call) {
-		operation, status, requestID = call.GitHubCall()
+	var e *githubonboarding.Error
+	if errors.As(err, &e) {
+		operation, status, requestID = e.Operation, e.HTTPStatus, e.GitHubRequestID
 	}
 	return operation, status, requestID, operation != ""
 }
@@ -116,10 +84,6 @@ var oauthConfigurationErrors = map[string]bool{
 func upstream(reason, message string, cause error) *GitHubError {
 	return &GitHubError{Upstream: true, Reason: reason, Message: message, Cause: cause}
 }
-
-// RetryUnrepresentable is GitHubError.RetryAfter for valid retry timing beyond
-// time.Duration's range. time.Until saturates far HTTP dates and resets to it.
-const RetryUnrepresentable = time.Duration(math.MaxInt64)
 
 func rejectedBy(reason, message string) *GitHubError {
 	return &GitHubError{Reason: reason, Message: message}
@@ -150,33 +114,6 @@ func (g GitHub) request(ctx context.Context, method, endpoint, token string, for
 	defer resp.Body.Close()
 	failed := func(e *GitHubError) *GitHubError {
 		e.Status = resp.StatusCode
-		retrySpecified := false
-		// RFC 9110 permits only non-negative integer seconds or an HTTP date.
-		if value := resp.Header.Get("Retry-After"); value != "" {
-			if seconds, err := strconv.ParseUint(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
-				e.RetryAfter = RetryUnrepresentable
-				if err == nil && seconds <= uint64(RetryUnrepresentable/time.Second) {
-					e.RetryAfter = time.Duration(seconds) * time.Second
-				}
-				retrySpecified = true
-			} else if when, err := http.ParseTime(value); err == nil {
-				e.RetryAfter = max(time.Until(when), 0)
-				retrySpecified = true
-			}
-		}
-		if resp.Header.Get("X-RateLimit-Remaining") == "0" {
-			if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-				retrySpecified = true
-				if delay := time.Until(time.Unix(reset, 0)); delay > e.RetryAfter {
-					e.RetryAfter = delay
-				}
-			}
-		}
-		// GitHub guidance is to wait at least a minute after a rate limit with
-		// no retry timing. A bare 403 can also be a secondary rate limit.
-		if !retrySpecified && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) {
-			e.RetryAfter = time.Minute
-		}
 		if id := resp.Header.Get("X-GitHub-Request-Id"); id != "" {
 			e.RequestID = safeToken(id)
 		}
@@ -228,10 +165,6 @@ func (g GitHub) LookupAccount(ctx context.Context, name, kind string) (User, err
 	return user, nil
 }
 
-func (u User) valid() bool {
-	return u.ID > 0 && u.Type == "User" && identifier.ValidGitHubLogin(u.Login)
-}
-
 func (g GitHub) Authorize(c Config, state, verifier string) string {
 	v := url.Values{"client_id": {c.ClientID}, "redirect_uri": {c.Origin + "/auth/callback"}, "state": {state}, "code_challenge": {digest(verifier)}, "code_challenge_method": {"S256"}, "allow_signup": {"false"}}
 	return g.OAuthURL + "/login/oauth/authorize?" + v.Encode()
@@ -266,7 +199,7 @@ func (g GitHub) Authenticate(ctx context.Context, c Config, code, verifier strin
 	if err = g.request(ctx, "GET", g.APIURL+"/user", token.AccessToken, nil, &user); err != nil {
 		return User{}, signInCallFailed(err)
 	}
-	if !user.valid() {
+	if !user.Valid() {
 		return User{}, rejectedBy("account_not_user", "GitHub did not identify a user account")
 	}
 	return user, nil // No user access or refresh token is retained.

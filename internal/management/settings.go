@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -113,7 +114,7 @@ func (h Handler) settings(w http.ResponseWriter, r *http.Request, c Config, sess
 		unavailable(ctx, w, "settings_load", err)
 		return
 	}
-	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), MaxEnabledReviewers: reviewsettings.MaxEnabledReviewers, MaxListedRepositories: MaxListedRepositories, Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
+	v := settingsView{ProviderDefaults: reviewsettings.Defaults().ReviewerInstances(), MaxEnabledReviewers: reviewsettings.MaxEnabledReviewers, MaxListedRepositories: githubonboarding.MaxListedRepositories, Revision: doc.Revision, Saved: r.Method == "GET" && r.URL.Query().Get("saved") == "1"}
 	h.loadModelChoices(ctx, &v)
 	id, removeID := settingsTargets(r)
 	if !h.loadSettingsRepositories(ctx, w, r, doc, &v, id, removeID) {
@@ -590,8 +591,8 @@ func listIncomplete(ctx context.Context, w http.ResponseWriter, truncated bool, 
 		unchanged = " No settings were changed."
 	}
 	if truncated {
-		slog.WarnContext(ctx, "management_readiness_not_ready", "reason", "repository_list_truncated", "readiness_reason", "list_truncated", "response_status", 503, "action", action, "max_listed_repositories", MaxListedRepositories)
-		failurePage(ctx, w, 503, fmt.Sprintf("The GitHub App can access more than %d repositories, and this page lists only the first %d, so this repository cannot be managed here.%s Limit the App to fewer repositories in its GitHub installation settings, then reload.", MaxListedRepositories, MaxListedRepositories, unchanged))
+		slog.WarnContext(ctx, "management_readiness_not_ready", "reason", "repository_list_truncated", "readiness_reason", "list_truncated", "response_status", 503, "action", action, "max_listed_repositories", githubonboarding.MaxListedRepositories)
+		failurePage(ctx, w, 503, fmt.Sprintf("The GitHub App can access more than %d repositories, and this page lists only the first %d, so this repository cannot be managed here.%s Limit the App to fewer repositories in its GitHub installation settings, then reload.", githubonboarding.MaxListedRepositories, githubonboarding.MaxListedRepositories, unchanged))
 		return
 	}
 	operationFailed(ctx, 503, "repository_list_incomplete", nil, "action", action)

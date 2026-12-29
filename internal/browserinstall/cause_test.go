@@ -29,7 +29,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 // PR #180 review: an AWS failure behind an authored installer failure keeps
@@ -88,7 +88,7 @@ func TestRunFailuresAreExplainedBySafeDiagnostic(t *testing.T) {
 	}{
 		{"AWS error", "AWS AccessDeniedException", "AccessDeniedException", fmt.Errorf("PRIVATE wrapper: %w", remote)},
 		{"credential-shaped AWS code", "AWS error", "", fmt.Errorf("PRIVATE wrapper: %w", credentialCode)},
-		{"MAR sentinel", "record not found", "", fmt.Errorf("PRIVATE wrapper: %w", management.ErrMissing)},
+		{"MAR sentinel", "record not found", "", fmt.Errorf("PRIVATE wrapper: %w", managementconfig.ErrMissing)},
 		{"MAR sentence", "lifecycle source does not match this setup release", "", errors.New("lifecycle source does not match this setup release")},
 		{"wrapped text", "unexpected error (*fmt.wrapError)", "", fmt.Errorf("PRIVATE download from %s failed: %w", "host.invalid", io.EOF)},
 		{"operating system error", "unexpected error (*fs.PathError)", "", &os.PathError{Op: "open", Path: "/PRIVATE/path", Err: syscall.EACCES}},

@@ -9,8 +9,10 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -52,6 +54,10 @@ func managementReason(err error) (string, bool) {
 	var e *opError
 	if errors.As(err, &e) && e.reason != "" {
 		return e.reason, true
+	}
+	var config *managementconfig.Error
+	if errors.As(err, &config) {
+		return config.Reason, true
 	}
 	var g *GitHubError
 	if errors.As(err, &g) && g.Reason != "" {
@@ -168,13 +174,13 @@ func operationFailed(ctx context.Context, status int, fallback string, err error
 // a state that needs an operator stays one Error and this record, at Info,
 // only ties it to the page.
 func readinessFailed(ctx context.Context, status int, fallback string, err error, attrs ...any) {
-	var state ReadinessFailure
+	var state *githubonboarding.Error
 	if !errors.As(err, &state) {
 		operationFailed(ctx, status, fallback, err, attrs...)
 		return
 	}
 	attrs = append(append(attrs, "response_status", status), failureAttrs(fallback, err)...)
-	attrs = append(attrs, "readiness_reason", state.ReadinessReason())
+	attrs = append(attrs, "readiness_reason", state.Reason)
 	level := state.ReadinessLevel()
 	if level >= slog.LevelError {
 		level = slog.LevelInfo

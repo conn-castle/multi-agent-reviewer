@@ -19,7 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 type memoryParameters struct{ values map[string]string }
@@ -68,7 +68,7 @@ func browserCreationPage(t *testing.T, h Handler, p *memoryParameters, req Reque
 	t.Helper()
 	token := strings.Repeat("s", 43)
 	for key, value := range map[string]any{
-		"identity":   BrowserIdentity{Admin: management.User{ID: req.AdminID, Login: req.Admin, Type: "User"}},
+		"identity":   BrowserIdentity{Admin: managementconfig.User{ID: req.AdminID, Login: req.Admin, Type: "User"}},
 		"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: h.now().Add(time.Hour).Unix()},
 		"selection":  Owner{ID: req.OwnerID, Login: req.Owner, Type: req.OwnerType},
 		"progress":   BrowserProgress{Phase: "connect_github"},
@@ -118,7 +118,7 @@ func TestPersonalManifestUsesDocumentedStateAction(t *testing.T) {
 	raw, _ := json.Marshal(req)
 	p.values[path(state, "request")] = string(raw)
 	browserCreationPage(t, h, p, req)
-	p.values[management.OutputsParameter] = `{"url":"https://management.example"}`
+	p.values[managementconfig.OutputsParameter] = `{"url":"https://management.example"}`
 	manifest, _ := json.Marshal(req.manifest())
 	form := url.Values{"manifest": {string(manifest)}}
 	r := httptest.NewRequest("POST", "https://management.example/setup/create-app?state="+state, strings.NewReader(form.Encode()))
@@ -811,7 +811,7 @@ func TestBrowserSavedAppReportsStoppedOrUnavailableWorkWithoutLosingCredentials(
 func TestGitHubReturnKeepsPrivateInstallationContext(t *testing.T) {
 	h, p, _, state, _ := fixture(t)
 	token := strings.Repeat("s", 43)
-	for key, value := range map[string]any{"identity": BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: management.User{ID: 77, Login: "approved-admin", Type: "User"}}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: h.now().Add(time.Hour).Unix()}} {
+	for key, value := range map[string]any{"identity": BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: managementconfig.User{ID: 77, Login: "approved-admin", Type: "User"}}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: h.now().Add(time.Hour).Unix()}} {
 		if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
 			t.Fatal(err)
 		}

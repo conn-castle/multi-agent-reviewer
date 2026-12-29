@@ -22,17 +22,22 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 const SetupPrefix = "/multi-agent-reviewer/setup/"
 const setupCookie = "__Host-mar-setup"
 
+var (
+	ErrInstallationIdentityMissing = errors.New("Installation identity is missing. Ask the operator to restore /multi-agent-reviewer/setup/identity in Systems Manager Parameter Store.")
+	ErrInstallationProgressMissing = errors.New("Installation progress is missing. Ask the operator to restore /multi-agent-reviewer/setup/progress in Systems Manager Parameter Store.")
+)
+
 type BrowserIdentity struct {
-	Account string          `json:"account"`
-	Region  string          `json:"region"`
-	Admin   management.User `json:"admin"`
-	Release string          `json:"release"`
+	Account string                `json:"account"`
+	Region  string                `json:"region"`
+	Admin   managementconfig.User `json:"admin"`
+	Release string                `json:"release"`
 }
 
 // installation is the approved identity shown in the page header.
@@ -58,8 +63,8 @@ type BrowserProgress struct {
 // mistakes a service failure for an absent record.
 func ReadSetup(ctx context.Context, p Parameters, key string, dest any) error {
 	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(SetupPrefix + key), WithDecryption: aws.Bool(true)})
-	if parameterNotFound(err) {
-		return management.ErrMissing
+	if managementconfig.ParameterNotFound(err) {
+		return managementconfig.ErrMissing
 	}
 	if err != nil {
 		return awsFailure(ctx, "setup_read_failed", "SSM", "GetParameter", "setup record", err, "Installation status could not be read (%s)")
@@ -101,7 +106,7 @@ func SetupDigest(token string) string {
 // Deployment completion is a separate CSRF-protected management operation
 // available only to the GitHub-authenticated, AWS-approved numeric owner.
 type BrowserSetup struct {
-	Parameters management.Parameters
+	Parameters managementconfig.Parameters
 	Now        func() time.Time
 	Start      func(context.Context) error
 	Status     func(context.Context) (BuildStatus, error)
@@ -129,7 +134,7 @@ type browserPage struct {
 	Active                                              bool
 	Identity                                            BrowserIdentity
 	Progress                                            BrowserProgress
-	Candidate                                           *management.User
+	Candidate                                           *managementconfig.User
 	Authorized, Selected, ShowRenewalSteps, Unconfirmed bool
 	WorkspaceReady                                      bool
 	GitHubReturned                                      bool
@@ -471,10 +476,10 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.Message = "Installation state could not be checked. Retry shortly; if it persists, inspect the setup logs in AWS."
 		var typed *Error
 		switch {
-		case errors.Is(err, management.ErrInstallationIdentityMissing):
-			p.Message = management.ErrInstallationIdentityMissing.Error()
-		case errors.Is(err, management.ErrInstallationProgressMissing):
-			p.Message = management.ErrInstallationProgressMissing.Error()
+		case errors.Is(err, ErrInstallationIdentityMissing):
+			p.Message = ErrInstallationIdentityMissing.Error()
+		case errors.Is(err, ErrInstallationProgressMissing):
+			p.Message = ErrInstallationProgressMissing.Error()
 		case errors.As(err, &typed) && typed.Reason == "setup_build_busy":
 			p.Message = "Another installation start is being recorded. Refresh status and retry this same step."
 		}
@@ -500,11 +505,11 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
 	if err := ReadSetup(r.Context(), h.Parameters, "progress", &p.Progress); err != nil {
-		if errors.Is(err, management.ErrMissing) && h.Final {
-			failed(management.ErrInstallationProgressMissing)
+		if errors.Is(err, managementconfig.ErrMissing) && h.Final {
+			failed(ErrInstallationProgressMissing)
 			return
 		}
-		if errors.Is(err, management.ErrMissing) {
+		if errors.Is(err, managementconfig.ErrMissing) {
 			p.Message = "Setup has not started. Continue from the installation stack in AWS."
 			render(503)
 		} else {
@@ -583,7 +588,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.Progress.Phase == "confirm_installation" || p.Progress.Phase == "failed" || p.Progress.Phase == "paused" {
 		var confirmation string
 		err := ReadSetup(r.Context(), h.Parameters, "complete", &confirmation)
-		if err != nil && !errors.Is(err, management.ErrMissing) {
+		if err != nil && !errors.Is(err, managementconfig.ErrMissing) {
 			failed(err)
 			return
 		}
@@ -625,7 +630,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		destination := "/setup"
 		if p.Progress.Phase == "connect_github" {
 			var owner Owner
-			if err := ReadSetup(r.Context(), h.Parameters, "selection", &owner); errors.Is(err, management.ErrMissing) {
+			if err := ReadSetup(r.Context(), h.Parameters, "selection", &owner); errors.Is(err, managementconfig.ErrMissing) {
 				destination = "/setup/welcome"
 			} else if err != nil {
 				failed(err)
@@ -657,8 +662,8 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := ReadSetup(r.Context(), h.Parameters, "identity", &p.Identity); err != nil {
-		if errors.Is(err, management.ErrMissing) {
-			err = management.ErrInstallationIdentityMissing
+		if errors.Is(err, managementconfig.ErrMissing) {
+			err = ErrInstallationIdentityMissing
 		}
 		failed(err)
 		return
@@ -666,7 +671,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var selected Owner
 	err = ReadSetup(r.Context(), h.Parameters, "selection", &selected)
-	if err != nil && !errors.Is(err, management.ErrMissing) {
+	if err != nil && !errors.Is(err, managementconfig.ErrMissing) {
 		failed(err)
 		return
 	}
@@ -690,12 +695,12 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	err = ReadSetup(r.Context(), h.Parameters, "onboarding", &state)
 	if err == nil && statePattern.MatchString(state) {
 		p.Onboarding = "/github/setup?state=" + state
-	} else if err != nil && !errors.Is(err, management.ErrMissing) {
+	} else if err != nil && !errors.Is(err, managementconfig.ErrMissing) {
 		failed(err)
 		return
 	}
 	if r.Method == http.MethodPost {
-		origin, err := management.LoadOrigin(r.Context(), h.Parameters)
+		origin, err := managementconfig.LoadOrigin(r.Context(), h.Parameters)
 		if err != nil {
 			failed(err)
 			return
@@ -856,7 +861,7 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.Kind == "Organization" {
 		p.OrganizationName = organization
 	}
-	var candidate management.User
+	var candidate managementconfig.User
 	var lookupErr error
 	if r.PostForm.Get("kind") == "User" {
 		if !strings.EqualFold(strings.TrimSpace(r.PostForm.Get("owner")), p.Identity.Admin.Login) {
@@ -873,15 +878,12 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if lookupErr != nil {
-		var gh *management.GitHubError
 		status := 502
-		if errors.As(lookupErr, &gh) && !gh.Upstream {
+		var invalid invalidOrganization
+		if errors.As(lookupErr, &invalid) {
 			status = 400
 		}
 		p.Message = lookupErr.Error()
-		if gh != nil && gh.RetryAfter > 0 && gh.RetryAfter != management.RetryUnrepresentable {
-			p.Message += " Retry no earlier than " + h.now().Add(gh.RetryAfter).UTC().Format(time.RFC3339) + "."
-		}
 		slog.WarnContext(r.Context(), "browser_setup_lookup_failed", "reason", "github_lookup", "response_status", status)
 		render(status)
 		return
@@ -916,7 +918,10 @@ func (h BrowserSetup) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	slog.InfoContext(r.Context(), "browser_setup_owner_selected", "owner_id", candidate.ID, "owner_type", candidate.Type)
 	http.Redirect(w, r, "/setup", 303)
 }
-func managementUserID(u management.User) string { raw, _ := json.Marshal(u.ID); return string(raw) }
+func managementUserID(u managementconfig.User) string {
+	raw, _ := json.Marshal(u.ID)
+	return string(raw)
+}
 
 // SetupInstallation authorizes identity display, never dashboard operations.
 // It lets the same private context survive the GitHub sign-in boundary.

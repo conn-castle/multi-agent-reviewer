@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -226,7 +227,7 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 		muse.Enabled = true
 		d.Repositories["2"] = reviewsettings.Override{Name: "acme/unlisted", Instances: customReviewerBlock(map[string]reviewsettings.Reviewer{"muse": muse})}
 	}
-	truncatedRepositories := make([]Repository, MaxListedRepositories)
+	truncatedRepositories := make([]Repository, githubonboarding.MaxListedRepositories)
 	for i := range truncatedRepositories {
 		truncatedRepositories[i] = Repository{ID: int64(i + 1), Name: fmt.Sprintf("acme/repo-%d", i+1)}
 	}
@@ -249,7 +250,7 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 			}
 			// The unlisted override could cover the hidden authorized repository;
 			// the list cannot prove whether that repository inherits defaults.
-			d.Repositories[fmt.Sprint(MaxListedRepositories+2)] = reviewsettings.Override{Name: "acme/stale", Instances: []reviewsettings.Instance{}}
+			d.Repositories[fmt.Sprint(githubonboarding.MaxListedRepositories+2)] = reviewsettings.Override{Name: "acme/stale", Instances: []reviewsettings.Instance{}}
 		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, message: "Enable at least one reviewer"},
 		{name: "truncated hidden count exceeding unlisted overrides proves default inheritance", configure: func(d *reviewsettings.Document) {
 			d.Defaults.Instances = instances(1, 0)
@@ -257,8 +258,8 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 				d.Repositories[fmt.Sprint(repository.ID)] = reviewsettings.Override{Name: repository.Name, Instances: []reviewsettings.Instance{}}
 			}
 			// One unlisted override cannot cover both hidden authorized repositories.
-			d.Repositories[fmt.Sprint(MaxListedRepositories+3)] = reviewsettings.Override{Name: "acme/stale", Instances: []reviewsettings.Instance{}}
-		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, total: MaxListedRepositories + 2, ready: true},
+			d.Repositories[fmt.Sprint(githubonboarding.MaxListedRepositories+3)] = reviewsettings.Override{Name: "acme/stale", Instances: []reviewsettings.Instance{}}
+		}, connected: []string{"codex"}, incomplete: true, truncated: true, repositories: truncatedRepositories, total: githubonboarding.MaxListedRepositories + 2, ready: true},
 		{name: "reviewer limit with disabled extra instances", configure: func(d *reviewsettings.Document) {
 			d.Defaults.Instances = instances(10, 2)
 		}, connected: []string{"codex"}, ready: true},
@@ -391,7 +392,7 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 				}
 				total := len(repositories)
 				if tc.truncated {
-					total = MaxListedRepositories + 1
+					total = githubonboarding.MaxListedRepositories + 1
 				}
 				if tc.total != 0 {
 					total = tc.total

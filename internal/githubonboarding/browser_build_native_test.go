@@ -23,7 +23,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
 
 func TestBrowserBuildReentryThroughConfiguredNativeSDK(t *testing.T) {
@@ -103,7 +102,7 @@ func TestBrowserBuildReentryThroughConfiguredNativeSDK(t *testing.T) {
 			defer server.Close()
 			cfg.BaseEndpoint = aws.String(server.URL)
 			client := sfn.NewFromConfig(maintenance.Configure(cfg, table))
-			records := &buildStore{records: map[string]management.Record{}}
+			records := &buildStore{records: map[string]SavedBuild{}}
 			raw, _ := json.Marshal(testInstallMachine)
 			parameters := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
 			release := strings.Repeat("a", 64)
@@ -111,11 +110,11 @@ func TestBrowserBuildReentryThroughConfiguredNativeSDK(t *testing.T) {
 			if (e != nil) != lost {
 				t.Fatalf("first browser start %v", e)
 			}
-			saved := records.records[buildKey(release)+"/github"].InstallationBuild.ID
+			saved := records.records["github"].Build.ID
 			if e = StartBrowserBuild(ctx, client, parameters, records, release, "github"); e != nil {
 				t.Fatalf("browser retry could not join exact native launch: %v", e)
 			}
-			if records.records[buildKey(release)+"/github"].InstallationBuild.ID != saved {
+			if records.records["github"].Build.ID != saved {
 				t.Fatal("browser retry minted a new execution")
 			}
 			want := int32(1)
