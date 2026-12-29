@@ -31,6 +31,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
@@ -239,7 +240,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		return err
 	} else if saved.Admin.ID != opts.AdminID || saved.Release != identity.Release || saved.Account != opts.Account || saved.Region != opts.Region {
 		return failure.New("installation belongs to another administrator or release; refusing to replace it")
-	} else if saved.Admin.Type != "User" || !management.ValidUsername(saved.Admin.Login) {
+	} else if saved.Admin.Type != "User" || !identifier.ValidGitHubLogin(saved.Admin.Login) {
 		return failure.New("saved GitHub administrator identity is invalid")
 	} else {
 		identity = saved
@@ -718,7 +719,7 @@ func installationAdministrator(ctx context.Context, p management.Parameters, cfg
 		Release      string `json:"release_id"`
 		Expires      int64  `json:"expires_at"`
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&profile) != nil || profile.ID != opts.AdminID || profile.Type != "User" || !management.ValidUsername(profile.Login) || profile.Installation != opts.Installation || profile.Release != opts.ReleaseID || profile.Expires <= time.Now().Unix() {
+	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&profile) != nil || profile.ID != opts.AdminID || profile.Type != "User" || !identifier.ValidGitHubLogin(profile.Login) || profile.Installation != opts.Installation || profile.Release != opts.ReleaseID || profile.Expires <= time.Now().Unix() {
 		return management.User{}, failure.New("administrator profile does not match the exact AWS-approved ID, type and release")
 	}
 	// Atomic create only: an existing record is this token, the starter's marker

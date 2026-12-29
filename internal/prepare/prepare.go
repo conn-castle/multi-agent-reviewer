@@ -11,6 +11,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -87,7 +88,7 @@ func ParseRepository(value string) (owner, name string, err error) {
 	if !ok || strings.Contains(name, "/") {
 		return "", "", failure.New("repository must be owner/name")
 	}
-	if !githubapp.ValidOwner(owner) {
+	if !identifier.ValidGitHubOwner(owner) {
 		return "", "", failure.New("repository owner is invalid")
 	}
 	if !githubapp.ValidRepository(name) {
@@ -210,7 +211,7 @@ func validateRequest(req Request) error {
 	if !artifacts.ValidID(req.RunID) {
 		return failure.New("run id is invalid")
 	}
-	if !githubapp.ValidOwner(req.Owner) {
+	if !identifier.ValidGitHubOwner(req.Owner) {
 		return failure.New("repository owner is invalid")
 	}
 	if !githubapp.ValidRepository(req.Name) {

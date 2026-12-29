@@ -23,6 +23,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 )
 
@@ -51,15 +52,7 @@ const (
 	maxTokenBytes    = 4096
 )
 
-var (
-	ownerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
-	repoPattern  = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9._-]{0,99}$`)
-)
-
-// ValidOwner reports whether owner is a valid GitHub user or organization name.
-func ValidOwner(owner string) bool {
-	return ownerPattern.MatchString(owner)
-}
+var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9._-]{0,99}$`)
 
 // ValidRepository reports whether name is a valid GitHub repository name
 // (excluding "." and ".." path traversal segments and leading "-").
@@ -196,7 +189,7 @@ func (c Client) mint(ctx context.Context, repository, privateKey string, permiss
 
 // Validate establishes the immutable connection boundary before HTTP work.
 func (c Config) Validate(repository string) error {
-	if !ValidOwner(c.Owner) || !ValidRepository(repository) || c.AppID <= 0 || c.AppID > 1_000_000_000 || c.InstallationID <= 0 || c.InstallationID > 9_000_000_000_000_000_000 {
+	if !identifier.ValidGitHubOwner(c.Owner) || !ValidRepository(repository) || c.AppID <= 0 || c.AppID > 1_000_000_000 || c.InstallationID <= 0 || c.InstallationID > 9_000_000_000_000_000_000 {
 		return ErrMintConfiguration
 	}
 	return nil

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
@@ -32,8 +32,6 @@ type ReviewStart struct {
 	Machine      string    `json:"machine"`
 	Created      time.Time `json:"created"`
 }
-
-var reviewRequestID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 func reviewStartConflict(w http.ResponseWriter, r *http.Request, err error) bool {
 	if !errors.Is(err, lifecycle.ErrDeliveryConflict) {
@@ -95,7 +93,7 @@ func (h Handler) workspaceStartReview(w http.ResponseWriter, r *http.Request, se
 	}
 	pull, err := strconv.Atoi(r.PostForm.Get("pull"))
 	requestID := r.PostForm.Get("request")
-	if err != nil || pull < 1 || strconv.Itoa(pull) != r.PostForm.Get("pull") || !reviewRequestID.MatchString(requestID) {
+	if err != nil || pull < 1 || strconv.Itoa(pull) != r.PostForm.Get("pull") || !identifier.ValidUUIDv4(requestID) {
 		workspaceError(r, w, 400, "review_start_invalid", "Choose a valid pull request and retry from its current review dialog.")
 		return
 	}

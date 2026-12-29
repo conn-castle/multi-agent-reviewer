@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
@@ -182,7 +183,7 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 	if current.ID != installationID || current.AppID != appID {
 		return status, fail("installation_unavailable", "GitHub returned a different App or installation than the one configured in MAR", nil)
 	}
-	if current.Account.ID <= 0 || !validOwner(current.Account.Login) || (current.Account.Type != "User" && current.Account.Type != "Organization") {
+	if current.Account.ID <= 0 || !identifier.ValidGitHubLogin(current.Account.Login) || (current.Account.Type != "User" && current.Account.Type != "Organization") {
 		slog.WarnContext(ctx, "installation_account_metadata_unavailable", "reason", "invalid_account_metadata", "app_id", appID, "installation_id", installationID)
 	} else {
 		status.Account = licensing.InstalledAccount{ID: current.Account.ID, Login: current.Account.Login, Type: current.Account.Type}
@@ -192,7 +193,7 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 	case "User":
 		status.SettingsURL = fmt.Sprintf("https://github.com/settings/installations/%d", installationID)
 	case "Organization":
-		if validOwner(current.Account.Login) {
+		if identifier.ValidGitHubLogin(current.Account.Login) {
 			status.SettingsURL = fmt.Sprintf("https://github.com/organizations/%s/settings/installations/%d", current.Account.Login, installationID)
 		}
 	}
@@ -211,7 +212,7 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 			}
 			if appErr := a.request(ctx, "read_app", "GET", "/app", jwt, nil, &app, http.StatusOK); appErr != nil {
 				slog.WarnContext(ctx, "github_registration_link_unavailable", append([]any{"reason", "read_app_failed"}, errorAttrs(appErr)...)...)
-			} else if app.ID == appID && app.Slug == current.AppSlug && slugPattern.MatchString(app.Slug) && validOwner(app.Owner.Login) {
+			} else if app.ID == appID && app.Slug == current.AppSlug && slugPattern.MatchString(app.Slug) && identifier.ValidGitHubLogin(app.Owner.Login) {
 				switch app.Owner.Type {
 				case "User":
 					permissionsURL = "https://github.com/settings/apps/" + app.Slug + "/permissions"
@@ -248,7 +249,7 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 		}
 		for _, repo := range repos.Repositories {
 			parts := strings.Split(repo.Name, "/")
-			if repo.ID <= 0 || len(parts) != 2 || !validOwner(parts[0]) || parts[1] == "" || strings.ContainsAny(parts[1], "?#\\ ") {
+			if repo.ID <= 0 || len(parts) != 2 || !identifier.ValidGitHubLogin(parts[0]) || parts[1] == "" || strings.ContainsAny(parts[1], "?#\\ ") {
 				return status, fail("repository_metadata_invalid", "GitHub returned invalid repository metadata", nil)
 			}
 		}

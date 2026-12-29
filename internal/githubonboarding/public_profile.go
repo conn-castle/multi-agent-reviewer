@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
@@ -37,7 +38,7 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 	if u, err := url.Parse(c.ProgressURL); err == nil && u.Scheme == "https" && progressHost.MatchString(u.Host) && u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Path == "" || u.Path == "/") {
 		recovery = u.String()
 	}
-	if !management.ValidUsername(login) {
+	if !identifier.ValidGitHubLogin(login) {
 		return management.User{}, "", &management.GitHubError{Reason: "username_invalid", Message: "Check the organization name: enter one public GitHub organization name, not an email or URL"}
 	}
 	var grant struct {
@@ -126,7 +127,7 @@ func (h BrowserSetup) organization(ctx context.Context, login, release string) (
 		}
 		return management.User{}, recovery, errors.New(message)
 	}
-	if profile.ID <= 0 || profile.ID > 9007199254740991 || profile.Type != "Organization" || !management.ValidUsername(profile.Login) || !strings.EqualFold(profile.Login, login) || profile.Installation != c.Installation || profile.Release != release || profile.Expires <= h.now().Unix() || (!unknownDeadline && profile.Expires > grant.Expires) {
+	if profile.ID <= 0 || profile.ID > 9007199254740991 || profile.Type != "Organization" || !identifier.ValidGitHubLogin(profile.Login) || !strings.EqualFold(profile.Login, login) || profile.Installation != c.Installation || profile.Release != release || profile.Expires <= h.now().Unix() || (!unknownDeadline && profile.Expires > grant.Expires) {
 		return management.User{}, recovery, errors.New("MAR returned a public organization inconsistent with the requested name, type or installation; selection is blocked")
 	}
 	return management.User{ID: profile.ID, Login: profile.Login, Type: profile.Type}, "", nil

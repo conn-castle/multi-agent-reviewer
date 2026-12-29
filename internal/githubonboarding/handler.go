@@ -24,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 )
@@ -605,7 +606,7 @@ func (r Request) valid(now time.Time) bool {
 }
 
 func (r Request) wellFormed() bool {
-	if r.OwnerID <= 0 || r.AdminID <= 0 || !statePattern.MatchString(r.State) || !validOwner(r.Owner) || !validOwner(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
+	if r.OwnerID <= 0 || r.AdminID <= 0 || !statePattern.MatchString(r.State) || !identifier.ValidGitHubLogin(r.Owner) || !identifier.ValidGitHubLogin(r.Admin) || (r.OwnerType != "User" && r.OwnerType != "Organization") || r.AppName == "" || len(r.AppName) > 100 {
 		return false
 	}
 	for _, raw := range []string{r.ManagementURL, r.WebhookURL, r.LifecycleURL} {
@@ -615,10 +616,6 @@ func (r Request) wellFormed() bool {
 		}
 	}
 	return true
-}
-
-func validOwner(value string) bool {
-	return regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`).MatchString(value) && !strings.Contains(value, "--")
 }
 
 func (r Request) action() string {
@@ -691,7 +688,7 @@ func acceptedEvents(events []string) bool {
 }
 
 func validateConvertibleResult(result Result) error {
-	if result.ID <= 0 || !slugPattern.MatchString(result.Slug) || result.ClientID == "" || len(result.ClientID) > 128 || result.ClientSecret == "" || len(result.ClientSecret) > 512 || result.WebhookSecret == "" || len(result.WebhookSecret) > 512 || !strings.Contains(result.PEM, "PRIVATE KEY") || len(result.PEM) > 3500 || !validOwner(result.Owner.Login) || result.Owner.ID <= 0 || (result.Owner.Type != "User" && result.Owner.Type != "Organization") || len(result.Permissions) > 16 || len(result.Events) > 16 {
+	if result.ID <= 0 || !slugPattern.MatchString(result.Slug) || result.ClientID == "" || len(result.ClientID) > 128 || result.ClientSecret == "" || len(result.ClientSecret) > 512 || result.WebhookSecret == "" || len(result.WebhookSecret) > 512 || !strings.Contains(result.PEM, "PRIVATE KEY") || len(result.PEM) > 3500 || !identifier.ValidGitHubLogin(result.Owner.Login) || result.Owner.ID <= 0 || (result.Owner.Type != "User" && result.Owner.Type != "Organization") || len(result.Permissions) > 16 || len(result.Events) > 16 {
 		return errors.New("invalid conversion response")
 	}
 	return nil

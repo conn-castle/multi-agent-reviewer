@@ -25,6 +25,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
 )
@@ -91,7 +92,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 			err = withState(err, state)
 		}
 	}()
-	if opts.OwnerID < 0 || opts.AdminID < 0 || !validOwner(opts.Owner) || !validOwner(opts.Admin) || (opts.OwnerType != "User" && opts.OwnerType != "Organization") || opts.BundleID == "" {
+	if opts.OwnerID < 0 || opts.AdminID < 0 || !identifier.ValidGitHubLogin(opts.Owner) || !identifier.ValidGitHubLogin(opts.Admin) || (opts.OwnerType != "User" && opts.OwnerType != "Organization") || opts.BundleID == "" {
 		return fail("invalid_options", "valid GitHub owner, owner type, administrator, and release identity are required", nil)
 	}
 	if opts.AdminID == 0 {

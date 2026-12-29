@@ -444,17 +444,7 @@ func TestMintRetriesResetHTTP2Stream(t *testing.T) {
 	}
 }
 
-func TestValidOwnerAndRepository(t *testing.T) {
-	for _, owner := range []string{"a", "acme", "conn-castle", strings.Repeat("a", 39)} {
-		if !ValidOwner(owner) {
-			t.Errorf("ValidOwner(%q) = false, want true", owner)
-		}
-	}
-	for _, owner := range []string{"", "-acme", "my_org", "my.org", ".github", strings.Repeat("a", 40), "acme/repo"} {
-		if ValidOwner(owner) {
-			t.Errorf("ValidOwner(%q) = true, want false", owner)
-		}
-	}
+func TestValidRepository(t *testing.T) {
 	for _, repo := range []string{"a", "widget", ".github", ".dotfiles", "_tools", "my.repo-1_2", strings.Repeat("r", 100)} {
 		if !ValidRepository(repo) {
 			t.Errorf("ValidRepository(%q) = false, want true", repo)
