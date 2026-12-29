@@ -1632,3 +1632,8 @@ func (h *harness) consolidationResult() manifests.ConsolidateResult {
 	}
 	return result
 }
+
+func (r Reporter) Report(ctx context.Context, event Event) error {
+	_, err := r.ReportResult(ctx, event)
+	return err
+}

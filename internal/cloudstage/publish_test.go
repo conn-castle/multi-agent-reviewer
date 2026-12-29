@@ -1258,7 +1258,9 @@ func TestPublishRefusedByLifecycleRecordsNothing(t *testing.T) {
 	records := captureStageLogs(t)
 	checks := 0
 	refuse := func(context.Context) error { checks++; return maintenance.ErrPaused }
-	out, err := Publish(context.Background(), raw, Host{Store: store, AuthorizeWrite: refuse})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out, err := Publish(ctx, raw, Host{Store: store, AuthorizeWrite: refuse})
 	if !errors.Is(err, maintenance.ErrPaused) || checks != 1 || out.Status != StatusStageFailed || out.Phase != "lifecycle" || out.History == "recorded" || out.Publication == "published" {
 		t.Fatalf("outcome=%+v err=%v checks=%d", out, err, checks)
 	}
@@ -1266,12 +1268,12 @@ func TestPublishRefusedByLifecycleRecordsNothing(t *testing.T) {
 	if failure["level"] != "ERROR" || failure["run_id"] != runID || failure["phase"] != "lifecycle" || failure["message"] != out.Message {
 		t.Fatalf("stage_failure=%v", failure)
 	}
-	db, err := postgres.Open(context.Background(), postgres.URLFromEnv())
+	db, err := postgres.OpenWithResume(ctx, postgres.URLFromEnv(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if stored, err := db.ExistingPublication(context.Background(), runID); err != nil || stored != nil {
+	if stored, err := db.ExistingPublication(ctx, runID); err != nil || stored != nil {
 		t.Fatalf("refused Publish recorded history: %+v err=%v", stored, err)
 	}
 }
@@ -1290,19 +1292,21 @@ func TestPublishRetiredBeforeHistoryCommitRecordsNothing(t *testing.T) {
 		}
 		return maintenance.ErrPaused
 	}
-	out, err := Publish(context.Background(), raw, Host{Store: store, AuthorizeWrite: retireAtCommit})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out, err := Publish(ctx, raw, Host{Store: store, AuthorizeWrite: retireAtCommit})
 	if !errors.Is(err, maintenance.ErrPaused) || checks != 2 || out.Status != StatusStageFailed || out.Phase != "lifecycle" || out.Publication != "skipped_fixture" || out.History != "not_recorded" {
 		t.Fatalf("outcome=%+v err=%v checks=%d", out, err, checks)
 	}
 	if failure := onlyRecord(t, records(), "stage_failure"); failure["phase"] != "lifecycle" || failure["run_id"] != runID {
 		t.Fatalf("stage_failure=%v", failure)
 	}
-	db, err := postgres.Open(context.Background(), postgres.URLFromEnv())
+	db, err := postgres.OpenWithResume(ctx, postgres.URLFromEnv(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if stored, err := db.ExistingPublication(context.Background(), runID); err != nil || stored != nil {
+	if stored, err := db.ExistingPublication(ctx, runID); err != nil || stored != nil {
 		t.Fatalf("history committed after the lifecycle refused it: %+v err=%v", stored, err)
 	}
 	result := requirePublishResult(t, store, runID, 0, 0)

@@ -63,12 +63,17 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 	if log == nil {
 		log = slog.Default()
 	}
+	return withResume(ctx, databaseURL, log, openConfig)
+}
+
+func withResume[T any](ctx context.Context, databaseURL string, log *slog.Logger, attempt func(context.Context, *pgxpool.Config) (T, bool, error)) (T, error) {
+	var zero T
 	if err := ctx.Err(); err != nil {
-		return nil, connectionError(err)
+		return zero, connectionError(err)
 	}
 	cfg, err := parseConfig(databaseURL)
 	if err != nil {
-		return nil, err
+		return zero, err
 	}
 	started := time.Now()
 	deadline := started.Add(resumeBudget)
@@ -86,14 +91,14 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 	for time.Now().Before(deadline) {
 		attempts++
 		attemptCtx, cancel := context.WithDeadline(ctx, deadline)
-		db, retryable, err := openConfig(attemptCtx, cfg)
+		result, retryable, err := attempt(attemptCtx, cfg)
 		cancel()
 		pending = nil
 		if err == nil {
 			if attempts > 1 {
 				log.DebugContext(ctx, "database_connect_recovered", "attempt", attempts, "elapsed_ms", time.Since(started).Milliseconds())
 			}
-			return db, nil
+			return result, nil
 		}
 		last = err
 		retry := retryable && ctx.Err() == nil && time.Now().Add(resumeRetry).Before(deadline)
@@ -117,7 +122,7 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 		case <-ctx.Done():
 			timer.Stop()
 			giveUp(pending)
-			return nil, resumeFailure(attempts, errors.Join(ctx.Err(), last))
+			return zero, resumeFailure(attempts, errors.Join(ctx.Err(), last))
 		case <-timer.C:
 		}
 	}
@@ -128,9 +133,9 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 	if last == nil {
 		// The deadline passed before the first attempt could start.
 		if err := ctx.Err(); err != nil {
-			return nil, connectionError(err)
+			return zero, connectionError(err)
 		}
-		return nil, &dbError{message: "database connection failed: no time remained to connect", reason: "timeout", cause: context.DeadlineExceeded}
+		return zero, &dbError{message: "database connection failed: no time remained to connect", reason: "timeout", cause: context.DeadlineExceeded}
 	}
 	if err := ctx.Err(); err != nil && !errors.Is(last, err) {
 		last = errors.Join(err, last)
@@ -139,7 +144,7 @@ func OpenWithResume(ctx context.Context, databaseURL string, log *slog.Logger) (
 		// the internal resume budget also expires without cancelling ctx.
 		last = errors.Join(context.DeadlineExceeded, last)
 	}
-	return nil, resumeFailure(attempts, last)
+	return zero, resumeFailure(attempts, last)
 }
 
 // resumeFailure keeps the last attempt's MAR message and reason, adds the
@@ -155,16 +160,6 @@ func resumeFailure(attempts int, cause error) error {
 		noun = "attempt"
 	}
 	return &dbError{message: fmt.Sprintf("%s after %d %s", message, attempts, noun), reason: reason, cause: cause}
-}
-
-// Open pings the database and applies the idempotent schema.
-func Open(ctx context.Context, databaseURL string) (*DB, error) {
-	cfg, err := parseConfig(databaseURL)
-	if err != nil {
-		return nil, err
-	}
-	db, _, err := openConfig(ctx, cfg)
-	return db, err
 }
 
 func parseConfig(databaseURL string) (*pgxpool.Config, error) {
