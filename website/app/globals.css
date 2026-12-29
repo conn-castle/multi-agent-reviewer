@@ -94,12 +94,9 @@ h1:focus {
   background: #f0cabb;
   color: var(--ink);
 }
-.small,
 .quiet-note,
 .mini-label,
 .eyebrow,
-.trust,
-.preview-note,
 .demo-note {
   font-size: 16px;
 }
@@ -115,18 +112,6 @@ h1:focus {
 }
 .skip:focus {
   transform: none;
-}
-.preview {
-  padding: 9px 18px;
-  text-align: center;
-  background: #f1f2eb;
-  color: #52584c;
-  font-size: 16px;
-  line-height: 1.4;
-}
-.preview strong {
-  font-weight: 600;
-  margin-right: 10px;
 }
 .shell {
   max-width: 1360px;
@@ -1131,10 +1116,6 @@ fieldset {
   margin-top: 25px;
   font-size: 18px;
 }
-.notice.commercial-notice {
-  background: var(--soft);
-  border-left: 3px solid var(--coral);
-}
 .notice p {
   font-size: 17px;
   line-height: 1.6;
@@ -1163,20 +1144,6 @@ fieldset {
   padding-top: 22px;
   border-top: 1px solid var(--line);
 }
-.requirement {
-  padding: 24px 0;
-  border-bottom: 1px solid var(--line);
-}
-.requirement strong {
-  font-size: 18px;
-  font-weight: 550;
-}
-.requirement p {
-  font-size: 17px;
-  color: var(--muted);
-  margin: 10px 0 0;
-  line-height: 1.6;
-}
 .summary {
   align-self: start;
   background: #f1f3e8;
@@ -1202,19 +1169,6 @@ fieldset {
 .mini-label {
   font-size: 16px;
   color: #535e47;
-}
-.small {
-  font-size: 17px;
-}
-.trust {
-  font-size: 16px;
-  color: var(--muted);
-  margin: 22px 0 0;
-}
-.handoff {
-  padding-top: 28px;
-  margin-top: 31px;
-  border-top: 1px solid var(--line);
 }
 .auth-page {
   padding: 36px 0 64px;
@@ -1251,29 +1205,6 @@ fieldset {
 }
 .auth-form .cl-buttonArrowIcon {
   display: none;
-}
-.handoff ol {
-  padding-left: 23px;
-  font-size: 18px;
-  color: var(--muted);
-}
-.handoff li {
-  margin: 19px 0;
-}
-.handoff strong {
-  color: var(--ink);
-  font-weight: 550;
-}
-.preview-note {
-  padding: 25px;
-  background: #edf1e4;
-  border-radius: 7px;
-  color: var(--muted);
-  margin-top: 28px;
-  line-height: 1.7;
-}
-.preview-note strong {
-  color: var(--ink);
 }
 footer {
   padding: 31px 0 38px;
@@ -1540,14 +1471,6 @@ footer {
   }
   .shell {
     padding: 0 23px;
-  }
-  .preview {
-    font-size: 16px;
-    padding: 9px 12px;
-  }
-  .preview strong {
-    display: block;
-    margin: 0;
   }
   header {
     padding: 21px 0;
@@ -1830,16 +1753,6 @@ footer {
   .setup .actions .button {
     width: 100%;
     white-space: normal;
-  }
-  .trust {
-    font-size: 16px;
-  }
-  .handoff ol {
-    font-size: 18px;
-  }
-  .preview-note {
-    font-size: 16px;
-    padding: 22px;
   }
   .setup .quiet-note {
     font-size: 16px;
