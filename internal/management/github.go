@@ -215,22 +215,6 @@ func (g GitHub) Lookup(ctx context.Context, name string) (User, error) {
 	return g.LookupAccount(ctx, name, "User")
 }
 
-// LookupID resolves the current public username without trusting a mutable
-// handle. The numeric account ID remains the authority after a rename.
-func (g GitHub) LookupID(ctx context.Context, id int64) (User, error) {
-	if id <= 0 {
-		return User{}, rejectedBy("account_id_invalid", "a positive GitHub user ID is required")
-	}
-	var user User
-	if err := g.request(ctx, "GET", fmt.Sprintf("%s/user/%d", g.APIURL, id), "", nil, &user); err != nil {
-		return User{}, err
-	}
-	if user.ID != id || !user.valid() {
-		return User{}, rejectedBy("account_not_user", "GitHub did not return the requested personal account")
-	}
-	return user, nil
-}
-
 // LookupAccount resolves only a public profile of the requested type. It does
 // not prove organization membership or authority to create/install an App.
 func (g GitHub) LookupAccount(ctx context.Context, name, kind string) (User, error) {

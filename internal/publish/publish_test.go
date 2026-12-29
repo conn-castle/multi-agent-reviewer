@@ -31,24 +31,13 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-func TestDecodeRequestRejectsBodiesAndUnknownFields(t *testing.T) {
-	valid := `{"bucket":"mar-dev-bucket","run_id":"abcdefghijklmnop","run_manifest":{"path":"run-manifest.json","size_bytes":1,"sha256":"` + strings.Repeat("a", 64) + `"},"provider_attempts":[{"provider":"codex","attempt":{"path":"review/codex/codex/codexattempt0001/result.json.gz","size_bytes":1,"sha256":"` + strings.Repeat("b", 64) + `"}}]}`
-	if _, err := DecodeRequest([]byte(valid)); err != nil {
-		t.Fatalf("valid request rejected: %v", err)
-	}
-	withBody := strings.TrimSuffix(valid, "}") + `,"body":"nope"}`
-	if _, err := DecodeRequest([]byte(withBody)); err == nil {
-		t.Fatal("request with a body field was accepted")
-	}
-}
-
 func TestRenderRejectsMarkerSentinelAndSharesPreviewBody(t *testing.T) {
 	review := findings.Review{OverallMarkdown: "Looks good.\n" + MarkerLine("abcdefghijklmnop"), Event: findings.EventComment}
-	if _, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review); err == nil {
+	if _, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review); err == nil {
 		t.Fatal("sentinel in overall markdown was rendered")
 	}
 	review.OverallMarkdown = "Looks good."
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +92,7 @@ func TestFindMarkerIgnoresPendingDraftBeforeSubmittedReview(t *testing.T) {
 
 func TestCreatePostsExactRenderedPayload(t *testing.T) {
 	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment, InlineComments: []findings.InlineComment{{Path: "src/components/human/ReviewDetail.tsx", Line: 149, Side: findings.SideRight, Body: "Check navigation."}}}
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +123,11 @@ func TestCreatePostsExactRenderedPayload(t *testing.T) {
 	}
 }
 
+func (fx *fixture) unexpectedAuthentication(context.Context, string, string) error {
+	fx.t.Fatal("authenticated without a verified review")
+	return nil
+}
+
 func TestPublishRecordsFailureWithoutGitHub(t *testing.T) {
 	fx := newFixture(t)
 	fx.provider.Outcome = "failed"
@@ -142,7 +136,7 @@ func TestPublishRecordsFailureWithoutGitHub(t *testing.T) {
 	fx.putReview(fx.provider, fx.native)
 	req := fx.request(false)
 	pub := &FakePublisher{}
-	result, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub})
+	result, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub, AuthenticatePublisher: fx.unexpectedAuthentication})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,6 +287,43 @@ func TestCreateThenRequirePublicationFailureKeepsPublication(t *testing.T) {
 	}
 }
 
+func TestPublishAuthenticatesBeforeIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		authErr   error
+		wantCalls int
+	}{
+		{"authenticated", nil, 1},
+		{"rejected", errors.New("token unavailable"), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			db, pub := NewMemoryDB(), &FakePublisher{Login: "publisher"}
+			authCalled := false
+			_, err := Run(t.Context(), fx.request(true), Deps{
+				Store: fx.store, DB: db, Publisher: pub,
+				AuthenticatePublisher: func(_ context.Context, owner, repo string) error {
+					if owner != fx.run.Repository.Owner || repo != fx.run.Repository.Name || pub.Identities != 0 {
+						t.Fatalf("authentication for %s/%s after %d identity calls", owner, repo, pub.Identities)
+					}
+					authCalled = true
+					return tc.authErr
+				},
+			})
+			var failed *Error
+			if tc.authErr == nil && err != nil {
+				t.Fatal(err)
+			}
+			if tc.authErr != nil && (!errors.As(err, &failed) || failed.Phase != "prepare_publisher" || !errors.Is(err, tc.authErr)) {
+				t.Fatalf("authentication failure: %v", err)
+			}
+			if !authCalled || pub.Identities != tc.wantCalls || pub.Creates != tc.wantCalls || db.RecordCalls != tc.wantCalls {
+				t.Fatalf("authCalled=%t identity=%d creates=%d records=%d", authCalled, pub.Identities, pub.Creates, db.RecordCalls)
+			}
+		})
+	}
+}
+
 func TestPublishPublishesOnceAndRetryReusesMarker(t *testing.T) {
 	fx := newFixture(t)
 	db := NewMemoryDB()
@@ -348,7 +379,7 @@ func TestVerifyFailureDoesNotWrite(t *testing.T) {
 	fx.store.objects[fx.key(artifacts.PrepareResultPath)] = []byte("{")
 	db := NewMemoryDB()
 	pub := &FakePublisher{Login: "publisher"}
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub}); err == nil {
+	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub, AuthenticatePublisher: fx.unexpectedAuthentication}); err == nil {
 		t.Fatal("invalid run manifest was accepted")
 	}
 	if pub.Creates != 0 || len(db.Runs) != 0 {
@@ -410,7 +441,7 @@ func TestProviderManifestStorageDiagnosisAndCorruptionRemainDistinct(t *testing.
 
 func TestCreateRejectsDifferentCommit(t *testing.T) {
 	review := findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment}
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), review)
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, review)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,7 +473,7 @@ func TestPublishRejectsCreatedDifferentCommit(t *testing.T) {
 
 func TestPublishRejectsMarkerOnDifferentCommitWithoutDuplicate(t *testing.T) {
 	fx := newFixture(t)
-	rendered, err := Render(fx.runID, strings.Repeat("b", 40), findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
+	rendered, err := RenderAttempt(fx.runID, strings.Repeat("b", 40), findings.Attribution{}, findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,11 +559,7 @@ func TestVerifyRejectsCanonicalByteMismatch(t *testing.T) {
 
 func TestPublishPreservesInlineLocations(t *testing.T) {
 	fx := newFixture(t)
-	canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":"Mixed findings.","event":"COMMENT","inline_comments":[{"body":"On the hunk.","path":"README","line":1,"side":"RIGHT"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.replaceConsolidated(canonical.Canonical)
+	fx.replaceConsolidated(reviewBytes(t, "Mixed findings.", findings.InlineComment{Body: "On the hunk.", Path: "README", Line: 1, Side: findings.SideRight}))
 	pub := &FakePublisher{Login: "publisher"}
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub}); err != nil {
 		t.Fatal(err)
@@ -548,11 +575,7 @@ func TestPublishPreservesInlineLocations(t *testing.T) {
 
 func TestPublishPreservesOffDiffInlineLocation(t *testing.T) {
 	fx := newFixture(t)
-	canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":"Looks good.","event":"COMMENT","inline_comments":[{"body":"bad","path":"README","line":99,"side":"RIGHT"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.replaceConsolidated(canonical.Canonical)
+	fx.replaceConsolidated(reviewBytes(t, "Looks good.", findings.InlineComment{Body: "bad", Path: "README", Line: 99, Side: findings.SideRight}))
 	pub := &FakePublisher{Login: "publisher"}
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub}); err != nil {
 		t.Fatal(err)
@@ -569,12 +592,7 @@ func TestPublishPreservesOffDiffInlineLocation(t *testing.T) {
 
 func TestPublishReportsPublisherRejectionWithoutSubstitute(t *testing.T) {
 	fx := newFixture(t)
-	raw := []byte(`{"overall_markdown":"Check navigation.","event":"COMMENT","inline_comments":[{"body":"Check previous navigation.","path":"README","line":99,"side":"RIGHT"}]}`)
-	canonical, err := findings.Canonicalize(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.replaceConsolidated(canonical.Canonical)
+	fx.replaceConsolidated(reviewBytes(t, "Check navigation.", findings.InlineComment{Body: "Check previous navigation.", Path: "README", Line: 99, Side: findings.SideRight}))
 	rejected := errors.New("GitHub rejected the review location")
 	pub := &FakePublisher{Login: "publisher", CreateErr: rejected}
 	db := NewMemoryDB()
@@ -627,11 +645,7 @@ func newFixture(t *testing.T) *fixture {
 `),
 	}
 	fx.normalized = normalizeFindings(t, fx.native, `{"kind":"finding","start_index":0,"end_index":13,"body":"useful review","comment":"### Useful review\n\nThe native review reports a useful issue."}`)
-	canonical, err := findings.Canonicalize([]byte(`{"overall_markdown":"1 of 1 reviewer completed. 1 finding consolidated into 1 comment (0 inline, 1 general).\n\n### Useful review\n\nThe native review reports a useful issue.","event":"COMMENT","inline_comments":[]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.canonical = append([]byte(nil), canonical.Canonical...)
+	fx.canonical = reviewBytes(t, "1 of 1 reviewer completed. 1 finding consolidated into 1 comment (0 inline, 1 general).\n\n### Useful review\n\nThe native review reports a useful issue.")
 	fx.run = prepare.Manifest{
 		SchemaVersion:     prepare.RunManifestSchema,
 		RunID:             fx.runID,
@@ -1076,4 +1090,12 @@ func TestVerifiedArtifactIntegrityFailureNamesResultPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func reviewBytes(t *testing.T, overall string, comments ...findings.InlineComment) []byte {
+	t.Helper()
+	if comments == nil {
+		comments = []findings.InlineComment{}
+	}
+	return testevidence.IndentedJSON(t, findings.Review{OverallMarkdown: overall, Event: findings.EventComment, InlineComments: comments})
 }

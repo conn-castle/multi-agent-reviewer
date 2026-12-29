@@ -22,6 +22,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
 const TokenEnv = "MAR_ECS_COMPLETION_TOKEN"
@@ -80,7 +81,7 @@ func (b Broker) Handle(ctx context.Context, r Request) (Result, error) {
 	fail := func(reason string) (Result, error) {
 		return Result{}, errors.New("trusted ECS completion failed: " + reason)
 	}
-	if !r.NativeTerminated || !artifacts.ValidSHA256(r.Capability) || !artifacts.ValidSHA256(r.ResultSHA256) || !canonicalTask(b.Cluster, r.TaskARN) {
+	if !r.NativeTerminated || !artifacts.ValidSHA256(r.Capability) || !artifacts.ValidSHA256(r.ResultSHA256) || !taskproof.CanonicalTask(b.Cluster, r.TaskARN) {
 		return fail("invalid_request")
 	}
 	out, err := b.Tasks.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(b.Cluster), Tasks: []string{r.TaskARN}})
@@ -203,18 +204,4 @@ func groupMachine(group string) string {
 		return ""
 	}
 	return strings.Replace(group[:at], ":execution:", ":stateMachine:", 1)
-}
-
-func canonicalTask(cluster, task string) bool {
-	parts := strings.Split(cluster, ":")
-	if len(parts) != 6 || parts[2] != "ecs" || !strings.HasPrefix(parts[5], "cluster/") {
-		return false
-	}
-	prefix := strings.Join(parts[:5], ":") + ":task/" + strings.TrimPrefix(parts[5], "cluster/") + "/"
-	id := strings.TrimPrefix(task, prefix)
-	if !strings.HasPrefix(task, prefix) || len(id) != 32 {
-		return false
-	}
-	_, err := hex.DecodeString(id)
-	return err == nil && strings.ToLower(id) == id
 }

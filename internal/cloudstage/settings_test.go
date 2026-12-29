@@ -1,6 +1,7 @@
 package cloudstage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
@@ -79,7 +80,7 @@ func TestConfiguredRunRetainsReviewerAndSeparateFindingsSelection(t *testing.T) 
 	if err != nil || out.Status != StatusRecorded || out.Classification != "success" {
 		t.Fatal(out, err)
 	}
-	commit, err := manifests.DecodeConsolidateResult(store.objects["runs/"+run+"/"+manifests.ConsolidateResultPath(norm)])
+	commit, err := manifests.ReadConsolidateResult(bytes.NewReader(store.objects["runs/"+run+"/"+manifests.ConsolidateResultPath(norm)]), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

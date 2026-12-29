@@ -106,7 +106,7 @@ func TestRenderAcceptsTheLineOnlyForItsAttempt(t *testing.T) {
 	review := findings.Review{OverallMarkdown: "Summary.", Event: findings.EventComment,
 		InlineComments: []findings.InlineComment{{Body: body, Path: "README", Line: 1, Side: findings.SideRight}}}
 	head := strings.Repeat("b", 40)
-	if _, err := Render("abcdefghijklmnop", head, review); err == nil {
+	if _, err := RenderAttempt("abcdefghijklmnop", head, findings.Attribution{}, review); err == nil {
 		t.Fatal("Render without an attempt accepted the line")
 	}
 	if _, err := RenderAttempt("abcdefghijklmnop", head, findings.Attribution{AttemptID: "otherattempt0000"}, review); err == nil {

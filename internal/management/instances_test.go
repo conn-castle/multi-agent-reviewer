@@ -129,9 +129,7 @@ func TestChangingDefaultListPreservesSavedRepositoryBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := loaded.SetReviewerInstances([]reviewsettings.Instance{}); err != nil {
-		t.Fatal(err)
-	}
+	loaded.Defaults.Instances = []reviewsettings.Instance{}
 	if err := store.Save(context.Background(), loaded, loaded.Revision); err != nil {
 		t.Fatal(err)
 	}

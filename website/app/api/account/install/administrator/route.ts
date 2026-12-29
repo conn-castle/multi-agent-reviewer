@@ -1,4 +1,4 @@
-import { requestAuthenticationReady } from "../../../../../lib/request-authentication";
+import { requestOwner } from "../../../../../lib/api-auth";
 import { accountStore } from "../../../../../lib/account-store";
 import { publicGitHubAccount } from "../../../../../lib/account-http";
 import { AccountError } from "../../../../../lib/account";
@@ -8,10 +8,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   try {
     sameOrigin(request);
-    if (!(await requestAuthenticationReady()))
-      throw new Error("Website authentication unavailable.");
-    const { auth } = await import("@clerk/nextjs/server");
-    const owner = (await auth()).userId;
+    const owner = await requestOwner();
     if (!owner)
       return json(401, {
         message: "Sign in before choosing your installation administrator.",

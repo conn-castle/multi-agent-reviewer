@@ -313,7 +313,7 @@ func TestPublishLogsRefusedWriteAsFailed(t *testing.T) {
 // A refused GitHub publication is the lifecycle's refusal, unchanged: no POST
 // was sent, so it is not a GitHub review-creation failure.
 func TestRefusedPublicationIsNotAGitHubFailure(t *testing.T) {
-	rendered, err := Render("abcdefghijklmnop", strings.Repeat("b", 40), findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
+	rendered, err := RenderAttempt("abcdefghijklmnop", strings.Repeat("b", 40), findings.Attribution{}, findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment})
 	if err != nil {
 		t.Fatal(err)
 	}

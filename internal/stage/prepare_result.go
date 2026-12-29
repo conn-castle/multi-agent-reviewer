@@ -15,6 +15,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -222,12 +223,20 @@ func verifyPreparedDiff(manifest prepare.Manifest, diff []byte) error {
 	return nil
 }
 
+// Let json.Unmarshal report syntax errors in the complete embedded value
+// separately from EOF while streaming its enclosing Prepare result.
+type strictRunManifest prepare.Manifest
+
+func (m *strictRunManifest) UnmarshalJSON(raw []byte) error {
+	return manifests.DecodeJSON(raw, (*prepare.Manifest)(m))
+}
+
 func DecodeRunManifest(raw []byte, runID string) (LoadedRun, error) {
 	if len(raw) > artifacts.MaxManifestBytes {
 		return LoadedRun{}, failure.Wrap("run manifest exceeds size limit", artifacts.ErrSizeLimit)
 	}
 	var manifest prepare.Manifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
+	if err := json.Unmarshal(raw, (*strictRunManifest)(&manifest)); err != nil {
 		return LoadedRun{}, failure.Wrap("run manifest was not valid JSON", err)
 	}
 	if err := prepare.ValidateStandaloneManifest(manifest); err != nil {

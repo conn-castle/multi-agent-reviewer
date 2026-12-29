@@ -309,7 +309,7 @@ func seedReserveRun(t *testing.T, store artifacts.Store, review cloudstage.Revie
 	writeReserveFixture(t, filepath.Join(repo, "README"), "repo fixture\n", 0o644)
 	git("commit", "--no-gpg-sign", "-am", "head")
 	head := git("rev-parse", "HEAD")
-	if err := prepare.PackCheckout(repo, filepath.Join(work, "checkout.tar.gz")); err != nil {
+	if err := prepare.PackCheckoutContext(t.Context(), repo, filepath.Join(work, "checkout.tar.gz")); err != nil {
 		t.Fatal(err)
 	}
 	writeReserveFixture(t, filepath.Join(work, "diff.patch"), "diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+repo fixture\n", 0o600)
