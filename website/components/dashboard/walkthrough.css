@@ -23,7 +23,6 @@ body:has(.walkthrough) {
 .walkthrough .wizard-header .brand:focus-visible {
   outline-offset: 5px;
 }
-
 .walkthrough .wizard-header .brand > img {
   width: 35px;
   height: 35px;
@@ -303,23 +302,11 @@ body:has(.walkthrough) {
   color: var(--muted);
   margin-top: 4px;
 }
-.walkthrough .arrival-status .status {
-  margin-left: auto;
-}
+.walkthrough .arrival-status .status,
 .walkthrough .setup-label {
   margin-left: auto;
-  font-size: 14px;
-  color: #99633e;
-  white-space: nowrap;
 }
-.walkthrough .check-disc {
-  width: 29px;
-  height: 29px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  flex: none;
-}
+.walkthrough .check-disc,
 .walkthrough .setup-disc {
   width: 29px;
   height: 29px;
@@ -327,13 +314,20 @@ body:has(.walkthrough) {
   place-items: center;
   border-radius: 50%;
   flex: none;
-  background: #f8f1e8;
-  color: #9a603d;
 }
 .walkthrough .check-disc .icon,
 .walkthrough .setup-disc .icon {
   width: 15px;
   height: 15px;
+}
+.walkthrough .setup-disc {
+  background: #f8f1e8;
+  color: #9a603d;
+}
+.walkthrough .setup-label {
+  font-size: 14px;
+  color: #99633e;
+  white-space: nowrap;
 }
 .walkthrough .wizard-actions {
   border-top: 1px solid var(--line);
