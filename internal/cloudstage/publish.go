@@ -298,7 +298,7 @@ func RequestFromExactKeys(ctx context.Context, store artifacts.Store, req Publis
 }
 
 func (host Host) authenticatePublisher(ctx context.Context, owner, repo string) error {
-	finish := telemetry.StartStagePhase(ctx, "prepare_publisher")
+	finish := telemetry.StartPhase(ctx, "prepare_publisher")
 	var err error = failure.New("publisher preparation was interrupted")
 	defer func() { finish(err) }()
 	logctx.Phase(ctx, "mint_github_token")

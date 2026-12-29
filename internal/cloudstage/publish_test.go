@@ -250,6 +250,8 @@ func TestSkipPublisherUsesReservedReviewIDs(t *testing.T) {
 }
 
 func TestAuthenticatePublisher(t *testing.T) {
+	ctx, progress := stageprogress.With(t.Context(), false)
+	defer telemetry.MarkPart(ctx, "finalize")()
 	t.Setenv("GH_TOKEN", "")
 	host := Host{Mint: func(_ context.Context, owner, repo string, publication bool) (string, error) {
 		if owner != "acme" || repo != "widget" || !publication {
@@ -257,8 +259,11 @@ func TestAuthenticatePublisher(t *testing.T) {
 		}
 		return "token-value", nil
 	}}
-	if err := host.authenticatePublisher(t.Context(), "acme", "widget"); err != nil || os.Getenv("GH_TOKEN") != "token-value" {
+	if err := host.authenticatePublisher(ctx, "acme", "widget"); err != nil || os.Getenv("GH_TOKEN") != "token-value" {
 		t.Fatalf("publisher authentication failed: %v", err)
+	}
+	if part := progress.Part.Load(); part == nil || *part != "finalize" {
+		t.Fatal("publisher authentication lost the finalize heartbeat")
 	}
 }
 
