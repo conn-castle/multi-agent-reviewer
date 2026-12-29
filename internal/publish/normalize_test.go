@@ -13,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
@@ -299,7 +300,8 @@ func TestPublishRecordsFailedConsolidationBeforeInputOnlyWithVerifiedSelection(t
 				requireRejected(t, fx, map[bool]string{true: "agent", false: "does not match the consolidation selection"}[change == "omitted Claude agent"])
 				return
 			}
-			result, pub, db, err := runFixture(fx)
+			pub, db := &FakePublisher{}, NewMemoryDB()
+			result, err := Run(t.Context(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub, AuthenticatePublisher: fx.unexpectedAuthentication})
 			if err != nil || result.Outcome != "failed" || pub.Creates != 0 || len(db.Runs) != 1 {
 				t.Fatalf("valid early failure was not recorded: result=%+v creates=%d history=%d err=%v", result, pub.Creates, len(db.Runs), err)
 			}
@@ -429,7 +431,7 @@ func TestPublishPublishesHostQuotaGuidanceAndValidatedReset(t *testing.T) {
 	failed.Failure = reviewer.FailureSummary(err)
 	fx.setNormalized(normalizeFindings(t, fx.native, `{"kind":"context","start_index":0,"end_index":13,"body":"useful review","reason":"Positive check."}`))
 	grouped, err := findings.RunConsolidate(context.Background(), findings.NewDispatch(reviewer.Config{}), findings.PipelineWork{Agent: "codex", Model: "test", Reasoning: "low", WorkDir: t.TempDir()},
-		[]findings.ProviderSource{providerSource(fx.run, fx.provider, fx.native), providerSource(fx.run, *failed, nil)}, nil)
+		[]findings.ProviderSource{stage.ProviderSource(fx.run, fx.provider, fx.native), stage.ProviderSource(fx.run, *failed, nil)}, nil)
 	if err != nil || grouped.Final == nil || len(grouped.Log) != 0 {
 		t.Fatalf("host summary did not render without a model call: %v", err)
 	}
@@ -476,7 +478,7 @@ func TestPublishVerifiesEachUnavailableDiagnosticRendering(t *testing.T) {
 			failed.Failure = "muse exec: usage_limit: subscription quota was exhausted; vendor reports usage window resets at 2026-10-05T00:00:00Z (exit code 1)"
 			fx.setNormalized(normalizeFindings(t, fx.native, `{"kind":"context","start_index":0,"end_index":13,"body":"useful review","reason":"Positive check."}`))
 			grouped, err := findings.RunConsolidate(context.Background(), findings.NewDispatch(reviewer.Config{}), findings.PipelineWork{Agent: "codex", Model: "test", Reasoning: "low", WorkDir: t.TempDir()},
-				[]findings.ProviderSource{providerSource(fx.run, fx.provider, fx.native), providerSource(fx.run, *failed, nil)}, nil)
+				[]findings.ProviderSource{stage.ProviderSource(fx.run, fx.provider, fx.native), stage.ProviderSource(fx.run, *failed, nil)}, nil)
 			if err != nil || grouped.Final == nil {
 				t.Fatalf("host summary: %v", err)
 			}

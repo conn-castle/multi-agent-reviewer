@@ -71,7 +71,7 @@ func hostedSnapshotFor(t *testing.T, provider, attempt string) *memStore {
 	}
 	git("commit", "--no-gpg-sign", "-am", "reviewed change")
 	head := git("rev-parse", "HEAD")
-	if err := prepare.PackCheckout(repo, filepath.Join(work, "checkout.tar.gz")); err != nil {
+	if err := prepare.PackCheckoutContext(t.Context(), repo, filepath.Join(work, "checkout.tar.gz")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(work, "diff.patch"), []byte(fixtureDiff), 0o600); err != nil {

@@ -1,4 +1,4 @@
-import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { memoizeDynamo } from "./aws-clients.ts";
 import { publicGitHubAccount } from "./account-http.ts";
 import { accountStore } from "./account-store.ts";
 import type { BillingLicense } from "./licensing.ts";
@@ -20,7 +20,7 @@ import {
   type WebhookProcessResult,
 } from "./stripe-webhook.ts";
 
-let storeSingleton: { key: string; store: StripeBillingStore } | undefined;
+const billingStore = memoizeDynamo<StripeBillingStore>();
 
 export function stripeBillingStore(): StripeBillingStore {
   const region = process.env.MAR_AWS_REGION;
@@ -28,26 +28,8 @@ export function stripeBillingStore(): StripeBillingStore {
   if (!region || !table) {
     throw new Error("Website billing storage is not configured.");
   }
-  const key = JSON.stringify([
-    region,
-    table,
-    process.env.AWS_ENDPOINT_URL ?? "",
-    process.env.AWS_ENDPOINT_URL_DYNAMODB ?? "",
-  ]);
-  if (!storeSingleton || storeSingleton.key !== key) {
-    storeSingleton = {
-      key,
-      store: new StripeBillingStore(
-        new DynamoDBClient({
-          region,
-          maxAttempts: 2,
-          requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-        }),
-        table,
-      ),
-    };
-  }
-  return storeSingleton.store;
+  return billingStore(region, table, (db) => new StripeBillingStore(db, table))
+    .value;
 }
 
 export async function stripeBillingService(): Promise<StripeBillingService> {

@@ -18,7 +18,7 @@ func TestScopePreservesNativeTextAndFitsMaximumBody(t *testing.T) {
 	m.HeadCommit = strings.Repeat("b", 40)
 	m.ChangedLFSPaths, m.ChangedLFSOmitted = slices.Repeat([]string{`"assets/sound.wav"`}, 100), 7
 	body := strings.Repeat("x", findings.MaxOverallMarkdownBytes)
-	r, err := Render("abcdefghijklmnop", m.HeadCommit, findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
+	r, err := RenderAttempt("abcdefghijklmnop", m.HeadCommit, findings.Attribution{}, findings.Review{OverallMarkdown: body, Event: findings.EventComment}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestFullAdmittedReviewDoesNotClaimIncrementalScope(t *testing.T) {
 		SelectedReviewers: []string{"codex", "claude"},
 		ReviewRange:       &prepare.ReviewRange{Scope: "full", BaseCommit: base, Reason: "no successful review"},
 	}
-	r, err := Render("abcdefghijklmnop", head, findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment}, m)
+	r, err := RenderAttempt("abcdefghijklmnop", head, findings.Attribution{}, findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment}, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestScopeIsCommonAcrossConfiguredReviewers(t *testing.T) {
 		Settings:          &snapshot,
 		ReviewRange:       &prepare.ReviewRange{Scope: "full", BaseCommit: base, Reason: "no successful review"},
 	}
-	r, err := Render("abcdefghijklmnop", head, findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment}, m)
+	r, err := RenderAttempt("abcdefghijklmnop", head, findings.Attribution{}, findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment}, m)
 	if err != nil {
 		t.Fatal(err)
 	}

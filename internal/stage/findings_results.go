@@ -9,7 +9,43 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
+
+type findingsOutcome struct {
+	class     reviewer.Classification
+	exitCode  *int
+	signal    string
+	discarded *DiscardedObject
+	err       error
+}
+
+func classifyFindings(scope string, inspected *findings.InspectedRaw, err error) findingsOutcome {
+	out := findingsOutcome{class: reviewer.Classify(err), err: err}
+	var classified *reviewer.Error
+	var digest string
+	if errors.As(err, &classified) {
+		out.exitCode, out.signal = classified.ExitCode, classified.Signal
+		digest = classified.DiscardedSHA256
+	}
+	if out.class != reviewer.CredentialDetected {
+		return out
+	}
+	if digest == "" && inspected != nil && artifacts.ValidSHA256(inspected.SHA256) {
+		digest = inspected.SHA256
+	}
+	if digest != "" {
+		out.discarded = &DiscardedObject{SHA256: digest, Reason: string(out.class)}
+		return out
+	}
+	output := "Normalize result"
+	if scope == manifests.ScopeAggregate {
+		output = "Consolidate output"
+	}
+	out.class = reviewer.InvalidOutput
+	out.err = reviewer.WithSecondary(Classified(scope, out.class, "output", "MAR discarded the "+output+" because it appeared to contain a credential, but could not record which output it discarded"), err)
+	return out
+}
 
 type findingsRead func(context.Context, artifacts.Store, string, string, func(io.Reader) error) (int64, string, error)
 
