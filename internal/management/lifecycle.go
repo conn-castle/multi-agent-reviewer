@@ -203,7 +203,8 @@ func (h Handler) ReplayIntent(ctx context.Context, i lifecycle.Intent, epoch int
 		result.Skipped = true
 		return result, nil
 	}
-	if message, ready := h.reviewStartAllowed(ctx); !ready {
+	verified, message := h.reviewStartAllowed(ctx, &readiness, &doc)
+	if verified == nil {
 		return result, errors.New(message)
 	}
 	sum := sha256.Sum256([]byte(i.Delivery))
@@ -239,7 +240,7 @@ func (h Handler) ReplayIntent(ctx context.Context, i lifecycle.Intent, epoch int
 		}
 	}
 	if newAttempt {
-		next, e := h.freezeReviewMode(ctx, repository, i.Pull, i.Kind == "automatic", epoch)
+		next, e := h.freezeReviewMode(ctx, repository, i.Pull, *verified, i.Kind == "automatic", epoch)
 		if e != nil {
 			return result, e
 		}
