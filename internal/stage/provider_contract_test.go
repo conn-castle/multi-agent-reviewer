@@ -410,7 +410,7 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 					t.Fatalf("private native data reached completion record: %s", private)
 				}
 			}
-			source := providerSource(prepare.Manifest{}, LoadedProviderAttempt{Provider: reviewer.Muse, Manifest: m})
+			source := ProviderSource(prepare.Manifest{}, m, nil)
 			grouped, err := findings.RunConsolidate(context.Background(), findings.NewDispatch(reviewer.Config{}), findings.PipelineWork{Agent: "codex", WorkDir: t.TempDir(), Model: "test", Reasoning: "low"}, []findings.ProviderSource{
 				{Provider: reviewer.Claude, Model: "opus", Classification: "success", Body: []byte("No findings.")}, source,
 			}, nil)

@@ -292,7 +292,7 @@ func uploadPreparedRun(t *testing.T, s fixtureStore, i hosted.ExecutionInput, wo
 	headSHA := git("rev-parse", "HEAD")
 
 	checkoutPath := filepath.Join(workDir, "checkout.tar.gz")
-	if err := prepare.PackCheckout(repo, checkoutPath); err != nil {
+	if err := prepare.PackCheckoutContext(t.Context(), repo, checkoutPath); err != nil {
 		t.Fatal(err)
 	}
 	checkoutBytes, err := os.ReadFile(checkoutPath)

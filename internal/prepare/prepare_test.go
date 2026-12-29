@@ -323,7 +323,7 @@ func TestArchiveDoesNotFollowLinksAndRejectsUnsafeExtract(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "checkout.tar.gz")
-	if err := PackCheckout(root, archive); err != nil {
+	if err := PackCheckoutContext(t.Context(), root, archive); err != nil {
 		t.Fatal(err)
 	}
 	dest := t.TempDir()
@@ -339,7 +339,7 @@ func TestArchiveDoesNotFollowLinksAndRejectsUnsafeExtract(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(bad, "abs")); err != nil {
 		t.Fatal(err)
 	}
-	if err := PackCheckout(bad, filepath.Join(t.TempDir(), "bad.tar.gz")); err == nil ||
+	if err := PackCheckoutContext(t.Context(), bad, filepath.Join(t.TempDir(), "bad.tar.gz")); err == nil ||
 		failure.Message(err) != "checkout archive contained an unsafe link" ||
 		reviewer.FailureMessage(err) != "checkout archive contained an unsafe link" ||
 		err.Error() != "checkout archive contained an unsafe link" {
