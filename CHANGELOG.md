@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pull request preparation always runs on Fargate.
 - New browser installations use the newest release in the update catalog, so they no longer stay on an older release after a promotion.
 - AWS Backup deletes the review history and settings backups taken before an update after 7 days instead of 30. Existing backups keep their 30-day lifetime, and so do the backups taken by an update from v0.1.0 or earlier, because the installed release takes them.
-- Bundled Grok is 1.0.121 and Agent Layer is 1.14.2.
+- Bundled Grok is 1.0.122 and Agent Layer is 1.14.2.
 - Browser updates refuse a plan that would replace a Lambda Function URL.
 - Pull requests in repositories that use Git LFS can be reviewed. MAR still does not download LFS objects; the review and its Check list the changed LFS assets whose contents were unavailable.
 
