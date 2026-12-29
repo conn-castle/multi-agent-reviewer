@@ -25,7 +25,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -611,7 +610,7 @@ func TestAWSFailureIsReportedForItsRegistrationOnly(t *testing.T) {
 			r := newCloseRig(t)
 			if c.operation == "GetParameter" {
 				t.Setenv("MAR_LIFECYCLE_CLUSTER", "")
-				r.fake.parameter = `{"githubAppId":"4697897","clusterName":"` + reviewClusterName + `"}`
+				r.fake.parameter = `{"githubAppId":"4697897","lifecycleSQL":false,"clusterName":"` + reviewClusterName + `"}`
 			}
 			// Writers are settled in ID order; the failing call is the first.
 			names := []string{"one", "two"}
@@ -797,7 +796,7 @@ func TestStoppedSQLTaskReceiptServesProvisioning(t *testing.T) {
 	server := httptest.NewServer(r.fake)
 	defer server.Close()
 	r.a.Cache = Cache{API: s3.NewFromConfig(syntheticConfig(server.URL), func(o *s3.Options) { o.UsePathStyle = true }), Bucket: "lifecycle-cache", Account: "111122223333", KeyARN: "arn:aws:kms:us-east-1:111122223333:key/lifecycle"}
-	sql := hosted.SQLTask{Cluster: reviewClusterName, Definition: "arn:aws:ecs:us-east-1:111122223333:task-definition/MultiAgentReviewerLifecycleSQL:2"}
+	sql := SQLTask{Cluster: reviewClusterName, Definition: "arn:aws:ecs:us-east-1:111122223333:task-definition/MultiAgentReviewerLifecycleSQL:2"}
 	event := cfn.Event{RequestType: cfn.RequestCreate, StackID: before.Binding.AppStack, RequestID: "schema-lost-reply", ResourceProperties: map[string]interface{}{"SQLTask": string(mustJSON(sql))}}
 	key := "provision/" + fingerprint(event.StackID+event.RequestID)
 	// The launch was sent and its reply lost: no task identity is recorded.

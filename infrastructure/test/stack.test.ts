@@ -5331,13 +5331,16 @@ test("deployed HostedOutputs decode through hosted.LoadOutputs", () => {
     /^arn:aws:secretsmanager:.*:secret:HistoryReaderSecret/,
   );
   expect(decoded.lifecycleSQL).toEqual({
-    Cluster: expect.any(String),
-    Definition: expect.stringContaining(":task-definition/"),
-    Subnets: [expect.any(String), expect.any(String)],
-    SecurityGroups: [expect.any(String)],
+    Cluster: expect.stringContaining(":cluster/Cluster"),
+    Definition: expect.stringContaining(":task-definition/LifecycleSQL"),
+    Subnets: [
+      expect.stringMatching(/^subnet-/),
+      expect.stringMatching(/^subnet-/),
+    ],
+    SecurityGroups: [expect.stringMatching(/^sg-/)],
   });
-  expect(decoded.lifecycleReplayFunction).toMatch(/:function:/);
-  expect(decoded.lifecycleStatusFunction).toMatch(/:function:/);
+  expect(decoded.lifecycleReplayFunction).toMatch(/:function:Management/);
+  expect(decoded.lifecycleStatusFunction).toMatch(/:function:ReviewStatus/);
   expect(Object.keys(decoded.auth).sort()).toEqual([
     "antigravity",
     "claude",

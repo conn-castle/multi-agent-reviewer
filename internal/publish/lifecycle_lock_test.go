@@ -111,11 +111,9 @@ func TestPublishWritesOnlyWhileItsReviewMayWrite(t *testing.T) {
 	}
 }
 
-// setGates writes the control record's admission and writer gates.
 func setGates(t *testing.T, api *dynamodb.Client, table string, open bool) {
 	t.Helper()
 	item := maintenance.Key(maintenance.Control)
-	item["admission_epoch"] = maintenance.N(0)
 	item["admission_open"] = &dtypes.AttributeValueMemberBOOL{Value: open}
 	item["writers_open"] = &dtypes.AttributeValueMemberBOOL{Value: open}
 	if _, e := api.PutItem(t.Context(), &dynamodb.PutItemInput{TableName: aws.String(table), Item: item}); e != nil {

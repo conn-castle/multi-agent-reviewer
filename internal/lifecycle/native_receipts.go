@@ -594,8 +594,8 @@ func (a *AWS) reviewCluster(ctx context.Context) (string, error) {
 	if cluster := os.Getenv("MAR_LIFECYCLE_CLUSTER"); cluster != "" {
 		return cluster, nil
 	}
-	outputs, e := a.hostedOutputs(ctx)
-	if e != nil {
+	var outputs hosted.Outputs
+	if e := a.parameter(ctx, hosted.OutputsParameter, &outputs.ReviewCluster); e != nil {
 		return "", e
 	}
 	if outputs.ClusterName == "" {

@@ -103,15 +103,9 @@ func (a *AWS) parameter(ctx context.Context, name string, v any) error {
 	return nil
 }
 
-// hostedOutputs reads the application stack's published outputs. Each caller
-// checks the fields it needs.
-func (a *AWS) hostedOutputs(ctx context.Context) (hosted.Outputs, error) {
-	var outputs hosted.Outputs
-	e := a.parameter(ctx, hosted.OutputsParameter, &outputs)
-	return outputs, e
-}
+type SQLTask = hosted.SQLTask
 
-func (a *AWS) findSQL(ctx context.Context, task hosted.SQLTask, token string) (string, error) {
+func (a *AWS) findSQL(ctx context.Context, task SQLTask, token string) (string, error) {
 	if len(token) < 36 {
 		return "", errors.New("SQL client-token ownership is invalid")
 	}
