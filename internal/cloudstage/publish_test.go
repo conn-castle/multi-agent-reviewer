@@ -1293,7 +1293,7 @@ func TestPublishRefusedByLifecycleRecordsNothing(t *testing.T) {
 	if failure["level"] != "ERROR" || failure["run_id"] != runID || failure["phase"] != "lifecycle" || failure["message"] != out.Message {
 		t.Fatalf("stage_failure=%v", failure)
 	}
-	db, err := postgres.Open(context.Background(), postgres.URLFromEnv())
+	db, err := postgres.OpenWithResume(context.Background(), postgres.URLFromEnv(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1324,7 +1324,7 @@ func TestPublishRetiredBeforeHistoryCommitRecordsNothing(t *testing.T) {
 	if failure := onlyRecord(t, records(), "stage_failure"); failure["phase"] != "lifecycle" || failure["run_id"] != runID {
 		t.Fatalf("stage_failure=%v", failure)
 	}
-	db, err := postgres.Open(context.Background(), postgres.URLFromEnv())
+	db, err := postgres.OpenWithResume(context.Background(), postgres.URLFromEnv(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

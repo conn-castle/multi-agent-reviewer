@@ -164,17 +164,17 @@ func testHandoff(t *testing.T, client SSMClient) *Handoff {
 	return h
 }
 
-func TestTakeCheckpointRejectsWrongBinding(t *testing.T) {
+func TestPeekCheckpointRejectsWrongBinding(t *testing.T) {
 	ssm := &fakeSSM{values: map[string]string{
 		"/multi-agent-reviewer/auth-handoff/x/checkpoint": `{"kind":"checkpoint","provider":"grok","attempt_id":"codexattempt0001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint":{"type":"device_code","url":"https://auth.openai.com/codex/device","code":"ABCD","response_shape":"browser-device-approval"}}`,
 	}}
-	_, found, err := testHandoff(t, ssm).TakeCheckpoint(context.Background())
+	_, found, err := testHandoff(t, ssm).PeekCheckpoint(context.Background())
 	if found || !errors.Is(err, ErrInvalid) {
 		t.Fatalf("found=%v err=%v", found, err)
 	}
 }
 
-func TestPeekSurvivesRefreshUntilConsumed(t *testing.T) {
+func TestPeekSurvivesRefreshUntilCleanup(t *testing.T) {
 	api := &fakeSSM{}
 	h := testHandoff(t, api)
 	ctx := context.Background()
@@ -188,11 +188,11 @@ func TestPeekSurvivesRefreshUntilConsumed(t *testing.T) {
 			t.Fatalf("peek: %v %v", found, err)
 		}
 	}
-	if _, found, err := h.TakeCheckpoint(ctx); err != nil || !found {
-		t.Fatal("CLI consume failed")
+	if err := h.Cleanup(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if _, found, err := h.PeekCheckpoint(ctx); err != nil || found {
-		t.Fatal("consumed checkpoint still present")
+		t.Fatal("cleaned up checkpoint still present")
 	}
 }
 

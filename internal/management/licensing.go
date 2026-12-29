@@ -620,6 +620,45 @@ func (req ReviewAdmissionRequest) evaluate(lic licensing.License) (ReviewAdmissi
 	}, eval.NeedsTrialStart
 }
 
+type trialStartResult struct {
+	license       licensing.License
+	commercialErr error // Original conflict when refreshing after commercial_use_required.
+	denial        *ReviewAdmissionDecision
+	pending       bool
+}
+
+// startPendingTrial preserves the remote error for synchronization. Live admission
+// can use a persisted denial or grant grace while the original start is pending.
+func (p *LicenseConnection) startPendingTrial(ctx context.Context, r Record, key, operationID string, startedAt, now time.Time) (trialStartResult, error) {
+	state := *r.License
+	lic, err := p.Client.StartTrial(ctx, key, operationID, startedAt)
+	var commercialErr error
+	if licensing.IsCommercialUseRequired(err) || licensing.IsIdempotencyConflict(err) {
+		if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
+			return trialStartResult{}, clearErr
+		}
+		if licensing.IsIdempotencyConflict(err) {
+			return trialStartResult{}, err
+		}
+		commercialErr = err
+		lic, err = p.Client.License(ctx, key)
+	}
+	if err == nil {
+		return trialStartResult{license: lic, commercialErr: commercialErr}, nil
+	}
+	if dec, handled, persistErr := p.persistDenialFromError(ctx, r, state, err, now); handled {
+		if persistErr != nil {
+			return trialStartResult{}, persistErr
+		}
+		return trialStartResult{denial: &dec}, err
+	}
+	if licensing.IsTransient(err) {
+		p.touchCacheOutage(ctx, state.KeyAttempt, now)
+		return trialStartResult{commercialErr: commercialErr, pending: commercialErr == nil}, err
+	}
+	return trialStartResult{}, err
+}
+
 func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Record, key string, lic licensing.License, req ReviewAdmissionRequest, now time.Time, allowCommercialRetry bool) (ReviewAdmissionDecision, error) {
 	decision, needsTrialStart := req.evaluate(lic)
 	if !needsTrialStart {
@@ -648,54 +687,34 @@ func (p *LicenseConnection) evaluateLiveLicenseAttempt(ctx context.Context, r Re
 		return ReviewAdmissionDecision{}, fail("license_cache_invalid", "The saved trial start time is invalid. Ask your AWS operator to check the management logs.", parseErr)
 	}
 
-	activated, startErr := p.Client.StartTrial(ctx, key, cache.PendingTrialStart.OperationID, startedAt)
-	if startErr != nil {
-		if dec, handled, derr := p.persistDenialFromError(ctx, r, state, startErr, now); handled {
-			return dec, derr
-		}
-		switch {
-		case licensing.IsCommercialUseRequired(startErr):
-			if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
-				return ReviewAdmissionDecision{}, clearErr
-			}
-			refreshed, refErr := p.Client.License(ctx, key)
-			if refErr != nil {
-				if dec, handled, derr := p.persistDenialFromError(ctx, r, state, refErr, now); handled {
-					return dec, derr
-				}
-				if licensing.IsTransient(refErr) {
-					p.touchCacheOutage(ctx, state.KeyAttempt, now)
-				}
-				return ReviewAdmissionDecision{}, refErr
-			}
-			r, refreshed, syncErr := p.syncConnectedLicense(ctx, r, key, refreshed, now)
-			if syncErr != nil {
-				cs, csErr := p.cacheStore()
-				if csErr != nil {
-					return ReviewAdmissionDecision{}, csErr
-				}
-				return p.mapSyncConnectedLicenseError(ctx, cs, r, req, syncErr, now)
-			}
-			if !allowCommercialRetry && refreshed.Use == "commercial" && refreshed.Status == "trial_not_started" {
-				return ReviewAdmissionDecision{}, startErr
-			}
-			return p.evaluateLiveLicenseAttempt(ctx, r, key, refreshed, req, now, false)
-		case licensing.IsTransient(startErr):
-			p.touchCacheOutage(ctx, state.KeyAttempt, now)
-			decision.Reason = "allowed"
-			decision.UsedOutageGrace = true
-			decision.PendingTrialStart = true
-			return decision, nil
-		default:
-			if licensing.IsIdempotencyConflict(startErr) {
-				if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
-					return ReviewAdmissionDecision{}, clearErr
-				}
-			}
-			return ReviewAdmissionDecision{}, startErr
-		}
+	result, err := p.startPendingTrial(ctx, r, key, cache.PendingTrialStart.OperationID, startedAt, now)
+	if result.denial != nil {
+		return *result.denial, nil
 	}
-
+	if result.pending {
+		decision.Reason = "allowed"
+		decision.UsedOutageGrace = true
+		decision.PendingTrialStart = true
+		return decision, nil
+	}
+	if err != nil {
+		return ReviewAdmissionDecision{}, err
+	}
+	if result.commercialErr != nil {
+		r, refreshed, syncErr := p.syncConnectedLicense(ctx, r, key, result.license, now)
+		if syncErr != nil {
+			cs, csErr := p.cacheStore()
+			if csErr != nil {
+				return ReviewAdmissionDecision{}, csErr
+			}
+			return p.mapSyncConnectedLicenseError(ctx, cs, r, req, syncErr, now)
+		}
+		if !allowCommercialRetry && refreshed.Use == "commercial" && refreshed.Status == "trial_not_started" {
+			return ReviewAdmissionDecision{}, result.commercialErr
+		}
+		return p.evaluateLiveLicenseAttempt(ctx, r, key, refreshed, req, now, false)
+	}
+	activated := result.license
 	if _, _, err := p.saveActivatedTrial(ctx, r, activated, now); err != nil {
 		if reasonOf(err, "") == "license_account_changed" {
 			return ReviewAdmissionDecision{Reason: "license_account_mismatch"}, err
@@ -844,53 +863,25 @@ func (p *LicenseConnection) syncConnectedLicenseAttempt(ctx context.Context, r R
 			_, _ = p.clearPendingTrialStart(ctx, state.KeyAttempt)
 			return r, lic, nil
 		}
-		activated, startErr := p.Client.StartTrial(ctx, key, cache.PendingTrialStart.OperationID, startedAt)
-		if startErr != nil {
-			if _, handled, derr := p.persistDenialFromError(ctx, r, state, startErr, now); handled {
-				if derr != nil {
-					return r, lic, derr
-				}
-				return r, lic, startErr
+		result, err := p.startPendingTrial(ctx, r, key, cache.PendingTrialStart.OperationID, startedAt, now)
+		if err != nil {
+			// A transient refresh after a commercial-use conflict must not grant outage grace.
+			if result.commercialErr != nil {
+				return r, lic, result.commercialErr
 			}
-			switch {
-			case licensing.IsCommercialUseRequired(startErr):
-				if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
-					return r, lic, clearErr
-				}
-				refreshed, refErr := p.Client.License(ctx, key)
-				if refErr != nil {
-					if _, handled, derr := p.persistDenialFromError(ctx, r, state, refErr, now); handled {
-						if derr != nil {
-							return r, lic, derr
-						}
-						return r, lic, refErr
-					}
-					if licensing.IsTransient(refErr) {
-						p.touchCacheOutage(ctx, state.KeyAttempt, now)
-						return r, lic, startErr
-					}
-					return r, lic, refErr
-				}
-				if refreshed.AccountID != state.AccountID {
-					return r, licensing.License{}, fail("license_account_changed", licenseAccountChanged, nil)
-				}
-				if !allowCommercialRetry && refreshed.Use == "commercial" && refreshed.Status == "trial_not_started" {
-					return r, lic, startErr
-				}
-				return p.syncConnectedLicenseAttempt(ctx, r, key, refreshed, now, false)
-			case licensing.IsIdempotencyConflict(startErr):
-				if _, clearErr := p.clearPendingTrialStart(ctx, state.KeyAttempt); clearErr != nil {
-					return r, lic, clearErr
-				}
-				return r, lic, startErr
-			case licensing.IsTransient(startErr):
-				p.touchCacheOutage(ctx, state.KeyAttempt, now)
-				return r, lic, startErr
-			default:
-				return r, lic, startErr
-			}
+			return r, lic, err
 		}
-		return p.saveActivatedTrial(ctx, r, activated, now)
+		if result.commercialErr != nil {
+			refreshed := result.license
+			if refreshed.AccountID != state.AccountID {
+				return r, licensing.License{}, fail("license_account_changed", licenseAccountChanged, nil)
+			}
+			if !allowCommercialRetry && refreshed.Use == "commercial" && refreshed.Status == "trial_not_started" {
+				return r, lic, result.commercialErr
+			}
+			return p.syncConnectedLicenseAttempt(ctx, r, key, refreshed, now, false)
+		}
+		return p.saveActivatedTrial(ctx, r, result.license, now)
 	}
 	if _, err := p.clearPendingTrialStart(ctx, state.KeyAttempt); err != nil {
 		return r, lic, err

@@ -610,3 +610,13 @@ func TestRecordPersistsMuseAttempts(t *testing.T) {
 		})
 	}
 }
+
+// Open pings the database and applies the idempotent schema.
+func Open(ctx context.Context, databaseURL string) (*DB, error) {
+	cfg, err := parseConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	db, _, err := openConfig(ctx, cfg)
+	return db, err
+}

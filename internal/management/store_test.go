@@ -453,16 +453,6 @@ func (s *memoryStore) PutLicenseCache(_ context.Context, beforeRaw string, after
 	return nil
 }
 
-func (s *memoryStore) DeleteLicenseCache(_ context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.fail {
-		return errors.New("store unavailable")
-	}
-	delete(s.records, "licensing/cache")
-	return nil
-}
-
 func TestDynamoStoreLicenseCacheSchemaCASAndNoTTL(t *testing.T) {
 	d := &fakeDynamo{t: t}
 	s := DynamoStore{API: d, Table: "auth"}
@@ -560,12 +550,5 @@ func TestDynamoStoreLicenseCacheSchemaCASAndNoTTL(t *testing.T) {
 	}
 	if _, hasLicense := deniedMap["license"]; hasLicense {
 		t.Fatalf("denied sk=cache retained license field: %s", deniedData)
-	}
-
-	if err := s.DeleteLicenseCache(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.GetLicenseCache(ctx); !errors.Is(err, ErrMissing) {
-		t.Fatalf("expected ErrMissing after delete, got %v", err)
 	}
 }

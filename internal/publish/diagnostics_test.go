@@ -202,7 +202,7 @@ func TestHistoryConflictReasonReachesPublicationSummary(t *testing.T) {
 		t.Skip("MAR_DATABASE_URL is not set")
 	}
 	ctx := context.Background()
-	db, err := postgres.Open(ctx, postgres.URLFromEnv())
+	db, err := postgres.OpenWithResume(ctx, postgres.URLFromEnv(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
