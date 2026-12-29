@@ -100,7 +100,7 @@ func Send(ctx context.Context, client Sender, url string, e Envelope) (string, e
 
 type Store interface {
 	artifacts.Store
-	ExactObjectExists(context.Context, string, string) (bool, error)
+	artifacts.ExistenceProber
 }
 type Callbacks interface {
 	SendTaskHeartbeat(context.Context, *sfn.SendTaskHeartbeatInput, ...func(*sfn.Options)) (*sfn.SendTaskHeartbeatOutput, error)

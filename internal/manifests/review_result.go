@@ -1,7 +1,6 @@
 package manifests
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -15,6 +14,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/resultframe"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -76,19 +76,17 @@ func EncodeReviewResult(result ReviewResult) ([]byte, error) {
 	if len(raw) > MaxExpandedReviewResultBytes {
 		return nil, fmt.Errorf("%w: expanded review result exceeds size limit", errReviewResultEncodingSize)
 	}
-	var out bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&out, gzip.BestSpeed)
+	out, err := resultframe.Compress(gzip.BestSpeed, func(zw *gzip.Writer) error {
+		_, err := zw.Write(raw)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	_, err = zw.Write(raw)
-	if err := errors.Join(err, zw.Close()); err != nil {
-		return nil, err
-	}
-	if out.Len() > MaxReviewResultBytes {
+	if len(out) > MaxReviewResultBytes {
 		return nil, fmt.Errorf("%w: compressed review result exceeds size limit", errReviewResultEncodingSize)
 	}
-	return out.Bytes(), nil
+	return out, nil
 }
 
 var (
@@ -120,18 +118,14 @@ func ReadReviewResult(ctx context.Context, store artifacts.Store, bucket, key st
 
 func decodeReviewResult(body io.Reader) (ReviewResult, error) {
 	var result ReviewResult
-	src := bufio.NewReader(body)
-	gz, err := gzip.NewReader(src)
+	frame, err := resultframe.Open(body, MaxReviewResultBytes, MaxExpandedReviewResultBytes)
 	if err != nil {
 		return result, err
 	}
-	defer gz.Close()
-	gz.Multistream(false)
-	limited := &io.LimitedReader{R: gz, N: MaxExpandedReviewResultBytes + 1}
-	dec := json.NewDecoder(limited)
-	dec.DisallowUnknownFields()
-	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
-		if limited.N == 0 {
+	defer frame.Close()
+	dec := resultframe.NewDecoder(frame)
+	if err := resultframe.Expect(dec, json.Delim('{')); err != nil {
+		if frame.ExpandedExceeded() {
 			return result, fmt.Errorf("expanded object exceeds size limit")
 		}
 		return result, fmt.Errorf("review result JSON object is invalid")
@@ -150,23 +144,23 @@ func decodeReviewResult(body io.Reader) (ReviewResult, error) {
 		}
 		delete(fields, field)
 		if err := dec.Decode(dest); err != nil {
-			if limited.N == 0 {
+			if frame.ExpandedExceeded() {
 				return ReviewResult{}, fmt.Errorf("expanded object exceeds size limit")
 			}
 			return ReviewResult{}, err
 		}
 	}
-	if token, err := dec.Token(); err != nil || token != json.Delim('}') || len(fields) != 0 {
+	if err := resultframe.Expect(dec, json.Delim('}')); err != nil || len(fields) != 0 {
 		return ReviewResult{}, fmt.Errorf("review result fields are incomplete")
 	}
 	_, err = dec.Token()
-	if limited.N == 0 {
+	if frame.ExpandedExceeded() {
 		return ReviewResult{}, fmt.Errorf("expanded object exceeds size limit")
 	}
 	if err != io.EOF {
 		return ReviewResult{}, fmt.Errorf("review result contains trailing or corrupt gzip data")
 	}
-	if _, err := src.Peek(1); err != io.EOF {
+	if err := frame.End(); err != nil {
 		return ReviewResult{}, fmt.Errorf("review result contains trailing compressed data")
 	}
 	if err := result.validate(); err != nil {
@@ -191,18 +185,14 @@ func ReadReviewManifest(ctx context.Context, store artifacts.Store, bucket, key 
 // must independently bound and hash the compressed object for its identity.
 func DecodeReviewManifest(body io.Reader) (ProviderAttempt, error) {
 	var manifest ProviderAttempt
-	gz, err := gzip.NewReader(body)
+	frame, err := resultframe.OpenStream(body, artifacts.MaxManifestBytes, false)
 	if err != nil {
 		return manifest, err
 	}
-	defer gz.Close()
-	gz.Multistream(false)
-	dec := json.NewDecoder(io.LimitReader(gz, artifacts.MaxManifestBytes))
-	dec.DisallowUnknownFields()
-	for _, want := range []json.Token{json.Delim('{'), "schema_version", ReviewResultSchema, "manifest"} {
-		if token, err := dec.Token(); err != nil || token != want {
-			return manifest, fmt.Errorf("review result header is invalid: expected %v", want)
-		}
+	defer frame.Close()
+	dec := resultframe.NewDecoder(frame)
+	if err := resultframe.Expect(dec, json.Delim('{'), "schema_version", ReviewResultSchema, "manifest"); err != nil {
+		return manifest, fmt.Errorf("review result header is invalid: %v", err)
 	}
 	if err := dec.Decode(&manifest); err != nil {
 		return ProviderAttempt{}, fmt.Errorf("decode review result manifest: %w", err)

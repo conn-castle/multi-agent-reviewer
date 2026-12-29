@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -228,9 +227,7 @@ func WriteTaskResult(ctx context.Context, store artifacts.Store, bucket string, 
 	key := TaskResultKey(r.RunID, r.Generation, r.RedriveCount)
 	size, sum := artifacts.HashBytes(body)
 	reader := bytes.NewReader(body)
-	if retrying, ok := store.(interface {
-		PutImmutableWithRetry(context.Context, string, string, io.ReadSeeker, int64, string, string) error
-	}); ok {
+	if retrying, ok := store.(artifacts.RetryingPutter); ok {
 		err = retrying.PutImmutableWithRetry(ctx, bucket, key, reader, size, sum, "application/json")
 	} else {
 		err = store.PutImmutable(ctx, bucket, key, reader, size, sum, "application/json")

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -139,6 +140,12 @@ func TestStreamingPrepareResultEnforcesCompressedLimit(t *testing.T) {
 		if size == MaxPrepareResultBytes && err != nil || size > MaxPrepareResultBytes && !errors.Is(err, artifacts.ErrSizeLimit) {
 			t.Fatalf("compressed size %d: %v", size, err)
 		}
+	}
+	// A read that fails after the gzip member is not trailing data.
+	reset := errors.New("connection reset")
+	_, _, err = decodePrepareResult(io.MultiReader(bytes.NewReader(compress(nil)), iotest.ErrReader(reset)), testRun)
+	if !errors.Is(err, reset) {
+		t.Fatalf("read error after the result: %v", err)
 	}
 }
 

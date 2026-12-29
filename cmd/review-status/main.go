@@ -65,7 +65,7 @@ const (
 // absence, GetObject reads the body.
 type objectClient interface {
 	artifacts.Client
-	ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+	artifacts.ListClient
 }
 
 type parameterClient interface {

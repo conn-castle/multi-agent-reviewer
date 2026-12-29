@@ -52,6 +52,7 @@
 | [internal/publish](internal/publish/)                       | Artifact revalidation, history, publication and reconciliation                                   |
 | [internal/postgres](internal/postgres/)                     | Embedded SQL schema, forward-only migrations, and transactional history                          |
 | [internal/artifacts](internal/artifacts/)                   | Immutable S3 upload and verified download                                                        |
+| [internal/resultframe](internal/resultframe/)               | Gzip and JSON framing shared by the stage result objects                                         |
 | [infrastructure](infrastructure/)                           | CDK stacks (`stack.ts` with `network`, `storage`, `tasks`, `workflow`, `management`, plus `lifecycle.ts` and `release.ts`), publisher template, and tests |
 | [website](website/)                                         | Public site, `/docs`, account workspace, licensing API, Stripe billing, and dashboard bundle     |
 | [schemas](schemas/)                                         | Versioned artifact and output contracts                                                          |
