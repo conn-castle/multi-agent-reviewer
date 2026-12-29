@@ -1,4 +1,4 @@
-import type { SecureStringOptions } from "./aws-clients.ts";
+import { secureStringLoader } from "./secure-string.ts";
 
 export function clerkClientConfigured() {
   return Boolean(process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY);
@@ -8,7 +8,7 @@ export function clerkClientConfigured() {
 // header: "ready" only when clerkMiddleware ran for this request.
 export const authenticationDecisionHeader = "x-mar-authentication";
 
-const clerkSecretOptions: SecureStringOptions = {
+const loadClerkSecret = secureStringLoader({
   // process.env.CLERK_SECRET_KEY keeps the validated key.
   ttlMs: 0,
   unavailable: "Website authentication is temporarily unavailable.",
@@ -53,9 +53,7 @@ const clerkSecretOptions: SecureStringOptions = {
     );
     return new Error("Website authentication could not be configured.");
   },
-};
-let loadClerkSecret:
-  ReturnType<typeof import("./aws-clients.ts").secureStringLoader> | undefined;
+});
 
 export async function authenticationConfigured() {
   if (!clerkClientConfigured()) return false;
@@ -66,9 +64,6 @@ export async function authenticationConfigured() {
   ) {
     // Amplify supplies compute credentials during requests, not server startup.
     // Deduplicate concurrent cold requests and retain only the validated key.
-    // Import on demand so public proxy requests don't load the AWS SDK.
-    const { secureStringLoader } = await import("./aws-clients.ts");
-    loadClerkSecret ??= secureStringLoader(clerkSecretOptions);
     try {
       process.env.CLERK_SECRET_KEY = await loadClerkSecret(
         process.env.MAR_CLERK_SECRET_PARAMETER,
