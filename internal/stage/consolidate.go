@@ -404,10 +404,14 @@ func commitConsolidation(ctx context.Context, work consolidateWork, piped findin
 	manifest.Classification = string(class)
 	manifest.Outcome = outcomeOf(class)
 	manifest.Failure = reviewer.FailureMessage(runErr)
+	result.Manifest = manifest
+	result.Err = runErr
 	doc.Manifest, doc.Measurements = manifest, telemetry.FinishMeasurements(ctx)
-	var err error
-	result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(uploadCtx, work.Store, work.Bucket, work.RunID, path, doc.EncodeCommit)
-	result.Manifest, result.Err = doc.Manifest, runErr
+	raw, err := doc.EncodeCommit(uploadCtx)
+	result.Manifest = doc.Manifest
+	if err == nil {
+		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(uploadCtx, work.Store, work.Bucket, work.RunID, path, raw)
+	}
 	if err != nil {
 		result.Review, result.Warnings = nil, nil
 		result.Manifest.ConsolidatedOutput, result.Manifest.Warnings = nil, nil

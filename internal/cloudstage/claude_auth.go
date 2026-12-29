@@ -3,6 +3,8 @@ package cloudstage
 import (
 	"context"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"io"
 	"os"
 	"regexp"
@@ -13,12 +15,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
-	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
-	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 

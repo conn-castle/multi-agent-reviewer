@@ -98,7 +98,6 @@ func (r *PrepareRequest) hydrate(ctx context.Context, store artifacts.Store) err
 	*r = input
 	return nil
 }
-
 func (r *ConsolidateRequest) hydrate(ctx context.Context, store artifacts.Store) error {
 	return r.hydrateProviders(ctx, store, "consolidation")
 }
@@ -117,20 +116,16 @@ func (r *ConsolidateRequest) hydrateProviders(ctx context.Context, store artifac
 	r.Providers, r.Recovery, r.StoredInput = input.Providers, input.Recovery, nil
 	return validateConsolidate(*r)
 }
-
 func (r *PublishRequest) hydrate(ctx context.Context, store artifacts.Store) error {
 	if r.StoredInput == nil {
 		return nil
-	}
-	if err := r.validateRedrive(); err != nil {
-		return err
 	}
 	input := r.consolidationRequest()
 	if err := input.hydrateProviders(ctx, store, "publication"); err != nil {
 		return err
 	}
 	r.Providers, r.Recovery, r.StoredInput = input.Providers, input.Recovery, nil
-	return nil
+	return validatePublish(*r)
 }
 
 func RecoveryInputPath(generation int64) string {

@@ -1,7 +1,6 @@
 package stage
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -46,22 +45,6 @@ func classifyFindings(scope string, inspected *findings.InspectedRaw, err error)
 	out.class = reviewer.InvalidOutput
 	out.err = reviewer.WithSecondary(Classified(scope, out.class, "output", "MAR discarded the "+output+" because it appeared to contain a credential, but could not record which output it discarded"), err)
 	return out
-}
-
-func putFindingsResult(ctx context.Context, store artifacts.Store, bucket, runID, path string, encode func(context.Context) ([]byte, error)) (int64, string, error) {
-	raw, err := encode(ctx)
-	if err != nil {
-		return 0, "", err
-	}
-	key, err := artifacts.RunKey(runID, path)
-	if err != nil {
-		return 0, "", err
-	}
-	size, sum := artifacts.HashBytes(raw)
-	if err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(raw), size, sum, "application/gzip"); err != nil {
-		return 0, "", err
-	}
-	return size, sum, nil
 }
 
 type findingsRead func(context.Context, artifacts.Store, string, string, func(io.Reader) error) (int64, string, error)

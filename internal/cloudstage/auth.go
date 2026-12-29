@@ -3,6 +3,7 @@ package cloudstage
 import (
 	"context"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -14,14 +15,13 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/creack/pty"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
-	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 

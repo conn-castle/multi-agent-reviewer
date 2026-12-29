@@ -67,7 +67,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 			return verified{}, s3OrVerify(&objectFailure{path: ref.Attempt.Path, cause: artifacts.ErrIntegrity}, "provider completion manifest could not be verified")
 		}
 		provider, native := attempt.Manifest, attempt.NativeBody
-		if err := linkProvider(req, ref, provider); err != nil {
+		if err := linkProvider(req, run, ref, provider); err != nil {
 			return verified{}, err
 		}
 		if provider.RecordedBy == "orchestration" {
@@ -204,7 +204,7 @@ func matchProviderOrder(selected []string, refs []ProviderAttemptRef) error {
 	return nil
 }
 
-func linkProvider(req Request, ref ProviderAttemptRef, provider manifests.ProviderAttempt) error {
+func linkProvider(req Request, run prepare.Manifest, ref ProviderAttemptRef, provider manifests.ProviderAttempt) error {
 	if provider.RunID != req.RunID || provider.Provider != ref.Provider || provider.ReviewerKey() != ref.ReviewerKey() {
 		return fail("verify", "provider attempt does not match the publication request")
 	}

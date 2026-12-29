@@ -340,9 +340,11 @@ func versionedObject(name, version string, body []byte) *VersionedObject {
 }
 
 func writeNormalizationResult(ctx context.Context, store artifacts.Store, bucket string, result NormalizationResult, doc manifests.NormalizeResult, runErr error) NormalizationResult {
-	var err error
-	result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(ctx, store, bucket, result.Identity.RunID, result.ManifestPath, doc.EncodeCommit)
+	raw, err := doc.EncodeCommit(ctx)
 	result.Manifest, result.Err = doc.Manifest, runErr
+	if err == nil {
+		result.ManifestSize, result.ManifestSHA256, err = putFindingsResult(ctx, store, bucket, result.Identity.RunID, result.ManifestPath, raw)
+	}
 	if err != nil {
 		result.Findings = nil
 		result.Manifest.Outcome, result.Manifest.Classification = "failed", string(ClassificationArtifactTransfer)
@@ -354,6 +356,18 @@ func writeNormalizationResult(ctx context.Context, store artifacts.Store, bucket
 		result.Status = manifests.NormalizationRecorded
 	}
 	return result
+}
+
+func putFindingsResult(ctx context.Context, store artifacts.Store, bucket, runID, path string, raw []byte) (int64, string, error) {
+	key, err := artifacts.RunKey(runID, path)
+	if err != nil {
+		return 0, "", err
+	}
+	size, sum := artifacts.HashBytes(raw)
+	if err := store.PutImmutable(ctx, bucket, key, bytes.NewReader(raw), size, sum, "application/gzip"); err != nil {
+		return 0, "", err
+	}
+	return size, sum, nil
 }
 
 // NormalizationLaunchFailure is a caught orchestration failure of a normalization

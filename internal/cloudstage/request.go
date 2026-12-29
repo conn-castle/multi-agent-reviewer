@@ -360,18 +360,13 @@ func validateConsolidate(req ConsolidateRequest) error {
 }
 
 func validatePublish(req PublishRequest) error {
-	if err := req.validateRedrive(); err != nil {
+	if req.RedriveCount < 0 {
+		return failure.New("redrive count is invalid")
+	}
+	if _, err := req.generation(); err != nil {
 		return err
 	}
 	return validateConsolidate(req.consolidationRequest())
-}
-
-func (r PublishRequest) validateRedrive() error {
-	if r.RedriveCount < 0 {
-		return failure.New("redrive count is invalid")
-	}
-	_, err := r.generation()
-	return err
 }
 
 func (r PublishRequest) consolidationRequest() ConsolidateRequest {
