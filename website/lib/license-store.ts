@@ -1,16 +1,14 @@
-import { randomUUID } from "node:crypto";
-import {
-  DynamoDBClient,
-  GetItemCommand,
-  QueryCommand,
-  TransactWriteItemsCommand,
-  UpdateItemCommand,
-  type AttributeValue,
-} from "@aws-sdk/client-dynamodb";
+import { UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import { AccountError } from "./account.ts";
-import { licenseFailureDetails } from "./license-errors.ts";
+import { conditionalFailure, key, type Item } from "./dynamodb.ts";
+import {
+  VersionedStore,
+  versionCondition,
+  type Lease,
+  type Stored as Saved,
+} from "./versioned-store.ts";
 
-export type Saved<T> = { pk: string; sk: string; version: number; data: T };
+export type { Lease, Saved };
 export type Change = {
   before: Saved<unknown> | null;
   pk: string;
@@ -18,24 +16,6 @@ export type Change = {
   data: unknown | null;
   checkOnly?: boolean;
 };
-export type Lease = Saved<{ token: string; until: number }>;
-const key = (pk: string, sk: string) => ({ pk: { S: pk }, sk: { S: sk } });
-function decode<T>(item: Record<string, AttributeValue>): Saved<T> {
-  const version = Number(item.version?.N);
-  if (
-    !item.pk?.S ||
-    !item.sk?.S ||
-    !item.data?.S ||
-    !Number.isSafeInteger(version)
-  )
-    throw new Error("Invalid licensing record.");
-  return {
-    pk: item.pk.S,
-    sk: item.sk.S,
-    version,
-    data: JSON.parse(item.data.S) as T,
-  };
-}
 export function conflict(): never {
   throw new AccountError(
     409,
@@ -50,220 +30,73 @@ function busy(): never {
     "This installation is updating its connection. Retry shortly.",
   );
 }
-function conditional(error: unknown) {
-  if (!(error instanceof Error)) return false;
-  return (
-    error.name === "ConditionalCheckFailedException" ||
-    (error.name === "TransactionCanceledException" &&
-      (
-        error as Error & { CancellationReasons?: { Code?: string }[] }
-      ).CancellationReasons?.some((v) => v.Code === "ConditionalCheckFailed"))
-  );
+
+function extraAttributes({ pk, sk, data }: Change): Item {
+  if (!data || typeof data !== "object") return {};
+  const attributes: Item = {};
+  if (pk.startsWith("installation-download/") && "expiresAt" in data)
+    attributes.expiresAt = { N: String(data.expiresAt) };
+  if (sk.startsWith("download/")) {
+    for (const [field, value] of Object.entries(data))
+      if (["account", "installation", "release", "requestedAt"].includes(field))
+        attributes[field] = { S: String(value) };
+  }
+  if (
+    (pk.startsWith("download-renewal/") ||
+      pk.startsWith("approval/") ||
+      pk.startsWith("code/")) &&
+    "expires" in data
+  )
+    attributes.expiresAt = {
+      N: String(Math.ceil(Number(data.expires) / 1000)),
+    };
+  return attributes;
 }
-export class LicenseStore {
-  readonly client: DynamoDBClient;
-  readonly table: string;
-  readonly now: () => number;
-  constructor(
-    client: DynamoDBClient,
-    table: string,
-    now: () => number = Date.now,
-  ) {
-    this.client = client;
-    this.table = table;
-    this.now = now;
+
+export class LicenseStore extends VersionedStore {
+  protected readonly invalidRecord = "Invalid licensing record.";
+  protected readonly onConflict = conflict;
+
+  get<T>(pk: string, sk = "value") {
+    return this.getStored<T>(pk, sk);
   }
-  async get<T>(pk: string, sk = "value"): Promise<Saved<T> | null> {
-    const result = await this.client.send(
-      new GetItemCommand({
-        TableName: this.table,
-        Key: key(pk, sk),
-        ConsistentRead: true,
-      }),
-    );
-    return result.Item ? decode<T>(result.Item) : null;
-  }
-  async list<T>(pk: string, prefix = "", limit?: number): Promise<Saved<T>[]> {
-    const records: Saved<T>[] = [];
-    let cursor: Record<string, AttributeValue> | undefined;
-    do {
-      const result = await this.client.send(
-        new QueryCommand({
-          TableName: this.table,
-          ConsistentRead: true,
-          KeyConditionExpression:
-            "pk = :pk" + (prefix ? " AND begins_with(sk, :prefix)" : ""),
-          ExpressionAttributeValues: {
-            ":pk": { S: pk },
-            ...(prefix ? { ":prefix": { S: prefix } } : {}),
-          },
-          Limit: limit ? limit - records.length : 100,
-          ExclusiveStartKey: cursor,
-        }),
-      );
-      records.push(...(result.Items ?? []).map((item) => decode<T>(item)));
-      cursor = result.LastEvaluatedKey;
-    } while (cursor && (!limit || records.length < limit));
-    return records;
+  list<T>(pk: string, prefix = "", limit?: number) {
+    return this.listStored<T>(pk, prefix, limit);
   }
   async save(changes: Change[], lease?: Lease) {
-    try {
-      await this.client.send(
-        new TransactWriteItemsCommand({
-          ClientRequestToken: randomUUID(),
-          TransactItems: [
-            ...(lease
-              ? [
-                  {
-                    ConditionCheck: {
-                      TableName: this.table,
-                      Key: key(lease.pk, lease.sk),
-                      ConditionExpression:
-                        "#data = :data AND leaseUntil > :now",
-                      ExpressionAttributeNames: { "#data": "data" },
-                      ExpressionAttributeValues: {
-                        ":data": { S: JSON.stringify(lease.data) },
-                        ":now": { N: String(this.now()) },
-                      },
-                    },
-                  },
-                ]
-              : []),
-            ...changes.map((change) => {
-              const condition = change.before
-                ? "version = :version"
-                : "attribute_not_exists(pk)";
-              const values = change.before
-                ? { ":version": { N: String(change.before.version) } }
-                : undefined;
-              const common = {
-                TableName: this.table,
-                ConditionExpression: condition,
-                ExpressionAttributeValues: values,
-              };
-              if (change.checkOnly)
-                return {
-                  ConditionCheck: { ...common, Key: key(change.pk, change.sk) },
-                };
-              return change.data === null
-                ? { Delete: { ...common, Key: key(change.pk, change.sk) } }
-                : {
-                    Put: {
-                      ...common,
-                      Item: {
-                        ...key(change.pk, change.sk),
-                        version: {
-                          N: String((change.before?.version ?? -1) + 1),
-                        },
-                        data: { S: JSON.stringify(change.data) },
-                        ...(change.pk.startsWith("license-lock/")
-                          ? {
-                              leaseUntil: {
-                                N: String((change.data as Lease["data"]).until),
-                              },
-                            }
-                          : {}),
-                        ...(change.pk.startsWith("installation-download/") &&
-                        change.data &&
-                        typeof change.data === "object" &&
-                        "expiresAt" in change.data
-                          ? { expiresAt: { N: String(change.data.expiresAt) } }
-                          : {}),
-                        ...(change.sk.startsWith("download/") &&
-                        change.data &&
-                        typeof change.data === "object"
-                          ? Object.fromEntries(
-                              Object.entries(change.data)
-                                .filter(([k]) =>
-                                  [
-                                    "account",
-                                    "installation",
-                                    "release",
-                                    "requestedAt",
-                                  ].includes(k),
-                                )
-                                .map(([k, v]) => [k, { S: String(v) }]),
-                            )
-                          : {}),
-                        ...((change.pk.startsWith("download-renewal/") ||
-                          change.pk.startsWith("approval/") ||
-                          change.pk.startsWith("code/")) &&
-                        typeof change.data === "object" &&
-                        change.data &&
-                        "expires" in change.data
-                          ? {
-                              expiresAt: {
-                                N: String(
-                                  Math.ceil(Number(change.data.expires) / 1000),
-                                ),
-                              },
-                            }
-                          : {}),
-                      },
-                    },
-                  };
-            }),
-          ],
-        }),
-      );
-    } catch (error) {
-      if (conditional(error)) conflict();
-      throw error;
-    }
+    return this.transact(
+      changes.map((change) => {
+        const { pk, sk, before, data, checkOnly } = change;
+        if (checkOnly)
+          return {
+            ConditionCheck: {
+              TableName: this.table,
+              Key: key(pk, sk),
+              ...versionCondition(before),
+            },
+          };
+        return data === null
+          ? this.versionedDelete(pk, sk, before)
+          : this.versionedPut(pk, sk, data, before, extraAttributes(change));
+      }),
+      lease,
+    );
   }
-  async held(lease: Lease) {
-    const current = await this.get<Lease["data"]>(lease.pk);
-    if (
-      !current ||
-      current.data.token !== lease.data.token ||
-      lease.data.until - this.now() < 30_000
-    )
-      conflict();
+  held(lease: Lease) {
+    return this.checkLease(lease, 30_000, conflict);
   }
-  async lock<T>(
+  lock<T>(
     installation: string,
     now: () => number,
     run: (lease: Lease) => Promise<T>,
-  ): Promise<T> {
-    const pk = `license-lock/${installation}`;
-    const previous = await this.get<Lease["data"]>(pk);
-    if (previous && previous.data.until > now()) busy();
-    const lease: Lease = {
-      pk,
-      sk: "value",
-      version: (previous?.version ?? -1) + 1,
-      data: { token: randomUUID(), until: now() + 120_000 },
-    };
-    try {
-      await this.save([
-        { before: previous, pk, sk: "value", data: lease.data },
-      ]);
-    } catch (error) {
-      // Losing acquisition to another owner is contention, not a failed
-      // mutation inside an acquired lease.
-      if (error instanceof AccountError && error.status === 409) busy();
-      throw error;
-    }
-    try {
-      return await run(lease);
-    } finally {
-      // A stale invocation cannot release a newer owner's lock.
-      try {
-        await this.save([
-          { before: lease, pk, sk: "value", data: { ...lease.data, until: 0 } },
-        ]);
-      } catch (error) {
-        if (!(error instanceof AccountError && error.status === 409))
-          console.error(
-            JSON.stringify({
-              level: "error",
-              event: "license_lock_release_failed",
-              lease_expires_at: new Date(lease.data.until).toISOString(),
-              ...licenseFailureDetails(error),
-            }),
-          );
-      }
-    }
+  ) {
+    return this.withLease(
+      `license-lock/${installation}`,
+      now,
+      busy,
+      "license_lock_release_failed",
+      run,
+    );
   }
   async limit(subject: string, now: number, maximum = 10, interval = 60_000) {
     const bucket = Math.floor(now / interval);
@@ -285,7 +118,7 @@ export class LicenseStore {
         }),
       );
     } catch (error) {
-      if (conditional(error))
+      if (conditionalFailure(error))
         throw new AccountError(
           429,
           "request_limit",
@@ -312,7 +145,7 @@ export class LicenseStore {
         }),
       );
     } catch (error) {
-      if (conditional(error))
+      if (conditionalFailure(error))
         throw new AccountError(
           429,
           "claim_limit",

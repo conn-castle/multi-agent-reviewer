@@ -147,17 +147,13 @@ export async function processStripeWebhook(params: {
 
       if (subscriptionId) {
         const storedBilling = await params.service.store.getBilling(accountId);
-        const authoritativeSub =
-          await params.service.stripe.subscriptions.retrieve(subscriptionId, {
-            expand: ["latest_invoice", "pending_update", "schedule"],
-          });
-        await params.service.reconcileSubscriptionInsideLock({
+        await params.service.retrieveAndReconcileInsideLock(
           lease,
           accountId,
-          subscription: authoritativeSub,
-          beforeBilling: storedBilling,
-          eventCreated: event.created,
-        });
+          subscriptionId,
+          storedBilling,
+          event.created,
+        );
       } else {
         await params.service.syncAccountInsideLock(
           accountId,
