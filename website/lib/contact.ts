@@ -1,3 +1,4 @@
+import { readBoundedBody } from "./request-body.ts";
 export const contactTopics = [
   "Product question",
   "Billing",
@@ -100,53 +101,23 @@ export async function handleContact(
   )
     return reply(415, "Refresh the page and try again.");
   if (!request.body) return reply(400, "Complete every field and try again.");
-  const timeoutMs = options?.bodyTimeoutMs ?? 10_000;
-  const reader = request.body.getReader();
-  let bytes = 0;
-  let timedOut = false;
-  const chunks: Uint8Array[] = [];
-  const timer = setTimeout(() => {
-    timedOut = true;
-    void reader.cancel().catch(() => {});
-  }, timeoutMs);
+  let parsed: unknown;
   try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (timedOut)
-        return reply(
-          408,
-          "Your message took too long to send. Please try again.",
-        );
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > bodyLimit) {
-        await reader.cancel();
-        return reply(
-          413,
-          "Your message is too large. Use at most 4,000 characters.",
-        );
-      }
-      chunks.push(value);
-    }
-  } catch {
-    if (timedOut)
+    const body = await readBoundedBody(
+      request,
+      bodyLimit,
+      options?.bodyTimeoutMs ?? 10_000,
+    );
+    if (body === 408)
       return reply(
         408,
         "Your message took too long to send. Please try again.",
       );
-    return reply(400, "Your message could not be read. Please try again.");
-  } finally {
-    clearTimeout(timer);
-    reader.releaseLock();
-  }
-  const body = new Uint8Array(bytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  let parsed: unknown;
-  try {
+    if (body === 413)
+      return reply(
+        413,
+        "Your message is too large. Use at most 4,000 characters.",
+      );
     parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
   } catch {
     return reply(400, "Your message could not be read. Please try again.");

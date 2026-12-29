@@ -1,7 +1,7 @@
 import { AccountError } from "../../../../../lib/account";
 import { accountStore } from "../../../../../lib/account-store";
 import { safely } from "../../../../../lib/license-http";
-import { requestAuthenticationReady } from "../../../../../lib/request-authentication";
+import { requestOwner } from "../../../../../lib/api-auth";
 import { recordAccountAcquisition } from "../../../../../lib/server-analytics";
 import { stripeBillingService } from "../../../../../lib/stripe-aws";
 import {
@@ -15,11 +15,7 @@ export const dynamic = "force-dynamic";
 async function handle(request: Request) {
   return safely("account_billing", async () => {
     validateBillingRouteBoundary(request);
-    if (!(await requestAuthenticationReady())) {
-      throw new Error("Website authentication is unavailable.");
-    }
-    const { auth } = await import("@clerk/nextjs/server");
-    const owner = (await auth()).userId;
+    const owner = await requestOwner();
     if (!owner) {
       throw new AccountError(
         401,

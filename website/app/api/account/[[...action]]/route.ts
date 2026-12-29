@@ -1,3 +1,4 @@
+import { requestOwner } from "../../../../lib/api-auth";
 import { requestAuthenticationReady } from "../../../../lib/request-authentication";
 import { accountStore } from "../../../../lib/account-store";
 import {
@@ -9,12 +10,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 async function handle(request: Request) {
   return handleAccount(request, {
-    async owner() {
-      if (!(await requestAuthenticationReady()))
-        throw new Error("Website authentication is unavailable.");
-      const { auth } = await import("@clerk/nextjs/server");
-      return (await auth()).userId;
-    },
+    owner: requestOwner,
     store: accountStore,
     lookup: publicGitHubAccount,
     async deleteOwner(owner) {
