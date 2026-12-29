@@ -210,9 +210,8 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		if bootstrap || existing == nil || baseline.ID != aws.ToString(existing.StackId) || baseline.Release != bundleID {
 			return fail("bootstrap_baseline_mismatch", "the saved setup records are for a different installation or MAR release; keep the saved setup records and check the original installation", nil)
 		}
-		stackValues := cfnstack.Outputs(existing)
 		for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
-			value := stackValues[key]
+			value := cfnstack.Outputs(existing)[key]
 			if value != "" && strings.TrimRight(value, "/") != strings.TrimRight(baseline.Outputs[key], "/") {
 				return fail("bootstrap_endpoint_changed", "the saved dashboard address, webhook address or sign-in table does not match the application stack; keep the saved setup records and check the original installation", nil)
 			}
@@ -224,9 +223,8 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		if bootstrapBaseline == nil {
 			return fail("bootstrap_baseline_missing", "another setup created the application while this one was running; retry the original setup", nil)
 		}
-		stackValues := cfnstack.Outputs(bootstrapBaseline)
 		for _, key := range []string{"ManagementUrl", "WebhookUrl", "ManagementAuthTable"} {
-			if stackValues[key] == "" {
+			if cfnstack.Outputs(bootstrapBaseline)[key] == "" {
 				return fail("bootstrap_baseline_missing", "the application stack is missing its dashboard address, webhook address or sign-in table; retry the original setup", nil)
 			}
 		}

@@ -4,6 +4,7 @@ package cfnstack
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -31,47 +32,21 @@ func Missing(err error) bool {
 	return errors.As(err, &api) && api.ErrorCode() == "ValidationError" && strings.Contains(api.ErrorMessage(), "does not exist")
 }
 
-const managedBy = "mar:managed-by"
-
-func ManagedTag(tag types.Tag) bool {
-	return aws.ToString(tag.Key) == managedBy && aws.ToString(tag.Value) == "mar"
-}
-
 func Managed(stack *types.Stack) bool {
-	for i := len(stack.Tags) - 1; i >= 0; i-- {
-		if aws.ToString(stack.Tags[i].Key) == managedBy {
-			return ManagedTag(stack.Tags[i])
-		}
-	}
-	return false
+	return slices.ContainsFunc(stack.Tags, func(tag types.Tag) bool {
+		return aws.ToString(tag.Key) == "mar:managed-by" && aws.ToString(tag.Value) == "mar"
+	})
 }
 
-func Output(stack *types.Stack, key string) string {
-	if stack != nil {
-		for _, o := range stack.Outputs {
-			if aws.ToString(o.OutputKey) == key {
-				return aws.ToString(o.OutputValue)
-			}
-		}
-	}
-	return ""
-}
-
+// Outputs is empty for a nil stack.
 func Outputs(stack *types.Stack) map[string]string {
 	values := map[string]string{}
-	for _, o := range stack.Outputs {
-		values[aws.ToString(o.OutputKey)] = aws.ToString(o.OutputValue)
-	}
-	return values
-}
-
-func Parameter(stack *types.Stack, key string) string {
-	for _, p := range stack.Parameters {
-		if aws.ToString(p.ParameterKey) == key {
-			return aws.ToString(p.ParameterValue)
+	if stack != nil {
+		for _, o := range stack.Outputs {
+			values[aws.ToString(o.OutputKey)] = aws.ToString(o.OutputValue)
 		}
 	}
-	return ""
+	return values
 }
 
 func Parameters(stack *types.Stack) map[string]string {

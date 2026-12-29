@@ -19,7 +19,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -206,7 +205,7 @@ func reportLifecycle(ctx context.Context, cfg aws.Config, p management.Parameter
 	if retained == nil {
 		return failure.New("setup reporting lifecycle stack is missing or ambiguous")
 	}
-	managed := slices.ContainsFunc(retained.Tags, cfnstack.ManagedTag)
+	managed := cfnstack.Managed(retained)
 	outputs := cfnstack.Outputs(retained)
 	release, identityErr := releaseidentity.Read(retained.Parameters)
 	wantKeyOutput := controls.Key

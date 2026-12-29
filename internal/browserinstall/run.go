@@ -288,7 +288,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 			if err != nil && !cfnstack.Missing(err) {
 				return failure.Wrap(fmt.Sprintf("existing application could not be inspected (%T)", err), err)
 			}
-			if cfnstack.Output(application, "ManagementUrl") != "" && cfnstack.Output(application, "WebhookUrl") != "" {
+			if cfnstack.Outputs(application)["ManagementUrl"] != "" && cfnstack.Outputs(application)["WebhookUrl"] != "" {
 				attempt := githubonboarding.BrowserAttempt{Digest: githubonboarding.SetupDigest(opts.SetupToken), Expires: time.Now().Add(24 * time.Hour).Unix()}
 				if err = writeAttempt(ctx, p, attempt); err != nil {
 					return err
@@ -318,7 +318,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 						return err
 					}
 				}
-				return saveBootstrapResult(ctx, p, opts.Callback.RequestID, cfnstack.Output(application, "ManagementUrl"), opts.SetupToken)
+				return saveBootstrapResult(ctx, p, opts.Callback.RequestID, cfnstack.Outputs(application)["ManagementUrl"], opts.SetupToken)
 			}
 
 		} else if !errors.Is(cacheErr, management.ErrMissing) {
@@ -412,7 +412,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		if err != nil {
 			return failure.Wrap(fmt.Sprintf("application stack could not be read (%T)", err), err)
 		}
-		return saveBootstrapResult(ctx, p, opts.Callback.RequestID, cfnstack.Output(application, "ManagementUrl"), opts.SetupToken)
+		return saveBootstrapResult(ctx, p, opts.Callback.RequestID, cfnstack.Outputs(application)["ManagementUrl"], opts.SetupToken)
 	}
 	cache, err := readCache(ctx, p)
 	if err != nil {
@@ -529,7 +529,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 	if err != nil {
 		return failure.Wrap(fmt.Sprintf("application stack could not be read (%T)", err), err)
 	}
-	table := cfnstack.Output(application, "ManagementAuthTable")
+	table := cfnstack.Outputs(application)["ManagementAuthTable"]
 	if table == "" {
 		return failure.New("the installation's account connection storage is missing")
 	}

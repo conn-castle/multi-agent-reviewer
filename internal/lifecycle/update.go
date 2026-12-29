@@ -79,7 +79,7 @@ type controlStore interface {
 }
 
 type StackAPI interface {
-	cfnstack.Reader
+	DescribeStacks(context.Context, *cloudformation.DescribeStacksInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error)
 	CreateChangeSet(context.Context, *cloudformation.CreateChangeSetInput, ...func(*cloudformation.Options)) (*cloudformation.CreateChangeSetOutput, error)
 	DescribeChangeSet(context.Context, *cloudformation.DescribeChangeSetInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeChangeSetOutput, error)
 	ExecuteChangeSet(context.Context, *cloudformation.ExecuteChangeSetInput, ...func(*cloudformation.Options)) (*cloudformation.ExecuteChangeSetOutput, error)
@@ -472,8 +472,7 @@ func (u Updater) prepare(ctx context.Context, st, next State) (StepOutput, error
 	if e != nil {
 		return StepOutput{}, e
 	}
-	assetOutputs := cfnstack.Outputs(assets)
-	repository, bucket := assetOutputs["RepositoryUri"], assetOutputs["Bucket"]
+	repository, bucket := cfnstack.Outputs(assets)["RepositoryUri"], cfnstack.Outputs(assets)["Bucket"]
 	if repository == "" || bucket == "" {
 		return StepOutput{}, errors.New("the MarAssets stack has no RepositoryUri or Bucket output")
 	}
@@ -916,7 +915,7 @@ func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) 
 				break
 			}
 			// A rolled-back change set failed, whatever ReleaseID remains.
-			if release := cfnstack.Parameter(stack, "ReleaseID"); stack.StackStatus != ct.StackStatusUpdateComplete || release != o.Target.BundleID {
+			if release := cfnstack.Parameters(stack)["ReleaseID"]; stack.StackStatus != ct.StackStatusUpdateComplete || release != o.Target.BundleID {
 				return StepOutput{}, fmt.Errorf("CloudFormation did not update %s: it is %s at release %s. Inspect that stack's events in CloudFormation for the cause", c.Stack, stack.StackStatus, release)
 			}
 			o.Changes[i].State = "updated"
@@ -1488,7 +1487,7 @@ func (u Updater) stacksAt(ctx context.Context, b Binding, release string) (stack
 		if strings.HasSuffix(string(stack.StackStatus), "_IN_PROGRESS") {
 			settled = false
 		}
-		if slices.Contains(stable, stack.StackStatus) && cfnstack.Parameter(stack, "ReleaseID") == release {
+		if slices.Contains(stable, stack.StackStatus) && cfnstack.Parameters(stack)["ReleaseID"] == release {
 			atRelease = append(atRelease, aws.ToString(stack.StackName))
 		}
 	}

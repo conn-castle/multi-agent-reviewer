@@ -74,7 +74,7 @@ type ConnectParameters interface {
 }
 
 type CloudFormation interface {
-	cfnstack.Reader
+	DescribeStacks(context.Context, *cloudformation.DescribeStacksInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error)
 	UpdateStack(context.Context, *cloudformation.UpdateStackInput, ...func(*cloudformation.Options)) (*cloudformation.UpdateStackOutput, error)
 }
 
@@ -111,7 +111,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	if err != nil {
 		return err
 	}
-	managementURL, webhookURL := cfnstack.Output(stack, "ManagementUrl"), cfnstack.Output(stack, "WebhookUrl")
+	managementURL, webhookURL := cfnstack.Outputs(stack)["ManagementUrl"], cfnstack.Outputs(stack)["WebhookUrl"]
 	if managementURL == "" || webhookURL == "" {
 		return fail("release_output_missing", "the MultiAgentReviewer stack is missing its ManagementUrl or WebhookUrl output; inspect the stack in CloudFormation before resuming GitHub setup", nil)
 	}
@@ -129,7 +129,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 		}
 		// A stored key that cannot sign the App's JWT blocks every review;
 		// reporting the connection as healthy would hide it.
-		appID, _ := strconv.ParseInt(cfnstack.Parameter(stack, "GitHubAppId"), 10, 64)
+		appID, _ := strconv.ParseInt(cfnstack.Parameters(stack)["GitHubAppId"], 10, 64)
 		if _, keyErr := githubapp.AppJWT(appID, privateKey, now); keyErr != nil {
 			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but the private key stored in "+PrivateKeyParameter+" is unusable; do not create another App. To repair it, generate a private key in the App's GitHub settings and store it as SecureString "+PrivateKeyParameter+" (overwriting the unusable value), then resume the saved browser setup", keyErr)
 		}
@@ -617,7 +617,6 @@ func loadOwnedStack(ctx context.Context, c CloudFormation, bundleID string) (*cf
 		if stack == nil {
 			return nil, fail("stack_unavailable", "MultiAgentReviewer stack is unavailable", nil)
 		}
-
 		if stack.StackStatus != cfntypes.StackStatusUpdateInProgress && stack.StackStatus != cfntypes.StackStatusUpdateCompleteCleanupInProgress && stack.StackStatus != cfntypes.StackStatusUpdateRollbackInProgress && stack.StackStatus != cfntypes.StackStatusUpdateRollbackCompleteCleanupInProgress {
 			break
 		}

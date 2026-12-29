@@ -140,7 +140,7 @@ func (f *fakeCloud) CreateChangeSet(_ context.Context, in *cloudformation.Create
 		}
 	}
 	cs := &changeSet{stack: name, release: release, status: ct.ChangeSetStatusCreateComplete, execution: ct.ExecutionStatusAvailable, parameters: in.Parameters, template: aws.ToString(in.TemplateURL), role: aws.ToString(in.RoleARN)}
-	if release == cfnstack.Parameter(s, "ReleaseID") && len(f.planned[name]) == 0 {
+	if release == cfnstack.Parameters(s)["ReleaseID"] && len(f.planned[name]) == 0 {
 		cs.status, cs.reason, cs.execution = ct.ChangeSetStatusFailed, "The submitted information didn't contain changes.", ct.ExecutionStatusUnavailable
 	} else {
 		cs.changes = append([]ct.Change{{ResourceChange: &ct.ResourceChange{Action: ct.ChangeActionModify, ResourceType: aws.String("AWS::Lambda::Function"), LogicalResourceId: aws.String("Function"), Replacement: ct.ReplacementTrue}}}, f.planned[name]...)
@@ -688,7 +688,7 @@ func TestUpdateRunsSixStepsInOrderAndUpdatesEveryStackIncludingItsOwn(t *testing
 		t.Fatalf("resume did not reopen reviews and record the release: %+v", st)
 	}
 	for _, s := range h.cloud.stacks {
-		if cfnstack.Parameter(s, "ReleaseID") != h.target.BundleID {
+		if cfnstack.Parameters(s)["ReleaseID"] != h.target.BundleID {
 			t.Fatalf("stack %s not at target", aws.ToString(s.StackName))
 		}
 	}
@@ -1154,7 +1154,7 @@ func TestWaitingStepsStopFifteenMinutesAfterTheUpdateStarted(t *testing.T) {
 
 func (h *harness) atTarget() bool {
 	for _, s := range h.cloud.stacks {
-		if cfnstack.Parameter(s, "ReleaseID") != h.target.BundleID {
+		if cfnstack.Parameters(s)["ReleaseID"] != h.target.BundleID {
 			return false
 		}
 	}

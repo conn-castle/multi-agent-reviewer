@@ -82,5 +82,5 @@ func (c *bootstrapCloud) validateCompletion(ctx context.Context, stack *cfntypes
 }
 
 func isBootstrap(stack *cfntypes.Stack) bool {
-	return cfnstack.Output(stack, "InstallPhase") == "bootstrap"
+	return cfnstack.Outputs(stack)["InstallPhase"] == "bootstrap"
 }

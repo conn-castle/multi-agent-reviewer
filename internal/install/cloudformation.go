@@ -18,11 +18,11 @@ import (
 var stackPollInterval = 10 * time.Second
 
 type cloudFormationAPI interface {
-	cfnstack.Reader
+	DescribeStacks(context.Context, *cloudformation.DescribeStacksInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error)
 	CreateStack(context.Context, *cloudformation.CreateStackInput, ...func(*cloudformation.Options)) (*cloudformation.CreateStackOutput, error)
 }
 
-func findStack(ctx context.Context, api cfnstack.Reader, name string) (*types.Stack, error) {
+func findStack(ctx context.Context, api cloudFormationAPI, name string) (*types.Stack, error) {
 	stack, err := cfnstack.Describe(ctx, api, name)
 	if err != nil {
 		if cfnstack.Missing(err) {
@@ -148,14 +148,13 @@ func ensureStackObserved(ctx context.Context, api cloudFormationAPI, input *clou
 			if initial != nil && !sameTags(initial.Tags, stack.Tags) {
 				return nil, withStack(fail("stack_tags_changed", "stack tags changed during deployment", nil), identity, aws.ToString(stack.ChangeSetId))
 			}
-			outputs := cfnstack.Outputs(stack)
-			if err := preserveBootstrapOutputs(observed, outputs); err != nil {
+			if err := preserveBootstrapOutputs(observed, cfnstack.Outputs(stack)); err != nil {
 				return nil, withStack(err, identity, aws.ToString(stack.ChangeSetId))
 			}
-			if err := preserveBootstrapOutputs(initial, outputs); err != nil {
+			if err := preserveBootstrapOutputs(initial, cfnstack.Outputs(stack)); err != nil {
 				return nil, withStack(err, identity, aws.ToString(stack.ChangeSetId))
 			}
-			return outputs, nil
+			return cfnstack.Outputs(stack), nil
 		}
 		select {
 		case <-ctx.Done():
