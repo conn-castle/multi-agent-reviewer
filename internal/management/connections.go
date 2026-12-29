@@ -23,7 +23,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-const codexApprovalURL = "https://auth.openai.com/codex/device"
 const connectionWindow = 20 * time.Minute
 
 //go:embed connection.js

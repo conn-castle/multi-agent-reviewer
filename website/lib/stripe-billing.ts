@@ -348,6 +348,69 @@ export class StripeBillingService {
     return created.id;
   }
 
+  private retrieveSubscription(id: string) {
+    return this.stripe.subscriptions.retrieve(id, {
+      expand: ["latest_invoice", "pending_update", "schedule"],
+    });
+  }
+
+  async retrieveAndReconcileInsideLock(
+    lease: BillingLease,
+    accountId: string,
+    subscriptionId: string,
+    beforeBilling: Stored<AccountBillingRecord> | null,
+    eventCreated?: number,
+  ) {
+    const sub = await this.retrieveSubscription(subscriptionId);
+    const storedBilling = await this.reconcileSubscriptionInsideLock({
+      lease,
+      accountId,
+      subscription: sub,
+      beforeBilling,
+      eventCreated,
+    });
+    return { sub, storedBilling };
+  }
+
+  private updateSeatSchedule(
+    scheduleId: string,
+    item: Stripe.SubscriptionItem,
+    currentQuantity: number,
+    nextQuantity: number,
+    idempotencyKey: string,
+  ) {
+    const {
+      price,
+      current_period_start: start,
+      current_period_end: end,
+    } = item;
+    return this.stripe.subscriptionSchedules.update(
+      scheduleId,
+      {
+        end_behavior: "release",
+        proration_behavior: "none",
+        phases: [
+          {
+            items: [{ price: price.id, quantity: currentQuantity }],
+            start_date: start,
+            end_date: end,
+            proration_behavior: "none",
+          },
+          {
+            items: [{ price: price.id, quantity: nextQuantity }],
+            start_date: end,
+            duration: {
+              interval: price.recurring?.interval ?? "month",
+              interval_count: price.recurring?.interval_count ?? 1,
+            },
+            proration_behavior: "none",
+          },
+        ],
+      },
+      { idempotencyKey },
+    );
+  }
+
   async createCheckoutSession(
     account: AccountRecord,
     origin: string,
@@ -373,17 +436,12 @@ export class StripeBillingService {
 
       let storedBilling = await this.store.getBilling(account.id);
       if (storedBilling?.data.stripeSubscriptionId) {
-        const sub = await this.stripe.subscriptions.retrieve(
-          storedBilling.data.stripeSubscriptionId,
-          { expand: ["latest_invoice", "pending_update", "schedule"] },
-        );
-        storedBilling = await this.reconcileSubscriptionInsideLock({
+        ({ storedBilling } = await this.retrieveAndReconcileInsideLock(
           lease,
-          accountId: account.id,
-          subscription: sub,
-          beforeBilling: storedBilling,
-          eventCreated: storedBilling.data.lastStripeEventCreated,
-        });
+          account.id,
+          storedBilling.data.stripeSubscriptionId,
+          storedBilling,
+        ));
         if (
           ACTIVE_OR_RECOVERABLE_STATUSES.has(
             storedBilling.data.subscriptionStatus,
@@ -450,19 +508,14 @@ export class StripeBillingService {
             typeof existingSession.subscription === "string"
               ? existingSession.subscription
               : existingSession.subscription.id;
-          const completedSub = await this.stripe.subscriptions.retrieve(
-            completedSubId,
-            { expand: ["latest_invoice", "pending_update", "schedule"] },
-          );
-          storedBilling = await this.reconcileSubscriptionInsideLock({
+          ({ storedBilling } = await this.retrieveAndReconcileInsideLock(
             lease,
-            accountId: account.id,
-            subscription: completedSub,
-            beforeBilling: storedBilling,
-            eventCreated:
-              storedBilling?.data.lastStripeEventCreated ??
+            account.id,
+            completedSubId,
+            storedBilling,
+            storedBilling?.data.lastStripeEventCreated ??
               billingRecord.lastStripeEventCreated,
-          });
+          ));
           billingRecord = storedBilling.data;
           if (
             ACTIVE_OR_RECOVERABLE_STATUSES.has(billingRecord.subscriptionStatus)
@@ -629,8 +682,8 @@ export class StripeBillingService {
         accountConflict();
       }
 
-      let storedBilling = await this.store.getBilling(account.id);
-      if (!storedBilling?.data.stripeSubscriptionId) {
+      const previousBilling = await this.store.getBilling(account.id);
+      if (!previousBilling?.data.stripeSubscriptionId) {
         throw new AccountError(
           409,
           "billing_not_started",
@@ -638,17 +691,12 @@ export class StripeBillingService {
         );
       }
 
-      let sub = await this.stripe.subscriptions.retrieve(
-        storedBilling.data.stripeSubscriptionId,
-        { expand: ["latest_invoice", "pending_update", "schedule"] },
-      );
-      storedBilling = await this.reconcileSubscriptionInsideLock({
+      const { sub, storedBilling } = await this.retrieveAndReconcileInsideLock(
         lease,
-        accountId: account.id,
-        subscription: sub,
-        beforeBilling: storedBilling,
-        eventCreated: storedBilling.data.lastStripeEventCreated,
-      });
+        account.id,
+        previousBilling.data.stripeSubscriptionId,
+        previousBilling,
+      );
 
       const billing = storedBilling.data;
       if (
@@ -849,16 +897,12 @@ export class StripeBillingService {
               item.data.quoteId === input.quote_id,
           ),
         );
-        const sub = await this.stripe.subscriptions.retrieve(subscriptionId, {
-          expand: ["latest_invoice", "pending_update", "schedule"],
-        });
-        storedBilling = await this.reconcileSubscriptionInsideLock({
+        ({ storedBilling } = await this.retrieveAndReconcileInsideLock(
           lease,
-          accountId: account.id,
-          subscription: sub,
-          beforeBilling: storedBilling,
-          eventCreated: storedBilling.data.lastStripeEventCreated,
-        });
+          account.id,
+          subscriptionId,
+          storedBilling,
+        ));
         workspace = await this.store.getWorkspaceByAccountId(account.id);
         pendingSeats = await this.store.listPendingSeats(account.id);
         subscriptionId =
@@ -981,36 +1025,12 @@ export class StripeBillingService {
               nextScheduledQuantity = null;
             } else if (!sub.cancel_at_period_end) {
               const subItem = subscriptionItemOf(sub);
-              await this.stripe.subscriptionSchedules.update(
+              await this.updateSeatSchedule(
                 schedId,
-                {
-                  end_behavior: "release",
-                  proration_behavior: "none",
-                  phases: [
-                    {
-                      items: [
-                        {
-                          price: subItem.price.id,
-                          quantity: currentBilling.paidCapacity,
-                        },
-                      ],
-                      start_date: subItem.current_period_start,
-                      end_date: subItem.current_period_end,
-                      proration_behavior: "none",
-                    },
-                    {
-                      items: [{ price: subItem.price.id, quantity: newCount }],
-                      start_date: subItem.current_period_end,
-                      duration: {
-                        interval: subItem.price.recurring?.interval ?? "month",
-                        interval_count:
-                          subItem.price.recurring?.interval_count ?? 1,
-                      },
-                      proration_behavior: "none",
-                    },
-                  ],
-                },
-                { idempotencyKey: `${operationId}_sched` },
+                subItem,
+                currentBilling.paidCapacity,
+                newCount,
+                `${operationId}_sched`,
               );
               nextScheduleId = schedId;
               nextScheduledQuantity = newCount;
@@ -1115,9 +1135,7 @@ export class StripeBillingService {
         );
       }
 
-      let sub = await this.stripe.subscriptions.retrieve(subscriptionId, {
-        expand: ["latest_invoice", "pending_update", "schedule"],
-      });
+      const sub = await this.retrieveSubscription(subscriptionId);
       const subItem = subscriptionItemOf(sub);
       if (sub.status !== "active" && sub.status !== "trialing") {
         storedBilling = await this.reconcileSubscriptionInsideLock({
@@ -1125,7 +1143,6 @@ export class StripeBillingService {
           accountId: account.id,
           subscription: sub,
           beforeBilling: storedBilling,
-          eventCreated: storedBilling.data.lastStripeEventCreated,
         });
         throw new AccountError(
           409,
@@ -1151,7 +1168,6 @@ export class StripeBillingService {
           accountId: account.id,
           subscription: sub,
           beforeBilling: storedBilling,
-          eventCreated: storedBilling.data.lastStripeEventCreated,
         });
         throw new AccountError(
           409,
@@ -1235,16 +1251,12 @@ export class StripeBillingService {
       } catch (stripeError) {
         let reconciled = false;
         try {
-          const latestSub = await this.stripe.subscriptions.retrieve(sub.id, {
-            expand: ["latest_invoice", "pending_update", "schedule"],
-          });
-          await this.reconcileSubscriptionInsideLock({
+          await this.retrieveAndReconcileInsideLock(
             lease,
-            accountId: account.id,
-            subscription: latestSub,
-            beforeBilling: storedBilling,
-            eventCreated: storedBilling.data.lastStripeEventCreated,
-          });
+            account.id,
+            sub.id,
+            storedBilling,
+          );
           reconciled = true;
         } catch {
           /* Fall back to direct cleanup for definite client/card rejections */
@@ -1375,7 +1387,6 @@ export class StripeBillingService {
         accountId: account.id,
         subscription: updated,
         beforeBilling: storedBilling,
-        eventCreated: storedBilling.data.lastStripeEventCreated,
       });
       throw new AccountError(
         409,
@@ -1417,8 +1428,8 @@ export class StripeBillingService {
         );
       }
 
-      let storedBilling = await this.store.getBilling(account.id);
-      if (!storedBilling?.data.stripeSubscriptionId) {
+      const previousBilling = await this.store.getBilling(account.id);
+      if (!previousBilling?.data.stripeSubscriptionId) {
         throw new AccountError(
           409,
           "billing_not_started",
@@ -1426,17 +1437,13 @@ export class StripeBillingService {
         );
       }
 
-      const subscriptionId = storedBilling.data.stripeSubscriptionId;
-      const sub = await this.stripe.subscriptions.retrieve(subscriptionId, {
-        expand: ["latest_invoice", "pending_update", "schedule"],
-      });
-      storedBilling = await this.reconcileSubscriptionInsideLock({
+      const subscriptionId = previousBilling.data.stripeSubscriptionId;
+      const { sub, storedBilling } = await this.retrieveAndReconcileInsideLock(
         lease,
-        accountId: account.id,
-        subscription: sub,
-        beforeBilling: storedBilling,
-        eventCreated: storedBilling.data.lastStripeEventCreated,
-      });
+        account.id,
+        subscriptionId,
+        previousBilling,
+      );
 
       workspace = await this.store.getWorkspaceByAccountId(account.id);
       const pendingSeats = await this.store.listPendingSeats(account.id);
@@ -1504,31 +1511,12 @@ export class StripeBillingService {
                 { idempotencyKey: `${operationId}_create` },
               )
             ).id;
-          await this.stripe.subscriptionSchedules.update(
+          await this.updateSeatSchedule(
             scheduleId,
-            {
-              end_behavior: "release",
-              proration_behavior: "none",
-              phases: [
-                {
-                  items: [{ price: subItem.price.id, quantity: currentQty }],
-                  start_date: subItem.current_period_start,
-                  end_date: subItem.current_period_end,
-                  proration_behavior: "none",
-                },
-                {
-                  items: [{ price: subItem.price.id, quantity: nextQuantity }],
-                  start_date: subItem.current_period_end,
-                  duration: {
-                    interval: subItem.price.recurring?.interval ?? "month",
-                    interval_count:
-                      subItem.price.recurring?.interval_count ?? 1,
-                  },
-                  proration_behavior: "none",
-                },
-              ],
-            },
-            { idempotencyKey: `${operationId}_update` },
+            subItem,
+            currentQty,
+            nextQuantity,
+            `${operationId}_update`,
           );
           nextScheduleId = scheduleId;
           nextScheduledQuantity = nextQuantity;
@@ -1647,9 +1635,8 @@ export class StripeBillingService {
         lease,
       );
 
-      let sub = await this.stripe.subscriptions.retrieve(
+      let sub = await this.retrieveSubscription(
         storedBilling.data.stripeSubscriptionId,
-        { expand: ["latest_invoice", "pending_update", "schedule"] },
       );
       const schedId = scheduleIdOf(sub.schedule);
       if (cancelAtPeriodEnd && schedId) {
@@ -1675,40 +1662,14 @@ export class StripeBillingService {
             { from_subscription: sub.id },
             { idempotencyKey: `${operationId}_sc_create` },
           );
-          await this.stripe.subscriptionSchedules.update(
+          await this.updateSeatSchedule(
             created.id,
-            {
-              end_behavior: "release",
-              proration_behavior: "none",
-              phases: [
-                {
-                  items: [{ price: subItem.price.id, quantity: currentQty }],
-                  start_date: subItem.current_period_start,
-                  end_date: subItem.current_period_end,
-                  proration_behavior: "none",
-                },
-                {
-                  items: [
-                    {
-                      price: subItem.price.id,
-                      quantity: workspace.github.length,
-                    },
-                  ],
-                  start_date: subItem.current_period_end,
-                  duration: {
-                    interval: subItem.price.recurring?.interval ?? "month",
-                    interval_count:
-                      subItem.price.recurring?.interval_count ?? 1,
-                  },
-                  proration_behavior: "none",
-                },
-              ],
-            },
-            { idempotencyKey: `${operationId}_sc_update` },
+            subItem,
+            currentQty,
+            workspace.github.length,
+            `${operationId}_sc_update`,
           );
-          sub = await this.stripe.subscriptions.retrieve(sub.id, {
-            expand: ["latest_invoice", "pending_update", "schedule"],
-          });
+          sub = await this.retrieveSubscription(sub.id);
         }
       }
 
@@ -1717,7 +1678,6 @@ export class StripeBillingService {
         accountId: account.id,
         subscription: sub,
         beforeBilling: storedBilling,
-        eventCreated: storedBilling.data.lastStripeEventCreated,
       });
 
       await this.store.saveOperation(
@@ -1758,38 +1718,24 @@ export class StripeBillingService {
     const storedBilling = await this.store.getBilling(accountId);
     if (!storedBilling) return;
 
-    let sub: Stripe.Subscription | null = null;
-    if (storedBilling.data.stripeSubscriptionId) {
-      sub = await this.stripe.subscriptions.retrieve(
-        storedBilling.data.stripeSubscriptionId,
-        { expand: ["latest_invoice", "pending_update", "schedule"] },
-      );
-      if (
+    const { stripeSubscriptionId, stripeCustomerId } = storedBilling.data;
+    let sub = stripeSubscriptionId
+      ? await this.retrieveSubscription(stripeSubscriptionId)
+      : null;
+    if (
+      stripeCustomerId &&
+      (!sub ||
         !ACTIVE_OR_RECOVERABLE_STATUSES.has(
           sub.status as BillingSubscriptionStatus,
-        ) &&
-        storedBilling.data.stripeCustomerId
-      ) {
-        const listed = await this.stripe.subscriptions.list({
-          customer: storedBilling.data.stripeCustomerId,
-          status: "all",
-          limit: 10,
-          expand: [
-            "data.latest_invoice",
-            "data.pending_update",
-            "data.schedule",
-          ],
-        });
-        sub = selectCanonicalSubscription(listed.data) ?? sub;
-      }
-    } else if (storedBilling.data.stripeCustomerId) {
+        ))
+    ) {
       const listed = await this.stripe.subscriptions.list({
-        customer: storedBilling.data.stripeCustomerId,
+        customer: stripeCustomerId,
         status: "all",
         limit: 10,
         expand: ["data.latest_invoice", "data.pending_update", "data.schedule"],
       });
-      sub = selectCanonicalSubscription(listed.data);
+      sub = selectCanonicalSubscription(listed.data) ?? sub;
     }
 
     if (!sub) {
@@ -1811,7 +1757,7 @@ export class StripeBillingService {
       accountId,
       subscription: sub,
       beforeBilling: storedBilling,
-      eventCreated: eventCreated ?? storedBilling.data.lastStripeEventCreated,
+      eventCreated,
     });
   }
 
@@ -1820,7 +1766,7 @@ export class StripeBillingService {
     accountId: string;
     subscription: Stripe.Subscription;
     beforeBilling: Stored<AccountBillingRecord> | null;
-    eventCreated: number;
+    eventCreated?: number;
   }): Promise<Stored<AccountBillingRecord>> {
     const nowMs = this.now();
     const prev =
@@ -2049,7 +1995,7 @@ export class StripeBillingService {
       recoveryEndsAt,
       lastStripeEventCreated: Math.max(
         prev.lastStripeEventCreated,
-        params.eventCreated,
+        params.eventCreated ?? prev.lastStripeEventCreated,
       ),
       lastReconciledAt: nowMs,
       staleReason: null,

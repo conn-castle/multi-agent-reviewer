@@ -3,7 +3,6 @@ package prepare
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -95,24 +94,6 @@ func ParseRepository(value string) (owner, name string, err error) {
 		return "", "", failure.New("repository name is invalid")
 	}
 	return owner, name, nil
-}
-
-// RequireGitHubAuth fails closed when gh is missing or unauthenticated.
-func RequireGitHubAuth(ctx context.Context, run Runner) error {
-	if run == nil {
-		run = hostRunner
-	}
-	if _, err := exec.LookPath("gh"); err != nil {
-		return failure.New("gh is not installed")
-	}
-	_, err := run(ctx, "gh", []string{"auth", "status"}, RunOpts{Env: githubcli.Env()})
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return failure.New("GitHub authentication is required")
-	}
-	return nil
 }
 
 // Prepare resolves, materializes, sanitizes, and manifests one PR snapshot.

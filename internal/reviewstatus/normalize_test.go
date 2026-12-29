@@ -63,7 +63,7 @@ func TestBranchNormalizationResultIsDerivedFromArtifacts(t *testing.T) {
 		{"branch status reads the manifest before document revalidation", func(h *harness) {
 			h.provider(0, "success")
 			normalized := h.normalization(0, nil)
-			doc, err := manifests.DecodeNormalizeResult(h.objects[normalized.ManifestPath])
+			doc, err := testevidence.ReadGzip[manifests.NormalizeResult](h.objects[normalized.ManifestPath])
 			if err != nil {
 				h.t.Fatal(err)
 			}
@@ -117,7 +117,7 @@ func TestBranchNormalizationResultIsDerivedFromArtifacts(t *testing.T) {
 			raw, recorded := h.store.objects[normalizationKey("codex")]
 			if tc.name == "launch failure" {
 				raw = h.store.objects["runs/"+runID+"/"+manifests.NormalizeResultPath("codex", normID)]
-				doc, err := manifests.DecodeNormalizeResult(raw)
+				doc, err := manifests.ReadNormalizeResult(bytes.NewReader(raw))
 				m := doc.Manifest
 				if err != nil || m.RecordedBy != "orchestration" || m.Classification != string(reviewer.LaunchFailed) {
 					t.Fatalf("launch failure not recorded: %v %s", err, raw)

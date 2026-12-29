@@ -260,15 +260,6 @@ func registrationUnknown(err error) bool {
 			response.HTTPStatusCode() >= 500 || response.HTTPStatusCode() == http.StatusRequestTimeout)
 }
 
-// RegisterTask persists a deterministic request before ECS receives it. The
-// task can prove its own identity even if the caller loses the launch response.
-func (s Store) RegisterTask(ctx context.Context, request *ecs.RunTaskInput) (Writer, error) {
-	w, e := taskWriter(request)
-	if e != nil {
-		return w, e
-	}
-	return w, s.Ensure(ctx, w, true)
-}
 func taskWriter(request *ecs.RunTaskInput) (Writer, error) {
 	token, cluster, definition := aws.ToString(request.ClientToken), aws.ToString(request.Cluster), aws.ToString(request.TaskDefinition)
 	if len(token) < 36 || cluster == "" || definition == "" {
@@ -303,12 +294,17 @@ func taskWriter(request *ecs.RunTaskInput) (Writer, error) {
 // VerifyTask verifies a retained request without an expiry. Only AWS showing
 // the task no longer running, rather than a caller lease, removes this writer.
 func (s Store) VerifyTask(ctx context.Context, id, arn string) error {
+	_, err := s.verifiedTask(ctx, id, arn)
+	return err
+}
+
+func (s Store) verifiedTask(ctx context.Context, id, arn string) (Writer, error) {
 	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + id), ConsistentRead: aws.Bool(true)})
 	if e != nil {
-		return e
+		return Writer{}, e
 	}
 	if out == nil {
-		return errors.New("native task ownership response is empty")
+		return Writer{}, errors.New("native task ownership response is empty")
 	}
 	read := func(k string) string {
 		v, _ := out.Item[k].(*types.AttributeValueMemberS)
@@ -318,19 +314,20 @@ func (s Store) VerifyTask(ctx context.Context, id, arn string) error {
 		return v.Value
 	}
 	if read("launch_state") == "rejected" || read("launch_state") == "finished" {
-		return refusal("native task launch was authoritatively rejected")
+		return Writer{}, refusal("native task launch was authoritatively rejected")
 	}
-	if read("kind") != "ecs-request" || read("token") == "" || read("definition") == "" {
-		return refusal("native task has no durable launch request")
+	w := Writer{Kind: read("kind"), Token: read("token"), Native: read("native"), Definition: read("definition")}
+	if w.Kind != "ecs-request" || w.Token == "" || w.Definition == "" {
+		return Writer{}, refusal("native task has no durable launch request")
 	}
 	if arn != "" {
 		// The native task independently verifies its ECS identity at entry. A
 		// response-less start remains safely discoverable by token during drain.
 		if !strings.HasPrefix(arn, "arn:aws:ecs:") || !strings.Contains(arn, ":task/") {
-			return errors.New("native task identity is invalid")
+			return Writer{}, errors.New("native task identity is invalid")
 		}
 	}
-	return nil
+	return w, nil
 }
 
 type TaskAPI interface {
@@ -351,28 +348,14 @@ func (s Store) AuthorizeTask(ctx context.Context, api TaskAPI, parent, id, arn s
 	if parent != "" {
 		return s.VerifyParent(ctx, parent)
 	}
-	if e := s.VerifyTask(ctx, id, arn); e != nil {
-		return e
-	}
-	out, e := s.API.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(s.Table), Key: Key("writer/" + id), ConsistentRead: aws.Bool(true)})
+	w, e := s.verifiedTask(ctx, id, arn)
 	if e != nil {
 		return e
 	}
-	if out == nil {
-		return errors.New("native launch request is unavailable")
-	}
-	read := func(k string) string {
-		v, _ := out.Item[k].(*types.AttributeValueMemberS)
-		if v == nil {
-			return ""
-		}
-		return v.Value
-	}
-	token, cluster, definition := read("token"), read("native"), read("definition")
-	if len(token) < 36 || arn == "" {
+	if len(w.Token) < 36 || arn == "" {
 		return errors.New("native task identity is unavailable")
 	}
-	native, e := api.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(cluster), Tasks: []string{arn}})
+	native, e := api.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(w.Native), Tasks: []string{arn}})
 	if e != nil {
 		return e
 	}
@@ -380,7 +363,7 @@ func (s Store) AuthorizeTask(ctx context.Context, api TaskAPI, parent, id, arn s
 		return errors.New("native task identity cannot be verified")
 	}
 	task := native.Tasks[0]
-	if aws.ToString(task.TaskArn) != arn || aws.ToString(task.StartedBy) != token[:36] || aws.ToString(task.TaskDefinitionArn) != definition || aws.ToString(task.LastStatus) == "STOPPED" {
+	if aws.ToString(task.TaskArn) != arn || aws.ToString(task.StartedBy) != w.Token[:36] || aws.ToString(task.TaskDefinitionArn) != w.Definition || aws.ToString(task.LastStatus) == "STOPPED" {
 		return errors.New("native task does not match its retained launch request")
 	}
 	return s.TaskLaunched(ctx, id, arn)

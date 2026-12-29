@@ -1,15 +1,17 @@
+import { awsOptions, memoizeDynamo } from "./aws-clients.ts";
 import {
   authenticatedPublicProfile,
   profileCredentials,
   ProfileError,
 } from "./github-public.ts";
 import {
-  DynamoDBClient,
-  GetItemCommand,
+  type DynamoDBClient,
   TransactWriteItemsCommand,
 } from "@aws-sdk/client-dynamodb";
 import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { getItem, key, conditionalCancellation } from "./dynamodb.ts";
+import { versionCondition, versionedItem } from "./versioned-store.ts";
 import { LicenseStore } from "./license-store.ts";
 import { statusCredentialChange } from "./installation-status.ts";
 import { renewalVerifierChange } from "./download-renewal.ts";
@@ -30,14 +32,11 @@ import type {
   ReleaseArtifact,
 } from "./installation-downloads.ts";
 
-let awsClients:
-  | {
-      key: string;
-      db: DynamoDBClient;
-      s3: S3Client;
-      artifactS3: S3Client;
-    }
-  | undefined;
+const downloadClients = memoizeDynamo<{
+  db: DynamoDBClient;
+  s3: S3Client;
+  artifactS3: S3Client;
+}>();
 
 let cachedStore:
   | {
@@ -47,27 +46,16 @@ let cachedStore:
   | undefined;
 
 function clients(region: string) {
-  const key = JSON.stringify([
+  return downloadClients(
     region,
-    process.env.AWS_ENDPOINT_URL ?? "",
-    process.env.AWS_ENDPOINT_URL_DYNAMODB ?? "",
     process.env.AWS_ENDPOINT_URL_S3 ?? "",
-  ]);
-  if (!awsClients || awsClients.key !== key) {
-    const options = {
-      region,
-      maxAttempts: 2,
-      requestHandler: { connectionTimeout: 2000, requestTimeout: 5000 },
-    };
-    awsClients = {
-      key,
-      db: new DynamoDBClient(options),
-      s3: new S3Client(options),
+    (db) => ({
+      db,
+      s3: new S3Client(awsOptions(region)),
       // The publisher stack, and so its artifacts bucket, is only in us-east-1.
-      artifactS3: new S3Client({ ...options, region: "us-east-1" }),
-    };
-  }
-  return awsClients;
+      artifactS3: new S3Client(awsOptions("us-east-1")),
+    }),
+  );
 }
 
 function catalogArtifact({ url, sha256, bytes }: CatalogArtifact) {
@@ -86,7 +74,7 @@ export function installationLicenseStore(): LicenseStore {
   const aws = clients(region);
   const key = JSON.stringify([aws.key, table]);
   if (!cachedStore || cachedStore.key !== key) {
-    cachedStore = { key, store: new LicenseStore(aws.db, table) };
+    cachedStore = { key, store: new LicenseStore(aws.value.db, table) };
   }
   return cachedStore.store;
 }
@@ -99,7 +87,7 @@ export function installationDownloads(): DownloadDependencies {
     installationBucket = process.env.MAR_INSTALLATION_BUCKET;
   if (!region || !table)
     throw new Error("Installation download storage is not configured.");
-  const { db, s3, artifactS3 } = clients(region);
+  const { db, s3, artifactS3 } = clients(region).value;
   const store = installationLicenseStore();
   const bucketOf = (artifact: ReleaseArtifact) =>
     artifact.version ? installationBucket : artifactBucket;
@@ -143,12 +131,8 @@ export function installationDownloads(): DownloadDependencies {
     },
     async owner() {
       // Loaded on use: this module is also imported outside Next requests.
-      const { requestAuthenticationReady } =
-        await import("./request-authentication.ts");
-      if (!(await requestAuthenticationReady()))
-        throw new Error("Website authentication is unavailable.");
-      const { auth } = await import("@clerk/nextjs/server");
-      return (await auth()).userId;
+      const { requestOwner } = await import("./api-auth.ts");
+      return requestOwner();
     },
     async account(owner) {
       return accountStore().ownerAccount(owner);
@@ -208,6 +192,15 @@ export function installationDownloads(): DownloadDependencies {
       const awsAccount = grant.selection?.awsAccountId;
       const statusKey = statusCredentialChange(hash, grant);
       const renewalKey = renewalVerifierChange(hash, grant);
+      const accountPk = `account/${grant.account}`;
+      const membership = { installation: grant.installation };
+      const create = (pk: string, sk: string, data: unknown) => ({
+        Put: {
+          TableName: table,
+          Item: versionedItem(pk, sk, data, null),
+          ...versionCondition(null),
+        },
+      });
       try {
         await db.send(
           new TransactWriteItemsCommand({
@@ -217,49 +210,31 @@ export function installationDownloads(): DownloadDependencies {
                     {
                       Put: {
                         TableName: table,
-                        Item: {
-                          pk: { S: `account/${grant.account}` },
-                          sk: { S: `aws-account/${awsAccount}` },
-                          version: { N: "0" },
-                          data: {
-                            S: JSON.stringify({
-                              installation: grant.installation,
-                            }),
-                          },
-                        },
+                        Item: versionedItem(
+                          accountPk,
+                          `aws-account/${awsAccount}`,
+                          membership,
+                          null,
+                        ),
                         ConditionExpression:
                           "attribute_not_exists(pk) OR #data = :same",
                         ExpressionAttributeNames: { "#data": "data" },
                         ExpressionAttributeValues: {
-                          ":same": {
-                            S: JSON.stringify({
-                              installation: grant.installation,
-                            }),
-                          },
+                          ":same": { S: JSON.stringify(membership) },
                         },
                       },
                     },
                   ]
                 : []),
               // Status-only and renewal-proof verifiers for this launch grant.
-              ...[statusKey, renewalKey].map((key) => ({
-                Put: {
-                  TableName: table,
-                  Item: {
-                    pk: { S: key.pk },
-                    sk: { S: key.sk },
-                    version: { N: "0" },
-                    data: { S: JSON.stringify(key.data) },
-                  },
-                  ConditionExpression: "attribute_not_exists(pk)",
-                },
-              })),
+              ...[statusKey, renewalKey].map(({ pk, sk, data }) =>
+                create(pk, sk, data),
+              ),
               {
                 Put: {
                   TableName: table,
                   Item: {
-                    pk: { S: `installation-download/${hash}` },
-                    sk: { S: "grant" },
+                    ...key(`installation-download/${hash}`, "grant"),
                     data: { S: JSON.stringify(downloadGrant) },
                     expiresAt: { N: String(grant.expiresAt) },
                   },
@@ -271,69 +246,41 @@ export function installationDownloads(): DownloadDependencies {
                     {
                       ConditionCheck: {
                         TableName: table,
-                        Key: { pk: { S: existing.pk }, sk: { S: existing.sk } },
-                        ConditionExpression: "version = :version",
-                        ExpressionAttributeValues: {
-                          ":version": { N: String(existing.version) },
-                        },
+                        Key: key(existing.pk, existing.sk),
+                        ...versionCondition(existing),
                       },
                     },
                   ]
                 : [
-                    // Persist the canonical installation declaration and membership in
-                    // the same transaction as the launch authorization. No browser-only state.
-                    {
-                      Put: {
-                        TableName: table,
-                        Item: {
-                          pk: { S: `installation/${grant.installation}` },
-                          sk: { S: "value" },
-                          version: { N: "0" },
-                          data: {
-                            S: JSON.stringify({
-                              id: grant.installation,
-                              account: grant.account,
-                              owner: grant.owner,
-                              label: "",
-                              use: grant.use,
-                              release: grant.release,
-                              createdAt: grant.requestedAt,
-                              ...(grant.selection
-                                ? { selection: grant.selection }
-                                : {}),
-                              status: "unlinked",
-                            }),
-                          },
-                        },
-                        ConditionExpression: "attribute_not_exists(pk)",
-                      },
-                    },
-                    {
-                      Put: {
-                        TableName: table,
-                        Item: {
-                          pk: { S: `account/${grant.account}` },
-                          sk: { S: `installation/${grant.installation}` },
-                          version: { N: "0" },
-                          data: {
-                            S: JSON.stringify({
-                              installation: grant.installation,
-                            }),
-                          },
-                        },
-                        ConditionExpression: "attribute_not_exists(pk)",
-                      },
-                    },
+                    // Persist the canonical installation and membership with the launch authorization.
+                    create(`installation/${grant.installation}`, "value", {
+                      id: grant.installation,
+                      account: grant.account,
+                      owner: grant.owner,
+                      label: "",
+                      use: grant.use,
+                      release: grant.release,
+                      createdAt: grant.requestedAt,
+                      ...(grant.selection
+                        ? { selection: grant.selection }
+                        : {}),
+                      status: "unlinked",
+                    }),
+                    create(
+                      accountPk,
+                      `installation/${grant.installation}`,
+                      membership,
+                    ),
                   ]),
               // The temporary bearer and its hash are not part of this ledger.
               {
                 Put: {
                   TableName: table,
                   Item: {
-                    pk: { S: `account/${grant.account}` },
-                    sk: {
-                      S: `download/${grant.requestedAt}/${crypto.randomUUID()}`,
-                    },
+                    ...key(
+                      accountPk,
+                      `download/${grant.requestedAt}/${crypto.randomUUID()}`,
+                    ),
                     account: { S: grant.account },
                     installation: { S: grant.installation },
                     release: { S: grant.release.release_id },
@@ -346,16 +293,7 @@ export function installationDownloads(): DownloadDependencies {
           }),
         );
       } catch (error) {
-        if (
-          awsAccount &&
-          error instanceof Error &&
-          error.name === "TransactionCanceledException" &&
-          (
-            error as Error & { CancellationReasons?: { Code?: string }[] }
-          ).CancellationReasons?.some(
-            (reason) => reason.Code === "ConditionalCheckFailed",
-          )
-        ) {
+        if (awsAccount && conditionalCancellation(error)) {
           const saved = await store.get<{
             installation: string;
           }>(`account/${grant.account}`, `aws-account/${awsAccount}`);
@@ -366,18 +304,14 @@ export function installationDownloads(): DownloadDependencies {
       }
     },
     async load(hash) {
-      const result = await db.send(
-        new GetItemCommand({
-          TableName: table,
-          Key: {
-            pk: { S: `installation-download/${hash}` },
-            sk: { S: "grant" },
-          },
-          ConsistentRead: true,
-        }),
+      const item = await getItem(
+        db,
+        table,
+        `installation-download/${hash}`,
+        "grant",
       );
-      if (!result.Item?.data?.S) return null;
-      const grant = JSON.parse(result.Item.data.S) as DownloadAuthorization;
+      if (!item?.data?.S) return null;
+      const grant = JSON.parse(item.data.S) as DownloadAuthorization;
       const installation = await store.get<
         import("./licensing.ts").Installation
       >(`installation/${grant.installation}`);

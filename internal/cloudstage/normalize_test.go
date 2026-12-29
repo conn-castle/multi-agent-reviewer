@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"os"
@@ -117,7 +118,7 @@ func normalizationManifest(t *testing.T, store *memStore, key string) (manifests
 	if !ok {
 		return manifests.NormalizationAttempt{Agent: "codex"}, false
 	}
-	result, err := manifests.DecodeNormalizeResult(raw)
+	result, err := manifests.ReadNormalizeResult(bytes.NewReader(raw))
 	if err != nil {
 		t.Fatalf("Normalize manifest is invalid: %v", err)
 	}
@@ -131,7 +132,7 @@ func consolidationManifest(t *testing.T, store *memStore) manifests.Consolidatio
 
 func storedConsolidate(t *testing.T, store *memStore) manifests.ConsolidateResult {
 	t.Helper()
-	m, err := manifests.DecodeConsolidateResult(store.objects["runs/"+fixtureRunID+"/"+manifests.ConsolidateResultPath(fixtureNorm)])
+	m, err := testevidence.ReadGzip[manifests.ConsolidateResult](store.objects["runs/"+fixtureRunID+"/"+manifests.ConsolidateResultPath(fixtureNorm)])
 	if err != nil {
 		t.Fatalf("normalization manifest is invalid: %v", err)
 	}
@@ -186,7 +187,7 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 			t.Fatalf("Consolidate did not link Normalize for %s", p.ReviewerKey())
 		}
 	}
-	published, err := findings.Revalidate(storedConsolidate(t, store).Output)
+	published, err := findings.RevalidateAttempt(storedConsolidate(t, store).Output, findings.Attribution{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +269,7 @@ func TestNormalizeSkipsFailedNativeWithoutWriting(t *testing.T) {
 	if err != nil || out.Classification != string(reviewer.Success) {
 		t.Fatalf("normalize: %+v %v", out, err)
 	}
-	published, err := findings.Revalidate(storedConsolidate(t, store).Output)
+	published, err := findings.RevalidateAttempt(storedConsolidate(t, store).Output, findings.Attribution{})
 	if err != nil || !strings.Contains(published.OverallMarkdown, "1 of 2 reviewers completed") || !strings.Contains(published.OverallMarkdown, "unavailable") {
 		t.Fatalf("published=%+v err=%v", published, err)
 	}

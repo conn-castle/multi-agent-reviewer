@@ -228,71 +228,32 @@ func RequestFromEnv() ([]byte, error) {
 	return []byte(raw), nil
 }
 
-func DecodePrepare(raw []byte) (PrepareRequest, error) {
-	var req PrepareRequest
+func decodeRequest[T any](raw []byte, validate func(T) error) (T, error) {
+	var req, zero T
 	if err := LoadRequest(raw, &req); err != nil {
-		return PrepareRequest{}, err
+		return zero, err
 	}
-	if err := validatePrepare(req); err != nil {
-		return PrepareRequest{}, err
+	if err := validate(req); err != nil {
+		return zero, err
 	}
 	return req, nil
 }
 
-func DecodeReview(raw []byte) (ReviewRequest, error) {
-	var req ReviewRequest
-	if err := LoadRequest(raw, &req); err != nil {
-		return ReviewRequest{}, err
-	}
-	if err := validateReview(req); err != nil {
-		return ReviewRequest{}, err
-	}
-	return req, nil
-}
+func DecodePrepare(raw []byte) (PrepareRequest, error) { return decodeRequest(raw, validatePrepare) }
+
+func DecodeReview(raw []byte) (ReviewRequest, error) { return decodeRequest(raw, validateReview) }
 
 func DecodeNormalize(raw []byte) (NormalizeRequest, error) {
-	var req NormalizeRequest
-	if err := LoadRequest(raw, &req); err != nil {
-		return NormalizeRequest{}, err
-	}
-	if err := validateNormalize(req); err != nil {
-		return NormalizeRequest{}, err
-	}
-	return req, nil
+	return decodeRequest(raw, validateNormalize)
 }
 
 func DecodeConsolidate(raw []byte) (ConsolidateRequest, error) {
-	var req ConsolidateRequest
-	if err := LoadRequest(raw, &req); err != nil {
-		return ConsolidateRequest{}, err
-	}
-	if err := validateConsolidate(req); err != nil {
-		return ConsolidateRequest{}, err
-	}
-	return req, nil
+	return decodeRequest(raw, validateConsolidate)
 }
 
-func DecodePublish(raw []byte) (PublishRequest, error) {
-	var req PublishRequest
-	if err := LoadRequest(raw, &req); err != nil {
-		return PublishRequest{}, err
-	}
-	if err := validatePublish(req); err != nil {
-		return PublishRequest{}, err
-	}
-	return req, nil
-}
+func DecodePublish(raw []byte) (PublishRequest, error) { return decodeRequest(raw, validatePublish) }
 
-func DecodeAuth(raw []byte) (AuthRequest, error) {
-	var req AuthRequest
-	if err := LoadRequest(raw, &req); err != nil {
-		return AuthRequest{}, err
-	}
-	if err := validateAuth(req); err != nil {
-		return AuthRequest{}, err
-	}
-	return req, nil
-}
+func DecodeAuth(raw []byte) (AuthRequest, error) { return decodeRequest(raw, validateAuth) }
 
 func validatePrepare(req PrepareRequest) error {
 	if req.StageAgents != nil {
@@ -405,19 +366,13 @@ func validatePublish(req PublishRequest) error {
 	if _, err := req.generation(); err != nil {
 		return err
 	}
-	if req.StoredInput != nil {
-		return validateStoredRequest(req.RunID, req.Bucket, req.StoredInput, len(req.Providers) == 0)
-	}
-	if !artifacts.ValidID(req.RunID) || !artifacts.ValidID(req.ConsolidationAttemptID) {
-		return failure.New("attempt identity is invalid")
-	}
-	if !artifacts.ValidBucket(req.Bucket) {
-		return failure.New("S3 bucket name is invalid")
-	}
-	if err := validateProviderWork(req.Providers); err != nil {
-		return err
-	}
-	return requireFixtureMode(req.Fixture, req.SkipGitHub, providerProductOutcome(req.Providers))
+	return validateConsolidate(req.consolidationRequest())
+}
+
+func (r PublishRequest) consolidationRequest() ConsolidateRequest {
+	return ConsolidateRequest{RunID: r.RunID, Bucket: r.Bucket, Repository: r.Repository, PullNumber: r.PullNumber,
+		ConsolidationAttemptID: r.ConsolidationAttemptID, Providers: r.Providers, Fixture: r.Fixture, SkipGitHub: r.SkipGitHub,
+		StoredInput: r.StoredInput, StoredInputPath: r.StoredInputPath, Recovery: r.Recovery}
 }
 
 func validateAuth(req AuthRequest) error {

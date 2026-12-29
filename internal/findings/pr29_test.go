@@ -452,7 +452,7 @@ func TestPR29AuditedNormalizationAndConsolidation(t *testing.T) {
 				if !strings.HasPrefix(review.OverallMarkdown, wantLead+"\n\n") {
 					t.Fatalf("host summary: %.200s", review.OverallMarkdown)
 				}
-				payload, err := publish.Render("pr29"+run, strings.Repeat("a", 40), review)
+				payload, err := publish.RenderAttempt("pr29"+run, strings.Repeat("a", 40), findings.Attribution{}, review)
 				if err != nil {
 					t.Fatal(err)
 				}

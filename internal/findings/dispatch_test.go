@@ -30,7 +30,7 @@ import (
 func TestDispatchProjectPreservesExpiredContext(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	err := prepareDispatchProject(ctx, reviewer.ProcessSpec{Dir: t.TempDir()})
+	err := prepareAgentDispatchProject(ctx, reviewer.ProcessSpec{Dir: t.TempDir()}, reviewer.Codex)
 	if !errors.Is(err, context.DeadlineExceeded) || reviewer.Classify(err) != reviewer.TimedOut {
 		t.Fatalf("workspace deadline was masked as launch failure: %v", err)
 	}
@@ -602,7 +602,7 @@ func TestDispatchUsageLimitRequiresTerminalProviderReason(t *testing.T) {
 		{"not failed", "cancelled", "codex exited with code 1; `al dispatch` exiting 70; last provider error: " + quota, reviewer.NativeFailed},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := reviewer.Classify(dispatchFailure(dispatchObservation{State: test.state, Error: test.err})); got != test.want {
+			if got := reviewer.Classify(dispatchFailureForAgent(reviewer.Codex, dispatchObservation{State: test.state, Error: test.err})); got != test.want {
 				t.Fatalf("class=%s want %s", got, test.want)
 			}
 		})
