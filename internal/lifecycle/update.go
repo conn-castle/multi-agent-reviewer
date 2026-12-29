@@ -25,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfnt "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
@@ -78,7 +79,7 @@ type controlStore interface {
 }
 
 type StackAPI interface {
-	DescribeStacks(context.Context, *cloudformation.DescribeStacksInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error)
+	cfnstack.Reader
 	CreateChangeSet(context.Context, *cloudformation.CreateChangeSetInput, ...func(*cloudformation.Options)) (*cloudformation.CreateChangeSetOutput, error)
 	DescribeChangeSet(context.Context, *cloudformation.DescribeChangeSetInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeChangeSetOutput, error)
 	ExecuteChangeSet(context.Context, *cloudformation.ExecuteChangeSetInput, ...func(*cloudformation.Options)) (*cloudformation.ExecuteChangeSetOutput, error)
@@ -471,7 +472,8 @@ func (u Updater) prepare(ctx context.Context, st, next State) (StepOutput, error
 	if e != nil {
 		return StepOutput{}, e
 	}
-	repository, bucket := outputs(assets)["RepositoryUri"], outputs(assets)["Bucket"]
+	assetOutputs := cfnstack.Outputs(assets)
+	repository, bucket := assetOutputs["RepositoryUri"], assetOutputs["Bucket"]
 	if repository == "" || bucket == "" {
 		return StepOutput{}, errors.New("the MarAssets stack has no RepositoryUri or Bucket output")
 	}
@@ -902,7 +904,7 @@ func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) 
 			slog.InfoContext(applyCtx, "stack_apply_receipt", "operation", "apply_change_set", "outcome", "accepted")
 			u.wakeHistory(ctx)
 		case ct.ExecutionStatusExecuteComplete:
-			out, e := u.Stacks.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(c.Stack)})
+			out, e := cfnstack.Describe(ctx, u.Stacks, c.Stack)
 			if e != nil && temporary(e) {
 				return again(e)
 			}
@@ -914,7 +916,7 @@ func (u Updater) apply(ctx context.Context, st, next State) (StepOutput, error) 
 				break
 			}
 			// A rolled-back change set failed, whatever ReleaseID remains.
-			if release := parameter(stack, "ReleaseID"); stack.StackStatus != ct.StackStatusUpdateComplete || release != o.Target.BundleID {
+			if release := cfnstack.Parameter(stack, "ReleaseID"); stack.StackStatus != ct.StackStatusUpdateComplete || release != o.Target.BundleID {
 				return StepOutput{}, fmt.Errorf("CloudFormation did not update %s: it is %s at release %s. Inspect that stack's events in CloudFormation for the cause", c.Stack, stack.StackStatus, release)
 			}
 			o.Changes[i].State = "updated"
@@ -960,7 +962,7 @@ func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *O
 	if err != nil {
 		return err
 	}
-	appOutputs := outputs(application)
+	appOutputs := cfnstack.Outputs(application)
 	o.SchemaReceipt = appOutputs["LifecycleSchemaReceipt"]
 	assetsRole := appOutputs["AssetsDeploymentRoleArn"]
 	if assetsRole == "" {
@@ -982,7 +984,7 @@ func (u Updater) plan(ctx context.Context, bundle install.Bundle, st State, o *O
 	}{
 		{assets, "assets", assetsRole, bundle.AssetsTemplate, nil},
 		{application, "application", u.DeploymentRole, bundle.ApplicationTemplate, artifacts},
-		{lifecycle, "lifecycle", u.DeploymentRole, bundle.LifecycleTemplate, map[string]string{"ControllerDigest": o.Target.ControllerDigest, "ArtifactsBucket": outputs(assets)["Bucket"]}},
+		{lifecycle, "lifecycle", u.DeploymentRole, bundle.LifecycleTemplate, map[string]string{"ControllerDigest": o.Target.ControllerDigest, "ArtifactsBucket": cfnstack.Outputs(assets)["Bucket"]}},
 	}
 	for _, p := range plans {
 		if !slices.Contains(names, p.name) {
@@ -1486,7 +1488,7 @@ func (u Updater) stacksAt(ctx context.Context, b Binding, release string) (stack
 		if strings.HasSuffix(string(stack.StackStatus), "_IN_PROGRESS") {
 			settled = false
 		}
-		if slices.Contains(stable, stack.StackStatus) && parameter(stack, "ReleaseID") == release {
+		if slices.Contains(stable, stack.StackStatus) && cfnstack.Parameter(stack, "ReleaseID") == release {
 			atRelease = append(atRelease, aws.ToString(stack.StackName))
 		}
 	}
@@ -1665,36 +1667,19 @@ func unwrapError(in *StepError) *StepError {
 }
 
 func (u Updater) stack(ctx context.Context, name string) (*ct.Stack, error) {
-	out, e := u.Stacks.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(name)})
+	out, e := cfnstack.Describe(ctx, u.Stacks, name)
 	return stackFrom(name, out, e)
 }
 
 // stackFrom is DescribeStacks' answer for one stack, as page text.
-func stackFrom(name string, out *cloudformation.DescribeStacksOutput, e error) (*ct.Stack, error) {
+func stackFrom(name string, stack *ct.Stack, e error) (*ct.Stack, error) {
 	if e != nil {
 		return nil, fmt.Errorf("could not read stack %s: %s", name, SafeDiagnostic(e))
 	}
-	if out == nil || len(out.Stacks) != 1 {
+	if stack == nil {
 		return nil, fmt.Errorf("stack %s was not found", name)
 	}
-	return &out.Stacks[0], nil
-}
-
-func outputs(stack *ct.Stack) map[string]string {
-	values := map[string]string{}
-	for _, o := range stack.Outputs {
-		values[aws.ToString(o.OutputKey)] = aws.ToString(o.OutputValue)
-	}
-	return values
-}
-
-func parameter(stack *ct.Stack, key string) string {
-	for _, p := range stack.Parameters {
-		if aws.ToString(p.ParameterKey) == key {
-			return aws.ToString(p.ParameterValue)
-		}
-	}
-	return ""
+	return stack, nil
 }
 
 type Executions interface {

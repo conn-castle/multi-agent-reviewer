@@ -23,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
@@ -73,7 +74,7 @@ type ConnectParameters interface {
 }
 
 type CloudFormation interface {
-	DescribeStacks(context.Context, *cloudformation.DescribeStacksInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error)
+	cfnstack.Reader
 	UpdateStack(context.Context, *cloudformation.UpdateStackInput, ...func(*cloudformation.Options)) (*cloudformation.UpdateStackOutput, error)
 }
 
@@ -110,7 +111,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 	if err != nil {
 		return err
 	}
-	managementURL, webhookURL := stackOutput(stack, "ManagementUrl"), stackOutput(stack, "WebhookUrl")
+	managementURL, webhookURL := cfnstack.Output(stack, "ManagementUrl"), cfnstack.Output(stack, "WebhookUrl")
 	if managementURL == "" || webhookURL == "" {
 		return fail("release_output_missing", "the MultiAgentReviewer stack is missing its ManagementUrl or WebhookUrl output; inspect the stack in CloudFormation before resuming GitHub setup", nil)
 	}
@@ -128,7 +129,7 @@ func Connect(ctx context.Context, opts ConnectOptions, clients ConnectClients) (
 		}
 		// A stored key that cannot sign the App's JWT blocks every review;
 		// reporting the connection as healthy would hide it.
-		appID, _ := strconv.ParseInt(stackParameter(stack, "GitHubAppId"), 10, 64)
+		appID, _ := strconv.ParseInt(cfnstack.Parameter(stack, "GitHubAppId"), 10, 64)
 		if _, keyErr := githubapp.AppJWT(appID, privateKey, now); keyErr != nil {
 			return fail("connection_inconsistent", "the MultiAgentReviewer stack is connected to a GitHub App but the private key stored in "+PrivateKeyParameter+" is unusable; do not create another App. To repair it, generate a private key in the App's GitHub settings and store it as SecureString "+PrivateKeyParameter+" (overwriting the unusable value), then resume the saved browser setup", keyErr)
 		}
@@ -607,15 +608,16 @@ func credentialsWithoutAttempt(present []string) error {
 
 func loadOwnedStack(ctx context.Context, c CloudFormation, bundleID string) (*cfntypes.Stack, error) {
 	var stack *cfntypes.Stack
+	var err error
 	for {
-		out, err := c.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
+		stack, err = cfnstack.Describe(ctx, c, "MultiAgentReviewer")
 		if err != nil {
 			return nil, awsFailure(ctx, "stack_unavailable", "CloudFormation", "DescribeStacks", "MultiAgentReviewer", err, "MultiAgentReviewer stack is unavailable (%s)")
 		}
-		if len(out.Stacks) != 1 {
+		if stack == nil {
 			return nil, fail("stack_unavailable", "MultiAgentReviewer stack is unavailable", nil)
 		}
-		stack = &out.Stacks[0]
+
 		if stack.StackStatus != cfntypes.StackStatusUpdateInProgress && stack.StackStatus != cfntypes.StackStatusUpdateCompleteCleanupInProgress && stack.StackStatus != cfntypes.StackStatusUpdateRollbackInProgress && stack.StackStatus != cfntypes.StackStatusUpdateRollbackCompleteCleanupInProgress {
 			break
 		}
@@ -625,36 +627,13 @@ func loadOwnedStack(ctx context.Context, c CloudFormation, bundleID string) (*cf
 		case <-time.After(stackPollInterval):
 		}
 	}
-	tags := map[string]string{}
-	for _, tag := range stack.Tags {
-		tags[aws.ToString(tag.Key)] = aws.ToString(tag.Value)
-	}
 	// Setup connects GitHub on bootstrap; a retry can observe the completed
 	// same-release application. Both require native ownership and stable state.
 	marker, markerErr := releaseidentity.Read(stack.Parameters)
-	if tags["mar:managed-by"] != "mar" || markerErr != nil || marker != bundleID || (stack.StackStatus != cfntypes.StackStatusCreateComplete && stack.StackStatus != cfntypes.StackStatusUpdateComplete && stack.StackStatus != cfntypes.StackStatusUpdateRollbackComplete) {
+	if !cfnstack.Managed(stack) || markerErr != nil || marker != bundleID || (stack.StackStatus != cfntypes.StackStatusCreateComplete && stack.StackStatus != cfntypes.StackStatusUpdateComplete && stack.StackStatus != cfntypes.StackStatusUpdateRollbackComplete) {
 		return nil, fail("stack_not_owned", "MultiAgentReviewer is not a ready stack owned by this exact mar release", nil)
 	}
 	return stack, nil
-}
-
-func stackOutput(stack *cfntypes.Stack, name string) string {
-	for _, out := range stack.Outputs {
-		if aws.ToString(out.OutputKey) == name {
-			return aws.ToString(out.OutputValue)
-		}
-	}
-	return ""
-}
-
-// stackParameter is the value of the stack parameter name, or "".
-func stackParameter(stack *cfntypes.Stack, name string) string {
-	for _, p := range stack.Parameters {
-		if aws.ToString(p.ParameterKey) == name {
-			return aws.ToString(p.ParameterValue)
-		}
-	}
-	return ""
 }
 
 // connectionIDs names the stack's GitHub connection parameters that are set.
@@ -888,19 +867,19 @@ func UpdateConnection(ctx context.Context, c CloudFormation, stack *cfntypes.Sta
 	}
 	last := ""
 	for {
-		current, loadErr := c.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: stack.StackName})
+		current, loadErr := cfnstack.Describe(ctx, c, aws.ToString(stack.StackName))
 		if loadErr != nil {
 			return awsFailure(ctx, "connection_update_uninspectable", "CloudFormation", "DescribeStacks", "MultiAgentReviewer", loadErr, "GitHub connection stack update could not be inspected (%s); resume the saved browser setup")
 		}
-		if len(current.Stacks) != 1 {
+		if current == nil {
 			return fail("connection_update_uninspectable", "GitHub connection stack update could not be inspected", nil)
 		}
-		status := stackStatusLabel(current.Stacks[0].StackStatus)
+		status := stackStatusLabel(current.StackStatus)
 		if status != last {
-			slog.DebugContext(ctx, "stack_status", "stack", "MultiAgentReviewer", "stack_id", aws.ToString(current.Stacks[0].StackId), "status", status, "operation", "github_connection_update")
+			slog.DebugContext(ctx, "stack_status", "stack", "MultiAgentReviewer", "stack_id", aws.ToString(current.StackId), "status", status, "operation", "github_connection_update")
 			last = status
 		}
-		switch current.Stacks[0].StackStatus {
+		switch current.StackStatus {
 		case cfntypes.StackStatusUpdateComplete:
 			return nil
 		case cfntypes.StackStatusUpdateInProgress, cfntypes.StackStatusUpdateCompleteCleanupInProgress, cfntypes.StackStatusUpdateRollbackInProgress, cfntypes.StackStatusUpdateRollbackCompleteCleanupInProgress:
@@ -929,17 +908,14 @@ func stackStatusLabel(status cfntypes.StackStatus) string {
 }
 
 func verifyConnection(ctx context.Context, c CloudFormation, appID, installationID int64) error {
-	out, err := c.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String("MultiAgentReviewer")})
+	out, err := cfnstack.Describe(ctx, c, "MultiAgentReviewer")
 	if err != nil {
 		return awsFailure(ctx, "connection_unverified", "CloudFormation", "DescribeStacks", "MultiAgentReviewer", err, "updated GitHub connection could not be verified (%s); resume the saved browser setup")
 	}
-	if len(out.Stacks) != 1 {
+	if out == nil {
 		return fail("connection_unverified", "updated GitHub connection could not be verified", nil)
 	}
-	values := map[string]string{}
-	for _, p := range out.Stacks[0].Parameters {
-		values[aws.ToString(p.ParameterKey)] = aws.ToString(p.ParameterValue)
-	}
+	values := cfnstack.Parameters(out)
 	if values["GitHubAppId"] != strconv.FormatInt(appID, 10) || values["GitHubInstallationId"] != strconv.FormatInt(installationID, 10) {
 		return fail("connection_mismatch", "updated GitHub connection parameters do not match", nil)
 	}

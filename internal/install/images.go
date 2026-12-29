@@ -20,11 +20,16 @@ import (
 var registryTransport http.RoundTripper = remote.DefaultTransport
 
 func readImage(ctx context.Context, source string, auth authn.Authenticator) (v1.Image, error) {
+	return ReadImage(ctx, source, auth, registryTransport)
+}
+
+// ReadImage verifies a release image's digest, manifest format and platform.
+func ReadImage(ctx context.Context, source string, auth authn.Authenticator, transport http.RoundTripper) (v1.Image, error) {
 	ref, err := name.NewDigest(source, name.StrictValidation)
 	if err != nil {
 		return nil, fail("image_reference_invalid", "invalid release image reference", nil)
 	}
-	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(registryTransport))
+	img, err := remote.Image(ref, remote.WithContext(ctx), remote.WithAuth(auth), remote.WithTransport(transport))
 	if err != nil {
 		return nil, registryError("image_read_failed", "source", "read_image", "read release image", err)
 	}

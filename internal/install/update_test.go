@@ -557,11 +557,24 @@ func TestExecutablePlanCleanupSurvivesCallerCancellation(t *testing.T) {
 }
 
 func TestIncompleteExecutablePlanIsDeleted(t *testing.T) {
-	f := newUpdateCloud()
-	f.pages = append(f.pages, f.pages[0])
-	f.pageErr = errors.New("temporary plan pagination failure")
-	if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), testNew, true); err == nil || f.deletes != 1 || f.executions != 0 {
-		t.Fatalf("partial executable plan retained: err=%v deletes=%d executes=%d", err, f.deletes, f.executions)
+	for _, operation := range []string{"release", "protection"} {
+		t.Run(operation, func(t *testing.T) {
+			f := newUpdateCloud()
+			f.pages = append(f.pages, f.pages[0])
+			f.pageErr = errors.New("temporary plan pagination failure")
+			var err error
+			if operation == "protection" {
+				f.stack.Outputs = f.stack.Outputs[1:]
+				f.stack.Parameters = append(f.stack.Parameters, types.Parameter{ParameterKey: aws.String("HistoryDeletionProtection"), ParameterValue: aws.String("false")})
+				err = ensureHistoryDeletionProtection(context.Background(), f, []byte(`{"Parameters":{"HistoryDeletionProtection":{}}}`), testNew)
+			} else {
+				_, err = ensureStack(context.Background(), f.bootstrap(), updateInput(), testNew, true)
+			}
+			var typed *Error
+			if !errors.As(err, &typed) || typed.Reason != "change_set_inspect_failed" || f.deletes != 1 || f.executions != 0 {
+				t.Fatalf("partial executable plan retained: err=%v deletes=%d executes=%d", err, f.deletes, f.executions)
+			}
+		})
 	}
 }
 
