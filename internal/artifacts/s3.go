@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -165,7 +164,12 @@ func (s *S3) putImmutable(ctx context.Context, bucket, key string, body io.Reade
 
 // PutObject overwrites the license status, the only mutable artifact.
 func (s *S3) PutObject(ctx context.Context, bucket, key string, body []byte, contentType string) error {
-	if mutable, _ := path.Match("runs/*/"+LicenseStatusPath, key); !mutable {
+	size, sum := HashBytes(body)
+	if err := validatePut(bucket, key, size, sum, contentType); err != nil {
+		return err
+	}
+	runID := strings.TrimSuffix(strings.TrimPrefix(key, RunPrefix("")), "/"+LicenseStatusPath)
+	if want, err := RunKey(runID, LicenseStatusPath); err != nil || key != want {
 		return failure.New(fmt.Sprintf("S3 object %s is immutable", key))
 	}
 	if s == nil || s.Client == nil {
@@ -175,7 +179,7 @@ func (s *S3) PutObject(ctx context.Context, bucket, key string, body []byte, con
 		Bucket:               aws.String(bucket),
 		Key:                  aws.String(key),
 		Body:                 bytes.NewReader(body),
-		ContentLength:        aws.Int64(int64(len(body))),
+		ContentLength:        aws.Int64(size),
 		ContentType:          aws.String(contentType),
 		ServerSideEncryption: types.ServerSideEncryptionAes256,
 	})

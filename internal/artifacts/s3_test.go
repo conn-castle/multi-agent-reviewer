@@ -479,9 +479,20 @@ func TestPutObjectOverwritesOnlyLicenseStatus(t *testing.T) {
 		put.ServerSideEncryption != types.ServerSideEncryptionAes256 || aws.ToString(put.ContentType) != "application/json" || aws.ToInt64(put.ContentLength) != 6 {
 		t.Fatalf("license status write: %+v", put)
 	}
-	for _, key := range []string{run + PrepareResultPath, run + "nested/" + LicenseStatusPath, LicenseStatusPath} {
-		if err := store.PutObject(t.Context(), "mar-dev-bucket", key, nil, "application/json"); err == nil {
-			t.Errorf("overwrite of %s was accepted", key)
+	for _, tc := range []struct{ bucket, key, contentType string }{
+		{"mar-dev-bucket", run + PrepareResultPath, "application/json"},
+		{"mar-dev-bucket", run + "nested/" + LicenseStatusPath, "application/json"},
+		{"mar-dev-bucket", LicenseStatusPath, "application/json"},
+		{"mar-dev-bucket", "abcdefghijklmnop/" + LicenseStatusPath, "application/json"},
+		{"mar-dev-bucket", "runs//" + LicenseStatusPath, "application/json"},
+		{"mar-dev-bucket", "runs/../" + LicenseStatusPath, "application/json"},
+		{"mar-dev-bucket", "runs/abcdefghijklmno\n/" + LicenseStatusPath, "application/json"},
+		{"mar-dev-bucket", "runs/not-a-run-id/" + LicenseStatusPath, "application/json"},
+		{"Invalid_Bucket", run + LicenseStatusPath, "application/json"},
+		{"mar-dev-bucket", run + LicenseStatusPath, " "},
+	} {
+		if err := store.PutObject(t.Context(), tc.bucket, tc.key, nil, tc.contentType); err == nil {
+			t.Errorf("overwrite was accepted: %+v", tc)
 		}
 	}
 	if len(fake.puts) != 2 {
