@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 )
 
 // AWS joins the lifecycle store and the AWS clients used by the updater
@@ -102,10 +103,7 @@ func (a *AWS) parameter(ctx context.Context, name string, v any) error {
 	return nil
 }
 
-type SQLTask struct {
-	Cluster, Definition     string
-	Subnets, SecurityGroups []string
-}
+type SQLTask = hosted.SQLTask
 
 func (a *AWS) findSQL(ctx context.Context, task SQLTask, token string) (string, error) {
 	if len(token) < 36 {

@@ -21,7 +21,6 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
-	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
@@ -58,11 +57,8 @@ func TestPublishWritesOnlyWhileItsReviewMayWrite(t *testing.T) {
 					t.Errorf("retire owned fixture %s: %v", table, e)
 				}
 			})
-			control := lifecycle.Store{API: api, Table: table}
-			if e := control.Initialize(ctx, lifecycle.Binding{OwnerLogin: "owner", Account: "111122223333", Region: "us-east-1", OwnerID: 1, AppID: 2, InstallationID: 3, AppStack: "app", AssetsStack: "assets", Origin: "https://lifecycle.test", Installed: strings.Repeat("c", 64), Version: "v1.0.0", Schema: "schema1"}); e != nil {
-				t.Fatal(e)
-			}
-			barrier := control.Barrier()
+			barrier := maintenance.Store{API: api, Table: table}
+			setGates(t, api, table, true)
 			if e := barrier.Register(ctx, writer, true); e != nil {
 				t.Fatal(e)
 			}
@@ -73,15 +69,7 @@ func TestPublishWritesOnlyWhileItsReviewMayWrite(t *testing.T) {
 					t.Fatal(e)
 				}
 			case "writers paused":
-				st, e := control.Read(ctx)
-				if e != nil {
-					t.Fatal(e)
-				}
-				next := st
-				next.AdmissionOpen, next.WritersOpen = false, false
-				if e := control.Save(ctx, st, next); e != nil {
-					t.Fatal(e)
-				}
+				setGates(t, api, table, false)
 			}
 			fx := newFixture(t)
 			db := NewMemoryDB()
@@ -120,6 +108,16 @@ func TestPublishWritesOnlyWhileItsReviewMayWrite(t *testing.T) {
 				t.Fatalf("closed writer gate lost its paused cause: %v", err)
 			}
 		})
+	}
+}
+
+func setGates(t *testing.T, api *dynamodb.Client, table string, open bool) {
+	t.Helper()
+	item := maintenance.Key(maintenance.Control)
+	item["admission_open"] = &dtypes.AttributeValueMemberBOOL{Value: open}
+	item["writers_open"] = &dtypes.AttributeValueMemberBOOL{Value: open}
+	if _, e := api.PutItem(t.Context(), &dynamodb.PutItemInput{TableName: aws.String(table), Item: item}); e != nil {
+		t.Fatal(e)
 	}
 }
 
@@ -349,10 +347,7 @@ func TestPermanentDenialsAreRefusals(t *testing.T) {
 			t.Errorf("retire owned fixture %s: %v", table, e)
 		}
 	})
-	control := lifecycle.Store{API: api, Table: table}
-	if e := control.Initialize(ctx, lifecycle.Binding{OwnerLogin: "owner", Account: "111122223333", Region: "us-east-1", OwnerID: 1, AppID: 2, InstallationID: 3, AppStack: "app", AssetsStack: "assets", Origin: "https://lifecycle.test", Installed: strings.Repeat("c", 64), Version: "v1.0.0", Schema: "schema1"}); e != nil {
-		t.Fatal(e)
-	}
+	setGates(t, api, table, true)
 	for _, c := range []struct {
 		name, parent, writer   string
 		emptyResponse, refused bool
@@ -364,7 +359,7 @@ func TestPermanentDenialsAreRefusals(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("MAR_LIFECYCLE_PARENT", c.parent)
 			t.Setenv("MAR_LIFECYCLE_WRITER", c.writer)
-			check := control.Barrier()
+			check := maintenance.Store{API: api, Table: table}
 			if c.emptyResponse {
 				check.API = emptyRegistrationAPI{check.API}
 			}
