@@ -295,6 +295,7 @@ test("handleAccountBilling rejects invalid seat-add and cancel payloads with sta
           }),
         },
       ),
+      "seats/add",
       {} as never,
       account,
     ),

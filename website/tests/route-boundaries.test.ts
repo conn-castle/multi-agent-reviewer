@@ -436,6 +436,37 @@ test("unsupported installation paths and methods return 404 before auth, licensi
   }
 });
 
+test("explicit machine routes keep JSON errors for unknown paths, wrong methods and unavailable licensing", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const unavailable = [503, "licensing_unavailable"] as const;
+  const wrongMethod = [405, "method_not_allowed"] as const;
+  const missing = [404, "not_found"] as const;
+  const claim = "installation-links/[link_id]/claim";
+  for (const [entry, method, [status, error], link_id] of [
+    ["installation-links", "POST", unavailable],
+    ["installation-links", "GET", wrongMethod],
+    ["installation-links/[...unknown]", "POST", missing],
+    [claim, "POST", unavailable, crypto.randomUUID()],
+    [claim, "DELETE", wrongMethod, crypto.randomUUID()],
+    [claim, "POST", missing, "not-a-link"],
+    ["license", "GET", unavailable],
+    ["license", "POST", wrongMethod],
+    ["license/trial-start", "GET", wrongMethod],
+    ["license/installation", "PUT", wrongMethod],
+    ["license/[...unknown]", "GET", missing],
+    ["installation-downloads/connect", "POST", unavailable],
+  ] as const) {
+    const route = await boundary(`app/api/${entry}/route.ts`);
+    const response = await route[method](
+      new Request(`https://multiagentreviewer.com/api/${entry}`, { method }),
+      { params: Promise.resolve({ link_id }) },
+    );
+    const body = await response.json();
+    assert.deepEqual([response.status, body.error], [status, error], entry);
+    assert.ok(body.request_id, entry);
+  }
+});
+
 test("administrator route authenticates and validates before public lookup and returns only the transient selection", async (t) => {
   const original = { ...process.env };
   let calls = 0;

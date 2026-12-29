@@ -1,24 +1,18 @@
 import { accountStore } from "../../../../../lib/account-store";
 import { apiOwner } from "../../../../../lib/api-auth";
 import { licensing } from "../../../../../lib/licensing-aws";
+import { json } from "../../../../../lib/http";
 import {
   handleInstallationAccount,
-  json,
+  installationAction,
   safely,
 } from "../../../../../lib/license-http";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 function handle(request: Request) {
   return safely("manage_installation", async () => {
-    const path = new URL(request.url).pathname;
-    if (
-      ![
-        "GET /api/account/installations",
-        "POST /api/account/installations/disconnect",
-        "POST /api/account/installations/use",
-        "POST /api/account/installations/remove",
-      ].includes(`${request.method} ${path}`)
-    )
+    const action = installationAction(request);
+    if (!action)
       return json(404, {
         error: "not_found",
         message: "This installation action does not exist.",
@@ -27,7 +21,7 @@ function handle(request: Request) {
     if (owner instanceof Response) return owner;
     const service = await licensing(),
       account = await accountStore().ownerAccount(owner);
-    return handleInstallationAccount(request, service, account);
+    return handleInstallationAccount(request, action, service, account);
   });
 }
 export {

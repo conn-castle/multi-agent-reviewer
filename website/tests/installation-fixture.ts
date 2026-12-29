@@ -1,4 +1,11 @@
-import { scopes, type Link } from "../lib/licensing.ts";
+import {
+  claimInstallationLink,
+  createInstallationLink,
+  readLicense,
+  reportInstallation,
+  startTrial,
+} from "../lib/license-http.ts";
+import { scopes, type Licensing, type Link } from "../lib/licensing.ts";
 import type { AccountRecord } from "../lib/account.ts";
 import type {
   DownloadDependencies,
@@ -61,4 +68,22 @@ export function providerKey(link: Link, secret: string) {
     revoked: false,
     expired: false,
   };
+}
+
+// Dispatches like the App Router; route-boundaries.test.ts covers the real files.
+export function handleLicense(
+  request: Request,
+  load: () => Promise<Licensing>,
+): Promise<Response> {
+  const { pathname } = new URL(request.url);
+  const link = pathname.match(/^\/api\/installation-links\/(.+)\/claim$/)?.[1];
+  if (link) return claimInstallationLink(request, load, link);
+  const handler = {
+    "/api/installation-links": createInstallationLink,
+    "/api/license": readLicense,
+    "/api/license/installation": reportInstallation,
+    "/api/license/trial-start": startTrial,
+  }[pathname];
+  if (!handler) throw new Error(`No licensing route for ${pathname}`);
+  return handler(request, load);
 }

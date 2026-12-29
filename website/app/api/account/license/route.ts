@@ -1,7 +1,8 @@
 import { accountStore } from "../../../../lib/account-store";
 import { apiOwner } from "../../../../lib/api-auth";
 import { licensing } from "../../../../lib/licensing-aws";
-import { json, safely } from "../../../../lib/license-http";
+import { json } from "../../../../lib/http";
+import { safely } from "../../../../lib/license-http";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export async function GET() {

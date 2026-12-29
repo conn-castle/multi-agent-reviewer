@@ -1,6 +1,6 @@
-import { readBoundedBody } from "./request-body.ts";
 import { AccountError, type AccountRecord } from "./account.ts";
-import { data, json, sameOrigin } from "./license-http.ts";
+import { data, json, readBytes, sameOrigin, withErrorPolicy } from "./http.ts";
+import { licenseFailureDetails } from "./license-errors.ts";
 import { requestOrigin } from "./request-origin.ts";
 import type { StripeBillingService } from "./stripe-billing.ts";
 
@@ -47,80 +47,95 @@ function assertNonEmptyString(
   return value.trim();
 }
 
-export async function readRawWebhookBody(
-  request: Request,
-  maximum = MAX_WEBHOOK_BYTES,
-): Promise<Buffer> {
-  const body = await readBoundedBody(request, maximum, 10_000);
-  if (body === 408)
-    throw new AccountError(
-      408,
-      "request_timeout",
-      "The webhook payload took too long to arrive.",
-    );
-  if (body === 413)
-    throw new AccountError(
-      413,
-      "request_too_large",
-      "The webhook payload is too large.",
-    );
-  return body;
+export const readRawWebhookBody = (request: Request) =>
+  readBytes(
+    request,
+    MAX_WEBHOOK_BYTES,
+    "The webhook payload is too large.",
+    "The webhook payload took too long to arrive.",
+  );
+
+// Billing keeps the public event name and 503 payload it has always shared
+// with licensing.
+export function billingBoundary(
+  operation: string,
+  run: () => Promise<Response>,
+) {
+  return withErrorPolicy(
+    {
+      rejected: (_failure, requestId) => ({ request_id: requestId }),
+      retryAfter: (failure) =>
+        failure.status === 429 ? (failure.retryAfter ?? 60) : undefined,
+      log: (failure, requestId) => ({
+        event: "licensing_operation_failed",
+        operation,
+        request_id: requestId,
+        ...licenseFailureDetails(failure),
+      }),
+      unavailable: (requestId) => ({
+        error: "licensing_unavailable",
+        message:
+          "The licensing service is unavailable. Retry shortly; your previous connection and trial are retained.",
+        request_id: requestId,
+      }),
+      unavailableHeaders: { "Retry-After": "5" },
+    },
+    run,
+  );
 }
 
-const KNOWN_BILLING_ROUTES = new Map<string, "GET" | "POST">([
-  ["/api/account/billing", "GET"],
-  ["/api/account/billing/checkout", "POST"],
-  ["/api/account/billing/portal", "POST"],
-  ["/api/account/billing/quote", "POST"],
-  ["/api/account/billing/seats/add", "POST"],
-  ["/api/account/billing/seats/remove", "POST"],
-  ["/api/account/billing/cancel", "POST"],
-  ["/api/account/billing/restore", "POST"],
-  ["/api/account/billing/sync", "POST"],
-]);
+const billingActions = {
+  "/api/account/billing": "summary",
+  "/api/account/billing/checkout": "checkout",
+  "/api/account/billing/portal": "portal",
+  "/api/account/billing/quote": "quote",
+  "/api/account/billing/seats/add": "seats/add",
+  "/api/account/billing/seats/remove": "seats/remove",
+  "/api/account/billing/cancel": "cancel",
+  "/api/account/billing/restore": "restore",
+  "/api/account/billing/sync": "sync",
+} as const;
+type BillingAction = (typeof billingActions)[keyof typeof billingActions];
 
-export function validateBillingRouteBoundary(request: Request): {
-  pathname: string;
-  method: "GET" | "POST";
-} {
+export function billingAction(request: Request): BillingAction {
   const url = new URL(request.url);
   if (url.search) {
     badBillingRequest();
   }
-  const expectedMethod = KNOWN_BILLING_ROUTES.get(url.pathname);
-  if (!expectedMethod) {
+  if (!Object.hasOwn(billingActions, url.pathname)) {
     throw new AccountError(
       404,
       "not_found",
       "This billing action does not exist.",
     );
   }
-  if (request.method !== expectedMethod) {
+  const action = billingActions[url.pathname as keyof typeof billingActions];
+  if (request.method !== (action === "summary" ? "GET" : "POST")) {
     throw new AccountError(
       405,
       "method_not_allowed",
       "This billing action uses a different HTTP method.",
     );
   }
-  return { pathname: url.pathname, method: expectedMethod };
+  return action;
 }
 
 export async function handleAccountBilling(
   request: Request,
+  action: BillingAction,
   service: StripeBillingService,
   account: AccountRecord,
   onInitialCheckout?: () => Promise<void>,
 ): Promise<Response> {
-  const { pathname, method } = validateBillingRouteBoundary(request);
-  if (method === "GET") {
+  if (action === "summary") {
     return json(200, await service.getBillingSummary(account));
   }
 
   sameOrigin(request);
   const origin = requestOrigin(request);
 
-  switch (pathname) {
-    case "/api/account/billing/checkout": {
+  switch (action) {
+    case "checkout": {
       const body = await data(request, ["revision"]);
       const revision = assertRevision(body.revision);
       return json(
@@ -134,13 +149,13 @@ export async function handleAccountBilling(
       );
     }
 
-    case "/api/account/billing/portal": {
+    case "portal": {
       const body = await data(request, []);
       void body;
       return json(200, await service.createPortalSession(account, origin));
     }
 
-    case "/api/account/billing/quote": {
+    case "quote": {
       const body = await data(request, ["revision", "login"]);
       const revision = assertRevision(body.revision);
       const login = assertNonEmptyString(
@@ -155,7 +170,7 @@ export async function handleAccountBilling(
       );
     }
 
-    case "/api/account/billing/seats/add": {
+    case "seats/add": {
       const body = await data(request, [
         "revision",
         "login",
@@ -200,7 +215,7 @@ export async function handleAccountBilling(
       return json(result.status === "requires_action" ? 202 : 200, result);
     }
 
-    case "/api/account/billing/seats/remove": {
+    case "seats/remove": {
       const body = await data(request, ["revision", "id", "confirmed"]);
       const revision = assertRevision(body.revision);
       const id = assertPositiveInt(
@@ -224,7 +239,7 @@ export async function handleAccountBilling(
       );
     }
 
-    case "/api/account/billing/cancel": {
+    case "cancel": {
       const body = await data(request, ["revision", "confirmed"]);
       const revision = assertRevision(body.revision);
       if (body.confirmed !== true) {
@@ -239,7 +254,7 @@ export async function handleAccountBilling(
       );
     }
 
-    case "/api/account/billing/restore": {
+    case "restore": {
       const body = await data(request, ["revision", "confirmed"]);
       const revision = assertRevision(body.revision);
       if (body.confirmed !== true) {
@@ -254,16 +269,9 @@ export async function handleAccountBilling(
       );
     }
 
-    case "/api/account/billing/sync": {
+    case "sync": {
       await data(request, []);
       return json(200, await service.syncAccount(account));
     }
-
-    default:
-      throw new AccountError(
-        404,
-        "not_found",
-        "This billing action does not exist.",
-      );
   }
 }

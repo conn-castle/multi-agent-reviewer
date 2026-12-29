@@ -3,7 +3,9 @@ import { AccountError } from "./account.ts";
 import type { DownloadAuthorization } from "./installation-downloads.ts";
 import { change } from "./license-store.ts";
 import { hash, type Licensing } from "./licensing.ts";
-import { data, json, safely } from "./license-http.ts";
+import { data, json } from "./http.ts";
+import { isUUIDv4 } from "./identifiers.ts";
+import { safely } from "./license-http.ts";
 
 export type SetupConnection = Pick<
   DownloadAuthorization,
@@ -99,69 +101,83 @@ export async function registerSetupConnection(
     },
   );
 }
+// Refused connections are logged too, not only unexpected failures.
+export function setupConnectionBoundary(run: () => Promise<Response>) {
+  return safely("installation_connect", run, {
+    rejected(failure, requestId) {
+      const error = failure.status >= 500;
+      console[error ? "error" : "warn"](
+        JSON.stringify({
+          level: error ? "error" : "warn",
+          event: "installation_account_connection_failed",
+          request_id: requestId,
+          error_code: failure.code,
+          http_status: failure.status,
+        }),
+      );
+      return { request_id: requestId };
+    },
+  });
+}
 export async function handleSetupConnection(
   request: Request,
   service: Licensing,
   transport: typeof fetch = fetch,
 ) {
-  return safely("installation_connect", async () => {
-    if (request.method !== "POST" || new URL(request.url).search)
-      throw new AccountError(
-        400,
-        "connection_request",
-        "Send an installation connection request without a query.",
-      );
-    const authorization = request.headers.get("authorization") ?? "";
-    if (!/^Bearer [A-Za-z0-9_-]{43}$/.test(authorization))
-      throw new AccountError(
-        401,
-        "connection_credentials",
-        "Private setup authorization is required.",
-      );
-    const binding = await service.store.get<SetupConnection>(
-      `installation-link-key/${hash(authorization.slice(7))}`,
+  if (request.method !== "POST" || new URL(request.url).search)
+    throw new AccountError(
+      400,
+      "connection_request",
+      "Send an installation connection request without a query.",
     );
-    const value = await data(
-      request,
-      ["installation_id", "release_id", "link_id", "aws_identity"],
-      16_384,
+  const authorization = request.headers.get("authorization") ?? "";
+  if (!/^Bearer [A-Za-z0-9_-]{43}$/.test(authorization))
+    throw new AccountError(
+      401,
+      "connection_credentials",
+      "Private setup authorization is required.",
     );
-    if (
-      !binding ||
-      value.installation_id !== binding.data.installation ||
-      value.release_id !== binding.data.release ||
-      typeof value.link_id !== "string" ||
-      !/^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/.test(
-        value.link_id,
-      )
-    )
-      throw new AccountError(
-        403,
-        "connection_binding",
-        "Setup authorization does not match this installation and release.",
-      );
-    await service.store.limit(
-      `setup-connect/${binding.data.installation}`,
-      service.deps.now(),
-      30,
-      3_600_000,
+  const binding = await service.store.get<SetupConnection>(
+    `installation-link-key/${hash(authorization.slice(7))}`,
+  );
+  const value = await data(
+    request,
+    ["installation_id", "release_id", "link_id", "aws_identity"],
+    16_384,
+  );
+  if (
+    !binding ||
+    value.installation_id !== binding.data.installation ||
+    value.release_id !== binding.data.release ||
+    !isUUIDv4(value.link_id) ||
+    value.link_id !== value.link_id.toLowerCase()
+  )
+    throw new AccountError(
+      403,
+      "connection_binding",
+      "Setup authorization does not match this installation and release.",
     );
-    const installation = await service.store.get<
-      import("./licensing.ts").Installation
-    >(`installation/${binding.data.installation}`);
-    if (!installation?.data.selection)
-      throw new AccountError(
-        403,
-        "connection_binding",
-        "The saved installation selection is missing.",
-      );
-    await verifySetupAWSIdentity(
-      value.aws_identity,
-      installation.data.selection,
-      `${binding.data.installation}:${binding.data.release}:${value.link_id}:${hash(authorization.slice(7))}`,
-      service.deps.now(),
-      transport,
+  await service.store.limit(
+    `setup-connect/${binding.data.installation}`,
+    service.deps.now(),
+    30,
+    3_600_000,
+  );
+  const installation = await service.store.get<
+    import("./licensing.ts").Installation
+  >(`installation/${binding.data.installation}`);
+  if (!installation?.data.selection)
+    throw new AccountError(
+      403,
+      "connection_binding",
+      "The saved installation selection is missing.",
     );
-    return json(200, await service.approveSetup(value.link_id, binding.data));
-  });
+  await verifySetupAWSIdentity(
+    value.aws_identity,
+    installation.data.selection,
+    `${binding.data.installation}:${binding.data.release}:${value.link_id}:${hash(authorization.slice(7))}`,
+    service.deps.now(),
+    transport,
+  );
+  return json(200, await service.approveSetup(value.link_id, binding.data));
 }

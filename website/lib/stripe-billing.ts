@@ -7,6 +7,7 @@ import {
   type AccountStore,
   type GitHubAccount,
 } from "./account.ts";
+import { isGitHubUsername } from "./identifiers.ts";
 import type { AccountTrial, BillingLicense } from "./licensing.ts";
 import {
   logAnalyticsError,
@@ -64,10 +65,7 @@ const ACTIVE_OR_RECOVERABLE_STATUSES = new Set<BillingSubscriptionStatus>([
 
 function normalizeLogin(raw: string): string {
   const cleaned = raw.trim().replace(/^@/, "");
-  if (
-    !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(cleaned) ||
-    cleaned.includes("--")
-  ) {
+  if (!isGitHubUsername(cleaned)) {
     throw new AccountError(
       400,
       "github_username",

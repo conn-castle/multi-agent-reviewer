@@ -1,3 +1,5 @@
+import { isGitHubUsername } from "./identifiers.ts";
+
 export type InstallationSelection = {
   administrator: { id: number; login: string };
   awsAccountId: string;
@@ -49,11 +51,7 @@ export function isInstallationSelection(
     selection.administrator &&
     Number.isSafeInteger(selection.administrator.id) &&
     selection.administrator.id > 0 &&
-    typeof selection.administrator.login === "string" &&
-    /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(
-      selection.administrator.login,
-    ) &&
-    !selection.administrator.login.includes("--"),
+    isGitHubUsername(selection.administrator.login),
   );
 }
 

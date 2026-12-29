@@ -1,5 +1,14 @@
 import { readBoundedBody } from "./request-body.ts";
-import { requestOrigin } from "./request-origin.ts";
+import {
+  isJSONRequest,
+  isRecord,
+  parseJSON,
+  responder,
+  sameOrigin,
+  withErrorPolicy,
+  type ErrorPolicy,
+} from "./http.ts";
+import { githubUsernamePattern } from "./identifiers.ts";
 import { recordAccountAcquisition } from "./server-analytics.ts";
 import {
   AccountError,
@@ -29,21 +38,9 @@ export type AccountDependencies = {
   deleteOwner?(owner: string): Promise<void>;
   hasActiveSubscription?(accountId: string): Promise<boolean>;
 };
-function reply(
-  status: number,
-  value: unknown,
-  headers: Record<string, string> = {},
-) {
-  return Response.json(value, {
-    status,
-    headers: { "Cache-Control": "private, no-store", ...headers },
-  });
-}
+const reply = responder({ "Cache-Control": "private, no-store" });
 async function body(request: Request): Promise<Record<string, unknown>> {
-  if (
-    request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !==
-    "application/json"
-  )
+  if (!isJSONRequest(request))
     throw new AccountError(
       415,
       "content_type",
@@ -64,7 +61,7 @@ async function body(request: Request): Promise<Record<string, unknown>> {
     );
   let value: unknown;
   try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    value = parseJSON(bytes);
   } catch {
     throw new AccountError(
       400,
@@ -72,13 +69,13 @@ async function body(request: Request): Promise<Record<string, unknown>> {
       "The account request could not be read.",
     );
   }
-  if (!value || typeof value !== "object" || Array.isArray(value))
+  if (!isRecord(value))
     throw new AccountError(
       400,
       "invalid_request",
       "The account request is incomplete.",
     );
-  return value as Record<string, unknown>;
+  return value;
 }
 function fields(value: Record<string, unknown>, allowed: string[]) {
   if (Object.keys(value).some((field) => !allowed.includes(field)))
@@ -88,10 +85,11 @@ function fields(value: Record<string, unknown>, allowed: string[]) {
       "The request contains an unsupported account field.",
     );
 }
+// Unlike isGitHubUsername, this has always accepted consecutive hyphens.
 function username(value: unknown): string {
   if (
     typeof value !== "string" ||
-    !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(value.trim().replace(/^@/, ""))
+    !githubUsernamePattern.test(value.trim().replace(/^@/, ""))
   )
     throw new AccountError(
       400,
@@ -120,9 +118,27 @@ export async function handleAccount(
   request: Request,
   deps: AccountDependencies,
 ): Promise<Response> {
-  const requestId = crypto.randomUUID();
   let operation = "authorize";
-  try {
+  const policy: ErrorPolicy = {
+    respond: reply,
+    rejected: (_failure, requestId) => ({ request_id: requestId }),
+    log: (failure, requestId) => ({
+      event: "account_request_failed",
+      operation,
+      request_id: requestId,
+      error_name: failure instanceof Error ? failure.name : "UnknownError",
+      aws_request_id: (
+        failure as { $metadata?: { requestId?: string } } | null | undefined
+      )?.$metadata?.requestId,
+    }),
+    unavailable: (requestId) => ({
+      error: "account_unavailable",
+      message:
+        "We couldn't confirm the saved account state. Refresh before retrying; your trial and billing have not been started by this page.",
+      request_id: requestId,
+    }),
+  };
+  return withErrorPolicy(policy, async () => {
     const owner = await deps.owner();
     if (!owner)
       throw new AccountError(
@@ -155,15 +171,8 @@ export async function handleAccount(
         "method_not_allowed",
         "Use the account page to make this change.",
       );
-    if (request.method !== "GET") {
-      const origin = requestOrigin(request);
-      if (request.headers.get("origin") !== origin)
-        throw new AccountError(
-          403,
-          "origin",
-          "Refresh the account page before making changes.",
-        );
-    }
+    if (request.method !== "GET")
+      sameOrigin(request, "Refresh the account page before making changes.");
     operation = "storage";
     const store = deps.store();
     if (action === "workspace") {
@@ -253,36 +262,5 @@ export async function handleAccount(
         await store.remove(current.account, id);
     }
     return reply(200, publicWorkspace(await store.workspace(owner)));
-  } catch (error) {
-    if (error instanceof AccountError)
-      return reply(
-        error.status,
-        {
-          error: error.code,
-          message: error.message,
-          request_id: requestId,
-        },
-        error.retryAfter ? { "Retry-After": String(error.retryAfter) } : {},
-      );
-    const metadata =
-      error && typeof error === "object" && "$metadata" in error
-        ? (error.$metadata as { requestId?: string })
-        : undefined;
-    console.error(
-      JSON.stringify({
-        level: "error",
-        event: "account_request_failed",
-        operation,
-        request_id: requestId,
-        error_name: error instanceof Error ? error.name : "UnknownError",
-        aws_request_id: metadata?.requestId,
-      }),
-    );
-    return reply(503, {
-      error: "account_unavailable",
-      message:
-        "We couldn't confirm the saved account state. Refresh before retrying; your trial and billing have not been started by this page.",
-      request_id: requestId,
-    });
-  }
+  });
 }

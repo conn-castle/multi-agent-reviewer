@@ -1,4 +1,4 @@
-import { json } from "./license-http.ts";
+import { json } from "./http.ts";
 import { requestAuthenticationReady } from "./request-authentication.ts";
 
 export async function requestOwner() {

@@ -2,11 +2,13 @@
 // separate record purpose. It never creates a Clerk key or license association.
 import { statusCredentialChange } from "./installation-status.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { isIP } from "node:net";
 import { AccountError, type AccountRecord } from "./account.ts";
 import type { Installation, Delivery } from "./licensing.ts";
 import { LicenseStore, change } from "./license-store.ts";
-import { data, json, sameOrigin, safely } from "./license-http.ts";
+import { trustedClientAddress } from "./client-address.ts";
+import { data, json, reject, sameOrigin } from "./http.ts";
+import { isUUIDv4 } from "./identifiers.ts";
+import { safely } from "./license-http.ts";
 import {
   validRelease,
   type DownloadDependencies,
@@ -25,14 +27,6 @@ export type DownloadRenewal = {
 };
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
-const uuid = (value: unknown): value is string =>
-  typeof value === "string" &&
-  /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(
-    value,
-  );
-function reject(status: number, code: string, message: string): never {
-  throw new AccountError(status, code, message);
-}
 // Renewal-only proof of a launch download token, computed by the customer
 // starter from the CloudFormation DownloadToken and kept in its immutable
 // controls. A different label from statusToken: neither derives the other.
@@ -89,8 +83,8 @@ export class DownloadRenewals {
   }
   async create(value: Record<string, unknown>, address: string) {
     if (
-      !uuid(value.request_id) ||
-      !uuid(value.installation_id) ||
+      !isUUIDv4(value.request_id) ||
+      !isUUIDv4(value.installation_id) ||
       typeof value.release_id !== "string" ||
       !/^[a-f\d]{64}$/.test(value.release_id) ||
       typeof value.claim_digest !== "string" ||
@@ -338,107 +332,107 @@ export class DownloadRenewals {
     };
   }
 }
-export function handleDownloadRenewal(
+export function downloadRenewalBoundary(
+  operation: string | (() => string),
+  run: () => Promise<Response>,
+) {
+  return safely(operation, run, {
+    unavailable: (requestId) => ({
+      error: "download_unavailable",
+      message:
+        "Private download renewal is unavailable. Retry the same request; existing AWS work and approval are retained.",
+      request_id: requestId,
+    }),
+  });
+}
+export async function handleDownloadRenewal(
   request: Request,
   service: DownloadRenewals,
   account?: AccountRecord,
 ) {
-  return safely("download_renewal", async () => {
-    const url = new URL(request.url);
-    if (account) {
-      if (request.method === "GET") {
-        if (
-          [...url.searchParams.keys()].some((key) => key !== "id") ||
-          url.searchParams.getAll("id").length !== 1
-        )
-          reject(
-            400,
-            "renewal_request",
-            "Open the download approval link from AWS.",
-          );
-        const id = url.searchParams.get("id");
-        if (!uuid(id))
-          reject(
-            400,
-            "renewal_request",
-            "Open the download approval link from AWS.",
-          );
-        const { saved, installation } = await service.preview(id, account);
-        return json(200, {
-          request_id: id,
-          revision: saved.version,
-          installation_revision: installation.version,
-          installation_id: installation.data.id,
-          release_id: saved.data.release,
-          version: installation.data.release!.version,
-          status: saved.data.status,
-          expires_at: Math.floor(saved.data.expires / 1000),
-        });
-      }
-      if (url.search)
-        reject(400, "renewal_request", "Unsupported approval query.");
-      sameOrigin(request);
-      const value = await data(request, [
-        "request_id",
-        "revision",
-        "installation_revision",
-        "confirmed",
-        "deny",
-      ]);
+  const url = new URL(request.url);
+  if (account) {
+    if (request.method === "GET") {
       if (
-        !uuid(value.request_id) ||
-        !Number.isSafeInteger(value.revision) ||
-        !Number.isSafeInteger(value.installation_revision) ||
-        value.confirmed !== true ||
-        (value.deny !== undefined && typeof value.deny !== "boolean")
+        [...url.searchParams.keys()].some((key) => key !== "id") ||
+        url.searchParams.getAll("id").length !== 1
       )
         reject(
           400,
           "renewal_request",
-          "Review and confirm the current download request.",
+          "Open the download approval link from AWS.",
         );
-      return json(
-        200,
-        await service.approve(
-          value.request_id,
-          value.revision as number,
-          value.installation_revision as number,
-          account,
-          value.deny === true,
-        ),
-      );
+      const id = url.searchParams.get("id");
+      if (!isUUIDv4(id))
+        reject(
+          400,
+          "renewal_request",
+          "Open the download approval link from AWS.",
+        );
+      const { saved, installation } = await service.preview(id, account);
+      return json(200, {
+        request_id: id,
+        revision: saved.version,
+        installation_revision: installation.version,
+        installation_id: installation.data.id,
+        release_id: saved.data.release,
+        version: installation.data.release!.version,
+        status: saved.data.status,
+        expires_at: Math.floor(saved.data.expires / 1000),
+      });
     }
-    if (request.method !== "POST" || url.search)
+    if (url.search)
+      reject(400, "renewal_request", "Unsupported approval query.");
+    sameOrigin(request);
+    const value = await data(request, [
+      "request_id",
+      "revision",
+      "installation_revision",
+      "confirmed",
+      "deny",
+    ]);
+    if (
+      !isUUIDv4(value.request_id) ||
+      !Number.isSafeInteger(value.revision) ||
+      !Number.isSafeInteger(value.installation_revision) ||
+      value.confirmed !== true ||
+      (value.deny !== undefined && typeof value.deny !== "boolean")
+    )
       reject(
         400,
         "renewal_request",
-        "Send a private download renewal request.",
+        "Review and confirm the current download request.",
       );
-    const value = await data(request, [
-      "request_id",
-      "installation_id",
-      "release_id",
-      "claim_digest",
-      "renewal_proof",
-      "claim_secret",
-    ]);
-    if (value.claim_secret !== undefined) {
-      if (
-        !uuid(value.request_id) ||
-        typeof value.claim_secret !== "string" ||
-        Object.keys(value).length !== 2
-      )
-        reject(400, "renewal_request", "Invalid private claim request.");
-      const result = await service.claim(value.request_id, value.claim_secret);
-      return json(result.status === "pending" ? 202 : 200, result);
-    }
-    const address = request.headers
-      .get("x-forwarded-for")
-      ?.split(",")
-      .at(-1)
-      ?.trim();
-    if (!address || !isIP(address))
-      throw new Error("Trusted client address is missing.");
-    return json(201, await service.create(value, address));
-  });
+    return json(
+      200,
+      await service.approve(
+        value.request_id,
+        value.revision as number,
+        value.installation_revision as number,
+        account,
+        value.deny === true,
+      ),
+    );
+  }
+  if (request.method !== "POST" || url.search)
+    reject(400, "renewal_request", "Send a private download renewal request.");
+  const value = await data(request, [
+    "request_id",
+    "installation_id",
+    "release_id",
+    "claim_digest",
+    "renewal_proof",
+    "claim_secret",
+  ]);
+  if (value.claim_secret !== undefined) {
+    if (
+      !isUUIDv4(value.request_id) ||
+      typeof value.claim_secret !== "string" ||
+      Object.keys(value).length !== 2
+    )
+      reject(400, "renewal_request", "Invalid private claim request.");
+    const result = await service.claim(value.request_id, value.claim_secret);
+    return json(result.status === "pending" ? 202 : 200, result);
+  }
+  return json(201, await service.create(value, trustedClientAddress(request)));
 }

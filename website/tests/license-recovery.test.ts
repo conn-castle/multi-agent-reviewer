@@ -12,7 +12,7 @@ import {
   type Keys,
   type Delivery,
 } from "../lib/licensing.ts";
-import { handleLicense } from "../lib/license-http.ts";
+import { handleLicense } from "./installation-fixture.ts";
 import { captureServerConversion } from "../lib/server-analytics.ts";
 import { AccountError } from "../lib/account.ts";
 

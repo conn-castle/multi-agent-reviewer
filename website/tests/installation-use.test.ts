@@ -1,4 +1,8 @@
-import { installationRelease, providerKey } from "./installation-fixture.ts";
+import {
+  handleLicense,
+  installationRelease,
+  providerKey,
+} from "./installation-fixture.ts";
 import {
   dynamoTable,
   skipDynamo,
@@ -18,7 +22,6 @@ import {
   type Installation,
 } from "../lib/licensing.ts";
 import {
-  handleLicense,
   handleConnect,
   handleInstallationAccount,
   safely,
@@ -118,6 +121,7 @@ test(
             undefined,
             extra,
           ),
+          body === undefined ? "list" : "use",
           service,
           who,
         ),
@@ -273,6 +277,7 @@ test(
             installation_id: free.installation_id,
             confirmed: true,
           }),
+          "disconnect",
           service,
           account,
         ),
@@ -655,6 +660,7 @@ test(
             revision: beforeActions.version,
             confirmed: true,
           }),
+          "remove",
           service,
           account,
         ),

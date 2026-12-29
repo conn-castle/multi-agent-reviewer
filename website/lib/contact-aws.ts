@@ -1,12 +1,12 @@
 import { awsOptions, dynamoClient } from "./aws-clients.ts";
 import { createHash } from "node:crypto";
-import { isIP } from "node:net";
 import {
   type DynamoDBClient,
   UpdateItemCommand,
 } from "@aws-sdk/client-dynamodb";
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import type { ContactDependencies } from "./contact";
+import { trustedClientAddress } from "./client-address.ts";
 
 let clients: { dynamodb: DynamoDBClient; ses: SESv2Client } | undefined;
 
@@ -20,15 +20,7 @@ export async function loadContactDependencies(
   if (!region || !table || !from || !to)
     throw new Error("Website contact delivery is not configured.");
 
-  // CloudFront appends the viewer's address after any viewer-supplied values.
-  // Never use the first value, which a caller can forge.
-  const clientAddress = request.headers
-    .get("x-forwarded-for")
-    ?.split(",")
-    .at(-1)
-    ?.trim();
-  if (!clientAddress || !isIP(clientAddress))
-    throw new Error("The trusted client address is unavailable.");
+  const clientAddress = trustedClientAddress(request);
 
   clients ??= {
     dynamodb: dynamoClient(region),
