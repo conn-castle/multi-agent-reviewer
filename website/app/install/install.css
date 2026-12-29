@@ -16,18 +16,6 @@
 .installation-setup > .back {
   margin-bottom: 20px;
 }
-.installation-setup .install-steps {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 24px;
-  margin: 0 0 24px;
-  color: var(--muted);
-  font-size: 15px;
-}
-.installation-setup .install-steps strong {
-  color: var(--coral);
-  font-weight: 600;
-}
 .installation-setup .install-grid {
   grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr);
   gap: clamp(32px, 4vw, 60px);
@@ -188,9 +176,6 @@
   .setup.installation-setup {
     padding-top: 24px;
   }
-  .installation-setup .install-steps {
-    gap: 8px 16px;
-  }
   .installation-setup h1 {
     font-size: 36px;
   }
@@ -329,86 +314,6 @@
   margin: 0;
   padding: 0;
   white-space: normal;
-}
-
-.stack-completion-example {
-  border: 1px solid #d6ddd0;
-  border-radius: 9px;
-  overflow: hidden;
-  margin: 20px 0 12px;
-  max-width: 470px;
-  background: #fff;
-}
-.stack-completion-example header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 18px 20px;
-}
-.stack-completion-example header strong {
-  font-size: 19px;
-}
-.stack-completion-example header span {
-  color: #0972d3;
-  font-size: 25px;
-}
-.stack-example-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding: 0 20px 20px;
-  color: #545b64;
-  font-size: 12px;
-}
-.stack-example-filters span {
-  padding: 7px 9px;
-  border: 1px solid #9ba7b6;
-  border-radius: 6px;
-}
-.stack-example-filters span:first-child {
-  flex: 1;
-}
-.stack-example-filters small {
-  flex-basis: 100%;
-  font-size: inherit;
-}
-.stack-example-column {
-  padding: 10px 20px 10px 52px;
-  border-bottom: 1px solid #d6ddd0;
-  font-size: 13px;
-  font-weight: 600;
-}
-.stack-example-row {
-  position: relative;
-  padding: 15px 20px;
-  padding-left: 52px;
-  border-bottom: 1px solid #e6eadf;
-}
-.stack-example-row.selected {
-  border: 2px solid #0972d3;
-  border-radius: 6px;
-  background: #f2fcff;
-}
-.stack-example-row strong,
-.stack-example-row > span:last-child {
-  display: block;
-}
-.stack-example-row strong {
-  font-size: 14px;
-}
-.stack-example-row > span:last-child {
-  color: #247043;
-  font-size: 13px;
-  margin-top: 7px;
-}
-.stack-example-radio {
-  position: absolute;
-  left: 17px;
-  top: 26px;
-  color: #545b64;
-}
-.stack-example-row.selected .stack-example-radio {
-  color: #0972d3;
 }
 /* The installation wizard. The private AWS setup pages
    (internal/githubonboarding/setup.css) mirror these styles. */

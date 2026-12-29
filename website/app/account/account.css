@@ -165,9 +165,6 @@
   padding: 0 12px;
   margin: 0 0 8px;
 }
-.account-workspace .nav-label.settings-label {
-  margin-top: 30px;
-}
 .account-workspace .app-nav a {
   display: flex;
   align-items: center;
@@ -1858,16 +1855,6 @@
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.account-workspace .installation-aws-link {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  min-height: 32px;
-  color: var(--green);
-  text-decoration-color: #acb9a2;
-  text-underline-offset: 4px;
-  font-weight: 500;
-}
 .account-workspace .installation-license-type {
   display: flex;
   align-items: center;
@@ -1889,8 +1876,7 @@
   border-color: var(--coral);
   color: var(--coral);
 }
-.account-workspace .installation-license-edit svg,
-.account-workspace .installation-aws-link svg {
+.account-workspace .installation-license-edit svg {
   width: 15px;
   height: 15px;
   flex: none;
@@ -2253,21 +2239,9 @@
   margin: 0;
   flex: none;
 }
-.account-workspace .installation-identity .installation-aws-link {
-  flex: none;
-}
 .account-workspace .installation-license-count {
   color: var(--muted);
   font-size: 12px;
-}
-
-.account-workspace .installation-metadata-help {
-  margin-top: 16px;
-  font-size: 13px;
-  max-width: 780px;
-}
-.account-workspace .installation-metadata-help p {
-  font-size: 13px;
 }
 @container (max-width: 420px) {
   .account-workspace .installation-identity {

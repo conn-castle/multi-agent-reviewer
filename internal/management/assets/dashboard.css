@@ -256,16 +256,6 @@ select {
   font-size: 12px;
   white-space: nowrap;
 }
-.sidebar nav .nav-settings {
-  margin-top: 17px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
-  border-radius: 0;
-}
-.sidebar nav .nav-settings[aria-current] {
-  border-radius: 6px;
-  border-top-color: #ebddd2;
-}
 .sidebar-bottom {
   margin-top: auto;
   padding-top: 40px;
@@ -403,19 +393,6 @@ select {
   flex-shrink: 0;
   align-items: center;
   gap: 20px;
-}
-.preview-label {
-  font-size: 12px;
-  letter-spacing: 0.15px;
-  color: #7a7b73;
-  padding: 4px 8px;
-  background: #f8f8f4;
-  border: 1px solid #edeee8;
-  border-radius: 4px;
-}
-.preview-label > span {
-  margin: 0 4px;
-  color: #b1b3aa;
 }
 .profile-avatar {
   width: 29px;
@@ -711,19 +688,6 @@ h1 {
   margin-left: 9px;
   color: #9ea194;
 }
-.progress-track {
-  height: 3px;
-  background: #edf0e5;
-  border-radius: 3px;
-  margin: 19px 0 10px;
-  overflow: hidden;
-}
-.progress-track > span {
-  display: block;
-  background: #7a8d66;
-  height: 100%;
-  border-radius: 3px;
-}
 .card-bottom {
   display: flex;
   align-items: center;
@@ -743,9 +707,6 @@ h1 {
 .attention-card:hover {
   border-color: #c9a58e;
 }
-.attention-text {
-  color: #a36a42;
-}
 .attention-summary {
   font-size: 12px;
   color: #93725d;
@@ -753,17 +714,6 @@ h1 {
 }
 .attention-card .card-bottom {
   color: #a38d7d;
-}
-.attention-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: #955c3d;
-  font-size: 11px;
-}
-.attention-link .icon {
-  width: 11px;
-  height: 11px;
 }
 .reviews-section {
   margin-top: 31px;
@@ -1235,63 +1185,6 @@ tbody tr:hover {
 .detail-section .section-heading > span {
   font-size: 12px;
 }
-.pipeline {
-  list-style: none;
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  padding: 0;
-  margin: 20px 0 0;
-  position: relative;
-}
-.pipeline:before {
-  content: "";
-  position: absolute;
-  left: 12%;
-  right: 12%;
-  top: 11px;
-  border-top: 1px solid #e5e9dd;
-}
-.pipeline li {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 7px;
-  font-size: 11px;
-  color: #a6ae9b;
-  position: relative;
-}
-.pipeline li > span {
-  display: grid;
-  place-items: center;
-  height: 23px;
-  width: 23px;
-  background: #fff;
-  border: 1px solid #e3e7da;
-  border-radius: 50%;
-  font-size: 11px;
-}
-.pipeline .icon {
-  height: 12px;
-  width: 12px;
-}
-.pipeline .done {
-  color: #658052;
-}
-.pipeline .done > span {
-  background: #edf4e6;
-  border-color: #d6e1c9;
-}
-.pipeline .current {
-  color: #89684a;
-}
-.pipeline .current > span {
-  background: #fbf1e6;
-  border-color: #d5bfa6;
-  box-shadow: 0 0 0 3px #fbf7f0;
-}
-.pipeline .blocked {
-  color: #a66b43;
-}
 .agent-progress {
   border: 1px solid var(--line);
   border-radius: 7px;
@@ -1356,31 +1249,12 @@ tbody tr:hover {
   height: 11px;
   width: 11px;
 }
-.agent-working {
-  color: #9a7d59;
-}
 .agent-time {
   color: #6e7665;
   font-size: 11px;
   min-width: 38px;
   text-align: right;
   font-variant-numeric: tabular-nums;
-}
-.review-summary {
-  border: 1px solid var(--line);
-  background: #f9fbf5;
-  border-radius: 7px;
-  padding: 18px;
-}
-.review-summary p {
-  font-size: 13px;
-  line-height: 1.9;
-  color: #8a957c;
-  margin-top: 8px;
-}
-.review-summary .text-button {
-  font-size: 12px;
-  margin-top: 12px;
 }
 .run-facts {
   display: grid;
@@ -1449,16 +1323,6 @@ tbody tr:hover {
 .notice .text-button {
   font-size: 12px;
 }
-.findings-intro {
-  margin-bottom: 20px;
-}
-.findings-intro h3 {
-  font-size: 15px;
-}
-.findings-intro p {
-  font-size: 12px;
-  margin-top: 7px;
-}
 .finding-card {
   border: 1px solid var(--line);
   border-radius: 7px;
@@ -1483,10 +1347,6 @@ tbody tr:hover {
   border-radius: 3px;
   white-space: nowrap;
   margin-top: 2px;
-}
-.priority.p1 {
-  background: #faeae3;
-  color: #a54e37;
 }
 .finding-card > code {
   display: block;
@@ -1561,50 +1421,6 @@ tbody tr:hover {
   width: 23px;
   height: 23px;
 }
-.installation-symbol {
-  height: 43px;
-  width: 43px;
-  background: #eff3e7;
-  color: #758a5e;
-  display: grid;
-  place-items: center;
-  border: 1px solid #dce3d2;
-  border-radius: 9px;
-  margin-bottom: 20px;
-}
-.installation-symbol .icon {
-  height: 24px;
-  width: 24px;
-}
-.identity-facts {
-  margin: 24px 0;
-  font-size: 13px;
-}
-.identity-facts > div {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--line);
-}
-.identity-facts dt {
-  color: #6e7665;
-}
-.identity-facts dd {
-  margin: 0;
-  color: #758662;
-  text-align: right;
-}
-.identity-facts code {
-  font-size: 12px;
-}
-.installation-check {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  margin: 20px 0;
-  font-size: 14px;
-}
 .check-disc {
   width: 23px;
   height: 23px;
@@ -1619,21 +1435,6 @@ tbody tr:hover {
 .check-disc .icon {
   height: 13px;
   width: 13px;
-}
-.installation-check strong {
-  font-size: 13px;
-}
-.installation-check p {
-  color: #8d9a7e;
-  font-size: 13px;
-  margin-top: 4px;
-  line-height: 1.8;
-}
-.sample-note {
-  font-size: 12px;
-  color: #6e7665;
-  line-height: 1.8;
-  margin-top: 20px;
 }
 .pr-options {
   border: 0;
@@ -1676,23 +1477,11 @@ tbody tr:hover {
 .pr-options small span {
   margin-left: 8px;
 }
-.picker-agents {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  align-items: center;
-  font-size: 12px;
-}
 .modal-actions {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
   margin-top: 30px;
-}
-.github-large {
-  width: 35px;
-  height: 35px;
-  margin-bottom: 15px;
 }
 .toast {
   position: fixed;
@@ -1767,50 +1556,6 @@ button.configuration-row:hover {
 .configuration-row > .icon:last-child {
   height: 13px;
   width: 13px;
-}
-.configuration-card {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 22px;
-  margin-bottom: 18px;
-}
-.configuration-card > h2 {
-  font-size: 15px;
-  margin-bottom: 15px;
-}
-.configuration-card .settings-list {
-  border: 0;
-  border-top: 1px solid var(--line);
-  border-radius: 0;
-  margin-bottom: -10px;
-}
-.configuration-card .configuration-row {
-  padding: 16px 0;
-}
-.configuration-card > .identity-facts {
-  margin-bottom: 0;
-}
-.processing-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 18px;
-}
-.processing-grid h2 {
-  font-size: 15px;
-  margin-top: 12px;
-  margin-bottom: 9px;
-}
-.processing-grid p {
-  font-size: 13px;
-  line-height: 1.8;
-  color: #6e7665;
-  margin-bottom: 17px;
-}
-.processing-provider {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
 }
 .inheritance-badge {
   padding: 4px 8px;
@@ -1900,9 +1645,6 @@ button.configuration-row:hover {
   .card-bottom {
     font-size: 10px;
   }
-  .attention-link {
-    font-size: 10px;
-  }
   .attention-summary {
     font-size: 11px;
   }
@@ -1934,12 +1676,6 @@ button.configuration-row:hover {
   }
   .status {
     font-size: 11px;
-  }
-  .preview-label {
-    font-size: 11px;
-  }
-  .verified-time {
-    display: none;
   }
 }
 @media (max-width: 960px) {
@@ -2008,9 +1744,6 @@ button.configuration-row:hover {
   .breadcrumb {
     font-size: 12px;
     gap: 8px;
-  }
-  .preview-label {
-    font-size: 10px;
   }
   .profile-avatar {
     height: 25px;
@@ -2137,11 +1870,6 @@ button.configuration-row:hover {
     display: inline-flex !important;
     margin-left: -7px;
   }
-  .preview-label {
-    font-size: 10px;
-    white-space: nowrap;
-    padding: 4px 6px;
-  }
   .topbar-right {
     gap: 9px;
   }
@@ -2205,12 +1933,6 @@ button.configuration-row:hover {
   .configuration-name > span {
     font-size: 12px;
   }
-  .configuration-card {
-    padding: 18px;
-  }
-  .processing-grid {
-    gap: 13px;
-  }
   .detail-footer {
     padding-bottom: 75px;
   }
@@ -2232,12 +1954,6 @@ button.configuration-row:hover {
     width: 24px;
     height: 24px;
     font-size: 10px;
-  }
-  .preview-label {
-    font-size: 10px;
-  }
-  .preview-label > span {
-    margin: 0 2px;
   }
   .page-heading {
     align-items: flex-start;
@@ -2280,9 +1996,6 @@ button.configuration-row:hover {
   }
   .card-bottom {
     font-size: 12px;
-  }
-  .attention-link {
-    font-size: 11px;
   }
   .attention-summary {
     font-size: 12px;
@@ -2408,27 +2121,12 @@ button.configuration-row:hover {
   .configuration-row > .muted {
     margin-left: auto;
   }
-  .processing-grid {
-    grid-template-columns: 1fr;
-  }
-  .configuration-card .configuration-row > .status {
-    margin-left: 0;
-  }
-  .configuration-card .configuration-row > .muted {
-    font-size: 10px;
-  }
   .inheritance-badge {
     margin-left: 33px;
   }
   /* The chevron follows the reviewer count on the wrapped second line. */
   .settings-list .configuration-row > .icon:last-child {
     margin-left: 0;
-  }
-  .installation-row .configuration-name {
-    min-width: 150px;
-  }
-  .processing-grid .configuration-card {
-    margin-bottom: 0;
   }
   .toast {
     width: calc(100vw - 28px);
@@ -2583,8 +2281,6 @@ button:disabled {
 }
 .reviewer-table input:not([type="checkbox"]),
 .reviewer-table select,
-.stage-fields input,
-.stage-fields select,
 .followup-field input,
 .add-reviewer select {
   width: 100%;
@@ -2596,8 +2292,7 @@ button:disabled {
   color: var(--ink);
   font-size: 12px;
 }
-.reviewer-table input:not([type="checkbox"]):hover,
-.stage-fields input:hover {
+.reviewer-table input:not([type="checkbox"]):hover {
   border-color: #bbc4ad;
 }
 /* The visible text appears only in card layouts, where no header names it. */
@@ -2652,32 +2347,12 @@ input[type="radio"] {
   width: 13px;
   height: 13px;
 }
-.row-connection {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--green);
-  font-size: 10px;
-  white-space: nowrap;
-}
-.row-connection:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-.row-connection .status-dot {
-  width: 4px;
-  height: 4px;
-}
-.connection-missing {
-  color: #9a5c33;
-}
 .not-applicable {
   color: #a0a695;
   display: block;
   text-align: center;
 }
-.reviewer-table select:disabled,
-.stage-fields select:disabled {
+.reviewer-table select:disabled {
   background: #f6f7f2;
 }
 .add-reviewer {
@@ -2702,12 +2377,6 @@ input[type="radio"] {
   margin: 0 0 0 auto;
   font-size: 10px;
 }
-.stage-fields {
-  display: grid;
-  grid-template-columns: 1fr 1.4fr 0.8fr;
-  gap: 10px;
-}
-.stage-fields label,
 .followup-field {
   display: flex;
   flex-direction: column;
@@ -2819,22 +2488,6 @@ input[type="radio"] {
   font-size: 11px;
   min-height: 34px;
   padding: 7px 12px;
-}
-.repository-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: #7b886c;
-  margin-bottom: 16px;
-}
-.repository-back .icon {
-  transform: rotate(180deg);
-  width: 13px;
-  height: 13px;
-}
-.repository-back:hover {
-  color: var(--coral);
 }
 .repository-page-heading {
   margin-bottom: 21px;
@@ -2981,8 +2634,6 @@ input[type="radio"] {
   }
   .reviewer-table input:not([type="checkbox"]),
   .reviewer-table select,
-  .stage-fields input,
-  .stage-fields select,
   .followup-field input,
   .add-reviewer select {
     font-size: 16px;
@@ -3019,18 +2670,6 @@ input[type="radio"] {
   .editor-section-heading {
     flex-wrap: wrap;
     gap: 8px;
-  }
-  .stage-fields {
-    grid-template-columns: 1fr 1.2fr;
-    gap: 10px;
-  }
-  .stage-fields label:nth-child(2) {
-    grid-column: 1/-1;
-    grid-row: 2;
-  }
-  .stage-fields label:nth-child(3) {
-    grid-column: 2;
-    grid-row: 1;
   }
   .editor-block[data-block="followups"] .editor-fields {
     grid-template-columns: minmax(0, 1fr);
@@ -3595,10 +3234,6 @@ main[tabindex]:focus-visible {
 .installation-state-links .icon {
   width: 13px;
   height: 13px;
-}
-.installation-page > .sample-note {
-  margin-top: 0;
-  font-size: 10px;
 }
 @media (min-width: 621px) {
   .connection-table th:last-child,
@@ -4842,15 +4477,17 @@ body:has(.repository-modal[open]) {
   }
 }
 
-.walkthrough {
+body:has(.walkthrough) {
   background: #f7f8f3;
 }
 .walkthrough {
+  background: #f7f8f3;
   --step-rail-width: 230px;
   --wizard-gap: 38px;
   max-width: 1200px;
   margin: auto;
   padding: 0 38px;
+  font-size: 16px;
 }
 .walkthrough .wizard-header {
   display: flex;
@@ -4860,7 +4497,12 @@ body:has(.repository-modal[open]) {
 }
 .walkthrough .wizard-header .brand {
   margin: 0;
+  display: flex;
 }
+.walkthrough .wizard-header .brand:focus-visible {
+  outline-offset: 5px;
+}
+
 .walkthrough .wizard-header .brand > img {
   width: 35px;
   height: 35px;
@@ -4869,7 +4511,7 @@ body:has(.repository-modal[open]) {
   font-size: 16px;
 }
 .walkthrough .wizard-header .brand-label {
-  font-size: 14px;
+  font-size: 10px;
 }
 .walkthrough .wizard-identity {
   display: flex;
@@ -4901,7 +4543,7 @@ body:has(.repository-modal[open]) {
 }
 .walkthrough .rail-caption {
   font-size: 14px;
-  letter-spacing: 0.13em;
+  letter-spacing: 0.06em;
   font-weight: 600;
   color: #7a806f;
   margin-bottom: 26px;
@@ -4950,7 +4592,7 @@ body:has(.repository-modal[open]) {
 .walkthrough .step-rail strong {
   display: block;
   color: var(--muted);
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1.4;
   margin-top: 1px;
   font-weight: 500;
@@ -4960,6 +4602,7 @@ body:has(.repository-modal[open]) {
   color: var(--muted);
   font-size: 14px;
   margin-top: 4px;
+  line-height: 1.5;
 }
 /* Upcoming steps stay readable beside the rail; the compact mobile stepper
    keeps its dimmed dots. */
@@ -5032,10 +4675,15 @@ body:has(.repository-modal[open]) {
   box-shadow: 0 5px 26px #303b2505;
   overflow: visible;
   min-width: 0;
+  padding: 0;
 }
 .walkthrough .panel-content {
   padding: 34px 38px 32px;
   min-height: 535px;
+}
+.walkthrough #step-1 .panel-content {
+  min-height: 0;
+  padding-bottom: 20px;
 }
 .walkthrough .step-eyebrow {
   display: flex;
@@ -5043,7 +4691,7 @@ body:has(.repository-modal[open]) {
   gap: 12px;
   font-size: 14px;
   font-weight: 650;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.06em;
   color: var(--coral);
   text-transform: uppercase;
   margin-bottom: 23px;
@@ -5064,11 +4712,11 @@ body:has(.repository-modal[open]) {
   outline: none;
 }
 .walkthrough .step-intro {
-  font-size: 14px;
-  line-height: 1.8;
+  font-size: 16px;
+  line-height: 1.7;
   color: var(--muted);
   margin-top: 13px;
-  max-width: 540px;
+  max-width: 620px;
 }
 .walkthrough .welcome-cloud {
   width: 44px;
@@ -5101,7 +4749,7 @@ body:has(.repository-modal[open]) {
   margin-bottom: 6px;
 }
 .walkthrough .arrival-facts strong {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 550;
   overflow-wrap: anywhere;
 }
@@ -5117,8 +4765,11 @@ body:has(.repository-modal[open]) {
 .walkthrough .arrival-status > div + div {
   border-top: 1px solid #f0f1eb;
 }
+.walkthrough .arrival-status > div:last-child {
+  padding-bottom: 0;
+}
 .walkthrough .arrival-status strong {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 550;
 }
 .walkthrough .arrival-status p {
@@ -5126,12 +4777,16 @@ body:has(.repository-modal[open]) {
   color: var(--muted);
   margin-top: 4px;
 }
-.walkthrough .arrival-status .status,
-.walkthrough .setup-label {
+.walkthrough .arrival-status .status {
   margin-left: auto;
 }
-.walkthrough .check-disc,
-.walkthrough .setup-disc {
+.walkthrough .setup-label {
+  margin-left: auto;
+  font-size: 14px;
+  color: #99633e;
+  white-space: nowrap;
+}
+.walkthrough .check-disc {
   width: 29px;
   height: 29px;
   display: grid;
@@ -5139,19 +4794,20 @@ body:has(.repository-modal[open]) {
   border-radius: 50%;
   flex: none;
 }
+.walkthrough .setup-disc {
+  width: 29px;
+  height: 29px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  flex: none;
+  background: #f8f1e8;
+  color: #9a603d;
+}
 .walkthrough .check-disc .icon,
 .walkthrough .setup-disc .icon {
   width: 15px;
   height: 15px;
-}
-.walkthrough .setup-disc {
-  background: #f8f1e8;
-  color: #9a603d;
-}
-.walkthrough .setup-label {
-  font-size: 14px;
-  color: #99633e;
-  white-space: nowrap;
 }
 .walkthrough .wizard-actions {
   border-top: 1px solid var(--line);
@@ -5167,17 +4823,25 @@ body:has(.repository-modal[open]) {
   display: flex;
   align-items: center;
   gap: 13px;
+  flex: 1;
+  min-width: 0;
 }
 .walkthrough .wizard-actions > div > span {
   color: var(--muted);
   font-size: 14px;
   max-width: none;
+  line-height: 1.5;
 }
 .walkthrough .wizard-actions .back .icon {
   transform: rotate(180deg);
 }
 .walkthrough .wizard-actions .button {
   white-space: nowrap;
+  font-size: 16px;
+  min-height: 44px;
+}
+.walkthrough .wizard-actions > .button {
+  flex: none;
 }
 .walkthrough .button:disabled {
   opacity: 0.45;
@@ -5200,7 +4864,7 @@ body:has(.repository-modal[open]) {
   align-items: center;
   gap: 13px;
   padding: 15px 17px;
-  min-height: 77px;
+  min-height: 90px;
 }
 .walkthrough .provider-row + .provider-row {
   border-top: 1px solid var(--line);
@@ -5218,7 +4882,7 @@ body:has(.repository-modal[open]) {
 }
 .walkthrough .provider-copy strong {
   display: block;
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 600;
 }
 .walkthrough .provider-copy span {
@@ -5226,10 +4890,11 @@ body:has(.repository-modal[open]) {
   font-size: 14px;
   color: var(--muted);
   margin-top: 4px;
+  line-height: 1.6;
 }
 .walkthrough .provider-row .button {
-  min-height: 31px;
-  font-size: 14px;
+  min-height: 44px;
+  font-size: 16px;
   padding: 6px 10px;
 }
 .walkthrough .provider-row .status {
@@ -5240,7 +4905,7 @@ body:has(.repository-modal[open]) {
   align-items: flex-start;
   gap: 8px;
   font-size: 14px;
-  line-height: 1.8;
+  line-height: 1.7;
   color: var(--muted);
   margin-top: 18px;
 }
@@ -5265,7 +4930,7 @@ body:has(.repository-modal[open]) {
   gap: 10px;
 }
 .walkthrough .reviewer-card-heading > strong {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 600;
 }
 .walkthrough .reviewer-card .provider-mark {
@@ -5299,9 +4964,40 @@ body:has(.repository-modal[open]) {
 .walkthrough .choice-trigger {
   min-width: 0;
   width: 100%;
+  font-size: 16px;
+}
+.walkthrough .reviewer-fields .choice-trigger {
+  font-size: 16px;
+  min-height: 44px;
 }
 .walkthrough .reviewer-off .reviewer-fields {
-  opacity: 0.55;
+  opacity: 1;
+}
+.walkthrough .reviewer-intensity {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--muted);
+  margin-top: 12px;
+  max-width: 230px;
+}
+.walkthrough .reviewer-intensity .choice-trigger {
+  font-size: 16px;
+  min-height: 44px;
+}
+.walkthrough .setup-reviewer-actions {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+  margin: 18px 0;
+}
+.walkthrough .setup-reviewer-actions .choice-trigger {
+  width: 180px;
+  font-size: 16px;
+  min-height: 44px;
+}
+.walkthrough .setup-reviewer-actions .text-button {
+  color: var(--coral);
 }
 .walkthrough .inline-help {
   font-size: 14px;
@@ -5321,7 +5017,7 @@ body:has(.repository-modal[open]) {
   padding-top: 22px;
 }
 .walkthrough .behavior-section h2 {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 600;
 }
 .walkthrough .behavior-section p {
@@ -5336,629 +5032,16 @@ body:has(.repository-modal[open]) {
 .walkthrough .behavior-section > .choice-trigger {
   width: 172px;
   flex: none;
+  font-size: 16px;
+  min-height: 44px;
 }
 .walkthrough .stage-agent-settings {
   border-top: 1px solid var(--line);
-  margin-top: 21px;
-  padding-top: 17px;
+  margin-top: 25px;
+  padding-top: 24px;
 }
 .walkthrough .stage-agent-settings[open] summary {
   color: var(--ink);
-}
-.walkthrough .stage-agent-settings > p {
-  font-size: 14px;
-  color: var(--muted);
-  line-height: 1.7;
-  margin-top: 13px;
-}
-.walkthrough .github-connected {
-  display: flex;
-  gap: 11px;
-  align-items: center;
-  background: #f8fbf4;
-  border: 1px solid #e0e8d7;
-  border-radius: 7px;
-  margin-top: 25px;
-  padding: 16px;
-}
-.walkthrough .github-connected strong {
-  font-size: 14px;
-  font-weight: 600;
-}
-.walkthrough .github-connected p {
-  font-size: 14px;
-  color: var(--muted);
-  margin-top: 3px;
-}
-.walkthrough .github-connected .status {
-  margin-left: auto;
-  font-size: 14px;
-}
-.walkthrough .repo-list {
-  margin-top: 21px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-}
-.walkthrough .repo-row {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  padding: 19px 17px;
-}
-.walkthrough .repo-row + .repo-row {
-  border-top: 1px solid var(--line);
-}
-.walkthrough .repo-row > div {
-  flex: 1;
-  min-width: 0;
-}
-.walkthrough .repo-row strong {
-  display: block;
-  font-size: 14px;
-  font-weight: 550;
-}
-.walkthrough .repo-row span {
-  display: block;
-  font-size: 14px;
-  color: var(--muted);
-  margin-top: 4px;
-}
-.walkthrough .repo-row > .icon {
-  color: #859476;
-}
-.walkthrough .repo-row > .text-button {
-  font-size: 14px;
-}
-.walkthrough .manage-repos {
-  font-size: 14px;
-  margin-top: 15px;
-  color: var(--coral);
-}
-.walkthrough .context-note {
-  display: flex;
-  gap: 10px;
-  margin-top: 27px;
-  background: #f8f9f5;
-  border-radius: 6px;
-  padding: 15px;
-  font-size: 14px;
-  line-height: 1.8;
-  color: var(--muted);
-}
-.walkthrough .context-note > .icon {
-  margin-top: 2px;
-  flex: none;
-  width: 16px;
-}
-.walkthrough .finish-icon {
-  display: grid;
-  place-items: center;
-  background: #edf3e6;
-  border: 1px solid #c9d7bd;
-  color: #557446;
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  margin-bottom: 19px;
-}
-.walkthrough .finish-icon > .icon {
-  width: 22px;
-  height: 22px;
-}
-.walkthrough .first-review-note {
-  font-size: 14px;
-  color: var(--muted);
-  line-height: 1.8;
-  margin: 20px 0 11px;
-}
-.walkthrough .wizard-panel .text-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.walkthrough .connection-demo {
-  text-align: center;
-}
-.walkthrough .connection-demo > .provider-mark {
-  width: 45px;
-  height: 45px;
-  margin: 0 auto 18px;
-}
-.walkthrough .connection-demo h2 {
-  font:
-    500 23px Sora,
-    var(--sans);
-}
-.walkthrough .connection-demo p {
-  line-height: 1.8;
-  font-size: 14px;
-  margin: 15px auto;
-  max-width: 390px;
-}
-.walkthrough .connection-demo .button {
-  margin: 9px 0;
-}
-@media (min-width: 1300px) {
-  .walkthrough .wizard-layout {
-    padding-top: 35px;
-  }
-}
-@media (max-width: 960px) {
-  .walkthrough {
-    --step-rail-width: 205px;
-    --wizard-gap: 22px;
-    padding: 0 24px;
-  }
-  .walkthrough .panel-content {
-    padding: 28px 24px;
-  }
-  .walkthrough .step-rail small {
-    display: none;
-  }
-  .walkthrough .wizard-panel h1 {
-    font-size: 25px;
-  }
-  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
-    display: none;
-  }
-  .walkthrough .wizard-header {
-    gap: 18px;
-  }
-  .walkthrough .wizard-identity {
-    font-size: 14px;
-  }
-}
-@media (max-width: 700px) {
-  .walkthrough {
-    padding: 0 16px;
-  }
-  .walkthrough .wizard-header {
-    padding: 21px 2px;
-    gap: 10px;
-  }
-  .walkthrough .wizard-identity {
-    display: none;
-  }
-  .walkthrough .wizard-header > .text-button {
-    margin-left: auto;
-    font-size: 14px;
-  }
-  .walkthrough .wizard-header .brand > span {
-    font-size: 14px;
-  }
-  .walkthrough .wizard-header .brand > img {
-    width: 30px;
-    height: 30px;
-  }
-  .walkthrough .wizard-layout {
-    display: block;
-    padding: 0;
-  }
-  .walkthrough .step-rail {
-    position: static;
-    padding: 8px 8px 23px;
-  }
-  .walkthrough .rail-caption,
-  .walkthrough .rail-installed,
-  .walkthrough .step-rail small {
-    display: none;
-  }
-  .walkthrough .step-rail ol {
-    display: flex;
-    justify-content: space-between;
-  }
-  .walkthrough .step-rail li {
-    padding: 0;
-    flex: 1;
-  }
-  .walkthrough .step-rail li:last-child {
-    flex: 0;
-  }
-  .walkthrough .step-rail li:not(:last-child):before {
-    left: 32px;
-    right: 0;
-    top: 16px;
-    bottom: auto;
-    width: auto;
-    height: 1px;
-  }
-  .walkthrough .step-rail button {
-    width: auto;
-  }
-  .walkthrough .step-rail button > span:last-child {
-    display: none;
-  }
-  .walkthrough .step-number {
-    background: #f7f8f3;
-  }
-  .walkthrough .wizard-panel {
-    border-radius: 8px;
-  }
-  .walkthrough .panel-content {
-    padding: 24px 20px;
-    min-height: 0;
-  }
-  .walkthrough .step-eyebrow {
-    font-size: 14px;
-    gap: 9px;
-    margin-bottom: 22px;
-  }
-  .walkthrough .step-eyebrow span {
-    padding-left: 9px;
-  }
-  .walkthrough .wizard-panel h1 {
-    font-size: 24px;
-    letter-spacing: -0.7px;
-  }
-  .walkthrough .step-intro {
-    font-size: 14px;
-    line-height: 1.8;
-  }
-  .walkthrough .welcome-cloud {
-    width: 39px;
-    height: 39px;
-    margin-bottom: 18px;
-  }
-  .walkthrough .arrival-facts {
-    gap: 19px 12px;
-    padding: 19px 0;
-    margin-top: 23px;
-  }
-  .walkthrough .arrival-status > div {
-    align-items: flex-start;
-  }
-  .walkthrough .arrival-status p {
-    font-size: 14px;
-  }
-  .walkthrough .arrival-status strong {
-    font-size: 14px;
-  }
-  /* Status moves beneath the text, aligned with it, as in provider rows. */
-  .walkthrough .arrival-status > div,
-  .walkthrough .github-connected {
-    flex-wrap: wrap;
-  }
-  .walkthrough .arrival-status > div > div,
-  .walkthrough .github-connected > div {
-    flex: 1 1 calc(100% - 40px);
-    min-width: 0;
-  }
-  .walkthrough .arrival-status .status,
-  .walkthrough .setup-label,
-  .walkthrough .github-connected .status {
-    margin-left: 40px;
-  }
-  .walkthrough .wizard-actions {
-    padding: 16px 18px;
-    gap: 10px;
-  }
-  .walkthrough .wizard-actions .button {
-    font-size: 14px;
-    padding: 9px 11px;
-  }
-  .walkthrough .wizard-actions > div {
-    gap: 12px;
-  }
-  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
-    display: none;
-  }
-  .walkthrough .workspace-footer {
-    padding: 21px 0;
-  }
-  .walkthrough .wizard-layout + .workspace-footer {
-    padding-left: 0;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-  }
-  .walkthrough .provider-row {
-    padding: 14px 12px;
-    gap: 9px;
-    min-height: 77px;
-  }
-  .walkthrough .provider-row > .provider-mark {
-    width: 28px;
-    height: 28px;
-  }
-  .walkthrough .provider-copy strong {
-    font-size: 14px;
-  }
-  .walkthrough .provider-copy span {
-    font-size: 14px;
-    max-width: 150px;
-    overflow-wrap: anywhere;
-  }
-  .walkthrough .provider-row .button {
-    font-size: 14px;
-    padding: 6px 8px;
-  }
-  .walkthrough .provider-row .button .icon {
-    display: none;
-  }
-  .walkthrough .provider-row .status {
-    font-size: 14px;
-    gap: 4px;
-  }
-  .walkthrough .reviewer-fields {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-  }
-  .walkthrough .reviewer-card {
-    padding: 14px;
-  }
-  .walkthrough .reviewer-card .choice-trigger {
-    font-size: 14px;
-  }
-  .walkthrough .behavior-section {
-    display: block;
-  }
-  .walkthrough .behavior-section > .choice-trigger {
-    margin-top: 12px;
-    width: 100%;
-  }
-  .walkthrough .github-connected {
-    padding: 12px;
-    gap: 8px 11px;
-  }
-  .walkthrough .repo-row {
-    padding: 17px 12px;
-    gap: 9px;
-  }
-  .walkthrough .repo-row strong {
-    font-size: 14px;
-  }
-  .walkthrough .repo-row .text-button {
-    font-size: 14px;
-  }
-  .walkthrough .context-note {
-    padding: 12px;
-    font-size: 14px;
-  }
-  .walkthrough .connection-demo .button {
-    width: 100%;
-  }
-}
-/* Keep the focused walkthrough independent of the dashboard's main/brand layout rules. */
-.walkthrough .wizard-header .brand {
-  display: flex;
-}
-.walkthrough .wizard-panel {
-  padding: 0;
-}
-
-/* Apply the approved onboarding text scale; retain it on narrow screens. */
-.walkthrough {
-  font-size: 16px;
-}
-.walkthrough .step-intro {
-  font-size: 16px;
-  line-height: 1.7;
-  max-width: 620px;
-}
-.walkthrough .step-rail strong,
-.walkthrough .arrival-facts strong,
-.walkthrough .arrival-status strong,
-.walkthrough .provider-copy strong,
-.walkthrough .reviewer-card-heading > strong,
-.walkthrough .behavior-section h2,
-.walkthrough .github-connected strong,
-.walkthrough .repo-row strong {
-  font-size: 16px;
-}
-.walkthrough .wizard-header > .text-button,
-.walkthrough .wizard-panel .text-button {
-  font-size: 14px;
-}
-.walkthrough .wizard-actions .button,
-.walkthrough .provider-row .button,
-.walkthrough .connection-demo .button {
-  font-size: 16px;
-  min-height: 44px;
-}
-.walkthrough .reviewer-fields > label,
-.walkthrough .enable-control {
-  font-size: 14px;
-}
-.walkthrough .step-eyebrow {
-  font-size: 14px;
-  letter-spacing: 0.06em;
-}
-.walkthrough .rail-caption {
-  font-size: 14px;
-  letter-spacing: 0.06em;
-}
-.walkthrough .wizard-header .brand-label {
-  font-size: 10px;
-}
-.walkthrough .wizard-header .brand > span {
-  font-size: 16px;
-}
-.walkthrough .provider-row {
-  min-height: 90px;
-}
-.walkthrough .provider-copy span {
-  line-height: 1.6;
-}
-.walkthrough .step-rail small {
-  line-height: 1.5;
-}
-.walkthrough .wizard-identity {
-  font-size: 14px;
-}
-.walkthrough .reviewer-fields .choice-trigger,
-.walkthrough .behavior-section > .choice-trigger {
-  font-size: 16px;
-  min-height: 44px;
-}
-.walkthrough .wizard-actions > div > span {
-  line-height: 1.5;
-}
-.walkthrough .first-review-note,
-.walkthrough .field-note,
-.walkthrough .context-note,
-.walkthrough .behavior-section p,
-.walkthrough .stage-agent-settings > p {
-  font-size: 14px;
-  line-height: 1.7;
-}
-.walkthrough .choice-option,
-.walkthrough .choice-trigger {
-  font-size: 16px;
-}
-.walkthrough .choice-copy strong {
-  font-size: 16px;
-}
-.walkthrough .choice-copy small {
-  font-size: 14px;
-}
-@media (max-width: 960px) {
-  .walkthrough .wizard-panel h1 {
-    font-size: 28px;
-  }
-  .walkthrough .wizard-identity {
-    font-size: 14px;
-  }
-  .walkthrough .wizard-header {
-    gap: 15px;
-  }
-  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
-    display: none;
-  }
-}
-@media (max-width: 700px) {
-  .walkthrough .wizard-header > .text-button {
-    font-size: 14px;
-  }
-  .walkthrough .wizard-header .brand > span {
-    font-size: 16px;
-  }
-  .walkthrough .wizard-header .brand-label {
-    font-size: 10px;
-  }
-  .walkthrough .wizard-panel h1 {
-    font-size: 27px;
-    line-height: 1.35;
-  }
-  .walkthrough .step-intro {
-    font-size: 16px;
-  }
-  .walkthrough .step-eyebrow {
-    font-size: 14px;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .walkthrough .step-eyebrow span {
-    padding-left: 8px;
-  }
-  .walkthrough .step-number {
-    font-size: 14px;
-  }
-  .walkthrough .arrival-facts strong,
-  .walkthrough .arrival-status strong,
-  .walkthrough .provider-copy strong,
-  .walkthrough .reviewer-card-heading > strong,
-  .walkthrough .repo-row strong {
-    font-size: 16px;
-  }
-  .walkthrough .arrival-facts span,
-  .walkthrough .arrival-status p,
-  .walkthrough .provider-copy span,
-  .walkthrough .repo-row span {
-    font-size: 14px;
-  }
-  .walkthrough .arrival-status p {
-    line-height: 1.6;
-  }
-  .walkthrough .provider-row {
-    flex-wrap: wrap;
-    gap: 10px;
-    padding: 16px 12px;
-  }
-  .walkthrough .provider-copy {
-    flex-basis: calc(100% - 45px);
-  }
-  .walkthrough .provider-copy span {
-    max-width: none;
-  }
-  .walkthrough .provider-row > .button,
-  .walkthrough .provider-row > .status {
-    margin-left: 38px;
-    font-size: 14px;
-  }
-  .walkthrough .provider-row > .button {
-    min-height: 44px;
-  }
-  .walkthrough .provider-row > .provider-mark {
-    align-self: flex-start;
-    margin-top: 3px;
-  }
-  .walkthrough .reviewer-fields .choice-trigger {
-    font-size: 16px;
-  }
-  .walkthrough .behavior-section > .choice-trigger {
-    font-size: 16px;
-  }
-  .walkthrough .github-connected strong {
-    font-size: 16px;
-  }
-  .walkthrough .github-connected p {
-    font-size: 14px;
-  }
-  .walkthrough .repo-row > .text-button {
-    font-size: 14px;
-  }
-  .walkthrough .repo-row {
-    flex-wrap: wrap;
-  }
-  .walkthrough .repo-row > div {
-    flex-basis: calc(100% - 38px);
-  }
-  .walkthrough .repo-row > .text-button {
-    margin-left: 27px;
-  }
-  .walkthrough .wizard-actions {
-    flex-direction: column-reverse;
-    align-items: stretch;
-    gap: 12px;
-  }
-  .walkthrough .wizard-actions > .button {
-    font-size: 16px;
-    width: 100%;
-    min-height: 46px;
-  }
-  .walkthrough .wizard-actions > div {
-    justify-content: flex-start;
-  }
-  .walkthrough .wizard-actions > div:not(:has(button, .action-blocker)) {
-    display: none;
-  }
-  .walkthrough .wizard-actions .back {
-    font-size: 16px;
-    min-height: 44px;
-  }
-  .walkthrough .manage-repos {
-    font-size: 14px;
-  }
-  .walkthrough .context-note {
-    font-size: 14px;
-  }
-  .walkthrough .wizard-panel .text-button {
-    font-size: 14px;
-  }
-}
-.walkthrough .configuration-editor input:not([type="checkbox"]),
-.walkthrough .configuration-editor select,
-.walkthrough .configuration-editor .choice-trigger {
-  font-size: 16px;
-}
-.walkthrough .configuration-editor h3 {
-  font-size: 16px;
-}
-
-/* First-launch review: show the Normalize and Consolidate agents; center repository settings. */
-.walkthrough .stage-agent-settings {
-  margin-top: 25px;
-  padding-top: 24px;
 }
 .walkthrough .stage-agent-settings > h2 {
   font-size: 18px;
@@ -5966,6 +5049,9 @@ body:has(.repository-modal[open]) {
   letter-spacing: -0.25px;
 }
 .walkthrough .stage-agent-settings > p {
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.7;
   margin-top: 9px;
 }
 .walkthrough .stage-agent-cards {
@@ -6060,144 +5146,68 @@ body:has(.repository-modal[open]) {
   color: #647b52;
   cursor: default;
 }
-
-.walkthrough .step-rail small {
-  line-height: 1.5;
+.walkthrough .github-connected {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  background: #f8fbf4;
+  border: 1px solid #e0e8d7;
+  border-radius: 7px;
+  margin-top: 25px;
+  padding: 16px;
 }
-.walkthrough .reviewer-intensity {
-  display: grid;
-  gap: 6px;
+.walkthrough .github-connected strong {
+  font-size: 16px;
+  font-weight: 600;
+}
+.walkthrough .github-connected p {
   font-size: 14px;
   color: var(--muted);
-  margin-top: 12px;
-  max-width: 230px;
+  margin-top: 3px;
 }
-.walkthrough .reviewer-intensity .choice-trigger {
-  font-size: 16px;
-  min-height: 44px;
+.walkthrough .github-connected .status {
+  margin-left: auto;
+  font-size: 14px;
 }
-.walkthrough .setup-reviewer-actions {
-  display: flex;
-  gap: 18px;
-  align-items: center;
-  margin: 18px 0;
-}
-.walkthrough .setup-reviewer-actions .choice-trigger {
-  width: 180px;
-}
-.walkthrough .setup-reviewer-actions .text-button {
-  color: var(--coral);
-}
-.walkthrough .wizard-panel .catalog-controls {
-  margin-top: 20px;
-}
-.setup-resume {
+.walkthrough .repo-list {
+  margin-top: 21px;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  background: #fcfdf8;
-  padding: 20px;
+  border-radius: 7px;
+}
+.walkthrough .repo-row {
   display: flex;
-  gap: 20px;
+  gap: 12px;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 24px;
+  padding: 19px 17px;
 }
-.setup-resume strong {
-  font-size: 16px;
+.walkthrough .repo-row + .repo-row {
+  border-top: 1px solid var(--line);
 }
-.setup-resume p {
-  color: var(--muted);
-  font-size: 14px;
-  margin-top: 6px;
-}
-.setup-resume .button {
-  flex: none;
-}
-@media (max-width: 700px) {
-  .setup-resume {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .walkthrough .setup-reviewer-actions {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .walkthrough .setup-reviewer-actions .choice-trigger {
-    width: 100%;
-  }
-}
-
-body:has(.walkthrough) {
-  background: #f7f8f3;
-}
-.walkthrough .status,
-.walkthrough .catalog-controls,
-.walkthrough .catalog-controls p,
-.walkthrough .catalog-controls strong,
-.walkthrough .catalog-controls summary {
-  font-size: 14px;
-}
-.walkthrough .catalog-controls .button {
-  font-size: 14px;
-  min-height: 44px;
-}
-.walkthrough .setup-reviewer-actions .choice-trigger {
-  font-size: 16px;
-  min-height: 44px;
-}
-.walkthrough .catalog-controls > div {
-  min-width: 200px;
-}
-.walkthrough .reviewer-off .reviewer-fields {
-  opacity: 1;
-}
-.walkthrough .wizard-header .brand:focus-visible {
-  outline-offset: 5px;
-}
-
-@media (max-width: 960px) {
-  .walkthrough .stage-agent-fields {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .walkthrough .stage-recommendation {
-    flex-direction: column;
-    gap: 8px;
-  }
-  .walkthrough .stage-agent-card {
-    padding: 16px;
-  }
-}
-
-/* Portaled choices retain the same text scale as their walkthrough controls. */
-body:has(.walkthrough) .choice-popover .choice-option,
-body:has(.walkthrough) .choice-popover .choice-copy strong {
-  font-size: 16px;
-}
-body:has(.walkthrough) .choice-popover .choice-copy small,
-body:has(.walkthrough) .choice-popover .choice-footer {
-  font-size: 14px;
-}
-
-body:has(.walkthrough) .modal .button,
-body:has(.walkthrough) .modal input:not([type="checkbox"]):not([type="radio"]) {
-  font-size: 16px;
-  min-height: 44px;
-}
-
-/* Keep arrival status compact and repository access actions together. */
-.walkthrough #step-1 .panel-content {
-  min-height: 0;
-  padding-bottom: 20px;
-}
-.walkthrough .arrival-status > div:last-child {
-  padding-bottom: 0;
-}
-.walkthrough .wizard-actions > div {
+.walkthrough .repo-row > div {
   flex: 1;
   min-width: 0;
 }
-.walkthrough .wizard-actions > .button {
-  flex: none;
+.walkthrough .repo-row strong {
+  display: block;
+  font-size: 16px;
+  font-weight: 550;
+}
+.walkthrough .repo-row span {
+  display: block;
+  font-size: 14px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.walkthrough .repo-row > .icon {
+  color: #859476;
+}
+.walkthrough .repo-row > .text-button {
+  font-size: 14px;
+}
+.walkthrough .manage-repos {
+  font-size: 14px;
+  margin-top: 15px;
+  color: var(--coral);
 }
 .walkthrough .repository-access-actions {
   display: flex;
@@ -6229,4 +5239,354 @@ body:has(.walkthrough) .modal input:not([type="checkbox"]):not([type="radio"]) {
   border-color: #ebd5cb;
   background: #fbede5;
   color: #91432f;
+}
+.walkthrough .context-note {
+  display: flex;
+  gap: 10px;
+  margin-top: 27px;
+  background: #f8f9f5;
+  border-radius: 6px;
+  padding: 15px;
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+.walkthrough .context-note > .icon {
+  margin-top: 2px;
+  flex: none;
+  width: 16px;
+}
+.walkthrough .finish-icon {
+  display: grid;
+  place-items: center;
+  background: #edf3e6;
+  border: 1px solid #c9d7bd;
+  color: #557446;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  margin-bottom: 19px;
+}
+.walkthrough .finish-icon > .icon {
+  width: 22px;
+  height: 22px;
+}
+.walkthrough .first-review-note {
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.7;
+  margin: 20px 0 11px;
+}
+.walkthrough .wizard-panel .text-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 14px;
+}
+.walkthrough .choice-option,
+.walkthrough .choice-copy strong {
+  font-size: 16px;
+}
+.walkthrough .choice-copy small {
+  font-size: 14px;
+}
+.walkthrough .configuration-editor input:not([type="checkbox"]),
+.walkthrough .configuration-editor select,
+.walkthrough .configuration-editor .choice-trigger,
+.walkthrough .configuration-editor h3 {
+  font-size: 16px;
+}
+.setup-resume {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fcfdf8;
+  padding: 20px;
+  display: flex;
+  gap: 20px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 24px;
+}
+.setup-resume strong {
+  font-size: 16px;
+}
+.setup-resume p {
+  color: var(--muted);
+  font-size: 14px;
+  margin-top: 6px;
+}
+.setup-resume .button {
+  flex: none;
+}
+
+.walkthrough .status,
+.walkthrough .catalog-controls,
+.walkthrough .catalog-controls p,
+.walkthrough .catalog-controls strong,
+.walkthrough .catalog-controls summary {
+  font-size: 14px;
+}
+.walkthrough .wizard-panel .catalog-controls {
+  margin-top: 20px;
+}
+.walkthrough .catalog-controls .button {
+  font-size: 14px;
+  min-height: 44px;
+}
+.walkthrough .catalog-controls > div {
+  min-width: 200px;
+}
+/* Portaled choices retain the same text scale as their walkthrough controls. */
+body:has(.walkthrough) .choice-popover .choice-option,
+body:has(.walkthrough) .choice-popover .choice-copy strong {
+  font-size: 16px;
+}
+body:has(.walkthrough) .choice-popover .choice-copy small,
+body:has(.walkthrough) .choice-popover .choice-footer {
+  font-size: 14px;
+}
+
+body:has(.walkthrough) .modal .button,
+body:has(.walkthrough) .modal input:not([type="checkbox"]):not([type="radio"]) {
+  font-size: 16px;
+  min-height: 44px;
+}
+@media (min-width: 1300px) {
+  .walkthrough .wizard-layout {
+    padding-top: 35px;
+  }
+}
+@media (max-width: 960px) {
+  .walkthrough {
+    --step-rail-width: 205px;
+    --wizard-gap: 22px;
+    padding: 0 24px;
+  }
+  .walkthrough .panel-content {
+    padding: 28px 24px;
+  }
+  .walkthrough .step-rail small {
+    display: none;
+  }
+  .walkthrough .wizard-actions > div > span:not(.action-blocker) {
+    display: none;
+  }
+  .walkthrough .wizard-header {
+    gap: 15px;
+  }
+  .walkthrough .stage-agent-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .walkthrough .stage-recommendation {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .walkthrough .stage-agent-card {
+    padding: 16px;
+  }
+}
+@media (max-width: 700px) {
+  .walkthrough {
+    padding: 0 16px;
+  }
+  .walkthrough .wizard-header {
+    padding: 21px 2px;
+  }
+  .walkthrough .wizard-identity {
+    display: none;
+  }
+  .walkthrough .wizard-header > .text-button {
+    margin-left: auto;
+  }
+  .walkthrough .wizard-header .brand > img {
+    width: 30px;
+    height: 30px;
+  }
+  .walkthrough .wizard-layout {
+    display: block;
+    padding: 0;
+  }
+  .walkthrough .step-rail {
+    position: static;
+    padding: 8px 8px 23px;
+  }
+  .walkthrough .rail-caption,
+  .walkthrough .rail-installed {
+    display: none;
+  }
+  .walkthrough .step-rail ol {
+    display: flex;
+    justify-content: space-between;
+  }
+  .walkthrough .step-rail li {
+    padding: 0;
+    flex: 1;
+  }
+  .walkthrough .step-rail li:last-child {
+    flex: 0;
+  }
+  .walkthrough .step-rail li:not(:last-child):before {
+    left: 32px;
+    right: 0;
+    top: 16px;
+    bottom: auto;
+    width: auto;
+    height: 1px;
+  }
+  .walkthrough .step-rail button {
+    width: auto;
+  }
+  .walkthrough .step-rail button > span:last-child {
+    display: none;
+  }
+  .walkthrough .wizard-panel {
+    border-radius: 8px;
+  }
+  .walkthrough .panel-content {
+    padding: 24px 20px;
+    min-height: 0;
+  }
+  .walkthrough .step-eyebrow {
+    gap: 8px;
+    margin-bottom: 22px;
+    flex-wrap: wrap;
+  }
+  .walkthrough .step-eyebrow span {
+    padding-left: 8px;
+  }
+  .walkthrough .wizard-panel h1 {
+    font-size: 27px;
+    letter-spacing: -0.7px;
+    line-height: 1.35;
+  }
+  .walkthrough .welcome-cloud {
+    width: 39px;
+    height: 39px;
+    margin-bottom: 18px;
+  }
+  .walkthrough .arrival-facts {
+    gap: 19px 12px;
+    padding: 19px 0;
+    margin-top: 23px;
+  }
+  .walkthrough .arrival-status > div {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .walkthrough .arrival-status p {
+    line-height: 1.6;
+  }
+  /* Status moves beneath the text, aligned with it, as in provider rows. */
+  .walkthrough .github-connected {
+    flex-wrap: wrap;
+    padding: 12px;
+    gap: 8px 11px;
+  }
+  .walkthrough .arrival-status > div > div,
+  .walkthrough .github-connected > div {
+    flex: 1 1 calc(100% - 40px);
+    min-width: 0;
+  }
+  .walkthrough .arrival-status .status,
+  .walkthrough .setup-label,
+  .walkthrough .github-connected .status {
+    margin-left: 40px;
+  }
+  .walkthrough .wizard-actions {
+    padding: 16px 18px;
+    gap: 12px;
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+  .walkthrough .wizard-actions .button {
+    padding: 9px 11px;
+  }
+  .walkthrough .wizard-actions > div {
+    gap: 12px;
+    justify-content: flex-start;
+  }
+  .walkthrough .wizard-actions > .button {
+    width: 100%;
+    min-height: 46px;
+  }
+  .walkthrough .wizard-actions > div:not(:has(button, .action-blocker)) {
+    display: none;
+  }
+  .walkthrough .workspace-footer {
+    padding: 21px 0;
+  }
+  .walkthrough .wizard-layout + .workspace-footer {
+    padding-left: 0;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .walkthrough .provider-row {
+    padding: 16px 12px;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .walkthrough .provider-row > .provider-mark {
+    width: 28px;
+    height: 28px;
+    align-self: flex-start;
+    margin-top: 3px;
+  }
+  .walkthrough .provider-copy {
+    flex-basis: calc(100% - 45px);
+  }
+  .walkthrough .provider-copy span {
+    max-width: none;
+    overflow-wrap: anywhere;
+  }
+  .walkthrough .provider-row .button {
+    font-size: 14px;
+    padding: 6px 8px;
+  }
+  .walkthrough .provider-row .button .icon {
+    display: none;
+  }
+  .walkthrough .provider-row .status {
+    gap: 4px;
+  }
+  .walkthrough .provider-row > .button,
+  .walkthrough .provider-row > .status {
+    margin-left: 38px;
+  }
+  .walkthrough .reviewer-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .walkthrough .reviewer-card {
+    padding: 14px;
+  }
+  .walkthrough .behavior-section {
+    display: block;
+  }
+  .walkthrough .behavior-section > .choice-trigger {
+    margin-top: 12px;
+    width: 100%;
+  }
+  .walkthrough .repo-row {
+    padding: 17px 12px;
+    gap: 9px;
+    flex-wrap: wrap;
+  }
+  .walkthrough .repo-row > .text-button {
+    margin-left: 27px;
+  }
+  .walkthrough .repo-row > div {
+    flex-basis: calc(100% - 38px);
+  }
+  .walkthrough .context-note {
+    padding: 12px;
+  }
+  .setup-resume,
+  .walkthrough .setup-reviewer-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .walkthrough .setup-reviewer-actions .choice-trigger {
+    width: 100%;
+  }
 }
