@@ -25,7 +25,7 @@ export function browserServer(name, ready) {
       try {
         if (server) {
           const [result] = await server.close(origin ? 10000 : 0);
-          if (lifecycle) expect(result.code, 'fixture process must stop and join').toBe(0);
+          if (lifecycle && origin) expect(result.code, 'fixture process must stop and join').toBe(0);
         }
       } finally {
         if (!artifacts && directory) await rm(directory, { recursive: true, force: true });

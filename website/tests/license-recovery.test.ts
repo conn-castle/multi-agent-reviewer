@@ -241,6 +241,9 @@ test("a stale lease release cannot clear a newer owner or mask the original outc
         leaseUntil: { N: String(now + 120_000) },
       };
       db.put(newer);
+      db.failRelease(
+        new Error("A stale release must fail its condition first."),
+      );
       return "original result";
     },
   );

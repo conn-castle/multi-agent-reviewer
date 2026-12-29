@@ -100,6 +100,9 @@ export function processes(directory) {
     const exited = new Promise((done) => {
       child.once('error', (error) => done({ error }));
       child.once('close', (code, signal) => done({ code, signal }));
+    }).then(async (result) => {
+      await new Promise((done) => log.end(done));
+      return result;
     });
     const signal = (value) => {
       if (!child.pid) return;
@@ -130,7 +133,6 @@ export function processes(directory) {
         }
       });
     }
-    void exited.then(() => log.end());
     if (!ready) {
       const result = await exited;
       if (result.code !== 0) throw failure(result);

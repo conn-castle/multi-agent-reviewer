@@ -8,6 +8,10 @@ import {
 
 type DynamoRow = Record<string, AttributeValue>;
 
+function compareKeys(a: string, b: string) {
+  return Buffer.compare(Buffer.from(a), Buffer.from(b));
+}
+
 export function memoryDynamo() {
   let releaseFailure: Error | undefined;
   const rows = new Map<string, DynamoRow>();
@@ -67,9 +71,9 @@ export function memoryDynamo() {
             (row) =>
               row.pk.S === pk &&
               row.sk.S!.startsWith(prefix) &&
-              (!start || row.sk.S! > start),
+              (!start || compareKeys(row.sk.S!, start) > 0),
           )
-          .sort((a, b) => a.sk.S!.localeCompare(b.sk.S!));
+          .sort((a, b) => compareKeys(a.sk.S!, b.sk.S!));
         const page = matched.slice(0, limit);
         const last = page.length < matched.length ? page.at(-1) : undefined;
         return {
@@ -94,8 +98,6 @@ export function memoryDynamo() {
             op.ExpressionAttributeValues,
           );
           reasons.push({ Code: ok ? "None" : "ConditionalCheckFailed" });
-          if (item.Put?.Item?.leaseUntil?.N === "0" && releaseFailure)
-            throw releaseFailure;
         }
         if (reasons.some((reason) => reason.Code !== "None")) {
           throw Object.assign(new Error("Transaction cancelled"), {
@@ -103,6 +105,11 @@ export function memoryDynamo() {
             CancellationReasons: reasons,
           });
         }
+        if (
+          releaseFailure &&
+          txItems.some((item) => item.Put?.Item?.leaseUntil?.N === "0")
+        )
+          throw releaseFailure;
         for (const item of txItems) {
           if (item.Put) {
             put(item.Put.Item!);
