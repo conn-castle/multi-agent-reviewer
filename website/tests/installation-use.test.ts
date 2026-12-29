@@ -1,17 +1,24 @@
+import {
+  installationRelease,
+  origin,
+  licenseRequest,
+  providerKey,
+} from "./installation-fixture.ts";
+import {
+  dynamoTable,
+  skipDynamo,
+  configureDynamo,
+} from "./dynamodb-fixture.ts";
 import { setupIdentity, setupSTS } from "./setup-identity-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
-import {
-  DynamoDBClient,
-  CreateTableCommand,
-  GetItemCommand,
-} from "@aws-sdk/client-dynamodb";
+import { DynamoDBClient, GetItemCommand } from "@aws-sdk/client-dynamodb";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import { LicenseStore, change } from "../lib/license-store.ts";
 import {
   Licensing,
-  scopes,
+  type Link,
   type ProviderKey,
   type Installation,
 } from "../lib/licensing.ts";
@@ -29,42 +36,12 @@ import { registerSetupConnection } from "../lib/installation-connection.ts";
 import { installationDownloads } from "../lib/installation-downloads-aws.ts";
 import { handleAccount } from "../lib/account-http.ts";
 
-const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT;
 test(
   "per-installation declarations persist across launches, reconnects and service restarts without changing shared trials or seats",
-  { skip: endpoint ? false : "Requires disposable loopback DynamoDB." },
+  { skip: skipDynamo },
   async () => {
-    assert.ok(
-      ["localhost", "127.0.0.1", "[::1]"].includes(new URL(endpoint!).hostname),
-    );
-    const table = `mar-installation-use-${crypto.randomUUID()}`;
-    Object.assign(process.env, {
-      MAR_AWS_REGION: "us-east-1",
-      MAR_ACCOUNT_TABLE: table,
-      AWS_ENDPOINT_URL_DYNAMODB: endpoint,
-      AWS_ACCESS_KEY_ID: "synthetic",
-      AWS_SECRET_ACCESS_KEY: "synthetic",
-      AWS_EC2_METADATA_DISABLED: "true",
-    });
-    const client = new DynamoDBClient({
-      endpoint,
-      region: "us-east-1",
-      credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
-    });
-    await client.send(
-      new CreateTableCommand({
-        TableName: table,
-        BillingMode: "PAY_PER_REQUEST",
-        AttributeDefinitions: [
-          { AttributeName: "pk", AttributeType: "S" },
-          { AttributeName: "sk", AttributeType: "S" },
-        ],
-        KeySchema: [
-          { AttributeName: "pk", KeyType: "HASH" },
-          { AttributeName: "sk", KeyType: "RANGE" },
-        ],
-      }),
-    );
+    const { client, table } = await dynamoTable("installation-use");
+    configureDynamo(table);
     // Counts download-ledger reads at the DynamoDB boundary.
     let historyReads = 0;
     const counting = {
@@ -85,27 +62,15 @@ test(
     const dependencies = {
       store: new LicenseStore(client, table, () => now),
       now: () => now,
-      origin: "https://multiagentreviewer.com",
+      origin,
       account: (id: string) => accounts.account(id),
       delivery: {
         encrypt: async (s: string) => s,
         decrypt: async (s: string) => s,
       },
       keys: {
-        create: async (link: any) => {
-          const key = {
-            id: crypto.randomUUID(),
-            secret: `synthetic_${crypto.randomUUID()}`,
-            subject: link.owner,
-            claims: {
-              mar_account_id: link.account,
-              mar_installation_id: link.installation,
-              mar_link_id: link.id,
-            },
-            scopes: [...scopes],
-            revoked: false,
-            expired: false,
-          };
+        create: async (link: Link) => {
+          const key = providerKey(link, `synthetic_${crypto.randomUUID()}`);
           issued.set(key.secret, key);
           return key;
         },
@@ -124,24 +89,20 @@ test(
       },
     };
     let service = new Licensing(dependencies);
-    const origin = "https://multiagentreviewer.com";
     const request = (
       path: string,
       body?: unknown,
       credential?: string,
       extra: Record<string, string> = {},
     ) =>
-      new Request(origin + path, {
-        method: body === undefined ? "GET" : "POST",
-        headers: {
-          origin,
-          "content-type": "application/json",
-          "x-forwarded-for": "203.0.113.25",
-          ...(credential ? { authorization: `Bearer ${credential}` } : {}),
-          ...extra,
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
+      licenseRequest(
+        path,
+        body === undefined ? "GET" : "POST",
+        "203.0.113.25",
+        body,
+        credential,
+        extra,
+      );
     const machine = (req: Request) => handleLicense(req, async () => service);
     const manage = (
       body?: unknown,
@@ -162,28 +123,10 @@ test(
           who,
         ),
       );
-    const release: InstallationRelease = {
-      installer_interface: 5,
-      version: "v1.2.3",
-      release_id: "a".repeat(64),
-      template_url:
-        "https://downloads.s3.us-east-1.amazonaws.com/bootstrap/v1.2.3/starter.json",
-      qualified: true,
-      artifacts: {
-        worker: {
-          key: "releases/v1.2.3/worker",
-          version: "worker",
-          sha256: "b".repeat(64),
-          bytes: 100,
-        },
-        release: {
-          key: "releases/v1.2.3/bundle",
-          version: "bundle",
-          sha256: "c".repeat(64),
-          bytes: 100,
-        },
-      },
-    };
+    const release = installationRelease();
+    release.template_url =
+      "https://downloads.s3.us-east-1.amazonaws.com/bootstrap/v1.2.3/starter.json";
+    release.artifacts.release.bytes = 100;
     const downloadDeps = installationDownloads();
     downloadDeps.owner = async () => account.owner;
     downloadDeps.release = async () => release;

@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type {
-  AttributeValue,
-  DynamoDBClient,
-  TransactWriteItem,
-} from "@aws-sdk/client-dynamodb";
+import { memoryDynamo } from "./memory-dynamo.ts";
 import Stripe from "stripe";
 import { AccountError, type GitHubAccount } from "../lib/account.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
@@ -13,144 +9,6 @@ import { StripeBillingService } from "../lib/stripe-billing.ts";
 import { StripeBillingStore } from "../lib/stripe-store.ts";
 import { STRIPE_API_VERSION, type StripeGateway } from "../lib/stripe-types.ts";
 import { processStripeWebhook } from "../lib/stripe-webhook.ts";
-
-type DynamoRow = Record<string, AttributeValue>;
-
-function createInMemoryDynamoClient(): DynamoDBClient {
-  const rows = new Map<string, DynamoRow>();
-  const keyOf = (k: Record<string, AttributeValue>) => `${k.pk.S}\0${k.sk.S}`;
-
-  function matchesCondition(
-    existing: DynamoRow | undefined,
-    expr?: string,
-    names?: Record<string, string>,
-    values?: Record<string, AttributeValue>,
-  ): boolean {
-    if (!expr) return true;
-    const resolveName = (token: string) => names?.[token] ?? token;
-    if (expr === "attribute_not_exists(pk)") return existing === undefined;
-    if (expr === "attribute_exists(pk)") return existing !== undefined;
-    if (expr === "version = :version") {
-      return (
-        existing !== undefined &&
-        existing.version?.N === values?.[":version"]?.N
-      );
-    }
-    if (expr === "#owner = :owner AND revision = :revision") {
-      return (
-        existing !== undefined &&
-        existing[resolveName("#owner")]?.S === values?.[":owner"]?.S &&
-        existing.revision?.N === values?.[":revision"]?.N
-      );
-    }
-    if (expr === "#data = :data AND leaseUntil > :now") {
-      return (
-        existing !== undefined &&
-        existing[resolveName("#data")]?.S === values?.[":data"]?.S &&
-        Number(existing.leaseUntil?.N ?? 0) > Number(values?.[":now"]?.N ?? 0)
-      );
-    }
-    throw new Error(`Unsupported test ConditionExpression: ${expr}`);
-  }
-
-  return {
-    async send(command: {
-      constructor: { name: string };
-      input: Record<string, unknown>;
-    }) {
-      const name = command.constructor.name;
-      if (name === "GetItemCommand") {
-        const k = command.input.Key as Record<string, AttributeValue>;
-        const item = rows.get(keyOf(k));
-        return { Item: item ? structuredClone(item) : undefined };
-      }
-      if (name === "QueryCommand") {
-        const values = command.input.ExpressionAttributeValues as Record<
-          string,
-          AttributeValue
-        >;
-        const pk = values[":pk"].S!;
-        const prefix = values[":prefix"]?.S ?? "";
-        const exclusiveStartKey = command.input.ExclusiveStartKey as
-          Record<string, AttributeValue> | undefined;
-        const limit = command.input.Limit as number | undefined;
-        let matched = [...rows.values()]
-          .filter(
-            (row) =>
-              row.pk.S === pk && (!prefix || row.sk.S!.startsWith(prefix)),
-          )
-          .sort((a, b) => a.sk.S!.localeCompare(b.sk.S!));
-        if (exclusiveStartKey?.sk?.S) {
-          const startSk = exclusiveStartKey.sk.S;
-          matched = matched.filter((row) => row.sk.S! > startSk);
-        }
-        const page =
-          limit !== undefined && matched.length > limit
-            ? matched.slice(0, limit)
-            : matched;
-        const last =
-          limit !== undefined && matched.length > limit
-            ? page[page.length - 1]
-            : undefined;
-        return {
-          Items: page.map((row) => structuredClone(row)),
-          ...(last ? { LastEvaluatedKey: { pk: last.pk, sk: last.sk } } : {}),
-        };
-      }
-      if (name === "TransactWriteItemsCommand") {
-        const txItems = command.input.TransactItems as TransactWriteItem[];
-        const reasons: { Code: string }[] = [];
-        let failed = false;
-        for (const item of txItems) {
-          const op =
-            item.ConditionCheck ?? item.Put ?? item.Update ?? item.Delete;
-          if (!op) continue;
-          const k =
-            "Key" in op && op.Key
-              ? (op.Key as Record<string, AttributeValue>)
-              : ((op as { Item: DynamoRow }).Item as Record<
-                  string,
-                  AttributeValue
-                >);
-          const existing = rows.get(keyOf(k));
-          const ok = matchesCondition(
-            existing,
-            op.ConditionExpression,
-            op.ExpressionAttributeNames,
-            op.ExpressionAttributeValues,
-          );
-          reasons.push({ Code: ok ? "None" : "ConditionalCheckFailed" });
-          if (!ok) failed = true;
-        }
-        if (failed) {
-          const err = new Error("Transaction cancelled") as Error & {
-            CancellationReasons: { Code: string }[];
-          };
-          err.name = "TransactionCanceledException";
-          err.CancellationReasons = reasons;
-          throw err;
-        }
-        for (const item of txItems) {
-          if (item.Put) {
-            const next = structuredClone(item.Put.Item as DynamoRow);
-            rows.set(keyOf(next), next);
-          } else if (item.Delete) {
-            const k = item.Delete.Key as Record<string, AttributeValue>;
-            rows.delete(keyOf(k));
-          } else if (item.Update) {
-            const k = item.Update.Key as Record<string, AttributeValue>;
-            const existing = rows.get(keyOf(k))!;
-            const next = structuredClone(existing);
-            next.revision = { N: String(Number(next.revision.N) + 1) };
-            rows.set(keyOf(k), next);
-          }
-        }
-        return {};
-      }
-      throw new Error(`Unsupported DynamoDB test command: ${name}`);
-    },
-  } as unknown as DynamoDBClient;
-}
 
 class FakeStripeState {
   readonly realStripe = new Stripe("sk_test_fake_key_123", {
@@ -667,7 +525,7 @@ class FakeStripeState {
 }
 
 function setupHarness(onFirstPayment?: StripeBillingService["onFirstPayment"]) {
-  const dynamo = createInMemoryDynamoClient();
+  const dynamo = memoryDynamo().client;
   const table = "mar-billing-unit";
   const accountStore = new DynamoAccountStore(dynamo, table);
   const stripeState = new FakeStripeState();

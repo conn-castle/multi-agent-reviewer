@@ -1,53 +1,16 @@
 import { test, expect } from "@playwright/test";
-import { createServer } from "node:http";
-import { createRequire } from "node:module";
+import { accountStyles, serveComponent } from "./component-fixture.mjs";
 import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-const root = resolve(import.meta.dirname, ".."),
-  { build } = createRequire(
-    new URL("../website/package.json", import.meta.url),
-  )("esbuild");
-let server, origin, directory;
-test.beforeAll(async () => {
-  directory = mkdtempSync(join(tmpdir(), "installation-intro-browser-"));
-  const outfile = join(directory, "app.js");
-  await build({
-    stdin: {
-      contents: `import React from 'react';import{createRoot}from'react-dom/client';import InstallationIntro from './components/InstallationIntro';import Cleanup from './components/InstallationCleanup';const params=new URLSearchParams(location.search);const purpose=params.get("purpose");createRoot(document.getElementById('app')).render(<div className="shell"><main>{params.get("step")==="cleanup"?<Cleanup id={params.get("installation")}/>:<InstallationIntro continueSetup={params.get("step") === "continue"} installationId={params.get("installation") ?? undefined} initialPurpose={purpose === "commercial" || purpose === "noncommercial" ? purpose : ""}/> }</main></div>);`,
-      resolveDir: join(root, "website"),
-      loader: "tsx",
-    },
-    outfile,
-    bundle: true,
-    platform: "browser",
-    jsx: "automatic",
-  });
-  server = createServer((req, res) => {
-    const path = new URL(req.url, "http://localhost").pathname;
-    if (path === "/app.js") {
-      res.setHeader("Content-Type", "text/javascript");
-      res.end(readFileSync(outfile));
-    } else if (path === "/styles.css") {
-      res.setHeader("Content-Type", "text/css");
-      res.end(["website/app/globals.css","website/app/account/account.css","website/app/install/install.css"].map(path=>readFileSync(join(root,path),"utf8")).join("\n"));
-    } else if (path.startsWith("/fonts/") && /^\/fonts\/[\w.-]+$/.test(path)) {
-      res.end(readFileSync(join(root, "website/public", path)));
-    } else {
-      res.setHeader("Content-Type", "text/html");
-      res.end(
-        '<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/styles.css"><div id="app"></div><script src="/app.js"></script></html>',
-      );
-    }
-  });
-  await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  origin = `http://127.0.0.1:${server.address().port}`;
-});
-test.afterAll(async () => {
-  if (server) await new Promise((done) => server.close(done));
-  if (directory) rmSync(directory, { recursive: true, force: true });
-});
+const root = resolve(import.meta.dirname, "..");
+let origin;
+serveComponent({
+  source: `import InstallationIntro from './components/InstallationIntro';import Cleanup from './components/InstallationCleanup';const params=new URLSearchParams(location.search);const purpose=params.get("purpose");`,
+  jsx: `<div className="shell"><main>{params.get("step")==="cleanup"?<Cleanup id={params.get("installation")}/>:<InstallationIntro continueSetup={params.get("step") === "continue"} installationId={params.get("installation") ?? undefined} initialPurpose={purpose === "commercial" || purpose === "noncommercial" ? purpose : ""}/> }</main></div>`,
+  styles: [...accountStyles, "app/install/install.css"],
+}, url => { origin = url; });
 
 const id="c39b4041-1eb8-4811-9654-23ebd3e24a43";
 const selection={administrator:{id:123,login:"fixture"},awsAccountId:"012345678901",region:"us-east-1"};

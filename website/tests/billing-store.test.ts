@@ -1,10 +1,7 @@
+import { dynamoTable, skipDynamo } from "./dynamodb-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  CreateTableCommand,
-  DeleteTableCommand,
-  DynamoDBClient,
-} from "@aws-sdk/client-dynamodb";
+import { DeleteTableCommand } from "@aws-sdk/client-dynamodb";
 import { AccountError } from "../lib/account.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import { projectBillingLicense } from "../lib/stripe-projection.ts";
@@ -18,47 +15,14 @@ import {
   type ProrationQuote,
 } from "../lib/stripe-types.ts";
 
-const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT;
-
 test(
   "LocalStack DynamoDB billing store: leases, atomic revision coupling, quote consumption, webhook dedupe, and active query index",
-  {
-    skip: endpoint
-      ? false
-      : "Set MAR_TEST_DYNAMODB_ENDPOINT to a disposable local DynamoDB endpoint.",
-  },
+  { skip: skipDynamo },
   async () => {
-    const url = new URL(endpoint!);
-    assert.ok(
-      ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname),
-      "Billing store tests must never target a non-local DynamoDB endpoint.",
-    );
-
-    const client = new DynamoDBClient({
-      endpoint,
-      region: "us-east-1",
-      credentials: { accessKeyId: "synthetic", secretAccessKey: "synthetic" },
-      maxAttempts: 2,
-    });
-    const table = "mar-billing-test-" + crypto.randomUUID();
+    const { client, table } = await dynamoTable("billing-test", 2);
     let nowMs = 1_760_100_000_000;
 
     try {
-      await client.send(
-        new CreateTableCommand({
-          TableName: table,
-          BillingMode: "PAY_PER_REQUEST",
-          AttributeDefinitions: [
-            { AttributeName: "pk", AttributeType: "S" },
-            { AttributeName: "sk", AttributeType: "S" },
-          ],
-          KeySchema: [
-            { AttributeName: "pk", KeyType: "HASH" },
-            { AttributeName: "sk", KeyType: "RANGE" },
-          ],
-        }),
-      );
-
       const accountStore = new DynamoAccountStore(client, table);
       const billingStore = new StripeBillingStore(client, table, () => nowMs);
       const account = await accountStore.ownerAccount("owner_billing_1");

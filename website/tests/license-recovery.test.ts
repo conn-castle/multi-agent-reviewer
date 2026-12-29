@@ -1,13 +1,8 @@
+import { dynamoTable, skipDynamo } from "./dynamodb-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  DynamoDBClient,
-  GetItemCommand,
-  CreateTableCommand,
-  QueryCommand,
-  TransactWriteItemsCommand,
-  type AttributeValue,
-} from "@aws-sdk/client-dynamodb";
+import { TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
+import { memoryDynamo } from "./memory-dynamo.ts";
 import { LicenseStore, change } from "../lib/license-store.ts";
 import {
   Licensing,
@@ -21,80 +16,9 @@ import { handleLicense } from "../lib/license-http.ts";
 import { captureServerConversion } from "../lib/server-analytics.ts";
 import { AccountError } from "../lib/account.ts";
 
-// SDK boundary fixture: persistent items and optimistic conditions, with an
-// independent fault only when a lease release reaches the database.
-function database() {
-  const items = new Map<string, Record<string, AttributeValue>>();
-  let releaseFailure: Error | undefined;
-  const identity = (key: Record<string, AttributeValue>) =>
-    `${key.pk.S}/${key.sk.S}`;
-  const client = {
-    async send(
-      command: GetItemCommand | QueryCommand | TransactWriteItemsCommand,
-    ) {
-      if (command instanceof GetItemCommand)
-        return { Item: items.get(identity(command.input.Key!)) };
-      if (command instanceof QueryCommand) {
-        const pk = command.input.ExpressionAttributeValues![":pk"].S;
-        const prefix =
-          command.input.ExpressionAttributeValues![":prefix"]?.S ?? "";
-        return {
-          Items: [...items.values()]
-            .filter((v) => v.pk.S === pk && v.sk.S!.startsWith(prefix))
-            .sort((a, b) => a.sk.S!.localeCompare(b.sk.S!))
-            .slice(0, command.input.Limit),
-        };
-      }
-      const conditional = () =>
-        Object.assign(new Error("Conditional conflict"), {
-          name: "TransactionCanceledException",
-          CancellationReasons: [{ Code: "ConditionalCheckFailed" }],
-        });
-      for (const item of command.input.TransactItems!) {
-        if (item.ConditionCheck) {
-          const check = item.ConditionCheck,
-            current = items.get(identity(check.Key!));
-          if (
-            current?.data.S !== check.ExpressionAttributeValues![":data"].S ||
-            Number(current?.leaseUntil?.N) <=
-              Number(check.ExpressionAttributeValues![":now"].N)
-          )
-            throw conditional();
-          continue;
-        }
-        const write = item.Put ?? item.Delete!;
-        const key = item.Put?.Item ?? item.Delete!.Key!;
-        const current = items.get(identity(key!));
-        if (
-          write.ConditionExpression === "attribute_not_exists(pk)"
-            ? current
-            : current?.version.N !==
-              write.ExpressionAttributeValues?.[":version"].N
-        )
-          throw conditional();
-        if (item.Put?.Item?.leaseUntil?.N === "0" && releaseFailure)
-          throw releaseFailure;
-      }
-      for (const item of command.input.TransactItems!) {
-        if (item.Put)
-          items.set(identity(item.Put.Item!), structuredClone(item.Put.Item!));
-        if (item.Delete) items.delete(identity(item.Delete.Key!));
-      }
-      return {};
-    },
-  } as unknown as DynamoDBClient;
-  return {
-    client,
-    items,
-    failRelease: (failure?: Error) => {
-      releaseFailure = failure;
-    },
-  };
-}
-
 test("lease cleanup failure retains committed result or primary error, logs safe ERROR and remains busy until expiry", async (t) => {
   for (const primaryFails of [false, true]) {
-    const db = database();
+    const db = memoryDynamo();
     let now = Date.parse("2026-10-11T04:00:00Z");
     const store = new LicenseStore(db.client, "fixture", () => now);
     const logs: string[] = [];
@@ -171,7 +95,7 @@ test("lease cleanup failure retains committed result or primary error, logs safe
 });
 
 test("trial HTTP boundary accepts bounded skew without extending first or existing trial and retains raw idempotency identity", async (t) => {
-  const db = database();
+  const db = memoryDynamo();
   let now = Date.parse("2026-10-11T04:00:00Z");
   const store = new LicenseStore(db.client, "fixture", () => now);
   let use: "commercial" | "noncommercial" = "commercial";
@@ -296,7 +220,7 @@ test("trial HTTP boundary accepts bounded skew without extending first or existi
 });
 
 test("a stale lease release cannot clear a newer owner or mask the original outcome", async (t) => {
-  const db = database();
+  const db = memoryDynamo();
   let now = Date.parse("2026-10-11T04:00:00Z");
   const store = new LicenseStore(db.client, "fixture", () => now);
   const logs: string[] = [];
@@ -316,7 +240,7 @@ test("a stale lease release cannot clear a newer owner or mask the original outc
         },
         leaseUntil: { N: String(now + 120_000) },
       };
-      db.items.set(`${lease.pk}/${lease.sk}`, newer);
+      db.put(newer);
       return "original result";
     },
   );
@@ -343,7 +267,7 @@ test("a stale lease release cannot clear a newer owner or mask the original outc
 });
 
 test("maintenance keeps failed jobs queued, continues independent expired links, logs ERROR and fails the invocation", async (t) => {
-  const db = database(),
+  const db = memoryDynamo(),
     now = Date.parse("2026-10-11T04:00:00Z");
   const store = new LicenseStore(db.client, "fixture", () => now);
   const logs: string[] = [];
@@ -437,7 +361,7 @@ test("maintenance keeps failed jobs queued, continues independent expired links,
 
 test("reconnect shows pending delivery without reviving disconnected keys or invalidating connected keys", async () => {
   for (const status of ["disconnected", "connected"] as const) {
-    const db = database(),
+    const db = memoryDynamo(),
       now = Date.parse("2026-10-11T04:00:00Z");
     const store = new LicenseStore(db.client, "fixture", () => now);
     const account = {
@@ -530,48 +454,17 @@ for (const realDatabase of [false, true]) {
   test(
     `maintenance rotates more than 50 permanent failures so later due work completes (${realDatabase ? "real DynamoDB" : "SDK fixture"})`,
     {
-      skip:
-        realDatabase && !process.env.MAR_TEST_DYNAMODB_ENDPOINT
-          ? "Requires a disposable loopback DynamoDB endpoint."
-          : false,
+      skip: realDatabase && skipDynamo,
     },
     async (t) => {
       const now = Date.now();
       let store: LicenseStore;
       if (realDatabase) {
-        const endpoint = process.env.MAR_TEST_DYNAMODB_ENDPOINT!;
-        assert.ok(
-          ["localhost", "127.0.0.1", "[::1]"].includes(
-            new URL(endpoint).hostname,
-          ),
-        );
-        const client = new DynamoDBClient({
-          endpoint,
-          region: "us-east-1",
-          credentials: {
-            accessKeyId: "synthetic",
-            secretAccessKey: "synthetic",
-          },
-          maxAttempts: 2,
-        });
+        const { client, table } = await dynamoTable("maintenance-fairness", 2);
         t.after(() => client.destroy());
-        const table = `mar-maintenance-fairness-${crypto.randomUUID()}`;
-        await client.send(
-          new CreateTableCommand({
-            TableName: table,
-            BillingMode: "PAY_PER_REQUEST",
-            AttributeDefinitions: [
-              { AttributeName: "pk", AttributeType: "S" },
-              { AttributeName: "sk", AttributeType: "S" },
-            ],
-            KeySchema: [
-              { AttributeName: "pk", KeyType: "HASH" },
-              { AttributeName: "sk", KeyType: "RANGE" },
-            ],
-          }),
-        );
         store = new LicenseStore(client, table, () => now);
-      } else store = new LicenseStore(database().client, "fixture", () => now);
+      } else
+        store = new LicenseStore(memoryDynamo().client, "fixture", () => now);
       const logs: string[] = [];
       t.mock.method(console, "error", (v: unknown) => logs.push(String(v)));
       let attempts = 0;
@@ -664,7 +557,7 @@ test("slow failed and busy maintenance jobs rotate without starving independent 
   let now = Date.parse("2026-10-11T04:00:00Z");
   t.mock.method(Date, "now", () => now);
   t.mock.method(console, "error", () => {});
-  const store = new LicenseStore(database().client, "fixture", () => now);
+  const store = new LicenseStore(memoryDynamo().client, "fixture", () => now);
   const service = new Licensing({
     store,
     now: () => now,
@@ -749,7 +642,7 @@ test("slow failed and busy maintenance jobs rotate without starving independent 
 });
 
 test("failed atomic maintenance rotation retains the original job and launches no external work", async (t) => {
-  const db = database(),
+  const db = memoryDynamo(),
     now = Date.now();
   const store = new LicenseStore(db.client, "fixture", () => now);
   await store.save([
@@ -793,7 +686,7 @@ test("failed atomic maintenance rotation retains the original job and launches n
 test("partial slow link cleanup resumes from authoritative revoked-key state without repeating work", async (t) => {
   let now = Date.parse("2026-10-11T04:00:00Z");
   t.mock.method(Date, "now", () => now);
-  const store = new LicenseStore(database().client, "fixture", () => now);
+  const store = new LicenseStore(memoryDynamo().client, "fixture", () => now);
   const link = {
     id: "partial",
     installation: "partial-installation",
@@ -878,7 +771,7 @@ test("partial slow link cleanup resumes from authoritative revoked-key state wit
 test("GET /api/license and POST /api/license/trial-start cover all 8 license states and billing validation", async (t) => {
   t.mock.method(console, "error", () => {});
   let now = Date.parse("2026-10-11T04:00:00Z");
-  const store = new LicenseStore(database().client, "fixture", () => now);
+  const store = new LicenseStore(memoryDynamo().client, "fixture", () => now);
   const accountId = "11111111-1111-4111-8111-111111111111";
   const ownerId = "owner-1";
   const secret = "mar_key_fixture_secret";

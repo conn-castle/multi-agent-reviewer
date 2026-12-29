@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { accountStyles, componentFixture } from './component-fixture.mjs';
 import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
@@ -88,16 +88,24 @@ test('actual progress handler cookie is accepted only by its host and protects f
   await expect(page.getByText('Open ContinueSetup in your AWS setup stack Outputs to authorize progress access.')).toBeVisible();
 });
 
+const id = 'c39b4041-1eb8-4811-9654-23ebd3e24a43';
+const origin = 'https://multiagentreviewer.test';
+let renewalPage;
+const barePage = { contentType: 'text/html', body: '<!doctype html><div id="app"></div><script src="/app.js"></script>' };
+test.beforeAll(async () => {
+  renewalPage = await componentFixture({
+    source: "import Approval from './components/DownloadRenewalApproval';",
+    jsx: `<Approval id="${id}"/>`,
+    styles: accountStyles, frame: true,
+  });
+});
+
 test('download approval uses the existing MAR session and one confirmation without GitHub or secret input', async ({ page }) => {
-  const { createRequire } = await import('node:module');
-  const { build } = createRequire(new URL('../website/package.json',import.meta.url))('esbuild');
-  const id = 'c39b4041-1eb8-4811-9654-23ebd3e24a43';
-  const bundle = await build({ stdin: { contents: `import React from 'react';import{createRoot}from'react-dom/client';import Approval from './components/DownloadRenewalApproval';createRoot(document.getElementById('app')).render(<Approval id="${id}"/>);`, resolveDir:resolve(root,'website'), loader:'tsx' }, write:false, bundle:true, platform:'browser', jsx:'automatic' });
-  const origin = 'https://multiagentreviewer.test';
   let approved = 0, denied = false;
   await page.route(origin+'/**', async route => {
     const request=route.request(), url=new URL(request.url());
-    if (url.pathname==='/app.js') return route.fulfill({ contentType:'text/javascript', body:bundle.outputFiles[0].text });
+    const asset = renewalPage.asset(url.pathname);
+    if (asset) return route.fulfill(asset);
     if (url.pathname==='/api/account/download-renewal') {
       if (request.method()==='GET') return route.fulfill({ json:{ request_id:id, revision:0, installation_revision:2, installation_id:id, release_id:'a'.repeat(64), version:'v1.2.3', status:denied ? 'denied' : 'pending' } });
       expect(request.method()).toBe('POST');
@@ -106,11 +114,8 @@ test('download approval uses the existing MAR session and one confirmation witho
       approved++;
       return route.fulfill({ json:{ status:'ready' } });
     }
-    // The page's own site stylesheets inside the public frame it renders in.
-    if (url.pathname==='/styles.css') return route.fulfill({ contentType:'text/css', body:['website/app/globals.css','website/app/account/account.css'].map(path => readFileSync(resolve(root,path),'utf8')).join('\n') });
-    if (/^\/fonts\/[\w.-]+$/.test(url.pathname)) return route.fulfill({ body:readFileSync(resolve(root,'website/public'+url.pathname)) });
     expect(url.pathname).toBe('/account/download-renewal');
-    return route.fulfill({ contentType:'text/html', body:'<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/styles.css"><div class="shell"><main id="main"><div id="app"></div></main></div><script src="/app.js"></script></html>' });
+    return route.fulfill(renewalPage.html);
   });
   await page.goto(origin+'/account/download-renewal?id='+id);
   await expect(page.getByRole('button',{name:'Renew download access',exact:true})).toBeVisible();
@@ -144,15 +149,10 @@ test('download approval uses the existing MAR session and one confirmation witho
 });
 
 test('renewal reads recover with bounded retries and sign-in; uncertain approvals reconcile saved status before another mutation', async ({ page }) => {
-  const { createRequire } = await import('node:module');
-  const { build } = createRequire(new URL('../website/package.json',import.meta.url))('esbuild');
-  const id = 'c39b4041-1eb8-4811-9654-23ebd3e24a43';
-  const bundle = await build({ stdin: { contents: `import React from 'react';import{createRoot}from'react-dom/client';import Approval from './components/DownloadRenewalApproval';createRoot(document.getElementById('app')).render(<Approval id="${id}"/>);`, resolveDir:resolve(root,'website'), loader:'tsx' }, write:false, bundle:true, platform:'browser', jsx:'automatic' });
-  const origin='https://multiagentreviewer.test';
   let reads=0, posts=0, failures=1, signedOut=false, status='pending';
   await page.route(origin+'/**', async route => {
     const request=route.request(), path=new URL(request.url()).pathname;
-    if(path==='/app.js') return route.fulfill({contentType:'text/javascript',body:bundle.outputFiles[0].text});
+    if (path === '/app.js') return route.fulfill(renewalPage.asset(path));
     if(path==='/api/account/download-renewal') {
       if(request.method()==='GET') {
         reads++;
@@ -164,7 +164,7 @@ test('renewal reads recover with bounded retries and sign-in; uncertain approval
       // Server committed; browser lost the response.
       return route.abort('failed');
     }
-    return route.fulfill({contentType:'text/html',body:'<!doctype html><div id="app"></div><script src="/app.js"></script>'});
+    return route.fulfill(barePage);
   });
   await page.goto(origin+'/account/download-renewal?id='+id);
   await expect(page.getByRole('button',{name:'Renew download access',exact:true})).toBeVisible();
@@ -195,17 +195,12 @@ test('renewal reads recover with bounded retries and sign-in; uncertain approval
 });
 
 test('download renewal Decline sends confirmed deny=true, handles 503 retry, and clears actions once declined', async ({ page }) => {
-  const { createRequire } = await import('node:module');
-  const { build } = createRequire(new URL('../website/package.json', import.meta.url))('esbuild');
-  const id = 'c39b4041-1eb8-4811-9654-23ebd3e24a43';
-  const bundle = await build({ stdin: { contents: `import React from 'react';import{createRoot}from'react-dom/client';import Approval from './components/DownloadRenewalApproval';createRoot(document.getElementById('app')).render(<Approval id="${id}"/>);`, resolveDir: resolve(root, 'website'), loader: 'tsx' }, write: false, bundle: true, platform: 'browser', jsx: 'automatic' });
-  const origin = 'https://multiagentreviewer.test';
   let status = 'pending';
   const posts = [];
   let failPost = true;
   await page.route(origin + '/**', async (route) => {
     const request = route.request(), path = new URL(request.url()).pathname;
-    if (path === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: bundle.outputFiles[0].text });
+    if (path === '/app.js') return route.fulfill(renewalPage.asset(path));
     if (path === '/api/account/download-renewal') {
       if (request.method() === 'GET') {
         return route.fulfill({ json: { request_id: id, revision: 0, installation_revision: 2, installation_id: id, release_id: 'a'.repeat(64), version: 'v1.2.3', status } });
@@ -218,7 +213,7 @@ test('download renewal Decline sends confirmed deny=true, handles 503 retry, and
       status = 'denied';
       return route.fulfill({ json: { status: 'denied' } });
     }
-    return route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="app"></div><script src="/app.js"></script>' });
+    return route.fulfill(barePage);
   });
   await page.goto(origin + '/account/download-renewal?id=' + id);
   await expect(page.getByRole('button', { name: 'Renew download access', exact: true })).toBeVisible();

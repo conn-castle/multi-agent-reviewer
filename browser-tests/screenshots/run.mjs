@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 import { chromium, expect } from '@playwright/test';
-import { accounts, goFixture, processes, root, staticFixture, websiteFixture } from './fixtures.mjs';
+import { workspaceFixture, lifecycleFixture, processes } from '../go-fixture.mjs';
+import { accounts, root, staticFixture, websiteFixture } from './fixtures.mjs';
 import { websiteCases } from './website.mjs';
 import { awsCases, staticCases } from './aws.mjs';
 import { writeIndex } from './index.mjs';
@@ -67,20 +68,14 @@ try {
     }
   })());
   if (active('website')) provide('website', () => websiteFixture(fixtures, start));
-  if (active('dashboard')) provide('dashboard', () => goFixture(start, 'dashboard', 'management',
-    'TestWorkspaceBrowserServer', { MAR_WORKSPACE_BROWSER_SERVER: '1', MAR_WORKSPACE_BROWSER_FRESH: '0' },
-    /WORKSPACE_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+)/));
+  if (active('dashboard')) provide('dashboard', () => workspaceFixture(start, 'dashboard', false));
   if (active('walkthrough')) {
     for (const size of Object.keys(sizes)) {
       const name = 'walkthrough-' + size;
-      provide(name, () => goFixture(start, name, 'management',
-        'TestWorkspaceBrowserServer', { MAR_WORKSPACE_BROWSER_SERVER: '1', MAR_WORKSPACE_BROWSER_FRESH: '1' },
-        /WORKSPACE_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+)/));
+      provide(name, () => workspaceFixture(start, name, true));
     }
   }
-  if (active('updates')) provide('updates', () => goFixture(start, 'updates', 'lifecycle',
-    'TestLifecycleBrowserServer', { MAR_LIFECYCLE_BROWSER_SERVER: '1' },
-    /LIFECYCLE_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+)/));
+  if (active('updates')) provide('updates', () => lifecycleFixture(start, 'updates'));
   for (const name of ['onboarding', 'basic', 'progress']) {
     if (!needSurface(name)) continue;
     provide(name, async () => {

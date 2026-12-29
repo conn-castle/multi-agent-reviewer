@@ -1,11 +1,10 @@
-import { spawn } from 'node:child_process';
+import { goFixture, root } from '../go-fixture.mjs';
+export { processes, root } from '../go-fixture.mjs';
 import { cp, mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
-import { createWriteStream } from 'node:fs';
 import { createServer } from 'node:http';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { once } from 'node:events';
 
-export const root = resolve(import.meta.dirname, '../..');
 export const website = join(root, 'website');
 export const fixtureId = 'c39b4041-1eb8-4811-9654-23ebd3e24a43';
 export const fixtureName = 'Alex Morgan';
@@ -85,78 +84,6 @@ accounts.multiple = {
   ],
 };
 
-// Fixture processes own their process group so interrupted runs also reap Go's
-// test binary and Next's workers.
-export function processes(directory) {
-  const cleanups = [];
-  async function start(name, command, args, options = {}, ready) {
-    const logfile = join(directory, name + '.log');
-    const log = createWriteStream(logfile);
-    const child = spawn(command, args, {
-      cwd: root, detached: true, ...options,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stopRequested = false;
-    const exited = new Promise((done) => {
-      child.once('error', (error) => done({ error }));
-      child.once('close', (code, signal) => done({ code, signal }));
-    });
-    const signal = (value) => {
-      if (!child.pid) return;
-      try { process.kill(-child.pid, value); }
-      catch (error) { if (error.code !== 'ESRCH') throw error; }
-    };
-    const cleanup = async () => {
-      if (stopRequested) return;
-      stopRequested = true;
-      signal('SIGTERM');
-      const kill = setTimeout(() => signal('SIGKILL'), 5000);
-      try { await exited; } finally { clearTimeout(kill); }
-    };
-    cleanups.push(cleanup);
-    const failure = (result) => new Error(`${name} failed (${result.error?.message ?? result.signal ?? result.code}). See ${logfile}`);
-    let output = '';
-    let announce;
-    const started = new Promise((done) => { announce = done; });
-    for (const stream of [child.stdout, child.stderr]) {
-      stream.on('data', (chunk) => {
-        log.write(chunk);
-        if (ready) {
-          output = (output + chunk).slice(-16000);
-          const match = output.match(ready);
-          if (match) announce(match[1]);
-        }
-      });
-    }
-    void exited.then(() => log.end());
-    if (!ready) {
-      const result = await exited;
-      if (result.code !== 0) throw failure(result);
-      return;
-    }
-    let timer;
-    try {
-      return await Promise.race([
-        started,
-        exited.then((result) => { throw failure(result); }),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`${name} startup timed out. See ${logfile}`)), 90_000);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  return {
-    start,
-    async close() {
-      const results = await Promise.allSettled(cleanups.map((close) => close()));
-      const errors = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
-      if (errors.length) throw new AggregateError(errors, 'Fixture shutdown failed');
-    },
-  };
-}
-
 export async function websiteFixture(directory, start, env = {}) {
   const project = join(directory, 'site');
   await mkdir(project);
@@ -201,13 +128,6 @@ export default config;
     cwd: project,
     env: { PATH: process.env.PATH, NEXT_TELEMETRY_DISABLED: '1', MAR_WEBSITE_COMING_SOON: 'true', ...env },
   }, /Local:\s+(http:\/\/127\.0\.0\.1:\d+)/);
-}
-
-export function goFixture(start, name, pkg, test, env, ready) {
-  return start(name, 'go', [
-    'test', '-tags=browserfixture', './internal/' + pkg, '-run', '^' + test + '$',
-    '-count=1', '-timeout=20m', '-v',
-  ], { env: { ...process.env, MAR_BROWSER_FIXTURE_IDENTITY: '', ...env } }, ready);
 }
 
 export async function staticFixture(directory, kind, start) {
