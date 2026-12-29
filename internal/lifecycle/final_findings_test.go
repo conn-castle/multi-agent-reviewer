@@ -454,8 +454,8 @@ func TestSDKCancellationImmediatelyBeforeTransportRetainsNoSendProof(t *testing.
 
 func TestIdleReplayLogVolume(t *testing.T) {
 	var queries, checks, ssmGets, invokes atomic.Int32
-	var wake []byte
-	var refuse bool
+	var wake atomic.Value
+	var refuse atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch target := r.Header.Get("X-Amz-Target"); {
 		case strings.HasSuffix(target, ".GetItem"):
@@ -476,7 +476,8 @@ func TestIdleReplayLogVolume(t *testing.T) {
 			ssmGets.Add(1)
 			fmt.Fprint(w, `{"Parameter":{"Value":"{\"lifecycleReplayFunction\":\"replay\",\"lifecycleStatusFunction\":\"status\",\"settingsTable\":\"app\"}"}}`)
 		case strings.Contains(r.URL.Path, "/functions/wake/"):
-			wake, _ = io.ReadAll(r.Body)
+			body, _ := io.ReadAll(r.Body)
+			wake.Store(body)
 			if r.Header.Get("X-Amz-Invocation-Type") != "Event" {
 				t.Error("synchronous replay wake")
 			}
@@ -486,7 +487,7 @@ func TestIdleReplayLogVolume(t *testing.T) {
 			if !strings.Contains(r.URL.Path, "/functions/replay/") || r.Header.Get("X-Amz-Invocation-Type") != "Event" || string(body) != `{"operation":"catalog_refresh"}` {
 				t.Errorf("unexpected invocation %s %s", r.URL.Path, body)
 			}
-			if refuse {
+			if refuse.Load() {
 				w.WriteHeader(http.StatusBadRequest)
 			}
 		}
@@ -503,13 +504,16 @@ func TestIdleReplayLogVolume(t *testing.T) {
 	logbudgettest.Shared(t, "idle Replay timer", 1, 1, logs.Bytes())
 
 	a.ReplayFunction = "wake"
-	for _, kick := range []func(context.Context) error{a.Updater().KickReplay, a.Controller("").KickReplay} {
-		wake, refuse = nil, !refuse
-		if err := kick(ctx); err != nil || len(wake) == 0 {
+	for i, kick := range []func(context.Context) error{a.Updater().KickReplay, a.Controller("").KickReplay} {
+		refused := i == 0
+		refuse.Store(refused)
+		err := kick(ctx)
+		payload, _ := wake.Swap([]byte(nil)).([]byte)
+		if err != nil || len(payload) == 0 {
 			t.Fatalf("missing replay wake: %v", err)
 		}
-		if err := a.ReplayEvent(ctx, wake); (err != nil) != refuse || invokes.Swap(0) != 1 {
-			t.Fatalf("reopened, refused=%v: %v", refuse, err)
+		if err := a.ReplayEvent(ctx, payload); (err != nil) != refused || invokes.Swap(0) != 1 {
+			t.Fatalf("reopened, refused=%v: %v", refused, err)
 		}
 	}
 }

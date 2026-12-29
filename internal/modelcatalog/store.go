@@ -122,9 +122,13 @@ func (s DynamoStore) Begin(ctx context.Context, j Job, connection string, fence 
 	if err != nil && !errors.Is(err, ErrMissing) {
 		return c, false, err
 	}
-	// Never retire a concurrent winner using the previous claim's fence.
 	var items []types.TransactWriteItem
-	if c.Pending != nil && fence != nil && c.Pending.ID == fence.Name {
+	if fence != nil {
+		// The fenced claim was the reason to refresh. If it has since completed
+		// or been replaced, the caller must use the current catalog instead.
+		if c.Pending == nil || c.Pending.ID != fence.Name {
+			return c, false, ErrConflict
+		}
 		items = fence.Items
 	} else if c.Active(time.Unix(j.Started, 0)) && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
 		return c, false, nil

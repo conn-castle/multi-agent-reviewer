@@ -445,7 +445,20 @@ func TestModelCatalogReentersMatchingNativeJobThroughConfiguredSDK(t *testing.T)
 			row := refresh(want, false)
 			require(row.Error == "refresh_expired" && row.Pending == nil, "unreported launch", row)
 
-			// The next day the original launch wins just before replacement.
+			// The next day the original launch completes just before replacement.
+			f.now = f.now.Add(modelcatalog.MaxAge)
+			control.afterRead = pause
+			old = refresh(want, false).Pending
+			gate(true)
+			control.afterRead = func() {
+				require(launch(old) == nil, "original start failed")
+				require(c.Store.Complete(ctx, *old, choices, "", f.now) == nil, "original completion failed")
+			}
+			want++
+			row = refresh(want, false)
+			require(row.Pending == nil && row.Updated == f.now.Unix(), "refreshed a current catalog again", row)
+
+			// A day later it is only launched just before replacement.
 			f.now = f.now.Add(modelcatalog.MaxAge)
 			control.afterRead = pause
 			old = refresh(want, false).Pending
