@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -738,5 +739,90 @@ func TestReviewDiagnosticEncodingFailurePreservesReadableResult(t *testing.T) {
 				t.Fatal("oversized capture did not degrade independently")
 			}
 		})
+	}
+}
+
+func TestSealedReviewResultStreamsInOfflineDiagnostics(t *testing.T) {
+	store := newMemStore()
+	id := seedRun(t, store, nativeFixture{provider: reviewer.Codex})[0]
+	path := manifests.ReviewResultPath(id.Provider, id.Provider, id.AttemptID)
+	key := store.key(path)
+	review, err := manifests.DecodeReviewResult(store.objects[key])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	var capture reviewer.SealedEvidence
+	cfg := reviewer.Config{Evidence: &reviewer.EvidenceConfig{
+		Directory: dir, Prefix: "output", Provider: id.Provider, Operation: "review",
+		Model: review.Manifest.Model, Reasoning: review.Manifest.Reasoning,
+		Sealed: &reviewer.SealedCaptureConfig{
+			Identity: agentoutput.Invocation{Local: id.AttemptID}, Result: &capture,
+		},
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	sequence := cfg.NewProcessSequence(ctx)
+	result, err := sequence.Run(ctx, reviewer.ProcessSpec{
+		Path: "/bin/sh", Args: []string{"-c", "printf 'fixture stdout\\n'; printf 'fixture stderr\\n' >&2; exit 1"},
+		Dir: dir, Limit: 4096,
+	})
+	sequence.Record(result, "", err)
+	if err := sequence.Finish(err); reviewer.Classify(err) != reviewer.NativeFailed {
+		t.Fatalf("expected the fixture process to fail: %v", err)
+	}
+	review.Capture = &capture
+	store.objects[key], err = manifests.EncodeReviewResult(review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	download := t.TempDir()
+	for name, body := range store.objects {
+		file := filepath.Join(download, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := filepath.Join("..", "..", "scripts", "review-diagnostics.mjs")
+	run := filepath.Join(download, "runs", testRun)
+	output, err := exec.CommandContext(ctx, "node", script, run).CombinedOutput()
+	if err != nil {
+		t.Fatalf("offline diagnostics rejected the sealed result: %v\n%s", err, output)
+	}
+	var report struct {
+		Captures []struct {
+			Path, Integrity string
+			Complete        bool
+			Uploads         []struct {
+				Stream     string
+				Invocation int
+			}
+			Process struct{ Samples int } `json:"process_diagnostics"`
+		}
+	}
+	if err := json.Unmarshal(output, &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Captures) != 1 {
+		t.Fatalf("offline diagnostics did not report one capture: %s", output)
+	}
+	evidence := report.Captures[0]
+	if evidence.Path != path || !evidence.Complete || evidence.Integrity != "verified" || evidence.Process.Samples == 0 {
+		t.Fatalf("offline diagnostics did not verify the capture: %s", output)
+	}
+	var streams []string
+	for _, upload := range evidence.Uploads {
+		if upload.Invocation != 1 {
+			t.Fatalf("stream %q has unexpected invocation %d", upload.Stream, upload.Invocation)
+		}
+		streams = append(streams, upload.Stream)
+	}
+	slices.Sort(streams)
+	if got := slices.Compact(streams); !slices.Equal(got, []string{"invocation", "process", "stderr", "stdout"}) {
+		t.Fatalf("offline stream names: %v", got)
 	}
 }

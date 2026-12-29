@@ -12,12 +12,10 @@ import (
 // StepCapture retains consecutive calls in one size-sealed sequence. Each call
 // has its own screening streams and metadata. The step owns the spool and drain.
 type StepCapture struct {
-	Identity    agentoutput.Invocation
-	Path        string
-	capture     *evidenceCapture
-	calls       []CallCaptureMetadata
-	lost        int64
-	storageLost int64
+	Identity agentoutput.Invocation
+	Path     string
+	capture  *evidenceCapture
+	calls    []CallCaptureMetadata
 }
 
 type CallCaptureMetadata struct {
@@ -65,25 +63,6 @@ func (c CallCaptureMetadata) Reference(path string) EvidenceReference {
 	return EvidenceReference{Path: path, Complete: c.Metadata.Complete, Gap: c.Metadata.Gap}
 }
 
-// AddLocalPart adds verified records from a container's private handoff to
-// the same spool used by hosted calls, including across call boundaries.
-func (s *StepCapture) AddLocalPart(ctx context.Context, cfg EvidenceConfig, part agentoutput.SealedPart) {
-	c := s.begin(ctx, cfg)
-	for _, record := range part.Records {
-		c.sealed.add(record)
-	}
-}
-
-func (s *StepCapture) RecordLocalCall(ctx context.Context, cfg EvidenceConfig, call int, index EvidenceIndex) EvidenceReference {
-	s.begin(ctx, cfg)
-	return s.recordCall(call, index)
-}
-
-func (s *StepCapture) AddLocalDiscarded(ceiling, storage int64) {
-	s.lost += ceiling
-	s.storageLost += storage
-}
-
 func (s *StepCapture) Gap(message string) {
 	if s.capture != nil {
 		s.capture.mu.Lock()
@@ -114,8 +93,6 @@ func (s *StepCapture) Finish(err error) *SealedEvidence {
 		result.Metadata.NativeVersion = last.NativeVersion
 		result.Metadata.ExitCode, result.Metadata.Signal = last.ExitCode, last.Signal
 	}
-	result.DiscardedBytes += s.lost
-	result.StorageDiscardedBytes += s.storageLost
 	return result
 }
 
