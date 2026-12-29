@@ -27,7 +27,11 @@ jobs:
       contents: read
       actions: read
     env:
-      MAR_RUNTIME_BASE_IMAGE: mar-runtime-base-qualification:ci
+      MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
+      # Every provider uses the identical runtime-base built once for codex.
+      MAR_CLAUDE_IMAGE: mar-normalization-qualification:ci
+      MAR_GROK_IMAGE: mar-normalization-qualification:ci
+      MAR_ANTIGRAVITY_IMAGE: mar-normalization-qualification:ci
     steps:
       - &checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -127,17 +131,17 @@ jobs:
         run: timeout -k 30s 60s node scripts/ci-build-evidence.mjs
       # The pinned build-push action needs explicit REST inputs for cache exports.
       # Each cache scope has one exporting job; other jobs only read it.
-      - name: Build shared runtime base
+      - name: Build codex qualification image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
           target: runtime-base
-          tags: ${{ env.MAR_RUNTIME_BASE_IMAGE }}
+          tags: ${{ env.MAR_NORMALIZATION_IMAGE }}
           load: true
-          cache-from: type=gha,scope=qualification-runtime-base
-          cache-to: type=gha,mode=max,scope=qualification-runtime-base,repository=${{ github.repository }},ghtoken=${{ github.token }}
+          cache-from: type=gha,scope=qualification-codex
+          cache-to: type=gha,mode=max,scope=qualification-codex,repository=${{ github.repository }},ghtoken=${{ github.token }}
       # No local part runs the trusted image. Building it here, cache only, is
       # the trusted build gate; a release then builds it again to publish it.
       - name: Build trusted qualification image
@@ -150,7 +154,7 @@ jobs:
           outputs: type=cacheonly
           cache-from: |
             type=gha,scope=qualification-trusted
-            type=gha,scope=qualification-runtime-base
+            type=gha,scope=qualification-codex
           cache-to: type=gha,mode=max,scope=qualification-trusted,repository=${{ github.repository }},ghtoken=${{ github.token }}
       # Every target shares the build and runtime stages, so later builds reuse
       # this builder's cache. After the last build, loaded images and exported
@@ -184,7 +188,9 @@ jobs:
           pids=()
           for pair in $NATIVE_TARGETS; do
             target="${pair%%:*}"
-            "$RUNNER_TEMP/native-qualification/worker" internal-native prepare-local --base "$MAR_RUNTIME_BASE_IMAGE" --target "$target" --tag "$MAR_RUNTIME_BASE_IMAGE-$target-runtime" --out "$RUNNER_TEMP/native-qualification/$target.json" > "$RUNNER_TEMP/native-qualification/$target.log" 2>&1 &
+            variable="${pair#*:}"
+            base="${!variable}"
+            "$RUNNER_TEMP/native-qualification/worker" internal-native prepare-local --base "$base" --target "$target" --tag "$base-$target-runtime" --out "$RUNNER_TEMP/native-qualification/$target.json" > "$RUNNER_TEMP/native-qualification/$target.log" 2>&1 &
             pids+=("$!")
           done
           failed=0
@@ -200,7 +206,7 @@ jobs:
           fi
           for pair in $NATIVE_TARGETS; do
             variable="${pair#*:}"
-            echo "$variable=$MAR_RUNTIME_BASE_IMAGE-${pair%%:*}-runtime" >> "$GITHUB_ENV"
+            echo "$variable=${!variable}-${pair%%:*}-runtime" >> "$GITHUB_ENV"
           done
       - name: Qualify native Normalize and Consolidate commands offline
         # 150s compile + 3*(120s run + 75s cleanup) + 75s retry + 60s reserve.
@@ -327,7 +333,8 @@ jobs:
       contents: read
       actions: read
     env:
-      MAR_RUNTIME_BASE_IMAGE: mar-runtime-base-qualification:ci
+      MAR_NORMALIZATION_IMAGE: mar-normalization-qualification:ci
+      MAR_MUSE_IMAGE: mar-normalization-qualification:ci
     steps:
       - *checkout
       - *release-runner-images
@@ -343,17 +350,17 @@ jobs:
       - id: qualification-builder
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - *record-build-inputs
-      # native-cloudstage exports the runtime-base cache scope.
-      - name: Build shared runtime base
+      # native-cloudstage exports the codex cache scope.
+      - name: Build codex qualification image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: docker/Dockerfile
           platforms: linux/amd64
           target: runtime-base
-          tags: ${{ env.MAR_RUNTIME_BASE_IMAGE }}
+          tags: ${{ env.MAR_NORMALIZATION_IMAGE }}
           load: true
-          cache-from: type=gha,scope=qualification-runtime-base
+          cache-from: type=gha,scope=qualification-codex
       - name: Release qualification build cache
         timeout-minutes: 5
         env:

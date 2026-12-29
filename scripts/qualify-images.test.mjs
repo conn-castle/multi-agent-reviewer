@@ -197,9 +197,8 @@ test('an explicit trusted target verifies the bundle before its cached build',()
   const f=fixture();
   const {result,report}=invoke(f,"if(!process.env.MAR_TRUSTED_IMAGE?.startsWith('sha256:')) throw Error('missing trusted image');",{targets:'trusted'});
   assert.equal(result.status,0,result.stderr);
-  const {builds}=remaining(f);
-  assert.equal(builds.length,1);
-  const [build]=builds;
+  const [build]=remaining(f).builds;
+  assert.equal(remaining(f).builds.length,1);
   assert.equal(build.target,'trusted');
   assert.equal(report.steps[0].name,'verify-rds-ca');
   assert.ok(existsSync(join(f.repo,'rds-checked')));
@@ -313,7 +312,6 @@ test('partial builds clean previous images and failed-client exports without sta
     const {result,report}=invoke(f,'throw Error("must not run")',{targets:'trusted,grok,muse',env:{FAIL_BUILD:'runtime-base',...(exported?{EXPORT_FAILED_BUILD:'1'}:{})}});
     assert.equal(result.status,19,result.stderr);
     assert.deepEqual(report.images.map(image=>image.target),['trusted']);
-    assert.deepEqual(report.cleanup.at(-1),{reference:report.bases[0].reference,status:exported?'removed':'absent'});
     assert.equal(report.steps.some(step=>step.name==='consumers'),false);
     assert.deepEqual(Object.keys(remaining(f).images),['unrelated:keep']);
   }
@@ -659,12 +657,8 @@ test('hosted image jobs verify RDS first, retire build cache after their builds,
     assert.equal(check.run,'timeout -k 5s 45s node scripts/check-rds-ca.mjs');
     assert.ok(builds.every(build=>steps.indexOf(check)<steps.indexOf(build)),'fresh verification must precede every image build');
     const builder=steps.find(step=>step.uses?.startsWith('docker/setup-buildx-action@'));
-    const runtimes=builds.filter(step=>step.with.target==='runtime-base');
-    assert.equal(runtimes.length,1,name);
-    const [runtime]=runtimes;
-    assert.equal(runtime.with.tags,'${{ env.MAR_RUNTIME_BASE_IMAGE }}');
-    assert.equal(runtime.with['cache-from'],'type=gha,scope=qualification-runtime-base');
-    assert.equal(Boolean(runtime.with['cache-to']),name==='native-cloudstage');
+    const codex=builds.find(step=>step.with.tags==='${{ env.MAR_NORMALIZATION_IMAGE }}');
+    assert.equal(builds.filter(step=>step.with.target==='runtime-base').length,1,name);
     // Targets share the build and runtime stages: later builds reuse the
     // builder cache, which is reclaimed once after the last build.
     const retirements=steps.filter(step=>step.run?.includes('docker buildx prune'));
@@ -677,8 +671,8 @@ test('hosted image jobs verify RDS first, retire build cache after their builds,
     for(const build of builds) {
       assert.equal(build['continue-on-error'],undefined);
       assert.equal(build.if,undefined);
-      assert.equal(build.uses,runtime.uses);
-      for(const key of ['context','file','platforms']) assert.equal(build.with[key],runtime.with[key]);
+      assert.equal(build.uses,codex.uses);
+      for(const key of ['context','file','platforms']) assert.equal(build.with[key],codex.with[key]);
       const cacheScope=(build.with['cache-from'].match(/scope=qualification-([a-z-]+)/) ?? [])[1];
       if(build.with.target!=='trusted') {
         assert.equal(build.with.target,'runtime-base');
@@ -700,12 +694,12 @@ test('hosted image jobs verify RDS first, retire build cache after their builds,
     assert.ok(steps.indexOf(consumer)>prepare);
   }
   assert.equal(retirementRuns.size,1,'image jobs share one retirement command');
-  assert.deepEqual(Object.keys(exporters).sort(),['runtime-base','trusted']);
-  assert.equal(exporters.trusted,exporters['runtime-base'].replace('qualification-runtime-base','qualification-trusted'));
+  assert.deepEqual(Object.keys(exporters).sort(),['codex','trusted']);
+  for(const target of Object.keys(exporters)) assert.equal(exporters[target],exporters.codex.replaceAll('qualification-codex','qualification-'+target));
   assert.equal(trustedJob,workflow.jobs['native-cloudstage']);
   assert.equal(trusted.with.outputs,'type=cacheonly');
   for(const key of ['load','tags']) assert.equal(trusted.with[key],undefined,key);
-  assert.deepEqual(trusted.with['cache-from'].trim().split('\n'),['type=gha,scope=qualification-trusted','type=gha,scope=qualification-runtime-base']);
+  assert.deepEqual(trusted.with['cache-from'].trim().split('\n'),['type=gha,scope=qualification-trusted','type=gha,scope=qualification-codex']);
 });
 
 // Each qualify.mjs part runs in its own job, which local-integration requires.

@@ -108,22 +108,6 @@ async function inspect(kind,ref) {
   if(result.exit!==null && /No such (image|container|object):/i.test(readFileSync(result.log,'utf8'))) return null;
   throw failure('Cannot inspect '+ref+'; inspect '+result.log);
 }
-async function build(target,collection) {
-  const reference='mar-qualification-'+owner+':'+target;
-  if(await inspect('image',reference)) throw failure('Refusing preexisting reference '+reference);
-  // Register before starting the build: export may succeed even if the client
-  // fails before returning or writing its iidfile.
-  const image={target,reference}; collection.push(image); save();
-  const iidfile=join(directory,target+'.iid');
-  await docker('build-'+target,['build','--platform','linux/amd64','--target',target,'--tag',reference,
-    '--label',ownerLabel+'='+owner,'--iidfile',iidfile,'--file','docker/Dockerfile','.'],{timeout:30*60*1000});
-  const built=await inspect('image',reference);
-  if(!built || built.Config.Labels?.[ownerLabel]!==owner || built.Id!==readFileSync(iidfile,'utf8').trim()) {
-    throw failure('Build identity could not be verified for '+reference);
-  }
-  image.id=built.Id; save();
-  return image;
-}
 let extraction;
 let exitCode=0;
 try {
@@ -131,18 +115,30 @@ try {
   if(targets.includes('trusted')) await run('verify-rds-ca',process.execPath,[join(root,'scripts/check-rds-ca.mjs')],{timeout:45000});
   const worker=join(directory,'worker');
   await run('build-worker','go',['build','-trimpath','-buildvcs=false','-o',worker,'./cmd/browser-install'],{env:{...inherited,CGO_ENABLED:'0',GOOS:'linux',GOARCH:'amd64'},timeout:240000});
-  let base;
-  for(const target of targets) {
-    if(target==='trusted') {
-      const trusted=await build(target,report.images);
-      env[variables[target]]=trusted.id;
-      continue;
+  // Native providers share one runtime-base build.
+  for(const target of new Set(targets.map(target=>target==='trusted'?target:'runtime-base'))) {
+    const reference='mar-qualification-'+owner+':'+target;
+    if(await inspect('image',reference)) throw failure('Refusing preexisting reference '+reference);
+    // Register before starting the build: export may succeed even if the client
+    // fails before returning or writing its iidfile.
+    const image={target,reference}; (target==='trusted'?report.images:report.bases).push(image); save();
+    const iidfile=join(directory,target+'.iid');
+    await docker('build-'+target,['build','--platform','linux/amd64','--target',target,'--tag',reference,
+      '--label',ownerLabel+'='+owner,'--iidfile',iidfile,'--file','docker/Dockerfile','.'],{timeout:30*60*1000});
+    const built=await inspect('image',reference);
+    if(!built || built.Config.Labels?.[ownerLabel]!==owner || built.Id!==readFileSync(iidfile,'utf8').trim()) {
+      throw failure('Build identity could not be verified for '+reference);
     }
-    base ??= await build('runtime-base',report.bases);
+    image.id=built.Id; save();
+    if(target==='trusted') env[variables[target]]=image.id;
+  }
+  // The exact worker assembles each runnable runtime from the exact shared base.
+  // Its report distinguishes manifest/config identities across Docker load.
+  for(const target of targets.filter(target=>target!=='trusted')) {
     const image={target,reference:'mar-qualification-'+owner+':'+target+'-runtime'};
-    report.images.push(image); save();
+    report.images.push(image);save();
     const identityFile=join(directory,target+'-runtime.json');
-    await run('prepare-'+target,worker,['internal-native','prepare-local','--base',base.reference,'--target',target,'--tag',image.reference,'--out',identityFile],{timeout:10*60*1000});
+    await run('prepare-'+target,worker,['internal-native','prepare-local','--base',report.bases[0].reference,'--target',target,'--tag',image.reference,'--out',identityFile],{timeout:10*60*1000});
     const prepared=await inspect('image',image.reference);
     const identity=JSON.parse(readFileSync(identityFile,'utf8'));
     if(!prepared || prepared.Id!==identity.local_id || prepared.Config.Labels?.[ownerLabel]!==owner)throw failure('Prepared runtime identity mismatch');
