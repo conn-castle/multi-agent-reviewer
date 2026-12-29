@@ -1,3 +1,4 @@
+import { isJSONRequest, isRecord, parseJSON, responder } from "./http.ts";
 import { readBoundedBody } from "./request-body.ts";
 export const contactTopics = [
   "Product question",
@@ -21,16 +22,16 @@ export type ContactDependencies = {
 const bodyLimit = 6 * (80 + 254 + 30 + 4000) + 1024;
 const allowedFields = ["name", "email", "topic", "message", "website"] as const;
 
+const respond = responder({ "Cache-Control": "no-store" });
 function reply(status: number, message: string, errorId?: string) {
-  return Response.json(
-    { ok: false, message, ...(errorId ? { errorId } : {}) },
-    { status, headers: { "Cache-Control": "no-store" } },
-  );
+  return respond(status, {
+    ok: false,
+    message,
+    ...(errorId ? { errorId } : {}),
+  });
 }
 
-function parse(value: unknown): ContactSubmission | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
+function parse(record: Record<string, unknown>): ContactSubmission | null {
   if (
     ["name", "email", "topic", "message"].some(
       (key) => typeof record[key] !== "string",
@@ -95,10 +96,7 @@ export async function handleContact(
   const origin = `${url.protocol}//${request.headers.get("host") ?? url.host}`;
   if (request.headers.get("origin") !== origin)
     return reply(403, "Refresh the page and try again.");
-  if (
-    request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !==
-    "application/json"
-  )
+  if (!isJSONRequest(request))
     return reply(415, "Refresh the page and try again.");
   if (!request.body) return reply(400, "Complete every field and try again.");
   let parsed: unknown;
@@ -118,18 +116,17 @@ export async function handleContact(
         413,
         "Your message is too large. Use at most 4,000 characters.",
       );
-    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    parsed = parseJSON(body);
   } catch {
     return reply(400, "Your message could not be read. Please try again.");
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+  if (!isRecord(parsed))
     return reply(
       400,
       "Check your name, email, topic, and message. Use between 20 and 4,000 characters for your message.",
     );
-  const record = parsed as Record<string, unknown>;
   if (
-    Object.keys(record).some(
+    Object.keys(parsed).some(
       (key) => !(allowedFields as readonly string[]).includes(key),
     )
   )
@@ -137,13 +134,13 @@ export async function handleContact(
       400,
       "Check your name, email, topic, and message. Use between 20 and 4,000 characters for your message.",
     );
-  if (record.website !== undefined) {
-    if (typeof record.website !== "string")
+  if (parsed.website !== undefined) {
+    if (typeof parsed.website !== "string")
       return reply(
         400,
         "Check your name, email, topic, and message. Use between 20 and 4,000 characters for your message.",
       );
-    if (record.website.length > 0) {
+    if (parsed.website.length > 0) {
       console.info(
         JSON.stringify({
           level: "info",
@@ -153,13 +150,10 @@ export async function handleContact(
           duration_ms: Date.now() - started,
         }),
       );
-      return Response.json(
-        { ok: true },
-        { headers: { "Cache-Control": "no-store" } },
-      );
+      return respond(200, { ok: true });
     }
   }
-  const submission = parse(record);
+  const submission = parse(parsed);
   if (!submission)
     return reply(
       400,
@@ -197,8 +191,5 @@ export async function handleContact(
       duration_ms: Date.now() - started,
     }),
   );
-  return Response.json(
-    { ok: true },
-    { headers: { "Cache-Control": "no-store" } },
-  );
+  return respond(200, { ok: true });
 }

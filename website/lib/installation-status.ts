@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { AccountError } from "./account.ts";
 import { LicenseStore, change, check } from "./license-store.ts";
-import { data, json, safely } from "./license-http.ts";
+import { data, json, reject, serviceErrors, withErrorPolicy } from "./http.ts";
 import type {
   DownloadAuthorization,
   DownloadDependencies,
@@ -56,16 +56,21 @@ export function statusCredentialChange(
     release: grant.release.release_id,
   });
 }
-function reject(status: number, code: string, message: string): never {
-  throw new AccountError(status, code, message);
-}
-export async function handleInstallationStatus(
+const statusErrors = serviceErrors("installation_status", {
+  error: "licensing_unavailable",
+  message:
+    "Installation status is unavailable. Updates will retry; existing AWS setup is retained. Open ContinueSetup for current progress.",
+});
+export function handleInstallationStatus(
   request: Request,
-  store: LicenseStore,
-  deps: Pick<DownloadDependencies, "owner" | "account" | "now">,
-  id?: string,
+  load: () => Promise<{
+    store: LicenseStore;
+    deps: Pick<DownloadDependencies, "owner" | "account" | "now">;
+    id?: string;
+  }>,
 ) {
-  return safely("installation_status", async () => {
+  return withErrorPolicy(statusErrors, async () => {
+    const { store, deps, id } = await load();
     if (new URL(request.url).search)
       reject(400, "status_request", "Status requests do not accept a query.");
     if (request.method === "GET" && id) {

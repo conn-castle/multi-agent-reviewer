@@ -1,4 +1,5 @@
-import { scopes, type Link } from "../lib/licensing.ts";
+import { handleLicense } from "../lib/license-http.ts";
+import { scopes, type Licensing, type Link } from "../lib/licensing.ts";
 import type { AccountRecord } from "../lib/account.ts";
 import type {
   DownloadDependencies,
@@ -61,4 +62,21 @@ export function providerKey(link: Link, secret: string) {
     revoked: false,
     expired: false,
   };
+}
+
+const actions = {
+  "/api/installation-links": "create_link",
+  "/api/license": "license",
+  "/api/license/installation": "installation",
+  "/api/license/trial-start": "trial_start",
+} as const;
+
+export function machineRequest(request: Request, service: Licensing) {
+  const { pathname } = new URL(request.url);
+  const link = pathname.match(/^\/api\/installation-links\/(.+)\/claim$/)?.[1];
+  const action = link
+    ? { claim: link }
+    : actions[pathname as keyof typeof actions];
+  if (!action) throw new Error(`No licensing route for ${pathname}`);
+  return handleLicense(request, async () => service, action);
 }

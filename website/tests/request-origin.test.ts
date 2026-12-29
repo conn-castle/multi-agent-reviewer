@@ -60,15 +60,17 @@ test("private HTTPS review writes enforce browser origin and accept forwarding o
             revision: 0,
             use: "commercial",
           }),
-          {
-            async changeUse() {
-              changes++;
-            },
-            async installations() {
-              return [];
-            },
-          } as unknown as Licensing,
-          account,
+          async () => ({
+            service: {
+              async changeUse() {
+                changes++;
+              },
+              async installations() {
+                return [];
+              },
+            } as unknown as Licensing,
+            account,
+          }),
         ),
       );
       const lookup = await handleAccount(

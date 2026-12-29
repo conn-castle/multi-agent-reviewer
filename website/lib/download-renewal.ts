@@ -2,11 +2,19 @@
 // separate record purpose. It never creates a Clerk key or license association.
 import { statusCredentialChange } from "./installation-status.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { isIP } from "node:net";
 import { AccountError, type AccountRecord } from "./account.ts";
 import type { Installation, Delivery } from "./licensing.ts";
 import { LicenseStore, change } from "./license-store.ts";
-import { data, json, sameOrigin, safely } from "./license-http.ts";
+import { trustedClientAddress } from "./client-address.ts";
+import {
+  data,
+  json,
+  reject,
+  sameOrigin,
+  serviceErrors,
+  withErrorPolicy,
+} from "./http.ts";
+import { isUUIDv4 } from "./identifiers.ts";
 import {
   validRelease,
   type DownloadDependencies,
@@ -25,14 +33,6 @@ export type DownloadRenewal = {
 };
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
-const uuid = (value: unknown): value is string =>
-  typeof value === "string" &&
-  /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(
-    value,
-  );
-function reject(status: number, code: string, message: string): never {
-  throw new AccountError(status, code, message);
-}
 // Renewal-only proof of a launch download token, computed by the customer
 // starter from the CloudFormation DownloadToken and kept in its immutable
 // controls. A different label from statusToken: neither derives the other.
@@ -89,8 +89,8 @@ export class DownloadRenewals {
   }
   async create(value: Record<string, unknown>, address: string) {
     if (
-      !uuid(value.request_id) ||
-      !uuid(value.installation_id) ||
+      !isUUIDv4(value.request_id) ||
+      !isUUIDv4(value.installation_id) ||
       typeof value.release_id !== "string" ||
       !/^[a-f\d]{64}$/.test(value.release_id) ||
       typeof value.claim_digest !== "string" ||
@@ -340,10 +340,22 @@ export class DownloadRenewals {
 }
 export function handleDownloadRenewal(
   request: Request,
-  service: DownloadRenewals,
-  account?: AccountRecord,
+  load: () => Promise<
+    { service: DownloadRenewals; account?: AccountRecord } | Response
+  >,
+  operation = "download_renewal",
 ) {
-  return safely("download_renewal", async () => {
+  // Authentication and dependency failures use the approval route's operation.
+  const errors = serviceErrors(() => operation, {
+    error: "download_unavailable",
+    message:
+      "Private download renewal is unavailable. Retry the same request; existing AWS work and approval are retained.",
+  });
+  return withErrorPolicy(errors, async () => {
+    const loaded = await load();
+    if (loaded instanceof Response) return loaded;
+    const { service, account } = loaded;
+    operation = "download_renewal";
     const url = new URL(request.url);
     if (account) {
       if (request.method === "GET") {
@@ -357,7 +369,7 @@ export function handleDownloadRenewal(
             "Open the download approval link from AWS.",
           );
         const id = url.searchParams.get("id");
-        if (!uuid(id))
+        if (!isUUIDv4(id))
           reject(
             400,
             "renewal_request",
@@ -386,7 +398,7 @@ export function handleDownloadRenewal(
         "deny",
       ]);
       if (
-        !uuid(value.request_id) ||
+        !isUUIDv4(value.request_id) ||
         !Number.isSafeInteger(value.revision) ||
         !Number.isSafeInteger(value.installation_revision) ||
         value.confirmed !== true ||
@@ -424,7 +436,7 @@ export function handleDownloadRenewal(
     ]);
     if (value.claim_secret !== undefined) {
       if (
-        !uuid(value.request_id) ||
+        !isUUIDv4(value.request_id) ||
         typeof value.claim_secret !== "string" ||
         Object.keys(value).length !== 2
       )
@@ -432,13 +444,9 @@ export function handleDownloadRenewal(
       const result = await service.claim(value.request_id, value.claim_secret);
       return json(result.status === "pending" ? 202 : 200, result);
     }
-    const address = request.headers
-      .get("x-forwarded-for")
-      ?.split(",")
-      .at(-1)
-      ?.trim();
-    if (!address || !isIP(address))
-      throw new Error("Trusted client address is missing.");
-    return json(201, await service.create(value, address));
+    return json(
+      201,
+      await service.create(value, trustedClientAddress(request)),
+    );
   });
 }

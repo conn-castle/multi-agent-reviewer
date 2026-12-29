@@ -90,7 +90,7 @@ async function boundary(
                             : path === "navigation"
                               ? 'export function usePathname(){return "/"}; export function redirect(){throw new Error("Unexpected redirect")}'
                               : path === "storage"
-                                ? 'export function accountStore(){throw new Error("Unexpected account storage write")}; export async function licensing(){throw new Error("Unexpected licensing lookup")}'
+                                ? 'export function accountStore(){throw new Error("Unexpected account storage write")}; export async function licensing(){throw new Error("Unexpected licensing lookup")}; export async function downloadRenewals(){throw new Error("Unexpected renewal lookup")}'
                                 : "",
                 loader: "js",
               }),
@@ -433,6 +433,68 @@ test("unsupported installation paths and methods return 404 before auth, licensi
     );
     assert.equal(response.status, 404);
     assert.equal((await response.json()).error, "not_found");
+  }
+});
+
+test("explicit machine routes keep JSON errors for unknown paths, wrong methods and unavailable licensing", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const original = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env))
+      if (!(key in original)) delete process.env[key];
+    Object.assign(process.env, original);
+  });
+  Object.assign(process.env, {
+    MAR_AWS_REGION: "us-east-1",
+    MAR_ACCOUNT_TABLE: "unused",
+  });
+  const unavailable = [503, "licensing_unavailable"] as const;
+  const wrongMethod = [405, "method_not_allowed"] as const;
+  const missing = [404, "not_found"] as const;
+  const claim = "installation-links/[link_id]/claim";
+  const id = crypto.randomUUID();
+  for (const [entry, method, [status, error], segment = "unsupported"] of [
+    ["installation-links", "POST", unavailable],
+    ["installation-links", "GET", wrongMethod],
+    ["installation-links/[...unknown]", "POST", missing],
+    ["installation-links/[...unknown]", "POST", unavailable, `${id}/CLAIM`],
+    [claim, "POST", unavailable, id],
+    [claim, "DELETE", wrongMethod, id],
+    [claim, "POST", missing, id.replace("-", "%2D")],
+    [claim, "POST", missing, "not-a-link"],
+    ["license", "GET", unavailable],
+    ["license", "POST", wrongMethod],
+    ["license/trial-start", "GET", wrongMethod],
+    ["license/installation", "PUT", wrongMethod],
+    ["license/[...unknown]", "GET", missing],
+    ["installation-downloads/connect", "POST", unavailable],
+    ["installation-downloads/status", "POST", [401, "status_credentials"]],
+    ["installation-downloads/renewal", "POST", [503, "download_unavailable"]],
+  ] as const) {
+    const route = await boundary(`app/api/${entry}/route.ts`);
+    const path = entry.replace(/\[.*\]/, segment);
+    const params = {
+      link_id: decodeURIComponent(segment),
+      unknown: segment.split("/"),
+    };
+    const response = await route[method](
+      new Request(`https://multiagentreviewer.com/api/${path}`, { method }),
+      { params: Promise.resolve(params) },
+    );
+    const body = await response.json();
+    assert.deepEqual([response.status, body.error], [status, error], entry);
+    assert.ok(body.request_id, entry);
+  }
+  for (const kind of ["connect", "status", "renewal"]) {
+    const path = `api/installation-downloads/${kind}`;
+    const { GET } = await boundary(`app/${path}/route.ts`);
+    const response = await GET(
+      new Request(`https://multiagentreviewer.com/${path}`),
+    );
+    assert.equal(response.status, 404, kind);
+    assert.deepEqual(await response.json(), {
+      message: "This installation download does not exist.",
+    });
   }
 });
 

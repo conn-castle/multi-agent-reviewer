@@ -7,7 +7,14 @@ import {
 import type { Installation } from "./licensing.ts";
 import { awsRegions } from "./installation-selection.ts";
 import type { Saved } from "./license-store.ts";
-import { data, json, sameOrigin } from "./license-http.ts";
+import {
+  data,
+  json,
+  sameOrigin,
+  withErrorPolicy,
+  type ErrorPolicy,
+} from "./http.ts";
+import { isGitHubUsername, isUUIDv4 } from "./identifiers.ts";
 
 export type ReleaseArtifact = {
   key: string;
@@ -124,11 +131,29 @@ export function validRelease(release: InstallationRelease): boolean {
     );
   });
 }
+const downloadErrors: ErrorPolicy = {
+  retryAfter: (failure) => failure.retryAfter,
+  rejected: (failure) =>
+    failure instanceof InstallationExistsError
+      ? { installation_id: failure.installationId }
+      : {},
+  log: (failure, requestId) => ({
+    event: "installation_download_failed",
+    request_id: requestId,
+    error_type: failure instanceof Error ? failure.name : "UnknownError",
+  }),
+  unavailable: (requestId) => ({
+    error: "download_unavailable",
+    message:
+      "Installation downloads are unavailable. Retry shortly; existing AWS setup is retained.",
+    request_id: requestId,
+  }),
+};
 export async function handleInstallationDownload(
   request: Request,
   deps: DownloadDependencies,
 ): Promise<Response> {
-  try {
+  return withErrorPolicy(downloadErrors, async () => {
     const path = new URL(request.url).pathname;
     if (path === "/api/account/install" && request.method === "POST") {
       sameOrigin(request);
@@ -179,12 +204,7 @@ export async function handleInstallationDownload(
         );
       let existing: Saved<Installation> | undefined;
       if (value.installation_id !== undefined) {
-        if (
-          typeof value.installation_id !== "string" ||
-          !/^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(
-            value.installation_id,
-          )
-        )
+        if (!isUUIDv4(value.installation_id))
           throw new AccountError(
             400,
             "installation_id",
@@ -278,8 +298,7 @@ export async function handleInstallationDownload(
         if (
           admin.id !== value.admin_id ||
           admin.type !== "User" ||
-          !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(admin.login) ||
-          admin.login.includes("--")
+          !isGitHubUsername(admin.login)
         )
           throw new AccountError(
             409,
@@ -380,10 +399,7 @@ export async function handleInstallationDownload(
         16_384,
       );
       const organization = value.organization_login;
-      const organizationLookup =
-        typeof organization === "string" &&
-        /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(organization) &&
-        !organization.includes("--");
+      const organizationLookup = isGitHubUsername(organization);
       if (
         organization !== undefined
           ? !organizationLookup || value.admin_id !== undefined
@@ -443,8 +459,7 @@ export async function handleInstallationDownload(
         if (
           !Number.isSafeInteger(account.id) ||
           account.id <= 0 ||
-          !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(account.login) ||
-          account.login.includes("--") ||
+          !isGitHubUsername(account.login) ||
           (organizationLookup
             ? !["User", "Bot", "Organization"].includes(account.type) ||
               account.login.toLowerCase() !== organization.toLowerCase()
@@ -507,35 +522,5 @@ export async function handleInstallationDownload(
       sha256: artifact.sha256,
       bytes: artifact.bytes,
     });
-  } catch (error) {
-    if (error instanceof AccountError)
-      return json(
-        error.status,
-        {
-          error: error.code,
-          message: error.message,
-          ...(error instanceof InstallationExistsError
-            ? { installation_id: error.installationId }
-            : {}),
-        },
-        "retryAfter" in error && typeof error.retryAfter === "number"
-          ? { "Retry-After": String(error.retryAfter) }
-          : {},
-      );
-    const requestId = randomUUID();
-    console.error(
-      JSON.stringify({
-        level: "error",
-        event: "installation_download_failed",
-        request_id: requestId,
-        error_type: error instanceof Error ? error.name : "UnknownError",
-      }),
-    );
-    return json(503, {
-      error: "download_unavailable",
-      message:
-        "Installation downloads are unavailable. Retry shortly; existing AWS setup is retained.",
-      request_id: requestId,
-    });
-  }
+  });
 }

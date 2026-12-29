@@ -1,82 +1,24 @@
-import { readBoundedBody } from "./request-body.ts";
 import {
   isDashboardURL,
   isInstalledGitHubAccount,
 } from "./installation-details.ts";
-import { requestOrigin } from "./request-origin.ts";
+import type { AccountRecord, AccountUse } from "./account.ts";
+import { trustedClientAddress } from "./client-address.ts";
 import {
-  AccountError,
-  type AccountRecord,
-  type AccountUse,
-} from "./account.ts";
+  bad,
+  data,
+  json,
+  readBytes,
+  reject,
+  sameOrigin,
+  withErrorPolicy,
+  serviceErrors,
+} from "./http.ts";
+import { isUUIDv4 } from "./identifiers.ts";
 import { hash, type Licensing } from "./licensing.ts";
 import { change } from "./license-store.ts";
-import { isIP } from "node:net";
 import { randomBytes } from "node:crypto";
-import { licenseFailureDetails } from "./license-errors.ts";
 
-export function json(
-  status: number,
-  value: unknown,
-  headers: Record<string, string> = {},
-) {
-  return Response.json(value, {
-    status,
-    headers: {
-      "Cache-Control": "private, no-store",
-      "Referrer-Policy": "no-referrer",
-      "X-Content-Type-Options": "nosniff",
-      ...headers,
-    },
-  });
-}
-function reject(status: number, code: string, message: string): never {
-  throw new AccountError(status, code, message);
-}
-const bad = (): never =>
-  reject(
-    400,
-    "invalid_request",
-    "The request is incomplete or contains unsupported information.",
-  );
-async function bytes(request: Request, maximum = 4096) {
-  const body = await readBoundedBody(request, maximum, 10_000);
-  if (body === 408)
-    reject(408, "request_timeout", "The request body took too long to arrive.");
-  if (body === 413)
-    reject(413, "request_too_large", "The request is too large.");
-  return body;
-}
-export async function data(
-  request: Request,
-  allowed: string[],
-  maximum = 4096,
-) {
-  if (
-    request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !==
-    "application/json"
-  )
-    reject(415, "content_type", "Send a JSON request.");
-  let value;
-  const raw = await bytes(request, maximum);
-  try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
-  } catch {
-    bad();
-  }
-  if (
-    !value ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    Object.keys(value).some((key) => !allowed.includes(key))
-  )
-    bad();
-  return value as Record<string, unknown>;
-}
-export function sameOrigin(request: Request) {
-  if (request.headers.get("origin") !== requestOrigin(request))
-    reject(403, "origin", "Refresh this page before making a change.");
-}
 function bearer(request: Request) {
   const value = request.headers.get("authorization") ?? "";
   if (!/^Bearer [A-Za-z0-9_.-]{20,512}$/.test(value))
@@ -88,104 +30,46 @@ function bearer(request: Request) {
   return value.slice(7);
 }
 function uuid(value: unknown): string {
-  if (
-    typeof value !== "string" ||
-    !/^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(
-      value,
-    )
-  )
-    bad();
-  return value as string;
+  if (!isUUIDv4(value)) bad();
+  return value;
 }
-export async function safely(operation: string, run: () => Promise<Response>) {
-  const id = crypto.randomUUID();
-  try {
-    return await run();
-  } catch (failure) {
-    if (failure instanceof AccountError) {
-      if (operation === "installation_connect") {
-        const record = JSON.stringify({
-          level: failure.status >= 500 ? "error" : "warn",
-          event: "installation_account_connection_failed",
-          request_id: id,
-          error_code: failure.code,
-          http_status: failure.status,
-        });
-        if (failure.status >= 500) console.error(record);
-        else console.warn(record);
-      }
-      return json(
-        failure.status,
-        { error: failure.code, message: failure.message, request_id: id },
-        failure.status === 429
-          ? {
-              "Retry-After": String(
-                failure.retryAfter ??
-                  (operation === "claim" ||
-                  failure.code === "connection_busy" ||
-                  failure.code === "claim_limit"
-                    ? 2
-                    : 60),
-              ),
-            }
-          : {},
-      );
-    }
-    console.error(
-      JSON.stringify({
-        level: "error",
-        event: "licensing_operation_failed",
-        operation,
-        request_id: id,
-        ...licenseFailureDetails(failure),
-      }),
-    );
-    return json(
-      503,
-      {
-        error: operation.startsWith("download_renewal")
-          ? "download_unavailable"
-          : "licensing_unavailable",
-        message:
-          operation === "installation_status"
-            ? "Installation status is unavailable. Updates will retry; existing AWS setup is retained. Open ContinueSetup for current progress."
-            : operation.startsWith("download_renewal")
-              ? "Private download renewal is unavailable. Retry the same request; existing AWS work and approval are retained."
-              : "The licensing service is unavailable. Retry shortly; your previous connection and trial are retained.",
-        request_id: id,
-      },
-      { "Retry-After": "5" },
-    );
-  }
+export function safely(operation: string, run: () => Promise<Response>) {
+  return withErrorPolicy(serviceErrors(operation), run);
 }
-export async function handleLicense(
+
+export function unknownLicenseOperation(request: Request) {
+  return safely("license", async () => {
+    if (new URL(request.url).search) bad();
+    reject(404, "not_found", "This licensing operation does not exist.");
+  });
+}
+
+export function handleLicense(
   request: Request,
   load: () => Promise<Licensing>,
+  action:
+    | "license"
+    | "installation"
+    | "trial_start"
+    | "create_link"
+    | { claim: string },
 ) {
-  const path = new URL(request.url).pathname;
-  const claim = path.match(
-    /^\/api\/installation-links\/([a-f\d-]{36})\/claim$/i,
-  );
-  const operation = claim
-    ? "claim"
-    : path === "/api/installation-links"
-      ? "create_link"
-      : path === "/api/license/trial-start"
-        ? "trial_start"
-        : "license";
+  const url = new URL(request.url);
+  // Next decodes route parameters. Only literal hex digits and dashes matched the original URL.
+  if (
+    typeof action === "object" &&
+    (url.pathname.includes("%") || !/^[a-f\d-]{36}$/i.test(action.claim))
+  )
+    return unknownLicenseOperation(request);
+  const operation =
+    typeof action === "object"
+      ? "claim"
+      : action === "installation"
+        ? "license"
+        : action;
   return safely(operation, async () => {
-    if (new URL(request.url).search) bad();
-    if (
-      !claim &&
-      ![
-        "/api/installation-links",
-        "/api/license",
-        "/api/license/trial-start",
-        "/api/license/installation",
-      ].includes(path)
-    )
-      reject(404, "not_found", "This licensing operation does not exist.");
-    const expected = path === "/api/license" ? "GET" : "POST";
+    if (url.search) bad();
+    const expected = action === "license" ? "GET" : "POST";
     if (request.method !== expected)
       reject(
         405,
@@ -193,7 +77,7 @@ export async function handleLicense(
         "This licensing operation uses a different HTTP method.",
       );
     const service = await load();
-    if (path === "/api/installation-links") {
+    if (action === "create_link") {
       const value = await data(request, ["installation_id", "label"]),
         installation = uuid(value.installation_id);
       if (
@@ -203,28 +87,21 @@ export async function handleLicense(
           /[\x00-\x1f\x7f]/.test(value.label))
       )
         bad();
-      const address = request.headers
-        .get("x-forwarded-for")
-        ?.split(",")
-        .at(-1)
-        ?.trim();
-      if (!address || !isIP(address))
-        throw new Error("The trusted client address is missing.");
       return json(
         201,
         await service.create(
           installation,
           (value.label as string | undefined)?.trim() ?? "",
-          address!,
+          trustedClientAddress(request),
         ),
       );
     }
-    if (claim) {
-      if ((await bytes(request)).length !== 0) bad();
-      const result = await service.claim(uuid(claim[1]), bearer(request));
+    if (typeof action === "object") {
+      if ((await readBytes(request)).length !== 0) bad();
+      const result = await service.claim(uuid(action.claim), bearer(request));
       return json(result.status === "pending" ? 202 : 200, result);
     }
-    if (path === "/api/license/installation") {
+    if (action === "installation") {
       const value = await data(
         request,
         [
@@ -282,10 +159,8 @@ export async function handleLicense(
         }),
       );
     }
-    if (!["/api/license", "/api/license/trial-start"].includes(path))
-      reject(404, "not_found", "This licensing operation does not exist.");
-    if (path === "/api/license") {
-      if ((await bytes(request)).length !== 0) bad();
+    if (action === "license") {
+      if ((await readBytes(request)).length !== 0) bad();
       return json(200, (await service.authenticate(bearer(request))).license);
     }
     const value = await data(request, ["started_at"]);
@@ -414,20 +289,27 @@ export async function handleConnect(
 
 export async function handleInstallationAccount(
   request: Request,
-  service: Licensing,
-  account: AccountRecord,
+  load: () => Promise<
+    { service: Licensing; account: AccountRecord } | Response
+  >,
 ) {
   const path = new URL(request.url).pathname;
-  if (request.method === "GET" && path === "/api/account/installations")
-    return json(200, { installations: await service.installations(account) });
   if (
-    request.method === "POST" &&
-    [
-      "/api/account/installations/disconnect",
-      "/api/account/installations/use",
-      "/api/account/installations/remove",
-    ].includes(path)
-  ) {
+    ![
+      "GET /api/account/installations",
+      "POST /api/account/installations/disconnect",
+      "POST /api/account/installations/use",
+      "POST /api/account/installations/remove",
+    ].includes(`${request.method} ${path}`)
+  )
+    return json(404, {
+      error: "not_found",
+      message: "This installation action does not exist.",
+    });
+  const loaded = await load();
+  if (loaded instanceof Response) return loaded;
+  const { service, account } = loaded;
+  if (request.method === "POST") {
     sameOrigin(request);
     const changingUse = path.endsWith("/use");
     const removing = path.endsWith("/remove");
@@ -462,10 +344,6 @@ export async function handleInstallationAccount(
         bad();
       await service.removeSetup(account, id, value.revision as number);
     } else await service.disconnect(account, id);
-    return json(200, { installations: await service.installations(account) });
   }
-  return json(404, {
-    error: "not_found",
-    message: "This installation action does not exist.",
-  });
+  return json(200, { installations: await service.installations(account) });
 }

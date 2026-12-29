@@ -13,8 +13,9 @@ type CatalogEntry = {
   worker: CatalogArtifact;
 };
 
-// Entries are newest first. Validate the whole list even after finding a match.
-export function latestCatalogEntry(): CatalogEntry | null {
+// The configured catalog, or null when no release is offered. Entries are only
+// checked by latestCatalogEntry.
+export function releaseCatalog() {
   const raw = process.env.MAR_UPGRADE_CATALOG;
   if (!raw) return null;
   const catalog = JSON.parse(raw);
@@ -23,6 +24,13 @@ export function latestCatalogEntry(): CatalogEntry | null {
     !Array.isArray(catalog.entries)
   )
     throw new Error("Invalid MAR_UPGRADE_CATALOG");
+  return catalog;
+}
+
+// Entries are newest first. Validate the whole list even after finding a match.
+export function latestCatalogEntry(): CatalogEntry | null {
+  const catalog = releaseCatalog();
+  if (!catalog) return null;
   let latest: CatalogEntry | null = null;
   for (const entry of catalog.entries) {
     if (

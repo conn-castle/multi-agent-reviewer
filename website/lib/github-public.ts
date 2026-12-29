@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { AccountError } from "./account.ts";
+import { isGitHubUsername } from "./identifiers.ts";
 
 export const githubOAuthClientID = "Ov23li0TX4SVLsZcnvo7";
 export const validGitHubOAuthSecret = (value: unknown): value is string =>
@@ -184,8 +185,7 @@ export async function authenticatedPublicProfile(
     if (
       numeric
         ? !Number.isSafeInteger(selector) || selector <= 0
-        : !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(selector) ||
-          selector.includes("--")
+        : !isGitHubUsername(selector)
     )
       throw new ProfileError(
         400,
@@ -311,9 +311,7 @@ export async function authenticatedPublicProfile(
           ? value.id !== selector
           : typeof value.login !== "string" ||
             value.login.toLowerCase() !== selector.toLowerCase()) ||
-        typeof value.login !== "string" ||
-        !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(value.login) ||
-        value.login.includes("--") ||
+        !isGitHubUsername(value.login) ||
         !["User", "Bot", "Organization"].includes(value.type) ||
         (value.name != null && typeof value.name !== "string") ||
         (value.email != null && typeof value.email !== "string")

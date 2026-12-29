@@ -6,6 +6,7 @@ import { awsSSOConsoleURL, parseAWSSSO } from "../lib/aws-sso";
 import type { Installation as ContinuingInstallation } from "./Installations";
 import InstallationAccess from "./InstallationAccess";
 import InstallationWizard, { type WizardStep } from "./InstallationWizard";
+import { isUUIDv4 } from "../lib/identifiers";
 import { readLaunch, saveLaunch, savedApproval } from "../lib/setup-handoff";
 import {
   awsRegions,
@@ -55,10 +56,7 @@ async function request(path: string, value?: unknown) {
     (value) => {
       if (path === "/api/account/install")
         return (
-          typeof value.installation_id === "string" &&
-          /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(
-            value.installation_id,
-          ) &&
+          isUUIDv4(value.installation_id) &&
           typeof value.token === "string" &&
           /^[A-Za-z0-9_-]{43}$/.test(value.token) &&
           value.installer_interface === 5 &&

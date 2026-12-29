@@ -1,5 +1,5 @@
 import { AccountError } from "../../../../lib/account";
-import { json, safely } from "../../../../lib/license-http";
+import { json, serviceErrors, withErrorPolicy } from "../../../../lib/http";
 import { processStripeWebhookRequest } from "../../../../lib/stripe-aws";
 import { readRawWebhookBody } from "../../../../lib/stripe-http";
 
@@ -7,7 +7,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 async function handle(request: Request) {
-  return safely("billing_webhook", async () => {
+  return withErrorPolicy(serviceErrors("billing_webhook"), async () => {
     if (request.method !== "POST") {
       throw new AccountError(
         405,

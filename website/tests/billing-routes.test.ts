@@ -9,8 +9,6 @@ import { build } from "esbuild";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Stripe from "stripe";
-import { AccountError } from "../lib/account.ts";
-import { handleAccountBilling } from "../lib/stripe-http.ts";
 import {
   STRIPE_API_VERSION,
   type BillingSummary,
@@ -184,6 +182,7 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
     new Request("https://multiagentreviewer.com/api/account/billing"),
   );
   assert.equal(unreadyRes.status, 503);
+  assert.equal(unreadyRes.headers.get("retry-after"), "5");
   assert.equal((await unreadyRes.json()).error, "licensing_unavailable");
   assert.equal(unreadyRes.headers.get("cache-control"), "private, no-store");
 
@@ -268,39 +267,27 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
     (await okCheckout.json()).url,
     "https://checkout.stripe.test/session_1",
   );
-});
 
-test("handleAccountBilling rejects invalid seat-add and cancel payloads with stable codes", async () => {
-  const account = {
-    id: "11111111-1111-4111-8111-111111111111",
-    owner: "user_1",
-    revision: 0,
-    createdAt: "2026-10-01T00:00:00.000Z",
-  };
-  await assert.rejects(
-    handleAccountBilling(
-      new Request(
-        "https://multiagentreviewer.com/api/account/billing/seats/add",
-        {
-          method: "POST",
-          headers: {
-            origin: "https://multiagentreviewer.com",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            revision: 0,
-            login: "alice",
-            id: 101,
-            confirmed: false,
-          }),
+  const unconfirmed = await signedIn.mod.POST(
+    new Request(
+      "https://multiagentreviewer.com/api/account/billing/seats/add",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://multiagentreviewer.com",
+          "content-type": "application/json",
         },
-      ),
-      {} as never,
-      account,
+        body: JSON.stringify({
+          revision: 0,
+          login: "alice",
+          id: 101,
+          confirmed: false,
+        }),
+      },
     ),
-    (err: unknown) =>
-      err instanceof AccountError && err.code === "confirmation_required",
   );
+  assert.equal(unconfirmed.status, 400);
+  assert.equal((await unconfirmed.json()).error, "confirmation_required");
 });
 
 test("Webhook route verifies raw-body Stripe signature without Clerk, rejects forged/oversized/non-POST requests", async (t) => {

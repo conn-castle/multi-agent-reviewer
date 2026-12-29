@@ -1,6 +1,7 @@
 import {
   installationRelease,
   downloadFixture,
+  machineRequest,
   providerKey,
 } from "./installation-fixture.ts";
 import {
@@ -33,7 +34,6 @@ import {
 } from "../lib/licensing.ts";
 import {
   handleInstallationAccount,
-  handleLicense,
   handleConnect,
   safely,
 } from "../lib/license-http.ts";
@@ -136,9 +136,9 @@ test(
       credential?: string,
       headers?: Record<string, string>,
     ) =>
-      handleLicense(
+      machineRequest(
         request(path, method, value, credential, headers),
-        async () => service,
+        service,
       );
     const ownerA = (await accounts.workspace("owner-a")).account;
     let accountA = (await accounts.workspace("owner-a")).account;
@@ -338,17 +338,14 @@ test(
           const repeated = await claim(attempt);
           assert.equal((await repeated.json()).installation_key, firstKey);
           assert.equal(creates, 1);
-          assert.equal(
-            (
-              await call(
-                `/api/installation-links/${attempt.link_id}/claim`,
-                "POST",
-                undefined,
-                attempt.claim_secret,
-              )
-            ).status,
-            429,
+          const limited = await call(
+            `/api/installation-links/${attempt.link_id}/claim`,
+            "POST",
+            undefined,
+            attempt.claim_secret,
           );
+          assert.equal(limited.status, 429);
+          assert.equal(limited.headers.get("retry-after"), "2");
           const license = await call(
             "/api/license",
             "GET",
@@ -1065,7 +1062,7 @@ test(
                 },
                 credential,
               ),
-              service,
+              async () => service,
               setupSTS(),
             );
           };
@@ -1252,7 +1249,7 @@ test(
               },
               "r".repeat(43),
             ),
-            service,
+            async () => service,
             setupSTS(),
           );
           assert.equal(denied.status, 410);
@@ -1466,7 +1463,7 @@ test(
                 },
                 proof,
               ),
-              service,
+              async () => service,
               setupSTS(awsAccountId),
             );
             assert.equal(connectRes.status, 200);
@@ -1489,8 +1486,7 @@ test(
               safely("manage_installation", () =>
                 handleInstallationAccount(
                   request(path, body === undefined ? "GET" : "POST", body),
-                  service,
-                  reinstallAccount,
+                  async () => ({ service, account: reinstallAccount }),
                 ),
               );
 

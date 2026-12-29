@@ -150,7 +150,7 @@ finally:
             body: JSON.stringify(value),
           },
         ),
-        service,
+        async () => ({ service }),
       );
     const browser = (
       value: unknown,
@@ -166,16 +166,14 @@ finally:
             body: JSON.stringify(value),
           },
         ),
-        service,
-        owner,
+        async () => ({ service, account: owner }),
       );
     const previewOf = (requestId: string) =>
       handleDownloadRenewal(
         new Request(
           `https://multiagentreviewer.com/api/account/download-renewal?id=${requestId}`,
         ),
-        service,
-        account,
+        async () => ({ service, account }),
       );
     const download = (token: string) =>
       handleInstallationDownload(
@@ -243,8 +241,7 @@ finally:
           body: "{}",
         },
       ),
-      store,
-      deps,
+      async () => ({ store, deps }),
     );
     assert.equal(statusAttempt.status, 401);
     const first = await (await machine(request)).json();

@@ -162,17 +162,14 @@ finally:fixture.doCleanups()
             body: JSON.stringify(value),
           },
         ),
-        store,
-        deps,
+        async () => ({ store, deps }),
       );
     const get = () =>
       handleInstallationStatus(
         new Request(
           `https://multiagentreviewer.com/api/account/installations/${winner.installation_id}/progress`,
         ),
-        store,
-        deps,
-        winner.installation_id,
+        async () => ({ store, deps, id: winner.installation_id }),
       );
     assert.deepEqual(await (await get()).json(), {
       progress: null,
@@ -498,8 +495,7 @@ finally:fixture.doCleanups()
               }),
             },
           ),
-          service,
-          who,
+          async () => ({ service, account: who }),
         ),
       );
     assert.equal((await remove(cleanupBefore.revision, outside)).status, 404);
@@ -565,6 +561,7 @@ finally:fixture.doCleanups()
         },
       ),
       async () => service,
+      { claim: link.link_id },
     );
     assert.equal(
       claimResult.status,

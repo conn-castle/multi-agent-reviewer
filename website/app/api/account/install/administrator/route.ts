@@ -1,12 +1,27 @@
 import { requestOwner } from "../../../../../lib/api-auth";
 import { accountStore } from "../../../../../lib/account-store";
 import { publicGitHubAccount } from "../../../../../lib/account-http";
-import { AccountError } from "../../../../../lib/account";
-import { data, json, sameOrigin } from "../../../../../lib/license-http";
+import {
+  data,
+  json,
+  sameOrigin,
+  withErrorPolicy,
+  type ErrorPolicy,
+} from "../../../../../lib/http";
+import { isGitHubUsername } from "../../../../../lib/identifiers";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export async function POST(request: Request) {
-  try {
+const lookupErrors: ErrorPolicy = {
+  log: (failure) => ({
+    event: "installation_admin_lookup_failed",
+    error_type: failure instanceof Error ? failure.name : "UnknownError",
+  }),
+  unavailable: () => ({
+    message: "GitHub lookup is unavailable. Retry shortly.",
+  }),
+};
+export function POST(request: Request) {
+  return withErrorPolicy(lookupErrors, async () => {
     sameOrigin(request);
     const owner = await requestOwner();
     if (!owner)
@@ -14,11 +29,7 @@ export async function POST(request: Request) {
         message: "Sign in before choosing your installation administrator.",
       });
     const input = await data(request, ["login"]);
-    if (
-      typeof input.login !== "string" ||
-      !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(input.login) ||
-      input.login.includes("--")
-    )
+    if (!isGitHubUsername(input.login))
       return json(400, {
         message: "Enter a GitHub username, without an email or URL.",
       });
@@ -27,22 +38,5 @@ export async function POST(request: Request) {
     // This setup selection is returned to the browser, never added to the
     // account ledger, download record, analytics or application logs.
     return json(200, { id: profile.id, login: profile.login });
-  } catch (error) {
-    if (error instanceof AccountError)
-      return json(
-        error.status,
-        { error: error.code, message: error.message },
-        error.retryAfter ? { "Retry-After": String(error.retryAfter) } : {},
-      );
-    console.error(
-      JSON.stringify({
-        level: "error",
-        event: "installation_admin_lookup_failed",
-        error_type: error instanceof Error ? error.name : "UnknownError",
-      }),
-    );
-    return json(503, {
-      message: "GitHub lookup is unavailable. Retry shortly.",
-    });
-  }
+  });
 }

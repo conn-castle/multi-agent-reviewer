@@ -3,7 +3,14 @@ import { AccountError } from "./account.ts";
 import type { DownloadAuthorization } from "./installation-downloads.ts";
 import { change } from "./license-store.ts";
 import { hash, type Licensing } from "./licensing.ts";
-import { data, json, safely } from "./license-http.ts";
+import {
+  data,
+  json,
+  serviceErrors,
+  withErrorPolicy,
+  type ErrorPolicy,
+} from "./http.ts";
+import { isUUIDv4 } from "./identifiers.ts";
 
 export type SetupConnection = Pick<
   DownloadAuthorization,
@@ -99,12 +106,30 @@ export async function registerSetupConnection(
     },
   );
 }
+// Refused connections are logged too, not only unexpected failures.
+const connectionErrors: ErrorPolicy = {
+  ...serviceErrors("installation_connect"),
+  rejected(failure, requestId) {
+    const error = failure.status >= 500;
+    console[error ? "error" : "warn"](
+      JSON.stringify({
+        level: error ? "error" : "warn",
+        event: "installation_account_connection_failed",
+        request_id: requestId,
+        error_code: failure.code,
+        http_status: failure.status,
+      }),
+    );
+    return { request_id: requestId };
+  },
+};
 export async function handleSetupConnection(
   request: Request,
-  service: Licensing,
+  load: () => Promise<Licensing>,
   transport: typeof fetch = fetch,
 ) {
-  return safely("installation_connect", async () => {
+  return withErrorPolicy(connectionErrors, async () => {
+    const service = await load();
     if (request.method !== "POST" || new URL(request.url).search)
       throw new AccountError(
         400,
@@ -130,10 +155,8 @@ export async function handleSetupConnection(
       !binding ||
       value.installation_id !== binding.data.installation ||
       value.release_id !== binding.data.release ||
-      typeof value.link_id !== "string" ||
-      !/^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/.test(
-        value.link_id,
-      )
+      !isUUIDv4(value.link_id) ||
+      value.link_id !== value.link_id.toLowerCase()
     )
       throw new AccountError(
         403,

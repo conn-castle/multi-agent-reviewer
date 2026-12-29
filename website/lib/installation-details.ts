@@ -1,3 +1,5 @@
+import { isGitHubUsername } from "./identifiers.ts";
+
 export type InstalledGitHubAccount = {
   id: number;
   login: string;
@@ -21,9 +23,7 @@ export function isInstalledGitHubAccount(
     typeof account === "object" &&
     Number.isSafeInteger(account.id) &&
     account.id! > 0 &&
-    typeof account.login === "string" &&
-    /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(account.login) &&
-    !account.login.includes("--") &&
+    isGitHubUsername(account.login) &&
     ["User", "Organization"].includes(account.type!),
   );
 }

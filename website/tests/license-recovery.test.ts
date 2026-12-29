@@ -159,6 +159,7 @@ test("trial HTTP boundary accepts bounded skew without extending first or existi
         body: JSON.stringify({ started_at: started }),
       }),
       async () => service,
+      "trial_start",
     );
   await setUse("noncommercial");
   assert.equal((await call(new Date(now).toISOString())).status, 409);
@@ -875,6 +876,7 @@ test("GET /api/license and POST /api/license/trial-start cover all 8 license sta
         headers: { authorization: `Bearer ${secret}` },
       }),
       async () => service,
+      "license",
     );
 
   const callTrialStart = (operationId: string, startedAt: string) =>
@@ -889,6 +891,7 @@ test("GET /api/license and POST /api/license/trial-start cover all 8 license sta
         body: JSON.stringify({ started_at: startedAt }),
       }),
       async () => service,
+      "trial_start",
     );
 
   // 1. noncommercial skips billing

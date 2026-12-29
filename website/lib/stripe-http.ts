@@ -1,6 +1,5 @@
-import { readBoundedBody } from "./request-body.ts";
 import { AccountError, type AccountRecord } from "./account.ts";
-import { data, json, sameOrigin } from "./license-http.ts";
+import { data, json, readBytes, sameOrigin } from "./http.ts";
 import { requestOrigin } from "./request-origin.ts";
 import type { StripeBillingService } from "./stripe-billing.ts";
 
@@ -47,25 +46,13 @@ function assertNonEmptyString(
   return value.trim();
 }
 
-export async function readRawWebhookBody(
-  request: Request,
-  maximum = MAX_WEBHOOK_BYTES,
-): Promise<Buffer> {
-  const body = await readBoundedBody(request, maximum, 10_000);
-  if (body === 408)
-    throw new AccountError(
-      408,
-      "request_timeout",
-      "The webhook payload took too long to arrive.",
-    );
-  if (body === 413)
-    throw new AccountError(
-      413,
-      "request_too_large",
-      "The webhook payload is too large.",
-    );
-  return body;
-}
+export const readRawWebhookBody = (request: Request) =>
+  readBytes(
+    request,
+    MAX_WEBHOOK_BYTES,
+    "The webhook payload is too large.",
+    "The webhook payload took too long to arrive.",
+  );
 
 const KNOWN_BILLING_ROUTES = new Map<string, "GET" | "POST">([
   ["/api/account/billing", "GET"],
@@ -79,10 +66,7 @@ const KNOWN_BILLING_ROUTES = new Map<string, "GET" | "POST">([
   ["/api/account/billing/sync", "POST"],
 ]);
 
-export function validateBillingRouteBoundary(request: Request): {
-  pathname: string;
-  method: "GET" | "POST";
-} {
+export function validateBillingRouteBoundary(request: Request) {
   const url = new URL(request.url);
   if (url.search) {
     badBillingRequest();
@@ -102,17 +86,16 @@ export function validateBillingRouteBoundary(request: Request): {
       "This billing action uses a different HTTP method.",
     );
   }
-  return { pathname: url.pathname, method: expectedMethod };
+  return { request, pathname: url.pathname };
 }
 
 export async function handleAccountBilling(
-  request: Request,
+  { request, pathname }: ReturnType<typeof validateBillingRouteBoundary>,
   service: StripeBillingService,
   account: AccountRecord,
   onInitialCheckout?: () => Promise<void>,
 ): Promise<Response> {
-  const { pathname, method } = validateBillingRouteBoundary(request);
-  if (method === "GET") {
+  if (request.method === "GET") {
     return json(200, await service.getBillingSummary(account));
   }
 
