@@ -100,18 +100,23 @@ export function processes(directory) {
     const exited = new Promise((done) => {
       child.once('error', (error) => done({ error }));
       child.once('close', (code, signal) => done({ code, signal }));
+    }).then(async (result) => {
+      await new Promise((done) => log.end(done));
+      return result;
     });
     const signal = (value) => {
       if (!child.pid) return;
       try { process.kill(-child.pid, value); }
       catch (error) { if (error.code !== 'ESRCH') throw error; }
     };
-    const cleanup = async () => {
+    const cleanup = async (grace) => {
       if (stopRequested) return;
       stopRequested = true;
-      signal('SIGTERM');
-      const kill = setTimeout(() => signal('SIGKILL'), 5000);
-      try { await exited; } finally { clearTimeout(kill); }
+      let term;
+      if (grace) term = setTimeout(() => signal('SIGTERM'), grace);
+      else signal('SIGTERM');
+      const kill = setTimeout(() => signal('SIGKILL'), grace + 5000);
+      try { return await exited; } finally { clearTimeout(term); clearTimeout(kill); }
     };
     cleanups.push(cleanup);
     const failure = (result) => new Error(`${name} failed (${result.error?.message ?? result.signal ?? result.code}). See ${logfile}`);
@@ -128,7 +133,6 @@ export function processes(directory) {
         }
       });
     }
-    void exited.then(() => log.end());
     if (!ready) {
       const result = await exited;
       if (result.code !== 0) throw failure(result);
@@ -149,10 +153,11 @@ export function processes(directory) {
   }
   return {
     start,
-    async close() {
-      const results = await Promise.allSettled(cleanups.map((close) => close()));
+    async close(grace = 0) {
+      const results = await Promise.allSettled(cleanups.map((close) => close(grace)));
       const errors = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
       if (errors.length) throw new AggregateError(errors, 'Fixture shutdown failed');
+      return results.map((result) => result.value);
     },
   };
 }
@@ -203,11 +208,25 @@ export default config;
   }, /Local:\s+(http:\/\/127\.0\.0\.1:\d+)/);
 }
 
-export function goFixture(start, name, pkg, test, env, ready) {
-  return start(name, 'go', [
+export function goFixture(start, name, pkg, test, env, ready, { timeout = '20m', bounded = false } = {}) {
+  const args = [
     'test', '-tags=browserfixture', './internal/' + pkg, '-run', '^' + test + '$',
-    '-count=1', '-timeout=20m', '-v',
-  ], { env: { ...process.env, MAR_BROWSER_FIXTURE_IDENTITY: '', ...env } }, ready);
+    '-count=1', '-timeout=' + timeout, '-v',
+  ];
+  const options = { env: { ...process.env, MAR_BROWSER_FIXTURE_IDENTITY: '', ...env } };
+  if (bounded) return start(name, 'timeout', ['-k', '30s', '270s', 'go', ...args], options, ready);
+  return start(name, 'go', args, options, ready);
+}
+
+export function workspaceFixture(start, name, fresh, options) {
+  return goFixture(start, name, 'management', 'TestWorkspaceBrowserServer',
+    { MAR_WORKSPACE_BROWSER_SERVER: '1', MAR_WORKSPACE_BROWSER_FRESH: fresh ? '1' : '0' },
+    /WORKSPACE_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+)/, options);
+}
+
+export function lifecycleFixture(start, name, options) {
+  return goFixture(start, name, 'lifecycle', 'TestLifecycleBrowserServer',
+    { MAR_LIFECYCLE_BROWSER_SERVER: '1' }, /LIFECYCLE_BROWSER_URL=(http:\/\/127\.0\.0\.1:\d+)/, options);
 }
 
 export async function staticFixture(directory, kind, start) {
