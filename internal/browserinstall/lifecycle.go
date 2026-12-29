@@ -18,6 +18,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 	"github.com/conn-castle/multi-agent-reviewer/internal/releaseidentity"
 	"strconv"
 	"strings"
@@ -55,7 +56,7 @@ func BindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 	if e != nil {
 		return e
 	}
-	oauth, e := management.LoadConfig(ctx, p)
+	oauth, e := managementconfig.LoadConfig(ctx, p)
 	if e != nil {
 		return e
 	}
@@ -155,7 +156,7 @@ func BindLifecycle(ctx context.Context, cfg aws.Config, p management.Parameters,
 			return e
 		}
 	}
-	record := lifecycleruntime.OAuth{ConfigParameter: management.ConfigParameter, Config: management.Config{Owner: oauth.Owner}, Origin: binding.Origin, Generation: oauth.Generation}
+	record := lifecycleruntime.OAuth{ConfigParameter: managementconfig.ConfigParameter, Config: management.Config{Owner: oauth.Owner}, Origin: binding.Origin, Generation: oauth.Generation}
 	raw, _ := json.Marshal(record)
 	_, e = p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String("/multi-agent-reviewer/lifecycle/oauth"), Value: aws.String(string(raw)), Type: st.ParameterTypeSecureString, Overwrite: aws.Bool(false)})
 	var exists *st.ParameterAlreadyExists

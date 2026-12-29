@@ -26,18 +26,51 @@ type AuthTask struct {
 type Outputs struct {
 	LifecycleTable              string              `json:"lifecycleTable"`
 	DeploymentParameter         string              `json:"deploymentParameter"`
-	SettingsTable               string              `json:"settingsTable"`
 	GitHubAppID                 int64               `json:"githubAppId"`
 	GitHubInstallationID        int64               `json:"githubInstallationId"`
 	StateMachineArn             string              `json:"stateMachineArn"`
 	FixtureStateMachineArn      string              `json:"fixtureStateMachineArn,omitempty"`
 	ResumeCanaryStateMachineArn string              `json:"resumeCanaryStateMachineArn,omitempty"`
 	ResumeCanaryRepository      string              `json:"resumeCanaryRepository,omitempty"`
-	ClusterName                 string              `json:"clusterName"`
 	Bucket                      string              `json:"bucket"`
 	ClaudeSetupTokenParameter   string              `json:"claudeSetupTokenParameter"`
 	AuthHandoffPrefix           string              `json:"authHandoffPrefix"`
 	Auth                        map[string]AuthTask `json:"auth"`
+
+	// Each lifecycle operation decodes only its group so malformed fields
+	// for another operation cannot prevent it from running.
+	ReviewCluster
+	History
+	Migration
+	Replay
+	Status
+}
+
+type ReviewCluster struct {
+	ClusterName string `json:"clusterName"`
+}
+
+type History struct {
+	HistoryCluster      string `json:"historyCluster"`
+	HistoryReaderSecret string `json:"historyReaderSecret"`
+}
+
+type Migration struct {
+	LifecycleSQL SQLTask `json:"lifecycleSQL"`
+}
+
+type SQLTask struct {
+	Cluster, Definition     string
+	Subnets, SecurityGroups []string
+}
+
+type Replay struct {
+	LifecycleReplayFunction string `json:"lifecycleReplayFunction"`
+	SettingsTable           string `json:"settingsTable"`
+}
+
+type Status struct {
+	LifecycleStatusFunction string `json:"lifecycleStatusFunction"`
 }
 
 // ParameterReader reads the deployed configuration parameters.
@@ -54,20 +87,9 @@ func LoadOutputs(ctx context.Context, api ParameterReader) (Outputs, error) {
 		return Outputs{}, failure.New("hosted operational configuration could not be read")
 	}
 	var decoded struct {
-		LifecycleTable              string              `json:"lifecycleTable"`
-		DeploymentParameter         string              `json:"deploymentParameter"`
-		SettingsTable               string              `json:"settingsTable"`
-		GitHubAppID                 json.RawMessage     `json:"githubAppId"`
-		GitHubInstallationID        json.RawMessage     `json:"githubInstallationId"`
-		StateMachineArn             string              `json:"stateMachineArn"`
-		FixtureStateMachineArn      string              `json:"fixtureStateMachineArn,omitempty"`
-		ResumeCanaryStateMachineArn string              `json:"resumeCanaryStateMachineArn,omitempty"`
-		ResumeCanaryRepository      string              `json:"resumeCanaryRepository,omitempty"`
-		ClusterName                 string              `json:"clusterName"`
-		Bucket                      string              `json:"bucket"`
-		ClaudeSetupTokenParameter   string              `json:"claudeSetupTokenParameter"`
-		AuthHandoffPrefix           string              `json:"authHandoffPrefix"`
-		Auth                        map[string]AuthTask `json:"auth"`
+		Outputs
+		GitHubAppID          json.RawMessage `json:"githubAppId"`
+		GitHubInstallationID json.RawMessage `json:"githubInstallationId"`
 	}
 	if json.Unmarshal([]byte(aws.ToString(out.Parameter.Value)), &decoded) != nil || decoded.LifecycleTable == "" || decoded.StateMachineArn == "" || decoded.Bucket == "" || (decoded.ResumeCanaryStateMachineArn == "") != (decoded.ResumeCanaryRepository == "") {
 		return Outputs{}, failure.New("hosted operational configuration is invalid")
@@ -77,22 +99,9 @@ func LoadOutputs(ctx context.Context, api ParameterReader) (Outputs, error) {
 	if appErr != nil || installationErr != nil {
 		return Outputs{}, failure.New("hosted operational configuration is invalid")
 	}
-	return Outputs{
-		LifecycleTable:              decoded.LifecycleTable,
-		DeploymentParameter:         decoded.DeploymentParameter,
-		SettingsTable:               decoded.SettingsTable,
-		GitHubAppID:                 appID,
-		GitHubInstallationID:        installationID,
-		StateMachineArn:             decoded.StateMachineArn,
-		FixtureStateMachineArn:      decoded.FixtureStateMachineArn,
-		ResumeCanaryStateMachineArn: decoded.ResumeCanaryStateMachineArn,
-		ResumeCanaryRepository:      decoded.ResumeCanaryRepository,
-		ClusterName:                 decoded.ClusterName,
-		Bucket:                      decoded.Bucket,
-		ClaudeSetupTokenParameter:   decoded.ClaudeSetupTokenParameter,
-		AuthHandoffPrefix:           decoded.AuthHandoffPrefix,
-		Auth:                        decoded.Auth,
-	}, nil
+	decoded.Outputs.GitHubAppID = appID
+	decoded.Outputs.GitHubInstallationID = installationID
+	return decoded.Outputs, nil
 }
 
 func LoadDeployment(ctx context.Context, api ParameterReader, parameter string) (deployment.Snapshot, error) {

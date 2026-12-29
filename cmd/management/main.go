@@ -10,11 +10,9 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"log/slog"
-	"net/http"
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -24,13 +22,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/branding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -101,7 +99,7 @@ func invocation(mode string) (lambda.Handler, error) {
 		p := ssm.NewFromConfig(cfg)
 		store := management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: os.Getenv("MAR_AUTH_TABLE")}
 		return logctx.LambdaWithStart(func(ctx context.Context, req management.PaidAuthorization) (management.PaidAuthorizationResult, error) {
-			c, err := management.LoadConfig(ctx, p)
+			c, err := managementconfig.LoadConfig(ctx, p)
 			if err != nil {
 				return management.PaidAuthorizationResult{}, err
 			}
@@ -128,41 +126,6 @@ func load(ctx context.Context) (management.Handler, error) {
 	return newHandler(cfg, os.Getenv)
 }
 
-// installationComplete treats the durable completed progress record as
-// canonical. Step Functions deletes closed execution history after its
-// retention period, so absent history or a removed installer workflow cannot
-// undo a recorded completion. Newer installer work that is running,
-// unconfirmed or failed still means the installation is not complete.
-func installationComplete(ctx context.Context, readProgress func(context.Context) (githubonboarding.BrowserProgress, error), status func(context.Context) (githubonboarding.BuildStatus, error)) (bool, string, error) {
-	progress, err := readProgress(ctx)
-	if err != nil {
-		return false, "Installation status could not be read.", requiredSetup(err, management.ErrInstallationProgressMissing)
-	}
-	current, err := status(ctx)
-	if err != nil {
-		return false, "Installation workflow status could not be read.", err
-	}
-	switch current.State {
-	case "SUCCEEDED":
-		// The final worker records completion before its execution succeeds.
-		if progress, err = readProgress(ctx); err != nil {
-			return false, "Installation status could not be read.", requiredSetup(err, management.ErrInstallationProgressMissing)
-		}
-	case "", "WORKFLOW_MISSING":
-		// No retained installer execution remains; the durable record decides.
-	default:
-		return false, progress.Message, nil
-	}
-	return progress.Phase == "complete", progress.Message, nil
-}
-
-func requiredSetup(err, missing error) error {
-	if errors.Is(err, management.ErrMissing) {
-		return missing
-	}
-	return err
-}
-
 func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler, error) {
 	rawCfg := cfg
 	lifecycleTable, reviewMachine := getenv("MAR_LIFECYCLE_TABLE"), getenv("MAR_REVIEW_MACHINE")
@@ -172,7 +135,8 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		return management.Handler{}, &startupError{reason: "auth_table_unset", message: "the management sign-in table is not configured"}
 	}
 	machine := getenv("MAR_CODEX_AUTH_MACHINE")
-	if machine == "" && getenv("MAR_BOOTSTRAP") != "1" {
+	bootstrap := getenv("MAR_BOOTSTRAP") == "1"
+	if machine == "" && !bootstrap {
 		return management.Handler{}, &startupError{reason: "codex_machine_unset", message: "Codex connection workflow is not configured"}
 	}
 	if reviewMachine != "" && lifecycleTable == "" {
@@ -181,14 +145,32 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 	p := ssm.NewFromConfig(cfg)
 	appDynamo := dynamodb.NewFromConfig(cfg)
 	store := management.DynamoStore{API: appDynamo, Table: table}
+	executions := sfn.NewFromConfig(cfg)
+	installation := githubonboarding.Installation{Parameters: p, Workflow: executions, Builds: store}
+	client := githubonboarding.Client{}
+	onboarding := &githubonboarding.Handler{Parameters: p, GitHub: client}
+	// The final AWS update replaces bootstrap before it reports completion.
+	// Keep following the installer workflow read-only after the replacement.
+	setup := &githubonboarding.BrowserSetup{Parameters: p, Status: installation.Status, Final: !bootstrap}
+	h := management.Handler{
+		Store: store, GitHub: management.NewGitHub(), Bootstrap: bootstrap,
+		Installation: installation, Onboarding: onboarding, Setup: setup,
+		Config: func(ctx context.Context) (management.Config, error) { return managementconfig.LoadConfig(ctx, p) },
+	}
+	if bootstrap {
+		onboarding.Status = installation.Status
+		setup.Start = installation.ConnectGitHub
+		return h, nil
+	}
 	machines := map[string]string{}
 	for _, provider := range reviewsettings.Providers {
 		machines[provider] = getenv("MAR_" + strings.ToUpper(provider) + "_AUTH_MACHINE")
 	}
 	appID, _ := strconv.ParseInt(getenv("MAR_GITHUB_APP_ID"), 10, 64)
 	installationID, _ := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
-	h := management.Handler{Store: store, Readiness: githubonboarding.Client{}.InstallationCheck(p, appID, installationID), Connections: &management.Connections{Store: store, Executions: sfn.NewFromConfig(cfg), Parameters: p, Machine: machine, Machines: machines}, GitHub: management.NewGitHub(), Onboarding: githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}}, Config: func(ctx context.Context) (management.Config, error) { return management.LoadConfig(ctx, p) }}
-	if lifecycleTable != "" && getenv("MAR_BOOTSTRAP") != "1" {
+	h.Readiness = client.InstallationCheck(p, appID, installationID)
+	h.Connections = &management.Connections{Store: store, Executions: executions, Parameters: p, Machine: machine, Machines: machines}
+	if lifecycleTable != "" {
 		h.Lifecycle = &lifecycle.AWS{
 			Store:   lifecycle.Store{API: dynamodb.NewFromConfig(rawCfg), Table: lifecycleTable},
 			Catalog: lifecycle.Catalog{URL: getenv("MAR_CATALOG_URL")},
@@ -199,97 +181,9 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 			return e
 		}
 	}
-	h.SetupContext = func(r *http.Request) (branding.Installation, error) {
-		return githubonboarding.SetupInstallation(r, p, time.Now())
-	}
-	h.Installation = func(ctx context.Context) (branding.Installation, error) {
-		var identity githubonboarding.BrowserIdentity
-		err := githubonboarding.ReadSetup(ctx, p, "identity", &identity)
-		if errors.Is(err, management.ErrMissing) {
-			return branding.Installation{}, management.ErrInstallationIdentityMissing
-		}
-		return branding.Installation{Account: identity.Account, Region: identity.Region, Administrator: identity.Admin.Login}, err
-	}
-	// The installer workflow's state, read by both function modes.
-	setupStatus := func(ctx context.Context) (githubonboarding.BuildStatus, error) {
-		var identity githubonboarding.BrowserIdentity
-		if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
-			return githubonboarding.BuildStatus{}, requiredSetup(err, management.ErrInstallationIdentityMissing)
-		}
-		return githubonboarding.BrowserBuildStatus(ctx, sfn.NewFromConfig(cfg), p, store, identity.Release)
-	}
-	if getenv("MAR_BOOTSTRAP") == "1" {
-		h.Bootstrap = true
-		h.Onboarding = githubonboarding.Handler{Parameters: p, GitHub: githubonboarding.Client{}, Status: setupStatus}
-		h.Setup = githubonboarding.BrowserSetup{Parameters: p, Status: setupStatus, Start: func(ctx context.Context) error {
-			var identity githubonboarding.BrowserIdentity
-			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
-				return err
-			}
-			var connected string
-			if err := githubonboarding.ReadSetup(ctx, p, "github-connected", &connected); err == nil && connected == identity.Release {
-				return nil
-			} else if err != nil && !errors.Is(err, management.ErrMissing) {
-				return err
-			}
-			return githubonboarding.StartBrowserBuild(ctx, sfn.NewFromConfig(cfg), p, store, identity.Release, "github")
-		}}
-		h.Connections = nil
-		h.Readiness = nil
-		h.SetupReady = func(ctx context.Context) (bool, error) {
-			var identity githubonboarding.BrowserIdentity
-			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
-				return false, err
-			}
-			var connected string
-			err := githubonboarding.ReadSetup(ctx, p, "github-connected", &connected)
-			if errors.Is(err, management.ErrMissing) {
-				return false, nil
-			}
-			return connected == identity.Release, err
-		}
-		h.CompleteSetup = func(ctx context.Context) error {
-			var identity githubonboarding.BrowserIdentity
-			if err := githubonboarding.ReadSetup(ctx, p, "identity", &identity); err != nil {
-				return err
-			}
-			config, err := management.LoadConfig(ctx, p)
-			if err != nil {
-				return err
-			}
-			if config.Owner.ID != identity.Admin.ID {
-				return errors.New("the installation administrator does not match the one approved in AWS")
-			}
-			var connected string
-			if err := githubonboarding.ReadSetup(ctx, p, "github-connected", &connected); err != nil {
-				return err
-			}
-			if connected != identity.Release {
-				return errors.New("GitHub connection is not complete for this release")
-			}
-			// Repeating the same confirmation is harmless; it grants no access
-			// outside this immutable release/administrator association.
-			if err := githubonboarding.WriteSetup(ctx, p, "complete", identity.Release, true); err != nil {
-				return err
-			}
-			return githubonboarding.StartBrowserBuild(ctx, sfn.NewFromConfig(cfg), p, store, identity.Release, "complete")
-		}
-		return h, nil
-	}
-	// The final AWS update replaces bootstrap before it reports completion;
-	// the installation page keeps reporting that work, read-only.
-	h.Setup = githubonboarding.BrowserSetup{Parameters: p, Status: setupStatus, Final: true}
-	h.InstallationComplete = func(ctx context.Context) (bool, string, error) {
-		return installationComplete(ctx, func(ctx context.Context) (githubonboarding.BrowserProgress, error) {
-			var progress githubonboarding.BrowserProgress
-			err := githubonboarding.ReadSetup(ctx, p, "progress", &progress)
-			return progress, err
-		}, setupStatus)
-	}
 	h.Settings = reviewsettings.DynamoStore{API: store.API, Table: table}
 	if reviewMachine != "" {
 		artifactsStore := &artifacts.S3{Client: s3.NewFromConfig(cfg)}
-		executions := sfn.NewFromConfig(cfg)
 		githubHTTP := management.NewGitHub().HTTP
 		pulls := &management.PullClient{AppID: appID, InstallationID: installationID, HTTP: githubHTTP, PrivateKey: func(ctx context.Context) (string, error) {
 			out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(getenv("MAR_GITHUB_PRIVATE_KEY_PARAMETER")), WithDecryption: aws.Bool(true)})
@@ -305,7 +199,7 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 		h.Reviews.Claims = &reviewprogress.DynamoStore{API: appDynamo, Table: table}
 	}
 	if machine := getenv("MAR_CATALOG_MACHINE"); machine != "" {
-		h.Catalog = &management.ModelCatalog{Store: modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Connections: h.Connections, Executions: sfn.NewFromConfig(cfg), Machine: machine, Images: func(ctx context.Context) (map[string]string, error) {
+		h.Catalog = &management.ModelCatalog{Store: modelcatalog.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Connections: h.Connections, Executions: executions, Machine: machine, Images: func(ctx context.Context) (map[string]string, error) {
 			snapshot, err := hosted.LoadDeployment(ctx, p, deployment.Parameter)
 			return snapshot.Images, err
 		}}

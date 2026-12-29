@@ -23,7 +23,7 @@ import (
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 // fakeCloudFormation completes an update immediately unless script lists the
@@ -320,12 +320,12 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 	if len(resultRaw) > 4096 {
 		t.Fatalf("real RSA result exceeds Standard Parameter Store: %d", len(resultRaw))
 	}
-	params := &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), path(state, "result"): string(resultRaw), path(state, "complete"): result.Slug, management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
+	params := &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), path(state, "result"): string(resultRaw), path(state, "complete"): result.Slug, managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/users/admin-user":
-			json.NewEncoder(w).Encode(management.User{ID: 77, Login: "admin-user", Type: "User"})
+			json.NewEncoder(w).Encode(managementconfig.User{ID: 77, Login: "admin-user", Type: "User"})
 		case "/app":
 			json.NewEncoder(w).Encode(result)
 		case "/app/hook/config":
@@ -350,7 +350,7 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{PrivateKeyParameter, WebhookSecretParameter, management.ConfigParameter} {
+	for _, name := range []string{PrivateKeyParameter, WebhookSecretParameter, managementconfig.ConfigParameter} {
 		if params.values[name] == "" {
 			t.Fatalf("missing canonical %s", name)
 		}
@@ -377,7 +377,7 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(req)
 	resultRaw, _ := json.Marshal(result)
-	params := &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), path(state, "result"): string(resultRaw), path(state, "complete"): result.Slug, management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
+	params := &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), path(state, "result"): string(resultRaw), path(state, "complete"): result.Slug, managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -395,7 +395,7 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 	if err == nil {
 		t.Fatal("verification failure accepted")
 	}
-	for _, name := range []string{PrivateKeyParameter, WebhookSecretParameter, management.ConfigParameter} {
+	for _, name := range []string{PrivateKeyParameter, WebhookSecretParameter, managementconfig.ConfigParameter} {
 		if params.values[name] != "" {
 			t.Fatalf("canonical %s written before verification succeeded", name)
 		}
@@ -404,7 +404,7 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 
 func TestConnectValidatesAdminBeforeCreatingAttempt(t *testing.T) {
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	params := &connectSSM{values: map[string]string{management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
+	params := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
 	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String("https://management.example")}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String("https://webhook.example/")}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
 	err := Connect(context.Background(), ConnectOptions{LifecycleURL: "https://lifecycle.example", Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "misspelled", BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}})
 	if typed := wantReason(t, err, "admin_invalid"); !strings.Contains(typed.Message, "approved numeric GitHub administrator") {
@@ -588,13 +588,13 @@ func newConnectEnv(t *testing.T, state string, expiresIn time.Duration) *connect
 	e.req = Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle " + state[:6], LifecycleURL: "https://lifecycle.example", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: e.now.Add(expiresIn)}
 	e.result = Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(e.req)
-	e.params = &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), management.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
+	e.params = &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
 	e.cfn = &fakeCloudFormation{stack: connectionStack("0", "0")}
 	e.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/users/admin-user", "/users/other-admin":
-			json.NewEncoder(w).Encode(management.User{ID: 77, Login: strings.TrimPrefix(r.URL.Path, "/users/"), Type: "User"})
+			json.NewEncoder(w).Encode(managementconfig.User{ID: 77, Login: strings.TrimPrefix(r.URL.Path, "/users/"), Type: "User"})
 		case "/app":
 			if e.app != nil {
 				json.NewEncoder(w).Encode(e.app)
@@ -655,7 +655,7 @@ func (e *connectEnv) requestPuts() []string {
 
 func (e *connectEnv) wantConnectedAndCleaned(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{PrivateKeyParameter, WebhookSecretParameter, management.ConfigParameter} {
+	for _, name := range []string{PrivateKeyParameter, WebhookSecretParameter, managementconfig.ConfigParameter} {
 		if e.params.values[name] == "" {
 			t.Fatalf("missing canonical %s", name)
 		}
@@ -1096,7 +1096,7 @@ func TestConnectPrintedRecoveryRemovesConversionAndAllowsNewAttempt(t *testing.T
 	for _, step := range strings.Split(order, ", ") {
 		name := strings.TrimSuffix(strings.TrimPrefix(step, "then "), " last")
 		_, err := e.params.DeleteParameter(context.Background(), &ssm.DeleteParameterInput{Name: aws.String(path(e.state, name))})
-		if err != nil && !parameterNotFound(err) {
+		if err != nil && !managementconfig.ParameterNotFound(err) {
 			t.Fatal(err)
 		}
 	}
@@ -1110,7 +1110,7 @@ func TestConnectPrintedRecoveryRemovesConversionAndAllowsNewAttempt(t *testing.T
 func canonicalValues(values map[string]string, privateKey string) map[string]string {
 	values[PrivateKeyParameter] = privateKey
 	values[WebhookSecretParameter] = "stored-secret"
-	values[management.ConfigParameter] = `{"client_id":"id"}`
+	values[managementconfig.ConfigParameter] = `{"client_id":"id"}`
 	return values
 }
 
@@ -1121,14 +1121,14 @@ func TestConnectConnectionStateRefusalsNameTheExactRecovery(t *testing.T) {
 		want                                []string
 	}{
 		{name: "one stack identifier", appID: "123", installationID: "0", reason: "connection_partial", values: map[string]string{},
-			want: []string{"sets only GitHubAppId", "Preserve the connected App", AppParameterPrefix, management.ConfigParameter}},
-		{name: "connected without webhook secret", appID: "123", installationID: "456", reason: "connection_inconsistent", values: map[string]string{PrivateKeyParameter: "stored-key", management.ConfigParameter: "{}"},
+			want: []string{"sets only GitHubAppId", "Preserve the connected App", AppParameterPrefix, managementconfig.ConfigParameter}},
+		{name: "connected without webhook secret", appID: "123", installationID: "456", reason: "connection_inconsistent", values: map[string]string{PrivateKeyParameter: "stored-key", managementconfig.ConfigParameter: "{}"},
 			want: []string{"missing " + WebhookSecretParameter + ";", "set a new webhook secret in the App's GitHub settings"}},
 		{name: "connected without management sign-in", appID: "123", installationID: "456", reason: "connection_inconsistent", values: map[string]string{PrivateKeyParameter: "stored-key", WebhookSecretParameter: "stored-secret"},
-			want: []string{"missing " + management.ConfigParameter + ";", "have the AWS operator repair"}},
+			want: []string{"missing " + managementconfig.ConfigParameter + ";", "have the AWS operator repair"}},
 		{name: "connected with an unusable private key", appID: "123", installationID: "456", reason: "connection_inconsistent", values: canonicalValues(map[string]string{}, "not a private key"),
 			want: []string{PrivateKeyParameter + " is unusable", "generate a private key in the App's GitHub settings and store it as SecureString " + PrivateKeyParameter}},
-		{name: "unconnected with only management sign-in", appID: "0", installationID: "0", reason: "credentials_without_attempt", values: map[string]string{management.ConfigParameter: "{}"},
+		{name: "unconnected with only management sign-in", appID: "0", installationID: "0", reason: "credentials_without_attempt", values: map[string]string{managementconfig.ConfigParameter: "{}"},
 			want: []string{"management OAuth alone", "Preserve it and inspect browser setup diagnostics"}},
 		{name: "unconnected with App credentials", appID: "0", installationID: "0", reason: "credentials_without_attempt", values: map[string]string{PrivateKeyParameter: "stored-key"},
 			want: []string{"GitHub credentials (" + PrivateKeyParameter + ")", "Preserve the App, stored credentials and stack"}},
@@ -1236,7 +1236,7 @@ func TestConnectVerificationAndStorageFailures(t *testing.T) {
 			e.params.values[PrivateKeyParameter] = "a different key"
 		}},
 		{name: "management sign-in write denied", reason: "management_config_failed", message: "(AccessDeniedException)", cause: "config_write_failed", keyStored: true, change: func(e *connectEnv) {
-			e.params.failPut = map[string]string{management.ConfigParameter: "AccessDeniedException"}
+			e.params.failPut = map[string]string{managementconfig.ConfigParameter: "AccessDeniedException"}
 		}},
 		{name: "attempt cleanup denied", reason: "attempt_cleanup_failed", message: "GitHub is connected", keyStored: true, connected: true, change: func(e *connectEnv) {
 			e.params.failDelete = map[string]string{path(e.state, "result"): "AccessDeniedException"}
@@ -1286,7 +1286,7 @@ func TestConnectUsesAttemptAdministratorIDWithoutResolvingHandleAgain(t *testing
 	if err := e.connect(context.Background(), e.now, e.req.Admin); err != nil {
 		t.Fatal(err)
 	}
-	config, err := management.LoadConfig(context.Background(), e.params)
+	config, err := managementconfig.LoadConfig(context.Background(), e.params)
 	if err != nil || config.Owner.ID != 77 {
 		t.Fatalf("wrong owner: %+v %v", config.Owner, err)
 	}

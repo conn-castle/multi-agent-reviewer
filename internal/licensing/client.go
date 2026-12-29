@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 )
 
 const (
@@ -32,10 +34,8 @@ func IsGenuineDependabot(authorID int64, authorType, authorLogin string) bool {
 	return authorID == DependabotID && authorType == DependabotType && strings.EqualFold(authorLogin, DependabotLogin)
 }
 
-var uuidPattern = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
 var credentialPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{20,512}$`)
 var dashboardURLPattern = regexp.MustCompile(`^https://[a-z0-9]+\.lambda-url\.[a-z]+-[a-z]+-[0-9]+\.on\.aws/$`)
-var githubLoginPattern = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$`)
 var codePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type Error struct {
@@ -178,7 +178,7 @@ type License struct {
 }
 
 func (l License) Valid() bool {
-	if !uuidPattern.MatchString(l.AccountID) || (l.Use != "commercial" && l.Use != "noncommercial") {
+	if !identifier.ValidUUIDv4(l.AccountID) || (l.Use != "commercial" && l.Use != "noncommercial") {
 		return false
 	}
 	timestamp := func(s string) bool { _, e := time.Parse(time.RFC3339Nano, s); return e == nil && len(s) > 0 }
@@ -304,7 +304,7 @@ type InstallationDetails struct {
 
 func (c *Client) ReportInstallation(ctx context.Context, key string, details InstallationDetails) error {
 	if (details.LifecycleURL != "" && !dashboardURLPattern.MatchString(details.LifecycleURL)) || len(details.InstalledVersion) > 128 || len(details.AvailableVersion) > 128 || len(details.VersionChecked) > 40 || len(details.DashboardURL) > 256 || !dashboardURLPattern.MatchString(details.DashboardURL) ||
-		details.Account.ID <= 0 || details.Account.ID > 9007199254740991 || !githubLoginPattern.MatchString(details.Account.Login) || strings.Contains(details.Account.Login, "--") ||
+		details.Account.ID <= 0 || details.Account.ID > 9007199254740991 || !identifier.ValidGitHubLogin(details.Account.Login) ||
 		(details.Account.Type != "User" && details.Account.Type != "Organization") {
 		return clientFailure("installation_details", "invalid_request", 0, "Verified installed-account details and a public dashboard origin are required. Reload the workspace to retry.", nil)
 	}
@@ -366,7 +366,7 @@ func (c *Client) call(ctx context.Context, method, path, credential, operation s
 	}
 	req.Header.Set("Accept", "application/json")
 	if operation != "" {
-		if !uuidPattern.MatchString(operation) {
+		if !identifier.ValidUUIDv4(operation) {
 			return 0, clientFailure(action, "invalid_request", 0, "the saved trial operation is invalid", nil)
 		}
 		req.Header.Set("Idempotency-Key", operation)
@@ -427,7 +427,7 @@ func ValidLabel(label string) bool {
 	return true
 }
 func (c *Client) Start(ctx context.Context, id, label string) (Attempt, error) {
-	if !uuidPattern.MatchString(id) || !ValidLabel(label) {
+	if !identifier.ValidUUIDv4(id) || !ValidLabel(label) {
 		return Attempt{}, clientFailure("create_link", "invalid_request", 0, "the installation identity or label is invalid", nil)
 	}
 	var attempt Attempt
@@ -441,13 +441,13 @@ func (c *Client) Start(ctx context.Context, id, label string) (Attempt, error) {
 	u, err := url.Parse(attempt.URL)
 	expiry, xerr := time.Parse(time.RFC3339Nano, attempt.Expires)
 	expected, _ := url.Parse(c.origin)
-	if status != 201 || !uuidPattern.MatchString(attempt.ID) || !credentialPattern.MatchString(attempt.Secret) || err != nil || u.Scheme != expected.Scheme || u.Host != expected.Host || u.User != nil || u.Path != "/connect" || u.Fragment != "" || len(u.Query()) != 1 || len(u.Query()["code"]) != 1 || !codePattern.MatchString(u.Query().Get("code")) || xerr != nil || !expiry.After(time.Now()) || expiry.After(time.Now().Add(16*time.Minute)) || attempt.Poll != 2 {
+	if status != 201 || !identifier.ValidUUIDv4(attempt.ID) || !credentialPattern.MatchString(attempt.Secret) || err != nil || u.Scheme != expected.Scheme || u.Host != expected.Host || u.User != nil || u.Path != "/connect" || u.Fragment != "" || len(u.Query()) != 1 || len(u.Query()["code"]) != 1 || !codePattern.MatchString(u.Query().Get("code")) || xerr != nil || !expiry.After(time.Now()) || expiry.After(time.Now().Add(16*time.Minute)) || attempt.Poll != 2 {
 		return Attempt{}, clientFailure("create_link", "response_schema", status, "the MAR connection attempt is invalid", nil)
 	}
 	return attempt, nil
 }
 func (c *Client) Claim(ctx context.Context, attempt Attempt) (Claim, error) {
-	if !uuidPattern.MatchString(attempt.ID) {
+	if !identifier.ValidUUIDv4(attempt.ID) {
 		return Claim{}, clientFailure("claim", "invalid_request", 0, "the saved connection attempt is invalid", nil)
 	}
 	var value Claim
@@ -483,7 +483,7 @@ func hasNoStore(headers []string) bool {
 }
 
 func (c *Client) StartTrial(ctx context.Context, key, operation string, started time.Time) (License, error) {
-	if !uuidPattern.MatchString(operation) {
+	if !identifier.ValidUUIDv4(operation) {
 		return License{}, clientFailure("trial_start", "invalid_request", 0, "the saved trial operation is invalid", nil)
 	}
 	if started.IsZero() || started.After(time.Now().Add(5*time.Minute)) {
@@ -505,7 +505,7 @@ func (c *Client) StartTrial(ctx context.Context, key, operation string, started 
 // ApproveSetup uses only the original installation's scoped setup capability.
 // A status/download/renewal token cannot approve a licensing connection.
 func (c *Client) ApproveSetup(ctx context.Context, proof, installation, release, link string, identity map[string]string) error {
-	if !uuidPattern.MatchString(installation) || !uuidPattern.MatchString(link) || len(release) != 64 {
+	if !identifier.ValidUUIDv4(installation) || !identifier.ValidUUIDv4(link) || len(release) != 64 {
 		return clientFailure("setup_connect", "invalid_request", 0, "The setup connection binding is invalid.", nil)
 	}
 	var result struct {

@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -28,7 +29,7 @@ type privateLicenseParameters struct {
 }
 
 func (s *privateLicenseParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if aws.ToString(in.Name) == OutputsParameter {
+	if aws.ToString(in.Name) == managementconfig.OutputsParameter {
 		return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Value: aws.String(`{"url":"https://workspace123.lambda-url.us-east-1.on.aws/"}`)}}, nil
 	}
 	if !aws.ToBool(in.WithDecryption) {

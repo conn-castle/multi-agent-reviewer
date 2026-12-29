@@ -13,23 +13,52 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
-// Readiness failures reach management, which classifies a failed GitHub call
-// as upstream (502), logs its identity and each state at its own level, and
-// shows the administrator the state's action.
-var (
-	_ management.GitHubCall       = (*Error)(nil)
-	_ management.ReadinessFailure = (*Error)(nil)
-)
+type Repository struct {
+	ID   int64  `json:"id"`
+	Name string `json:"full_name"`
+}
+
+// MaxListedRepositories is the most repositories the readiness check lists
+// (ten pages of 100); an installation with more is never listed in full.
+const MaxListedRepositories = 1000
+
+// InstallationStatus is the GitHub installation's current access. Incomplete
+// means Repositories is not the whole list: either the check ran out of time
+// (reloading can finish it) or, when Truncated is also set, the installation
+// has more than MaxListedRepositories (reloading cannot).
+type InstallationStatus struct {
+	// Account is the verified target and can be set even if the readiness check
+	// returns an error. Callers that require usable access must check that error.
+	Account      licensing.InstalledAccount
+	Disconnected bool
+	Repositories []Repository
+	Total        int
+	SettingsURL  string
+	// PermissionsURL is set when fixing App registration permissions is required.
+	// An empty value means the registration could not be verified.
+	PermissionsURL *string
+	Incomplete     bool
+	Truncated      bool
+}
+
+// RecoveryURL points to the GitHub settings needed to fix the current access issue.
+func (s InstallationStatus) RecoveryURL() string {
+	if s.PermissionsURL != nil {
+		return *s.PermissionsURL
+	}
+	return s.SettingsURL
+}
 
 // InstallationCheck reports current GitHub readiness for every management
 // caller and records each failure once as github_readiness_failed, at the
 // level of its state (Error.ReadinessLevel).
-func (c Client) InstallationCheck(p Parameters, appID, installationID int64) func(context.Context) (management.InstallationStatus, error) {
-	return func(ctx context.Context) (management.InstallationStatus, error) {
+func (c Client) InstallationCheck(p Parameters, appID, installationID int64) func(context.Context) (InstallationStatus, error) {
+	return func(ctx context.Context) (InstallationStatus, error) {
 		status, err := installationCheck(ctx, c, p, appID, installationID)
 		if err != nil {
 			attrs := []any{"app_id", appID, "installation_id", installationID}
@@ -43,9 +72,6 @@ func (c Client) InstallationCheck(p Parameters, appID, installationID int64) fun
 		return status, err
 	}
 }
-
-// ReadinessReason is the readiness failure's stable category.
-func (e *Error) ReadinessReason() string { return e.Reason }
 
 // ReadinessLevel grades failures by their effect on the installation.
 func (e *Error) ReadinessLevel() slog.Level {
@@ -129,33 +155,33 @@ func requiredPermissions() string {
 	return strings.Join(names, ", ")
 }
 
-func installationCheck(ctx context.Context, c Client, p Parameters, appID, installationID int64) (management.InstallationStatus, error) {
+func installationCheck(ctx context.Context, c Client, p Parameters, appID, installationID int64) (InstallationStatus, error) {
 	if appID <= 0 || installationID <= 0 {
-		return management.InstallationStatus{Disconnected: true}, fail("setup_incomplete", "GitHub App setup is incomplete", nil)
+		return InstallationStatus{Disconnected: true}, fail("setup_incomplete", "GitHub App setup is incomplete", nil)
 	}
 	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(PrivateKeyParameter), WithDecryption: aws.Bool(true)})
 	if err != nil {
 		// Only an absent key means the App must be reconnected; a throttled or
 		// denied read is retryable and reconnecting could not repair it.
-		if parameterNotFound(err) {
-			return management.InstallationStatus{}, fail("credentials_missing", "the GitHub App private key is missing from Parameter Store", err)
+		if managementconfig.ParameterNotFound(err) {
+			return InstallationStatus{}, fail("credentials_missing", "the GitHub App private key is missing from Parameter Store", err)
 		}
 		// A throttled or unavailable Parameter Store is a wait, not a broken
 		// installation, so its service_failure record is WARN like the
 		// readiness record (ReadinessLevel).
 		ctx = artifacts.WithExpectedFailure(ctx, slog.LevelWarn, awsOutage)
-		return management.InstallationStatus{}, awsFailure(ctx, "credentials_unreadable", "SSM", "GetParameter", PrivateKeyParameter, err, "GitHub App credentials could not be read (%s)")
+		return InstallationStatus{}, awsFailure(ctx, "credentials_unreadable", "SSM", "GetParameter", PrivateKeyParameter, err, "GitHub App credentials could not be read (%s)")
 	}
 	if out == nil || out.Parameter == nil {
-		return management.InstallationStatus{}, fail("credentials_missing", "the GitHub App private key is missing from Parameter Store", nil)
+		return InstallationStatus{}, fail("credentials_missing", "the GitHub App private key is missing from Parameter Store", nil)
 	}
 	return c.CheckInstallation(ctx, appID, installationID, aws.ToString(out.Parameter.Value))
 }
 
 // CheckInstallation verifies current access using a metadata-only installation
 // token. It never starts a review or returns credentials.
-func (c Client) CheckInstallation(ctx context.Context, appID, installationID int64, key string) (management.InstallationStatus, error) {
-	var status management.InstallationStatus
+func (c Client) CheckInstallation(ctx context.Context, appID, installationID int64, key string) (InstallationStatus, error) {
+	var status InstallationStatus
 	if appID <= 0 || installationID <= 0 {
 		status.Disconnected = true
 		return status, fail("setup_incomplete", "GitHub App setup is incomplete", nil)
@@ -182,7 +208,7 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 	if current.ID != installationID || current.AppID != appID {
 		return status, fail("installation_unavailable", "GitHub returned a different App or installation than the one configured in MAR", nil)
 	}
-	if current.Account.ID <= 0 || !validOwner(current.Account.Login) || (current.Account.Type != "User" && current.Account.Type != "Organization") {
+	if current.Account.ID <= 0 || !identifier.ValidGitHubLogin(current.Account.Login) || (current.Account.Type != "User" && current.Account.Type != "Organization") {
 		slog.WarnContext(ctx, "installation_account_metadata_unavailable", "reason", "invalid_account_metadata", "app_id", appID, "installation_id", installationID)
 	} else {
 		status.Account = licensing.InstalledAccount{ID: current.Account.ID, Login: current.Account.Login, Type: current.Account.Type}
@@ -192,7 +218,7 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 	case "User":
 		status.SettingsURL = fmt.Sprintf("https://github.com/settings/installations/%d", installationID)
 	case "Organization":
-		if validOwner(current.Account.Login) {
+		if identifier.ValidGitHubLogin(current.Account.Login) {
 			status.SettingsURL = fmt.Sprintf("https://github.com/organizations/%s/settings/installations/%d", current.Account.Login, installationID)
 		}
 	}
@@ -211,7 +237,7 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 			}
 			if appErr := a.request(ctx, "read_app", "GET", "/app", jwt, nil, &app, http.StatusOK); appErr != nil {
 				slog.WarnContext(ctx, "github_registration_link_unavailable", append([]any{"reason", "read_app_failed"}, errorAttrs(appErr)...)...)
-			} else if app.ID == appID && app.Slug == current.AppSlug && slugPattern.MatchString(app.Slug) && validOwner(app.Owner.Login) {
+			} else if app.ID == appID && app.Slug == current.AppSlug && slugPattern.MatchString(app.Slug) && identifier.ValidGitHubLogin(app.Owner.Login) {
 				switch app.Owner.Type {
 				case "User":
 					permissionsURL = "https://github.com/settings/apps/" + app.Slug + "/permissions"
@@ -233,11 +259,11 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 	if token.Token == "" {
 		return status, fail("token_empty", "GitHub returned no repository access", nil)
 	}
-	const maxRepositoryPages = management.MaxListedRepositories / 100
+	const maxRepositoryPages = MaxListedRepositories / 100
 	for pageNumber := 1; ; pageNumber++ {
 		var repos struct {
-			Total        int                     `json:"total_count"`
-			Repositories []management.Repository `json:"repositories"`
+			Total        int          `json:"total_count"`
+			Repositories []Repository `json:"repositories"`
 		}
 		if err = a.request(ctx, "list_repositories", "GET", fmt.Sprintf("/installation/repositories?per_page=100&page=%d", pageNumber), token.Token, nil, &repos, http.StatusOK); err != nil {
 			if len(status.Repositories) > 0 && ctx.Err() != nil {
@@ -248,7 +274,7 @@ func (c Client) CheckInstallation(ctx context.Context, appID, installationID int
 		}
 		for _, repo := range repos.Repositories {
 			parts := strings.Split(repo.Name, "/")
-			if repo.ID <= 0 || len(parts) != 2 || !validOwner(parts[0]) || parts[1] == "" || strings.ContainsAny(parts[1], "?#\\ ") {
+			if repo.ID <= 0 || len(parts) != 2 || !identifier.ValidGitHubLogin(parts[0]) || parts[1] == "" || strings.ContainsAny(parts[1], "?#\\ ") {
 				return status, fail("repository_metadata_invalid", "GitHub returned invalid repository metadata", nil)
 			}
 		}

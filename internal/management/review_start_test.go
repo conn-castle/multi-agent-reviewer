@@ -337,10 +337,10 @@ func trackReviewChecks(h *Handler) (*settingsMemory, *int) {
 		checks++
 		return ready(ctx)
 	}
-	h.InstallationComplete = func(context.Context) (bool, string, error) {
+	h.Installation = &fakeInstallation{complete: func(context.Context) (bool, string, error) {
 		store.doc.Revision++
 		return true, "", nil
-	}
+	}}
 	return store, &checks
 }
 
@@ -438,7 +438,7 @@ func TestWorkspaceNewStartRejectsInstallationFailuresBeforeFreezing(t *testing.T
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f, cloud, _, store, form, post := liveStartFixture(t)
-			f.h.InstallationComplete = tc.install
+			f.h.Installation = &fakeInstallation{complete: tc.install}
 			code, _, body := post(form(tc.request))
 			if code != 409 || !strings.Contains(body, "review_not_ready") || !strings.Contains(body, tc.message) || (tc.absent != "" && strings.Contains(body, tc.absent)) {
 				t.Fatalf("%s: %d %s", tc.name, code, body)

@@ -1,8 +1,12 @@
-package management
+// Package managementconfig holds the hosted dashboard's GitHub sign-in
+// configuration. GitHub onboarding writes it and management reads it.
+package managementconfig
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +18,40 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 )
 
 const ConfigParameter = "/multi-agent-reviewer/management/oauth"
 const OutputsParameter = "/multi-agent-reviewer/management/outputs"
+
+// ErrMissing reports a record that does not exist, never one that could not
+// be read.
+var ErrMissing = errors.New("record not found")
+
+// Error is a MAR-authored configuration failure with a stable log reason.
+type Error struct {
+	Reason string
+	err    error
+}
+
+func (e *Error) Error() string { return e.err.Error() }
+func (e *Error) Unwrap() error { return e.err }
+
+func fail(reason, message string, cause error) error {
+	return &Error{Reason: reason, err: failure.Wrap(message, cause)}
+}
+
+type User struct {
+	ID    int64  `json:"id"`
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+
+// Valid reports a complete personal GitHub account identity.
+func (u User) Valid() bool {
+	return u.ID > 0 && u.Type == "User" && identifier.ValidGitHubLogin(u.Login)
+}
 
 type Config struct {
 	ClientID     string `json:"client_id"`
@@ -35,7 +69,7 @@ type Parameters interface {
 
 func (c Config) Valid() bool {
 	u, err := url.Parse(c.Origin)
-	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && c.ClientID != "" && c.ClientSecret != "" && c.Owner.valid() && len(c.Generation) == 43
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && c.ClientID != "" && c.ClientSecret != "" && c.Owner.Valid() && len(c.Generation) == 43
 }
 
 func LoadConfig(ctx context.Context, p Parameters) (Config, error) {
@@ -92,7 +126,7 @@ func LoadOrigin(ctx context.Context, p interface {
 	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
 }) (string, error) {
 	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(OutputsParameter)})
-	if err != nil && !parameterNotFound(err) {
+	if err != nil && !ParameterNotFound(err) {
 		// Throttled or denied: the outputs may well exist, so reinstalling
 		// would not help. Keep only allowlisted AWS metadata.
 		cause := artifacts.ServiceFailure(ctx, "SSM", "GetParameter", OutputsParameter, err)
@@ -105,9 +139,9 @@ func LoadOrigin(ctx context.Context, p interface {
 	return originFromValue(aws.ToString(out.Parameter.Value))
 }
 
-// parameterNotFound reports only SSM's authoritative absence; AccessDenied or
+// ParameterNotFound reports only SSM's authoritative absence; AccessDenied or
 // throttling is never evidence that a parameter is missing.
-func parameterNotFound(err error) bool {
+func ParameterNotFound(err error) bool {
 	var missing *types.ParameterNotFound
 	if errors.As(err, &missing) {
 		return true
@@ -120,7 +154,7 @@ func parameterNotFound(err error) bool {
 // Login is a display value; resolving it again could transfer ownership after
 // a rename and reassignment. Only trusted AWS setup code may call this method.
 func ConfigureGeneratedOwner(ctx context.Context, p Parameters, u User, clientID, clientSecret string) error {
-	if !u.valid() || strings.TrimSpace(clientID) == "" || strings.TrimSpace(clientSecret) == "" || len(clientID) > 128 || len(clientSecret) > 512 {
+	if !u.Valid() || strings.TrimSpace(clientID) == "" || strings.TrimSpace(clientSecret) == "" || len(clientID) > 128 || len(clientSecret) > 512 {
 		return fail("config_input_invalid", "the saved management sign-in settings or administrator are missing or invalid; retry setup from the installation page", nil)
 	}
 	origin, err := LoadOrigin(ctx, p)
@@ -137,7 +171,9 @@ func ConfigureGeneratedOwner(ctx context.Context, p Parameters, u User, clientID
 	if !errors.Is(err, ErrMissing) {
 		return err
 	}
-	c := Config{ClientID: strings.TrimSpace(clientID), ClientSecret: strings.TrimSpace(clientSecret), Origin: origin, Owner: u, Generation: secret()}
+	var generation [32]byte
+	_, _ = rand.Read(generation[:]) // crypto/rand.Read terminates the process if entropy fails.
+	c := Config{ClientID: strings.TrimSpace(clientID), ClientSecret: strings.TrimSpace(clientSecret), Origin: origin, Owner: u, Generation: base64.RawURLEncoding.EncodeToString(generation[:])}
 	if !c.Valid() {
 		return fail("config_invalid", "invalid generated management configuration", nil)
 	}

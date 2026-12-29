@@ -5324,15 +5324,23 @@ test("deployed HostedOutputs decode through hosted.LoadOutputs", () => {
     authHandoffPrefix: "/multi-agent-reviewer/auth-handoff",
   });
   // The update's pause and check steps read these from the same parameter.
-  const history = JSON.parse(
-    releaseParameterValue("/multi-agent-reviewer/hosted/outputs"),
-  );
-  expect(history.historyCluster).toMatch(
+  expect(decoded.historyCluster).toMatch(
     /^arn:aws:rds:us-east-1:333344445555:cluster:History/,
   );
-  expect(history.historyReaderSecret).toMatch(
+  expect(decoded.historyReaderSecret).toMatch(
     /^arn:aws:secretsmanager:.*:secret:HistoryReaderSecret/,
   );
+  expect(decoded.lifecycleSQL).toEqual({
+    Cluster: expect.stringContaining(":cluster/Cluster"),
+    Definition: expect.stringContaining(":task-definition/LifecycleSQL"),
+    Subnets: [
+      expect.stringMatching(/^subnet-/),
+      expect.stringMatching(/^subnet-/),
+    ],
+    SecurityGroups: [expect.stringMatching(/^sg-/)],
+  });
+  expect(decoded.lifecycleReplayFunction).toMatch(/:function:Management/);
+  expect(decoded.lifecycleStatusFunction).toMatch(/:function:ReviewStatus/);
   expect(Object.keys(decoded.auth).sort()).toEqual([
     "antigravity",
     "claude",

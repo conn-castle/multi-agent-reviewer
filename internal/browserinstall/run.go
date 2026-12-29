@@ -8,13 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,20 +20,25 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 // authoredFailure gives browser_install_failed its explanation. An error that
@@ -239,7 +242,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 		return err
 	} else if saved.Admin.ID != opts.AdminID || saved.Release != identity.Release || saved.Account != opts.Account || saved.Region != opts.Region {
 		return failure.New("installation belongs to another administrator or release; refusing to replace it")
-	} else if saved.Admin.Type != "User" || !management.ValidUsername(saved.Admin.Login) {
+	} else if saved.Admin.Type != "User" || !identifier.ValidGitHubLogin(saved.Admin.Login) {
 		return failure.New("saved GitHub administrator identity is invalid")
 	} else {
 		identity = saved
@@ -492,7 +495,7 @@ func Run(ctx context.Context, opts Options) (result error) {
 	if err = githubonboarding.ReadSetup(ctx, p, "complete", &confirmation); err != nil || confirmation != bundle.ID() {
 		return failure.Wrap("the approved GitHub administrator has not confirmed deployment", err)
 	}
-	config, err := management.LoadConfig(ctx, p)
+	config, err := managementconfig.LoadConfig(ctx, p)
 	if err != nil || config.Owner.ID != identity.Admin.ID {
 		return failure.Wrap("GitHub sign-in is not bound to the AWS-approved administrator", err)
 	}
@@ -558,70 +561,51 @@ const (
 	installerRolePolicyName = "CustomerInstallation"
 )
 
-func iamEndpoint(cfg aws.Config) string {
-	for _, key := range []string{"AWS_ENDPOINT_URL_IAM", "AWS_ENDPOINT_URL"} {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			return strings.TrimRight(value, "/")
-		}
-	}
-	if cfg.BaseEndpoint != nil && strings.TrimSpace(*cfg.BaseEndpoint) != "" {
-		return strings.TrimRight(*cfg.BaseEndpoint, "/")
-	}
-	return "https://iam.amazonaws.com"
-}
-
 func cleanupInstallerRole(ctx context.Context, cfg aws.Config) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	form := url.Values{
-		"Action":     {"DeleteRolePolicy"},
-		"PolicyName": {installerRolePolicyName},
-		"RoleName":   {installerRoleName},
-		"Version":    {"2010-05-08"},
-	}.Encode()
-	request, err := http.NewRequestWithContext(cleanupCtx, http.MethodPost, iamEndpoint(cfg)+"/", strings.NewReader(form))
-	if err != nil {
-		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", "request_build_failed", "error_type", fmt.Sprintf("%T", err))
-		return
+	var endpoint *string
+	for _, value := range []string{os.Getenv("AWS_ENDPOINT_URL_IAM"), os.Getenv("AWS_ENDPOINT_URL"), aws.ToString(cfg.BaseEndpoint)} {
+		if value = strings.TrimSpace(value); value != "" {
+			endpoint = aws.String(strings.TrimRight(value, "/") + "/")
+			break
+		}
 	}
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
 	creds, err := cfg.Credentials.Retrieve(cleanupCtx)
 	if err != nil {
 		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", "credentials_unavailable", "error_type", fmt.Sprintf("%T", err))
 		return
 	}
-	sum := sha256.Sum256([]byte(form))
-	if err := v4.NewSigner().SignHTTP(cleanupCtx, creds, request, hex.EncodeToString(sum[:]), "iam", "us-east-1", time.Now()); err != nil {
-		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", "request_sign_failed", "error_type", fmt.Sprintf("%T", err))
-		return
-	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(request)
-	if err != nil {
-		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", "transport_failed", "error_type", fmt.Sprintf("%T", err))
-		return
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
-	if resp.StatusCode == http.StatusOK {
+	cfg.Credentials = credentials.StaticCredentialsProvider{Value: creds}
+	cfg.Region = "us-east-1" // Sign for global IAM even with a custom endpoint.
+	cfg.RetryMaxAttempts = 1
+	_, err = iam.NewFromConfig(cfg).DeleteRolePolicy(cleanupCtx, &iam.DeleteRolePolicyInput{
+		RoleName:   aws.String(installerRoleName),
+		PolicyName: aws.String(installerRolePolicyName),
+	}, func(o *iam.Options) {
+		o.BaseEndpoint = endpoint // NewFromConfig rereads the raw environment value.
+	})
+	if err == nil {
 		slog.InfoContext(ctx, "installer_role_policy_deleted", "role", installerRoleName, "policy", installerRolePolicyName)
 		return
 	}
-	var errResp struct {
-		Error struct {
-			Code string `xml:"Code"`
-		} `xml:"Error"`
-	}
-	_ = xml.Unmarshal(body, &errResp)
-	if errResp.Error.Code == "NoSuchEntity" {
+	cause := logctx.CauseOf(err)
+	if cause.ErrorCode == "NoSuchEntity" {
 		slog.InfoContext(ctx, "installer_role_policy_deleted", "role", installerRoleName, "policy", installerRolePolicyName, "already_absent", true)
 		return
 	}
-	attrs := []any{"reason", "iam_rejected", "http_status", resp.StatusCode}
-	if code := logctx.Token(errResp.Error.Code); code != "" {
+	if cause.HTTPStatus == 0 {
+		reason := "request_build_failed"
+		if send, ok := errors.AsType[*smithyhttp.RequestSendError](err); ok {
+			reason, err = "transport_failed", send.Err
+		} else if canceled, ok := errors.AsType[*smithy.CanceledError](err); ok {
+			reason, err = "transport_failed", canceled.Err
+		}
+		slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", "reason", reason, "error_type", fmt.Sprintf("%T", err))
+		return
+	}
+	attrs := []any{"reason", "iam_rejected", "http_status", cause.HTTPStatus}
+	if code := cause.ErrorCode; code != "" {
 		attrs = append(attrs, "error_code", code)
 	}
 	slog.WarnContext(ctx, "installer_role_policy_cleanup_failed", attrs...)
@@ -718,7 +702,7 @@ func installationAdministrator(ctx context.Context, p management.Parameters, cfg
 		Release      string `json:"release_id"`
 		Expires      int64  `json:"expires_at"`
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&profile) != nil || profile.ID != opts.AdminID || profile.Type != "User" || !management.ValidUsername(profile.Login) || profile.Installation != opts.Installation || profile.Release != opts.ReleaseID || profile.Expires <= time.Now().Unix() {
+	if json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&profile) != nil || profile.ID != opts.AdminID || profile.Type != "User" || !identifier.ValidGitHubLogin(profile.Login) || profile.Installation != opts.Installation || profile.Release != opts.ReleaseID || profile.Expires <= time.Now().Unix() {
 		return management.User{}, failure.New("administrator profile does not match the exact AWS-approved ID, type and release")
 	}
 	// Atomic create only: an existing record is this token, the starter's marker

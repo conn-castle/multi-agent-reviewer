@@ -291,7 +291,11 @@ func TestStartTrialValidationPrecisionAndClockSkew(t *testing.T) {
 	})
 
 	// Missing or invalid UUID operation rejected before network.
-	for _, badOp := range []string{"", "not-a-uuid"} {
+	for _, badOp := range []string{
+		"", "not-a-uuid", strings.ToUpper(op), strings.ReplaceAll(op, "-", ""), op + "\n",
+		"6df485c2-92b6-1e14-8964-bb1b0d3c7c11", // wrong version
+		"6df485c2-92b6-4e14-c964-bb1b0d3c7c11", // wrong variant
+	} {
 		if _, err := client.StartTrial(context.Background(), key, badOp, time.Now().UTC()); err == nil {
 			t.Fatalf("accepted invalid operation %q", badOp)
 		}

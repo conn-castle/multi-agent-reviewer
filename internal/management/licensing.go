@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -18,8 +17,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 const licensePrefix = "/multi-agent-reviewer/license/"
@@ -144,15 +145,14 @@ func (p *LicenseConnection) saveSecret(ctx context.Context, name, value string) 
 // SeedLicenseIdentity binds a browser install to the declaration reserved on
 // the website. Existing identities are immutable, including on bootstrap retry.
 func SeedLicenseIdentity(ctx context.Context, parameters licenseParameters, id string) error {
-	identityPattern := regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
-	if !identityPattern.MatchString(id) {
+	if !identifier.ValidUUIDv4(id) {
 		return fail("license_identity_invalid", "The installation ID from the MAR website is invalid. Start again from the MAR website.", nil)
 	}
 	connection := &LicenseConnection{Parameters: parameters}
 	err := connection.saveSecret(ctx, licensePrefix+"installation", id)
 	if err != nil {
 		saved, readErr := connection.read(ctx, licensePrefix+"installation")
-		if readErr == nil && saved != id && identityPattern.MatchString(saved) {
+		if readErr == nil && saved != id && identifier.ValidUUIDv4(saved) {
 			return fail("license_identity_conflict", "This AWS setup already belongs to a saved installation. Use Retry installation at https://multiagentreviewer.com/install?installation="+saved+" with its original administrator and release. Your saved installation and sign-ins were kept.", err)
 		}
 	}
@@ -1319,7 +1319,7 @@ func (p *LicenseConnection) ReportDetails(ctx context.Context, account licensing
 	if r.License == nil || r.License.Connection != "connected" || r.License.KeyAttempt == "" {
 		return fail("installation_details_unlinked", "Connect this installation to your MAR account before reporting its details.", nil)
 	}
-	origin, err := LoadOrigin(ctx, p.Parameters)
+	origin, err := managementconfig.LoadOrigin(ctx, p.Parameters)
 	if err != nil {
 		return err
 	}

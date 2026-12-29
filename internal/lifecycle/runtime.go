@@ -23,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata"
 	"github.com/aws/aws-sdk-go-v2/service/rdsdata/types"
 	"github.com/aws/smithy-go/middleware"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
@@ -39,7 +40,7 @@ func (a *AWS) Updater() Updater {
 		Reviews: a.reviews,
 		History: func(ctx context.Context) (string, error) {
 			h, e := a.history(ctx)
-			return h.Cluster, e
+			return h.HistoryCluster, e
 		},
 		Release: a.Catalog.Bundle,
 		Template: func(ctx context.Context, key string, raw []byte) (string, error) {
@@ -69,13 +70,11 @@ func (a *AWS) migrate(ctx context.Context, b Binding, o *Operation, save func() 
 	if o.Migrated {
 		return true, nil
 	}
-	var hosted struct {
-		LifecycleSQL SQLTask `json:"lifecycleSQL"`
-	}
-	if e := a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &hosted); e != nil {
+	var outputs hosted.Migration
+	if e := a.parameter(ctx, hosted.OutputsParameter, &outputs); e != nil {
 		return false, e
 	}
-	task := hosted.LifecycleSQL
+	task := outputs.LifecycleSQL
 	if task.Definition == "" || task.Cluster == "" || len(task.Subnets) == 0 || len(task.SecurityGroups) == 0 {
 		return false, errors.New("the application stack does not list its database update task")
 	}
@@ -184,17 +183,12 @@ func (a *AWS) Controller(machine string) Controller {
 	return Controller{Store: a.Store, SFN: a.SFN, Stacks: a.CFN, Machine: machine, KickReplay: a.kickReplay}
 }
 
-type historyOutputs struct {
-	Cluster string `json:"historyCluster"`
-	Secret  string `json:"historyReaderSecret"`
-}
-
-func (a *AWS) history(ctx context.Context) (historyOutputs, error) {
-	var h historyOutputs
-	if e := a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &h); e != nil {
+func (a *AWS) history(ctx context.Context) (hosted.History, error) {
+	var h hosted.History
+	if e := a.parameter(ctx, hosted.OutputsParameter, &h); e != nil {
 		return h, e
 	}
-	if h.Cluster == "" || h.Secret == "" {
+	if h.HistoryCluster == "" || h.HistoryReaderSecret == "" {
 		return h, errors.New("the application stack does not publish its review history database")
 	}
 	return h, nil
@@ -207,7 +201,7 @@ func (a *AWS) reviews(ctx context.Context) (int64, error) {
 	if e != nil {
 		return 0, e
 	}
-	out, e := a.RDSData.ExecuteStatement(ctx, &rdsdata.ExecuteStatementInput{ResourceArn: aws.String(h.Cluster), SecretArn: aws.String(h.Secret), Database: aws.String("mar"), Sql: aws.String("SELECT count(*) FROM review_runs")})
+	out, e := a.RDSData.ExecuteStatement(ctx, &rdsdata.ExecuteStatementInput{ResourceArn: aws.String(h.HistoryCluster), SecretArn: aws.String(h.HistoryReaderSecret), Database: aws.String("mar"), Sql: aws.String("SELECT count(*) FROM review_runs")})
 	if e != nil {
 		return 0, e
 	}
@@ -280,16 +274,13 @@ func (a *AWS) ReplayEvent(ctx context.Context, raw json.RawMessage) error {
 	if !st.AdmissionOpen || st.Binding.Setup {
 		return nil
 	}
-	var app struct {
-		ReplayFunction string `json:"lifecycleReplayFunction"`
-		Table          string `json:"settingsTable"`
-	}
+	var app hosted.Replay
 	var appOnce sync.Once
 	var appErr error
 	loadApp := func() error {
 		appOnce.Do(func() {
-			appErr = a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &app)
-			if appErr == nil && (app.ReplayFunction == "" || app.Table == "") {
+			appErr = a.parameter(ctx, hosted.OutputsParameter, &app)
+			if appErr == nil && (app.LifecycleReplayFunction == "" || app.SettingsTable == "") {
 				appErr = errors.New("starting saved review requests is not configured")
 			}
 		})
@@ -300,7 +291,7 @@ func (a *AWS) ReplayEvent(ctx context.Context, raw json.RawMessage) error {
 		// Dispatch before waiting on saved reviews. Management deduplicates retries.
 		if catalogErr = loadApp(); catalogErr == nil {
 			_, catalogErr = a.Lambda.Invoke(ctx, &lambda.InvokeInput{
-				FunctionName: aws.String(app.ReplayFunction), InvocationType: lt.InvocationTypeEvent,
+				FunctionName: aws.String(app.LifecycleReplayFunction), InvocationType: lt.InvocationTypeEvent,
 				Payload: []byte(`{"operation":"catalog_refresh"}`),
 			})
 		}
@@ -312,7 +303,7 @@ func (a *AWS) ReplayEvent(ctx context.Context, raw json.RawMessage) error {
 		}
 		// IAM invokes the installed app's normal authorization/settings/start code.
 		// Its HTTP envelope cannot invoke this private operation.
-		out, e := a.Lambda.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(app.ReplayFunction), Payload: mustJSON(map[string]any{"operation": "lifecycle_replay", "intent": intent, "epoch": st.AdmissionEpoch})})
+		out, e := a.Lambda.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(app.LifecycleReplayFunction), Payload: mustJSON(map[string]any{"operation": "lifecycle_replay", "intent": intent, "epoch": st.AdmissionEpoch})})
 		if e != nil {
 			return e
 		}
@@ -332,7 +323,7 @@ func (a *AWS) ReplayEvent(ctx context.Context, raw json.RawMessage) error {
 		// A StartExecution receipt is not a review admission. Only the real claim
 		// proves the request crossed the same atomic maintenance gate; poll briefly
 		// so a freshly launched execution confirms on pass 1, and requeue if still absent.
-		claimed, e := a.waitForReplayClaim(ctx, app.Table, intent, result.RunID)
+		claimed, e := a.waitForReplayClaim(ctx, app.SettingsTable, intent, result.RunID)
 		if e != nil {
 			return e
 		}
@@ -504,13 +495,11 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	var outputs struct {
-		Function string `json:"lifecycleStatusFunction"`
-	}
-	if e := a.parameter(ctx, "/multi-agent-reviewer/hosted/outputs", &outputs); e != nil {
+	var outputs hosted.Status
+	if e := a.parameter(ctx, hosted.OutputsParameter, &outputs); e != nil {
 		return e
 	}
-	if outputs.Function == "" {
+	if outputs.LifecycleStatusFunction == "" {
 		return errors.New("resending saved review statuses is not configured")
 	}
 	logctx.Phase(ctx, "replay_saved_status")
@@ -556,7 +545,7 @@ func (a *AWS) replayStatus(ctx context.Context) error {
 		} else {
 			previous = cursor
 		}
-		out, e := a.Lambda.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(outputs.Function), Payload: []byte(raw.Value)})
+		out, e := a.Lambda.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String(outputs.LifecycleStatusFunction), Payload: []byte(raw.Value)})
 		if e != nil {
 			failures = append(failures, e)
 			continue

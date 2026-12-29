@@ -19,7 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	. "github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycleruntime"
-	"github.com/conn-castle/multi-agent-reviewer/internal/management"
+	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
 // Exercise the real registered Lambda adapter, independent OAuth config and
@@ -31,8 +31,8 @@ func TestIndependentRuntimeSignInUsesRetainedOriginWithSameApp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	current := management.Config{ClientID: "same-app-client", ClientSecret: "rotated-synthetic-only", Owner: management.User{ID: 1, Login: "owner", Type: "User"}, Generation: strings.Repeat("b", 43)}
-	oauth := lifecycleruntime.OAuth{ConfigParameter: management.ConfigParameter, Origin: st.Binding.Origin, Generation: strings.Repeat("a", 43), Config: management.Config{Owner: current.Owner}}
+	current := managementconfig.Config{ClientID: "same-app-client", ClientSecret: "rotated-synthetic-only", Owner: managementconfig.User{ID: 1, Login: "owner", Type: "User"}, Generation: strings.Repeat("b", 43)}
+	oauth := lifecycleruntime.OAuth{ConfigParameter: managementconfig.ConfigParameter, Origin: st.Binding.Origin, Generation: strings.Repeat("a", 43), Config: managementconfig.Config{Owner: current.Owner}}
 	endpoint, _ := url.Parse(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT"))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "GetParameter") {
@@ -41,7 +41,7 @@ func TestIndependentRuntimeSignInUsesRetainedOriginWithSameApp(t *testing.T) {
 				t.Error(err)
 			}
 			value := any(oauth)
-			if input.Name == management.ConfigParameter {
+			if input.Name == managementconfig.ConfigParameter {
 				value = current
 			}
 			raw, _ := json.Marshal(value)

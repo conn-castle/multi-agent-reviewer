@@ -208,7 +208,7 @@ func (h Handler) reviewInstallation(r *http.Request, w http.ResponseWriter) (Ins
 		}{
 			"reviews_repository_check_failed",
 			"GitHub repository access could not be verified. Retry shortly.",
-			installation.reviewAccount(true),
+			reviewAccount(installation, true),
 		})
 		return InstallationStatus{}, false
 	}
@@ -585,7 +585,7 @@ func (h Handler) workspaceReviews(w http.ResponseWriter, r *http.Request) {
 		Message             string          `json:"message"`
 		ActiveIncomplete    bool            `json:"activeIncomplete"`
 		GitHubReviewAccount string          `json:"githubReviewAccount"`
-	}{rows, nextCursor, strings.Join(messages, " "), activeIncomplete, installation.reviewAccount(false)})
+	}{rows, nextCursor, strings.Join(messages, " "), activeIncomplete, reviewAccount(installation, false)})
 }
 
 // countFindings fills Findings for displayed completed rows from the same

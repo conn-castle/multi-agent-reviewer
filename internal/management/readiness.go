@@ -9,40 +9,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-type Repository struct {
-	ID   int64  `json:"id"`
-	Name string `json:"full_name"`
-}
+type Repository = githubonboarding.Repository
+type InstallationStatus = githubonboarding.InstallationStatus
 
-// MaxListedRepositories is the most repositories the readiness check lists
-// (ten pages of 100); an installation with more is never listed in full.
-const MaxListedRepositories = 1000
+const MaxListedRepositories = githubonboarding.MaxListedRepositories
 
-// InstallationStatus is the GitHub installation's current access. Incomplete
-// means Repositories is not the whole list: either the check ran out of time
-// (reloading can finish it) or, when Truncated is also set, the installation
-// has more than MaxListedRepositories (reloading cannot).
-type InstallationStatus struct {
-	// Account is the verified target and can be set even if the readiness check
-	// returns an error. Callers that require usable access must check that error.
-	Account      licensing.InstalledAccount
-	Disconnected bool
-	Repositories []Repository
-	Total        int
-	SettingsURL  string
-	// PermissionsURL is set when fixing App registration permissions is required.
-	// An empty value means the registration could not be verified.
-	PermissionsURL *string
-	Incomplete     bool
-	Truncated      bool
-}
-
-func (s InstallationStatus) reviewAccount(checkFailed bool) string {
+func reviewAccount(s InstallationStatus, checkFailed bool) string {
 	if s.Disconnected {
 		return "GitHub App disconnected"
 	}
@@ -60,15 +37,7 @@ func (p page) ReviewAccount() string {
 	if !p.GitHubChecked {
 		return "Not checked"
 	}
-	return p.Installation.reviewAccount(p.GitHubFailed)
-}
-
-// RecoveryURL points to the GitHub settings needed to fix the current access issue.
-func (s InstallationStatus) RecoveryURL() string {
-	if s.PermissionsURL != nil {
-		return *s.PermissionsURL
-	}
-	return s.SettingsURL
+	return reviewAccount(p.Installation, p.GitHubFailed)
 }
 
 type workspaceReadiness struct {
@@ -285,8 +254,7 @@ func (h Handler) readinessProviders(ctx context.Context, p *workspaceReadiness) 
 // carry GitHub or SDK text.
 func readinessMessage(summary string, err error) string {
 	action := "Retry shortly; if it persists, ask your AWS operator to inspect the management logs."
-	var state ReadinessFailure
-	if errors.As(err, &state) && state.ReadinessAction() != "" {
+	if state, ok := errors.AsType[*githubonboarding.Error](err); ok {
 		action = state.ReadinessAction()
 	}
 	var authored reviewer.AuthoredFailure
@@ -307,16 +275,16 @@ func listNotReady(ctx context.Context, readinessReason string, status Installati
 }
 
 func (h Handler) installationStatus(ctx context.Context) (bool, string) {
-	if h.InstallationComplete == nil {
+	if h.Installation == nil {
 		return true, "The application infrastructure is deployed in your AWS account."
 	}
-	installed, message, err := h.InstallationComplete(ctx)
+	installed, message, err := h.Installation.Complete(ctx)
 	if err == nil {
 		return installed, message
 	}
 	operationFailed(ctx, 503, "workspace_installation_status_failed", err)
-	if errors.Is(err, ErrInstallationProgressMissing) {
-		return false, ErrInstallationProgressMissing.Error()
+	if errors.Is(err, githubonboarding.ErrInstallationProgressMissing) {
+		return false, githubonboarding.ErrInstallationProgressMissing.Error()
 	}
 	return false, "Installation status could not be confirmed. Open installation progress to retry."
 }
