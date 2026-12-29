@@ -81,7 +81,7 @@ func ConnectionHash(data string) string {
 }
 
 // launchDeferred is the Error of a pending claim whose launch an update
-// refused. It is not a failed attempt: the next refresh replaces the claim.
+// refused. Its expiry is not a failed attempt: the next refresh replaces it.
 const launchDeferred = "launch_deferred"
 
 func (c Catalog) Deferred() bool { return c.Error == launchDeferred }

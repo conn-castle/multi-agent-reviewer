@@ -217,8 +217,8 @@ func TestRefreshDeduplicatesAndExpiresWithoutAcceptingLateSuccess(t *testing.T) 
 		t.Fatalf("late success accepted: %+v", cached)
 	}
 }
-func TestDeferredClaimYieldsToItsWorkflowOrTheNextRefresh(t *testing.T) {
-	for _, launched := range []bool{true, false} {
+func TestDeferredClaimIsJoinedUntilItExpires(t *testing.T) {
+	for _, expired := range []bool{false, true} {
 		s, d, j := fixture()
 		ctx, connection := context.Background(), d.rows["connection:claude"]
 		if _, _, err := s.Begin(ctx, j, connection); err != nil {
@@ -227,18 +227,21 @@ func TestDeferredClaimYieldsToItsWorkflowOrTheNextRefresh(t *testing.T) {
 		if err := s.Defer(ctx, j, connection); err != nil {
 			t.Fatal(err)
 		}
-		if launched {
-			if err := s.Complete(ctx, j, &Choices{Models: []string{"haiku"}, Efforts: []string{"high"}}, "", time.Unix(1100, 0)); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			j.ID = strings.Repeat("d", 32)
-			if _, claimed, err := s.Begin(ctx, j, connection); err != nil || !claimed {
-				t.Fatal(claimed, err)
-			}
+		next, window := j, j.Expires-j.Started
+		next.ID = strings.Repeat("d", 32)
+		if expired {
+			next.Started, next.Expires = j.Expires, j.Expires+window
 		}
-		if c, err := s.Load(ctx, "claude"); err != nil || c.Error != "" || (c.Updated == 1100) != launched {
-			t.Fatalf("launched=%v: %+v %v", launched, c, err)
+		c, claimed, err := s.Begin(ctx, next, connection)
+		if err != nil || claimed != expired || (c.Pending.ID == next.ID) != expired {
+			t.Fatalf("expired=%v: claimed=%v %+v %v", expired, claimed, c.Pending, err)
+		}
+		// The workflow that holds the claim, first or replacement, saves its result.
+		if err := s.Complete(ctx, *c.Pending, &Choices{Models: []string{"haiku"}, Efforts: []string{"high"}}, "", time.Unix(c.Pending.Started+1, 0)); err != nil {
+			t.Fatal(err)
+		}
+		if c, err = s.Load(ctx, "claude"); err != nil || c.Error != "" || c.Updated == 0 {
+			t.Fatalf("expired=%v: %+v %v", expired, c, err)
 		}
 	}
 }

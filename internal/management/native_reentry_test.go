@@ -385,7 +385,8 @@ func TestModelCatalogReentersMatchingNativeJobThroughConfiguredSDK(t *testing.T)
 // Early and duplicate automatic refreshes neither fail nor launch while an
 // update holds the real admission gate, even when it closes after the check;
 // the first one after reopening launches once, however old the refused claim.
-// A launched refresh that never reports is still a failure, not retried.
+// A launched refresh that never reports is still a failure, not retried. One
+// still running when a failed update reopens is joined, not launched again.
 func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	addCatalog(f, cloud)
@@ -395,23 +396,28 @@ func TestAutomaticCatalogRefreshWaitsForReopening(t *testing.T) {
 	f.h.Catalog.Store, f.h.Catalog.Executions = catalog, client
 	connectCodex(t, f)
 	gate := func(ctx context.Context) (bool, error) { return native.Store.Barrier().Open(ctx, "admission_open") }
-	unreadable := errors.New("gate unreadable")
+	checked := func(context.Context) (bool, error) { return true, nil } // closed after the check
+	unreadable, expired := errors.New("gate unreadable"), modelcatalog.RefreshWindow
 	for _, step := range []struct {
 		name     string
+		after    time.Duration
 		reopened bool
 		open     func(context.Context) (bool, error)
 		failure  error
 		claimed  bool
 		starts   int32
 	}{
-		{"paused", false, gate, nil, false, 0},
-		{"gate unreadable", false, func(context.Context) (bool, error) { return false, unreadable }, unreadable, false, 0},
-		{"paused after the check", false, func(context.Context) (bool, error) { return true, nil }, nil, true, 0},
-		{"still paused", false, gate, nil, true, 0},
-		{"reopened", true, gate, nil, true, 1},
-		{"never reported", true, gate, nil, false, 1},
+		{"paused", expired, false, gate, nil, false, 0},
+		{"gate unreadable", expired, false, func(context.Context) (bool, error) { return false, unreadable }, unreadable, false, 0},
+		{"paused after the check", expired, false, checked, nil, true, 0},
+		{"still paused", expired, false, gate, nil, true, 0},
+		{"reopened", expired, true, gate, nil, true, 1},
+		{"never reported", expired, true, gate, nil, false, 1},
+		{"next day", modelcatalog.MaxAge, true, gate, nil, true, 2},
+		{"paused while running", 0, false, checked, nil, true, 2},
+		{"reopened while running", 0, true, gate, nil, true, 2},
 	} {
-		f.now = f.now.Add(modelcatalog.RefreshWindow)
+		f.now = f.now.Add(step.after)
 		before, e := native.Store.Read(t.Context())
 		if e != nil {
 			t.Fatal(e)

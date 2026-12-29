@@ -121,7 +121,7 @@ func (s DynamoStore) Begin(ctx context.Context, j Job, connection string) (Catal
 	if err != nil && !errors.Is(err, ErrMissing) {
 		return c, false, err
 	}
-	if c.Active(time.Unix(j.Started, 0)) && !c.Deferred() && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
+	if c.Active(time.Unix(j.Started, 0)) && c.Pending.Image == j.Image && c.Pending.Connection == j.Connection {
 		return c, false, nil
 	}
 	c.Pending = &j
@@ -136,7 +136,9 @@ func (s DynamoStore) Begin(ctx context.Context, j Job, connection string) (Catal
 
 // Defer records that an update refused the claim's launch. The claim stays
 // pending, because another request may have launched it before the update
-// closed admission; that workflow can still complete it.
+// closed admission, and an update that fails early reopens admission without
+// waiting for that workflow. Until the claim expires, a later refresh joins it
+// under the same ID.
 func (s DynamoStore) Defer(ctx context.Context, j Job, connection string) error {
 	c, raw, err := s.load(ctx, j.Provider)
 	if err != nil {
