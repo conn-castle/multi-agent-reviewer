@@ -34,12 +34,14 @@ type Database interface {
 
 // Deps are the injected store, database, and publisher boundaries.
 type Deps struct {
-	Store              artifacts.Store
-	DB                 Database
-	Publisher          Publisher
-	Now                func() time.Time
-	AfterGitHub        func() error
-	FixturePublication bool
+	Store     artifacts.Store
+	DB        Database
+	Publisher Publisher
+	// AuthenticatePublisher obtains credentials only for a verified, publishable review.
+	AuthenticatePublisher func(ctx context.Context, owner, repo string) error
+	Now                   func() time.Time
+	AfterGitHub           func() error
+	FixturePublication    bool
 	// AuthorizeWrite is the review's lifecycle write check
 	// (maintenance.Store.AuthorizeWrite). It runs immediately before the
 	// GitHub publication and inside the history transaction immediately
@@ -154,6 +156,12 @@ func Run(ctx context.Context, req Request, deps Deps) (result Result, retErr err
 	if verified.Publishable {
 		if deps.Publisher == nil || verified.Review == nil {
 			return result, fail("request", "publisher is required for a successful review")
+		}
+		if deps.AuthenticatePublisher != nil {
+			repo := verified.Run.Repository
+			if err := deps.AuthenticatePublisher(ctx, repo.Owner, repo.Name); err != nil {
+				return result, failCause("prepare_publisher", "GitHub publisher authentication failed", err)
+			}
 		}
 		receipt := func(outcome string, publication *postgres.Publication) {
 			if !deps.FixturePublication && publication != nil {

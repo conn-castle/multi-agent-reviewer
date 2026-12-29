@@ -5,6 +5,7 @@ import {
   installationLicenseStore,
 } from "../lib/installation-downloads-aws.ts";
 import { downloadRenewals, licensing } from "../lib/licensing-aws.ts";
+import { accountStore } from "../lib/account-store.ts";
 import { stripeBillingStore } from "../lib/stripe-aws.ts";
 
 test("AWS client factories memoize underlying clients and stores while isolating DownloadDependencies wrappers", async () => {
@@ -20,6 +21,7 @@ test("AWS client factories memoize underlying clients and stores while isolating
       AWS_ENDPOINT_URL_DYNAMODB: "http://127.0.0.1:14566",
     });
 
+    const accounts = accountStore();
     const store1 = installationLicenseStore();
     const store2 = installationLicenseStore();
     assert.equal(store1, store2);
@@ -34,6 +36,7 @@ test("AWS client factories memoize underlying clients and stores while isolating
     process.env.MAR_ACCOUNT_TABLE = "table-b";
     const store3 = installationLicenseStore();
     assert.notEqual(store3, store1);
+    assert.equal(store3.client, store1.client);
 
     const licensing1 = await licensing();
     const licensing2 = await licensing();
@@ -42,6 +45,8 @@ test("AWS client factories memoize underlying clients and stores while isolating
     process.env.CLERK_SECRET_KEY = "sk_test_rotated";
     const licensing3 = await licensing();
     assert.notEqual(licensing3, licensing1);
+    assert.equal(licensing3.store.client, licensing1.store.client);
+    assert.notEqual(licensing3.store.client, store3.client);
 
     const renewal1 = await downloadRenewals();
     const renewal2 = await downloadRenewals();
@@ -55,9 +60,18 @@ test("AWS client factories memoize underlying clients and stores while isolating
     const billing2 = stripeBillingStore();
     assert.equal(billing1, billing2);
 
+    process.env.AWS_ENDPOINT_URL_KMS = "http://127.0.0.1:14569";
+    const licensing4 = await licensing();
+    assert.notEqual(licensing4.store.client, licensing3.store.client);
+    assert.equal(installationLicenseStore(), store3);
+    process.env.AWS_ENDPOINT_URL_S3 = "http://127.0.0.1:14570";
+    assert.notEqual(installationLicenseStore().client, store3.client);
+    assert.equal(await licensing(), licensing4);
+    assert.equal(stripeBillingStore(), billing1);
+
     process.env.MAR_ACCOUNT_TABLE = "table-c";
     const billing3 = stripeBillingStore();
-    assert.notEqual(billing3, billing1);
+    assert.notEqual(billing3.client, billing1.client);
 
     process.env.MAR_AWS_REGION = "us-west-2";
     const billing4 = stripeBillingStore();
@@ -70,6 +84,7 @@ test("AWS client factories memoize underlying clients and stores while isolating
     process.env.AWS_ENDPOINT_URL_DYNAMODB = "http://127.0.0.1:14568";
     const billing6 = stripeBillingStore();
     assert.notEqual(billing6, billing5);
+    assert.equal(accountStore(), accounts);
   } finally {
     for (const key of Object.keys(process.env))
       if (!(key in original)) delete process.env[key];

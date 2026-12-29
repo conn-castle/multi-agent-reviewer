@@ -29,15 +29,7 @@ func MarkerLine(runID string) string {
 	return `<!-- mar-review run="` + runID + `" -->`
 }
 
-// Render builds the GitHub review request. Preview must use this same struct.
-// It knows no consolidation attempt, so it accepts no attribution line.
-func Render(runID, headCommit string, review findings.Review, manifests ...prepare.Manifest) (ReviewRequest, error) {
-	return RenderAttempt(runID, headCommit, findings.Attribution{}, review, manifests...)
-}
-
-// RenderAttempt is Render for the output of the attempt a names: an inline
-// body may begin with one attribution line that a accepts, and is posted
-// unchanged.
+// RenderAttempt builds the GitHub review request, allowing only verified attribution.
 func RenderAttempt(runID, headCommit string, a findings.Attribution, review findings.Review, manifests ...prepare.Manifest) (ReviewRequest, error) {
 	if findings.ContainsReservedText(review, a) {
 		return ReviewRequest{}, fail("render", "consolidated output contains the publication marker sentinel")

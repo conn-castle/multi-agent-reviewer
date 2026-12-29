@@ -40,9 +40,7 @@ func TestCustomizedBlocksPersistAllValuesAcrossDefaultsChanges(t *testing.T) {
 		}
 	}
 	rows = append(rows, Instance{ID: "extra", Provider: "grok", Label: "Extra", Reviewer: Reviewer{Enabled: true, Selection: Selection{Model: "grok-future", Reasoning: "high"}}})
-	if err := loaded.SetReviewerInstances(rows); err != nil {
-		t.Fatal(err)
-	}
+	loaded.Defaults.Instances = rows
 	loaded.Defaults.Normalize = &AgentSelection{Agent: "claude", Selection: Selection{Model: "new-normalization", Reasoning: "high"}}
 	loaded.Defaults.AutomaticFollowups = ptr(4)
 	if err := store.Save(context.Background(), loaded, loaded.Revision); err != nil {

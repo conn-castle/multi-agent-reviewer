@@ -146,22 +146,6 @@ func markAttemptUncommitted(manifest AttemptManifest) AttemptManifest {
 	return manifest
 }
 
-func FailedProvider(provider, attemptID string, started, completed time.Time, class reviewer.Classification, message string) ProviderResult {
-	return ProviderResult{
-		Err: Classified(provider, class, "launch", message),
-		Manifest: AttemptManifest{
-			SchemaVersion:     attemptManifestSchema,
-			Provider:          provider,
-			ProviderAttemptID: attemptID,
-			Outcome:           "failed",
-			Classification:    string(class),
-			StartedAt:         started.Format(time.RFC3339),
-			CompletedAt:       completed.Format(time.RFC3339),
-			ElapsedMS:         elapsedMS(started, completed),
-		},
-	}
-}
-
 func ManifestCommitted(result ProviderResult) bool {
 	return result.ManifestSHA256 != "" && result.ManifestSize > 0 && artifacts.ValidID(result.Manifest.ProviderAttemptID)
 }

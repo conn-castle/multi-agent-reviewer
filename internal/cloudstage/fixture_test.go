@@ -1,15 +1,19 @@
 package cloudstage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -142,4 +146,101 @@ func TestFixtureReviewCommitsOneResultWithTiming(t *testing.T) {
 		t.Fatalf("inline native output has a separate path: %+v", result.Manifest.NativeOutput)
 	}
 	t.Logf("one-reviewer fixture wrote %d object under %s: %s", len(keys), prefix, key)
+}
+
+const fixtureDiff = "diff --git a/README b/README\nindex 1111111..2222222 100644\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-repo\n+repo fixture\n"
+
+func fixturePrepared(req PrepareRequest, workDir, owner, name, head string, now time.Time) (prepare.Result, error) {
+	artifactsList := make([]prepare.Artifact, 0, 2)
+	for _, rel := range []string{"checkout.tar.gz", "diff.patch"} {
+		size, sum, err := artifacts.HashRegularFile(filepath.Join(workDir, filepath.FromSlash(rel)))
+		if err != nil {
+			return prepare.Result{}, failure.Wrap("fixture input "+rel+" could not be hashed", err)
+		}
+		artifactsList = append(artifactsList, prepare.Artifact{Path: rel, SizeBytes: size, SHA256: sum})
+	}
+	manifest := prepare.Manifest{
+		Settings:          req.Settings,
+		SelectedReviewers: SelectedReviewers(req.Providers),
+		SchemaVersion:     prepare.RunManifestSchema,
+		RunID:             req.RunID,
+		Repository:        prepare.RepositoryIdentity{Owner: owner, Name: name, ID: 1},
+		PullRequest:       req.PullNumber,
+		BaseCommit:        head,
+		HeadCommit:        head,
+		MergeBaseCommit:   head,
+		PreparedAt:        now.UTC().Format(time.RFC3339),
+		Artifacts:         artifactsList,
+	}
+	if req.Settings != nil {
+		manifest.Repository.ID = req.Settings.RepositoryID
+	}
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return prepare.Result{}, failure.Wrap("fixture run manifest could not be encoded", err)
+	}
+	raw = append(raw, '\n')
+	size, sum := artifacts.HashBytes(raw)
+	if err := os.WriteFile(filepath.Join(workDir, "run-manifest.json"), raw, 0o600); err != nil {
+		return prepare.Result{}, failure.Wrap("fixture run manifest could not be written", err)
+	}
+	return prepare.Result{
+		Owner:          owner,
+		Name:           name,
+		RepositoryID:   manifest.Repository.ID,
+		PullNumber:     req.PullNumber,
+		BaseCommit:     head,
+		HeadCommit:     head,
+		MergeBase:      head,
+		PreparedAt:     now.UTC(),
+		CheckoutDir:    filepath.Join(workDir, "git"),
+		Manifest:       manifest,
+		ManifestBytes:  raw,
+		ManifestSHA256: sum,
+		ManifestSize:   size,
+	}, nil
+}
+
+func initFixtureRepoWithRunner(ctx context.Context, dir string, runner githubcli.Runner) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", failure.Wrap("fixture repository directory could not be created", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README"), []byte("repo fixture\n"), 0o644); err != nil {
+		return "", failure.Wrap("fixture README could not be written", err)
+	}
+	run := func(args ...string) (string, error) {
+		env := []string{
+			"PATH=" + os.Getenv("PATH"),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=Fixture",
+			"GIT_AUTHOR_EMAIL=fixture@example.test",
+			"GIT_COMMITTER_NAME=Fixture",
+			"GIT_COMMITTER_EMAIL=fixture@example.test",
+		}
+		out, err := runner(ctx, "git", args, githubcli.RunOpts{Dir: dir, Env: env, ManageProcessGroup: true})
+		if err != nil {
+			if ctx.Err() != nil {
+				// A plain signaled exec failure can omit CommandContext's cause.
+				// Independent permission/application errors survive later cleanup.
+				var native *exec.ExitError
+				interrupted := errors.As(err, &native) && native.ProcessState != nil && native.ProcessState.ExitCode() < 0
+				if err == ctx.Err() || errors.Is(err, context.Cause(ctx)) || interrupted {
+					err = errors.Join(err, ctx.Err(), context.Cause(ctx))
+				}
+			}
+			return "", failure.Wrap("fixture git "+args[0]+" failed", err)
+		}
+		return string(bytes.TrimSpace(out)), nil
+	}
+	if _, err := run("init", "-b", "main"); err != nil {
+		return "", err
+	}
+	if _, err := run("add", "README"); err != nil {
+		return "", err
+	}
+	if _, err := run("commit", "--no-gpg-sign", "-m", "fixture"); err != nil {
+		return "", err
+	}
+	return run("rev-parse", "HEAD")
 }

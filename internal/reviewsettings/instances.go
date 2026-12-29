@@ -68,12 +68,3 @@ func (s Settings) FindInstance(id string) (Instance, bool) {
 	}
 	return Instance{}, false
 }
-
-// SetReviewerInstances edits installation membership/order. Repository blocks remain independent.
-func (d *Document) SetReviewerInstances(items []Instance) error {
-	if err := ValidateInstances(items); err != nil {
-		return err
-	}
-	d.Defaults.Instances = append([]Instance{}, items...)
-	return nil
-}
