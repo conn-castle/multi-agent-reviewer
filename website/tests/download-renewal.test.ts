@@ -18,7 +18,6 @@ import { DynamoAccountStore } from "../lib/account-store.ts";
 import {
   DownloadRenewals,
   handleDownloadRenewal,
-  downloadRenewalBoundary,
   renewalProof,
 } from "../lib/download-renewal.ts";
 import {
@@ -28,7 +27,6 @@ import {
 } from "../lib/installation-downloads.ts";
 import {
   handleInstallationStatus,
-  installationStatusBoundary,
   statusToken,
 } from "../lib/installation-status.ts";
 import type { Installation } from "../lib/licensing.ts";
@@ -140,50 +138,42 @@ finally:
     // Distinct client addresses keep the per-address limit out of this case.
     let address = 0;
     const machine = (value: unknown) =>
-      downloadRenewalBoundary("download_renewal", () =>
-        handleDownloadRenewal(
-          new Request(
-            "https://multiagentreviewer.com/api/installation-downloads/renewal",
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "X-Forwarded-For": `127.0.0.${++address % 250}`,
-              },
-              body: JSON.stringify(value),
+      handleDownloadRenewal(
+        new Request(
+          "https://multiagentreviewer.com/api/installation-downloads/renewal",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Forwarded-For": `127.0.0.${++address % 250}`,
             },
-          ),
-          service,
+            body: JSON.stringify(value),
+          },
         ),
+        async () => ({ service }),
       );
     const browser = (
       value: unknown,
       origin = "https://multiagentreviewer.com",
       owner = account,
     ) =>
-      downloadRenewalBoundary("download_renewal", () =>
-        handleDownloadRenewal(
-          new Request(
-            "https://multiagentreviewer.com/api/account/download-renewal",
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json", Origin: origin },
-              body: JSON.stringify(value),
-            },
-          ),
-          service,
-          owner,
+      handleDownloadRenewal(
+        new Request(
+          "https://multiagentreviewer.com/api/account/download-renewal",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Origin: origin },
+            body: JSON.stringify(value),
+          },
         ),
+        async () => ({ service, account: owner }),
       );
     const previewOf = (requestId: string) =>
-      downloadRenewalBoundary("download_renewal", () =>
-        handleDownloadRenewal(
-          new Request(
-            `https://multiagentreviewer.com/api/account/download-renewal?id=${requestId}`,
-          ),
-          service,
-          account,
+      handleDownloadRenewal(
+        new Request(
+          `https://multiagentreviewer.com/api/account/download-renewal?id=${requestId}`,
         ),
+        async () => ({ service, account }),
       );
     const download = (token: string) =>
       handleInstallationDownload(
@@ -239,22 +229,19 @@ finally:
     );
     // The proof itself carries no download or status authority.
     assert.equal((await download(request.renewal_proof)).status, 401);
-    const statusAttempt = await installationStatusBoundary(() =>
-      handleInstallationStatus(
-        new Request(
-          "https://multiagentreviewer.com/api/installation-downloads/status",
-          {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${request.renewal_proof}`,
-              "content-type": "application/json",
-            },
-            body: "{}",
+    const statusAttempt = await handleInstallationStatus(
+      new Request(
+        "https://multiagentreviewer.com/api/installation-downloads/status",
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${request.renewal_proof}`,
+            "content-type": "application/json",
           },
-        ),
-        store,
-        deps,
+          body: "{}",
+        },
       ),
+      async () => ({ store, deps }),
     );
     assert.equal(statusAttempt.status, 401);
     const first = await (await machine(request)).json();

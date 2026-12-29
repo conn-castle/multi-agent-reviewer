@@ -442,12 +442,15 @@ test("explicit machine routes keep JSON errors for unknown paths, wrong methods 
   const wrongMethod = [405, "method_not_allowed"] as const;
   const missing = [404, "not_found"] as const;
   const claim = "installation-links/[link_id]/claim";
-  for (const [entry, method, [status, error], link_id] of [
+  const id = crypto.randomUUID();
+  for (const [entry, method, [status, error], segment = "unsupported"] of [
     ["installation-links", "POST", unavailable],
     ["installation-links", "GET", wrongMethod],
     ["installation-links/[...unknown]", "POST", missing],
-    [claim, "POST", unavailable, crypto.randomUUID()],
-    [claim, "DELETE", wrongMethod, crypto.randomUUID()],
+    ["installation-links/[...unknown]", "POST", unavailable, `${id}/CLAIM`],
+    [claim, "POST", unavailable, id],
+    [claim, "DELETE", wrongMethod, id],
+    [claim, "POST", missing, id.replace("-", "%2D")],
     [claim, "POST", missing, "not-a-link"],
     ["license", "GET", unavailable],
     ["license", "POST", wrongMethod],
@@ -457,9 +460,14 @@ test("explicit machine routes keep JSON errors for unknown paths, wrong methods 
     ["installation-downloads/connect", "POST", unavailable],
   ] as const) {
     const route = await boundary(`app/api/${entry}/route.ts`);
+    const path = entry.replace(/\[.*\]/, segment);
+    const params = {
+      link_id: decodeURIComponent(segment),
+      unknown: segment.split("/"),
+    };
     const response = await route[method](
-      new Request(`https://multiagentreviewer.com/api/${entry}`, { method }),
-      { params: Promise.resolve({ link_id }) },
+      new Request(`https://multiagentreviewer.com/api/${path}`, { method }),
+      { params: Promise.resolve(params) },
     );
     const body = await response.json();
     assert.deepEqual([response.status, body.error], [status, error], entry);

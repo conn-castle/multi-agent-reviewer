@@ -132,6 +132,7 @@ export function validRelease(release: InstallationRelease): boolean {
   });
 }
 const downloadErrors: ErrorPolicy = {
+  retryAfter: (failure) => failure.retryAfter,
   rejected: (failure) =>
     failure instanceof InstallationExistsError
       ? { installation_id: failure.installationId }

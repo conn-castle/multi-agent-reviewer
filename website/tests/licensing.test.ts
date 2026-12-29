@@ -1,7 +1,7 @@
 import {
   installationRelease,
   downloadFixture,
-  handleLicense,
+  machineRequest,
   providerKey,
 } from "./installation-fixture.ts";
 import {
@@ -15,7 +15,6 @@ import { test } from "node:test";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import {
   handleSetupConnection,
-  setupConnectionBoundary,
   registerSetupConnection,
 } from "../lib/installation-connection.ts";
 import {
@@ -35,7 +34,6 @@ import {
 } from "../lib/licensing.ts";
 import {
   handleInstallationAccount,
-  installationAction,
   handleConnect,
   safely,
 } from "../lib/license-http.ts";
@@ -138,9 +136,9 @@ test(
       credential?: string,
       headers?: Record<string, string>,
     ) =>
-      handleLicense(
+      machineRequest(
         request(path, method, value, credential, headers),
-        async () => service,
+        service,
       );
     const ownerA = (await accounts.workspace("owner-a")).account;
     let accountA = (await accounts.workspace("owner-a")).account;
@@ -340,17 +338,14 @@ test(
           const repeated = await claim(attempt);
           assert.equal((await repeated.json()).installation_key, firstKey);
           assert.equal(creates, 1);
-          assert.equal(
-            (
-              await call(
-                `/api/installation-links/${attempt.link_id}/claim`,
-                "POST",
-                undefined,
-                attempt.claim_secret,
-              )
-            ).status,
-            429,
+          const limited = await call(
+            `/api/installation-links/${attempt.link_id}/claim`,
+            "POST",
+            undefined,
+            attempt.claim_secret,
           );
+          assert.equal(limited.status, 429);
+          assert.equal(limited.headers.get("retry-after"), "2");
           const license = await call(
             "/api/license",
             "GET",
@@ -1049,28 +1044,26 @@ test(
               typeof binding.link_id === "string"
                 ? binding.link_id
                 : attempt.link_id;
-            return setupConnectionBoundary(() =>
-              handleSetupConnection(
-                request(
-                  "/api/installation-downloads/connect",
-                  "POST",
-                  {
-                    installation_id: id,
-                    release_id: release.release_id,
-                    link_id: attempt.link_id,
-                    aws_identity: setupIdentity(
-                      id,
-                      release.release_id,
-                      `${link}:${hash(credential)}`,
-                      now,
-                    ),
-                    ...binding,
-                  },
-                  credential,
-                ),
-                service,
-                setupSTS(),
+            return handleSetupConnection(
+              request(
+                "/api/installation-downloads/connect",
+                "POST",
+                {
+                  installation_id: id,
+                  release_id: release.release_id,
+                  link_id: attempt.link_id,
+                  aws_identity: setupIdentity(
+                    id,
+                    release.release_id,
+                    `${link}:${hash(credential)}`,
+                    now,
+                  ),
+                  ...binding,
+                },
+                credential,
               ),
+              async () => service,
+              setupSTS(),
             );
           };
           assert.equal(
@@ -1239,27 +1232,25 @@ test(
           const removedAttempt = await create(removedID);
           const before = (await store.get<any>(`installation/${removedID}`))!;
           await service.removeSetup(autoAccount, removedID, before.version);
-          const denied = await setupConnectionBoundary(() =>
-            handleSetupConnection(
-              request(
-                "/api/installation-downloads/connect",
-                "POST",
-                {
-                  installation_id: removedID,
-                  release_id: release.release_id,
-                  link_id: removedAttempt.link_id,
-                  aws_identity: setupIdentity(
-                    removedID,
-                    release.release_id,
-                    `${removedAttempt.link_id}:${hash("r".repeat(43))}`,
-                    now,
-                  ),
-                },
-                "r".repeat(43),
-              ),
-              service,
-              setupSTS(),
+          const denied = await handleSetupConnection(
+            request(
+              "/api/installation-downloads/connect",
+              "POST",
+              {
+                installation_id: removedID,
+                release_id: release.release_id,
+                link_id: removedAttempt.link_id,
+                aws_identity: setupIdentity(
+                  removedID,
+                  release.release_id,
+                  `${removedAttempt.link_id}:${hash("r".repeat(43))}`,
+                  now,
+                ),
+              },
+              "r".repeat(43),
             ),
+            async () => service,
+            setupSTS(),
           );
           assert.equal(denied.status, 410);
           assert.equal((await denied.json()).error, "setup_removed");
@@ -1455,27 +1446,25 @@ test(
               setupSTS(awsAccountId),
             );
             const attempt = await create(firstId);
-            const connectRes = await setupConnectionBoundary(() =>
-              handleSetupConnection(
-                request(
-                  "/api/installation-downloads/connect",
-                  "POST",
-                  {
-                    installation_id: firstId,
-                    release_id: release.release_id,
-                    link_id: attempt.link_id,
-                    aws_identity: setupIdentity(
-                      firstId,
-                      release.release_id,
-                      `${attempt.link_id}:${hash(proof)}`,
-                      now,
-                    ),
-                  },
-                  proof,
-                ),
-                service,
-                setupSTS(awsAccountId),
+            const connectRes = await handleSetupConnection(
+              request(
+                "/api/installation-downloads/connect",
+                "POST",
+                {
+                  installation_id: firstId,
+                  release_id: release.release_id,
+                  link_id: attempt.link_id,
+                  aws_identity: setupIdentity(
+                    firstId,
+                    release.release_id,
+                    `${attempt.link_id}:${hash(proof)}`,
+                    now,
+                  ),
+                },
+                proof,
               ),
+              async () => service,
+              setupSTS(awsAccountId),
             );
             assert.equal(connectRes.status, 200);
             const keyRes = await claim(attempt);
@@ -1493,21 +1482,13 @@ test(
             const trialBefore = await service.accountTrial(reinstallAccount.id);
             assert.equal(trialBefore.status, "trial_active");
 
-            const manageAccount = (path: string, body?: unknown) => {
-              const change = request(
-                path,
-                body === undefined ? "GET" : "POST",
-                body,
-              );
-              return safely("manage_installation", () =>
+            const manageAccount = (path: string, body?: unknown) =>
+              safely("manage_installation", () =>
                 handleInstallationAccount(
-                  change,
-                  installationAction(change)!,
-                  service,
-                  reinstallAccount,
+                  request(path, body === undefined ? "GET" : "POST", body),
+                  async () => ({ service, account: reinstallAccount }),
                 ),
               );
-            };
 
             const listedConnected = (
               await (await manageAccount("/api/account/installations")).json()

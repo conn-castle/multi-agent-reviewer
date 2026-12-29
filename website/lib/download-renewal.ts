@@ -6,9 +6,15 @@ import { AccountError, type AccountRecord } from "./account.ts";
 import type { Installation, Delivery } from "./licensing.ts";
 import { LicenseStore, change } from "./license-store.ts";
 import { trustedClientAddress } from "./client-address.ts";
-import { data, json, reject, sameOrigin } from "./http.ts";
+import {
+  data,
+  json,
+  reject,
+  sameOrigin,
+  serviceErrors,
+  withErrorPolicy,
+} from "./http.ts";
 import { isUUIDv4 } from "./identifiers.ts";
-import { safely } from "./license-http.ts";
 import {
   validRelease,
   type DownloadDependencies,
@@ -332,107 +338,115 @@ export class DownloadRenewals {
     };
   }
 }
-export function downloadRenewalBoundary(
-  operation: string | (() => string),
-  run: () => Promise<Response>,
-) {
-  return safely(operation, run, {
-    unavailable: (requestId) => ({
-      error: "download_unavailable",
-      message:
-        "Private download renewal is unavailable. Retry the same request; existing AWS work and approval are retained.",
-      request_id: requestId,
-    }),
-  });
-}
-export async function handleDownloadRenewal(
+export function handleDownloadRenewal(
   request: Request,
-  service: DownloadRenewals,
-  account?: AccountRecord,
+  load: () => Promise<
+    { service: DownloadRenewals; account?: AccountRecord } | Response
+  >,
+  operation = "download_renewal",
 ) {
-  const url = new URL(request.url);
-  if (account) {
-    if (request.method === "GET") {
+  // Authentication and dependency failures use the approval route's operation.
+  const errors = serviceErrors(() => operation, {
+    error: "download_unavailable",
+    message:
+      "Private download renewal is unavailable. Retry the same request; existing AWS work and approval are retained.",
+  });
+  return withErrorPolicy(errors, async () => {
+    const loaded = await load();
+    if (loaded instanceof Response) return loaded;
+    const { service, account } = loaded;
+    operation = "download_renewal";
+    const url = new URL(request.url);
+    if (account) {
+      if (request.method === "GET") {
+        if (
+          [...url.searchParams.keys()].some((key) => key !== "id") ||
+          url.searchParams.getAll("id").length !== 1
+        )
+          reject(
+            400,
+            "renewal_request",
+            "Open the download approval link from AWS.",
+          );
+        const id = url.searchParams.get("id");
+        if (!isUUIDv4(id))
+          reject(
+            400,
+            "renewal_request",
+            "Open the download approval link from AWS.",
+          );
+        const { saved, installation } = await service.preview(id, account);
+        return json(200, {
+          request_id: id,
+          revision: saved.version,
+          installation_revision: installation.version,
+          installation_id: installation.data.id,
+          release_id: saved.data.release,
+          version: installation.data.release!.version,
+          status: saved.data.status,
+          expires_at: Math.floor(saved.data.expires / 1000),
+        });
+      }
+      if (url.search)
+        reject(400, "renewal_request", "Unsupported approval query.");
+      sameOrigin(request);
+      const value = await data(request, [
+        "request_id",
+        "revision",
+        "installation_revision",
+        "confirmed",
+        "deny",
+      ]);
       if (
-        [...url.searchParams.keys()].some((key) => key !== "id") ||
-        url.searchParams.getAll("id").length !== 1
+        !isUUIDv4(value.request_id) ||
+        !Number.isSafeInteger(value.revision) ||
+        !Number.isSafeInteger(value.installation_revision) ||
+        value.confirmed !== true ||
+        (value.deny !== undefined && typeof value.deny !== "boolean")
       )
         reject(
           400,
           "renewal_request",
-          "Open the download approval link from AWS.",
+          "Review and confirm the current download request.",
         );
-      const id = url.searchParams.get("id");
-      if (!isUUIDv4(id))
-        reject(
-          400,
-          "renewal_request",
-          "Open the download approval link from AWS.",
-        );
-      const { saved, installation } = await service.preview(id, account);
-      return json(200, {
-        request_id: id,
-        revision: saved.version,
-        installation_revision: installation.version,
-        installation_id: installation.data.id,
-        release_id: saved.data.release,
-        version: installation.data.release!.version,
-        status: saved.data.status,
-        expires_at: Math.floor(saved.data.expires / 1000),
-      });
+      return json(
+        200,
+        await service.approve(
+          value.request_id,
+          value.revision as number,
+          value.installation_revision as number,
+          account,
+          value.deny === true,
+        ),
+      );
     }
-    if (url.search)
-      reject(400, "renewal_request", "Unsupported approval query.");
-    sameOrigin(request);
-    const value = await data(request, [
-      "request_id",
-      "revision",
-      "installation_revision",
-      "confirmed",
-      "deny",
-    ]);
-    if (
-      !isUUIDv4(value.request_id) ||
-      !Number.isSafeInteger(value.revision) ||
-      !Number.isSafeInteger(value.installation_revision) ||
-      value.confirmed !== true ||
-      (value.deny !== undefined && typeof value.deny !== "boolean")
-    )
+    if (request.method !== "POST" || url.search)
       reject(
         400,
         "renewal_request",
-        "Review and confirm the current download request.",
+        "Send a private download renewal request.",
       );
+    const value = await data(request, [
+      "request_id",
+      "installation_id",
+      "release_id",
+      "claim_digest",
+      "renewal_proof",
+      "claim_secret",
+    ]);
+    if (value.claim_secret !== undefined) {
+      if (
+        !isUUIDv4(value.request_id) ||
+        typeof value.claim_secret !== "string" ||
+        Object.keys(value).length !== 2
+      )
+        reject(400, "renewal_request", "Invalid private claim request.");
+      const result = await service.claim(value.request_id, value.claim_secret);
+      return json(result.status === "pending" ? 202 : 200, result);
+    }
     return json(
-      200,
-      await service.approve(
-        value.request_id,
-        value.revision as number,
-        value.installation_revision as number,
-        account,
-        value.deny === true,
-      ),
+      201,
+      await service.create(value, trustedClientAddress(request)),
     );
-  }
-  if (request.method !== "POST" || url.search)
-    reject(400, "renewal_request", "Send a private download renewal request.");
-  const value = await data(request, [
-    "request_id",
-    "installation_id",
-    "release_id",
-    "claim_digest",
-    "renewal_proof",
-    "claim_secret",
-  ]);
-  if (value.claim_secret !== undefined) {
-    if (
-      !isUUIDv4(value.request_id) ||
-      typeof value.claim_secret !== "string" ||
-      Object.keys(value).length !== 2
-    )
-      reject(400, "renewal_request", "Invalid private claim request.");
-    const result = await service.claim(value.request_id, value.claim_secret);
-    return json(result.status === "pending" ? 202 : 200, result);
-  }
-  return json(201, await service.create(value, trustedClientAddress(request)));
+  });
 }

@@ -1,4 +1,5 @@
 // ContactForm bundles this through contact.ts: keep it free of Node imports.
+import { licenseFailureDetails } from "./license-errors.ts";
 import { AccountError } from "./account.ts";
 import { readBoundedBody } from "./request-body.ts";
 import { requestOrigin } from "./request-origin.ts";
@@ -29,7 +30,7 @@ export function bad(): never {
 export type ErrorPolicy = {
   respond?: typeof json;
   // Fields added to an AccountError's code and message.
-  rejected(failure: AccountError, requestId: string): Record<string, unknown>;
+  rejected?(failure: AccountError, requestId: string): Record<string, unknown>;
   retryAfter?(failure: AccountError): number | undefined;
   // Log record and 503 body for any other failure.
   log(
@@ -43,21 +44,21 @@ export async function withErrorPolicy(
   policy: ErrorPolicy,
   run: () => Promise<Response>,
 ) {
-  const requestId = crypto.randomUUID();
   const respond = policy.respond ?? json;
   try {
     return await run();
   } catch (failure) {
+    const requestId = crypto.randomUUID();
     if (failure instanceof AccountError) {
       const retryAfter = policy.retryAfter
         ? policy.retryAfter(failure)
-        : failure.retryAfter;
+        : failure.retryAfter || undefined;
       return respond(
         failure.status,
         {
           error: failure.code,
           message: failure.message,
-          ...policy.rejected(failure, requestId),
+          ...policy.rejected?.(failure, requestId),
         },
         retryAfter === undefined ? {} : { "Retry-After": String(retryAfter) },
       );
@@ -71,6 +72,36 @@ export async function withErrorPolicy(
       policy.unavailableHeaders,
     );
   }
+}
+
+// Licensing and billing share the same public error contract and log event.
+export function serviceErrors(
+  operation: string | (() => string),
+  unavailable = {
+    error: "licensing_unavailable",
+    message:
+      "The licensing service is unavailable. Retry shortly; your previous connection and trial are retained.",
+  },
+): ErrorPolicy {
+  return {
+    rejected: (_failure, requestId) => ({ request_id: requestId }),
+    retryAfter(failure) {
+      if (failure.status !== 429) return;
+      const short =
+        operation === "claim" ||
+        failure.code === "connection_busy" ||
+        failure.code === "claim_limit";
+      return failure.retryAfter ?? (short ? 2 : 60);
+    },
+    log: (failure, requestId) => ({
+      event: "licensing_operation_failed",
+      operation: typeof operation === "string" ? operation : operation(),
+      request_id: requestId,
+      ...licenseFailureDetails(failure),
+    }),
+    unavailable: (requestId) => ({ ...unavailable, request_id: requestId }),
+    unavailableHeaders: { "Retry-After": "5" },
+  };
 }
 
 export const isJSONRequest = (request: Request) =>

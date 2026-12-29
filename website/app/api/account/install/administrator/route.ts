@@ -12,7 +12,6 @@ import { isGitHubUsername } from "../../../../../lib/identifiers";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 const lookupErrors: ErrorPolicy = {
-  rejected: () => ({}),
   log: (failure) => ({
     event: "installation_admin_lookup_failed",
     error_type: failure instanceof Error ? failure.name : "UnknownError",

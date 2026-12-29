@@ -87,16 +87,14 @@ function fields(value: Record<string, unknown>, allowed: string[]) {
 }
 // Unlike isGitHubUsername, this has always accepted consecutive hyphens.
 function username(value: unknown): string {
-  if (
-    typeof value !== "string" ||
-    !githubUsernamePattern.test(value.trim().replace(/^@/, ""))
-  )
+  const login = typeof value === "string" ? value.trim().replace(/^@/, "") : "";
+  if (!githubUsernamePattern.test(login))
     throw new AccountError(
       400,
       "github_username",
       "Enter a GitHub username, without a profile URL.",
     );
-  return value.trim().replace(/^@/, "");
+  return login;
 }
 function githubID(value: unknown): number {
   if (!Number.isSafeInteger(value) || (value as number) <= 0)

@@ -1,7 +1,7 @@
 import {
-  handleLicense,
   installationRelease,
   providerKey,
+  machineRequest,
 } from "./installation-fixture.ts";
 import {
   dynamoTable,
@@ -105,7 +105,7 @@ test(
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
-    const machine = (req: Request) => handleLicense(req, async () => service);
+    const machine = (req: Request) => machineRequest(req, service);
     const manage = (
       body?: unknown,
       who = account,
@@ -121,9 +121,7 @@ test(
             undefined,
             extra,
           ),
-          body === undefined ? "list" : "use",
-          service,
-          who,
+          async () => ({ service, account: who }),
         ),
       );
     const release = installationRelease();
@@ -219,7 +217,7 @@ test(
         200,
         JSON.stringify(await approved.clone().json()),
       );
-      const claim = await handleLicense(
+      const claim = await machine(
         new Request(
           origin + `/api/installation-links/${attempt.link_id}/claim`,
           {
@@ -227,7 +225,6 @@ test(
             headers: { authorization: `Bearer ${attempt.claim_secret}` },
           },
         ),
-        async () => service,
       );
       assert.equal(claim.status, 200);
       const key = (await claim.json()).installation_key;
@@ -277,9 +274,7 @@ test(
             installation_id: free.installation_id,
             confirmed: true,
           }),
-          "disconnect",
-          service,
-          account,
+          async () => ({ service, account }),
         ),
       );
       assert.equal(disconnected.status, 200);
@@ -660,9 +655,7 @@ test(
             revision: beforeActions.version,
             confirmed: true,
           }),
-          "remove",
-          service,
-          account,
+          async () => ({ service, account }),
         ),
       );
       assert.equal(removeRetired.status, 409);

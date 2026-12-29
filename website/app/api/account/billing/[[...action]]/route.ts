@@ -1,20 +1,20 @@
 import { AccountError } from "../../../../../lib/account";
 import { accountStore } from "../../../../../lib/account-store";
+import { serviceErrors, withErrorPolicy } from "../../../../../lib/http";
 import { requestOwner } from "../../../../../lib/api-auth";
 import { recordAccountAcquisition } from "../../../../../lib/server-analytics";
 import { stripeBillingService } from "../../../../../lib/stripe-aws";
 import {
-  billingAction,
-  billingBoundary,
   handleAccountBilling,
+  validateBillingRouteBoundary,
 } from "../../../../../lib/stripe-http";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 async function handle(request: Request) {
-  return billingBoundary("account_billing", async () => {
-    const action = billingAction(request);
+  return withErrorPolicy(serviceErrors("account_billing"), async () => {
+    const route = validateBillingRouteBoundary(request);
     const owner = await requestOwner();
     if (!owner) {
       throw new AccountError(
@@ -28,7 +28,7 @@ async function handle(request: Request) {
       stripeBillingService(),
       store.ownerAccount(owner),
     ]);
-    return handleAccountBilling(request, action, service, account, () =>
+    return handleAccountBilling(route, service, account, () =>
       recordAccountAcquisition(
         store,
         account.id,

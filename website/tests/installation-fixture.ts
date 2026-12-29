@@ -1,10 +1,4 @@
-import {
-  claimInstallationLink,
-  createInstallationLink,
-  readLicense,
-  reportInstallation,
-  startTrial,
-} from "../lib/license-http.ts";
+import { handleLicense } from "../lib/license-http.ts";
 import { scopes, type Licensing, type Link } from "../lib/licensing.ts";
 import type { AccountRecord } from "../lib/account.ts";
 import type {
@@ -70,20 +64,19 @@ export function providerKey(link: Link, secret: string) {
   };
 }
 
-// Dispatches like the App Router; route-boundaries.test.ts covers the real files.
-export function handleLicense(
-  request: Request,
-  load: () => Promise<Licensing>,
-): Promise<Response> {
+const actions = {
+  "/api/installation-links": "create_link",
+  "/api/license": "license",
+  "/api/license/installation": "installation",
+  "/api/license/trial-start": "trial_start",
+} as const;
+
+export function machineRequest(request: Request, service: Licensing) {
   const { pathname } = new URL(request.url);
   const link = pathname.match(/^\/api\/installation-links\/(.+)\/claim$/)?.[1];
-  if (link) return claimInstallationLink(request, load, link);
-  const handler = {
-    "/api/installation-links": createInstallationLink,
-    "/api/license": readLicense,
-    "/api/license/installation": reportInstallation,
-    "/api/license/trial-start": startTrial,
-  }[pathname];
-  if (!handler) throw new Error(`No licensing route for ${pathname}`);
-  return handler(request, load);
+  const action = link
+    ? { claim: link }
+    : actions[pathname as keyof typeof actions];
+  if (!action) throw new Error(`No licensing route for ${pathname}`);
+  return handleLicense(request, async () => service, action);
 }

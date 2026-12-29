@@ -1,7 +1,6 @@
 import {
   installationRelease,
   downloadFixture,
-  handleLicense,
 } from "./installation-fixture.ts";
 import {
   dynamoTable,
@@ -20,11 +19,14 @@ import { DynamoAccountStore } from "../lib/account-store.ts";
 import { handleInstallationDownload } from "../lib/installation-downloads.ts";
 import {
   handleInstallationStatus,
-  installationStatusBoundary,
   statusToken,
 } from "../lib/installation-status.ts";
 import { Licensing } from "../lib/licensing.ts";
-import { handleInstallationAccount, safely } from "../lib/license-http.ts";
+import {
+  handleInstallationAccount,
+  handleLicense,
+  safely,
+} from "../lib/license-http.ts";
 import { DownloadRenewals, renewalProof } from "../lib/download-renewal.ts";
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
@@ -148,33 +150,26 @@ finally:fixture.doCleanups()
     assert.equal(report.installation_id, winner.installation_id);
     assert.equal(report.stage, "setup_started");
     const send = (value: unknown = report, key = token) =>
-      installationStatusBoundary(() =>
-        handleInstallationStatus(
-          new Request(
-            "https://multiagentreviewer.com/api/installation-downloads/status",
-            {
-              method: "POST",
-              headers: {
-                authorization: `Bearer ${key}`,
-                "content-type": "application/json",
-              },
-              body: JSON.stringify(value),
+      handleInstallationStatus(
+        new Request(
+          "https://multiagentreviewer.com/api/installation-downloads/status",
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${key}`,
+              "content-type": "application/json",
             },
-          ),
-          store,
-          deps,
+            body: JSON.stringify(value),
+          },
         ),
+        async () => ({ store, deps }),
       );
     const get = () =>
-      installationStatusBoundary(() =>
-        handleInstallationStatus(
-          new Request(
-            `https://multiagentreviewer.com/api/account/installations/${winner.installation_id}/progress`,
-          ),
-          store,
-          deps,
-          winner.installation_id,
+      handleInstallationStatus(
+        new Request(
+          `https://multiagentreviewer.com/api/account/installations/${winner.installation_id}/progress`,
         ),
+        async () => ({ store, deps, id: winner.installation_id }),
       );
     assert.deepEqual(await (await get()).json(), {
       progress: null,
@@ -500,9 +495,7 @@ finally:fixture.doCleanups()
               }),
             },
           ),
-          "remove",
-          service,
-          who,
+          async () => ({ service, account: who }),
         ),
       );
     assert.equal((await remove(cleanupBefore.revision, outside)).status, 404);
@@ -568,6 +561,7 @@ finally:fixture.doCleanups()
         },
       ),
       async () => service,
+      { claim: link.link_id },
     );
     assert.equal(
       claimResult.status,
