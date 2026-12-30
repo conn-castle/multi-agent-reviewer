@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -510,7 +511,7 @@ func TestEarlyFailedReviewerIsNamedByConfiguredSelection(t *testing.T) {
 		reasoning  string
 	}{
 		{"configured provider row", "", func(s *reviewsettings.Settings) {
-			s.Instances[providerIndex(reviewer.Antigravity)].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: configured}
+			s.Instances[slices.Index(reviewsettings.Providers, reviewer.Antigravity)].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: configured}
 		}, "Antigravity · gemini-3.8-pro-high · high reasoning unavailable: could not finish because of a MAR setup problem — ask the operator to check the details and logs for this run.", configured.Model, configured.Reasoning},
 		{"configured labeled instance", "agy-fast", func(s *reviewsettings.Settings) {
 			s.Instances = []reviewsettings.Instance{

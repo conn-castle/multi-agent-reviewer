@@ -21,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 type fakeDynamo struct {
@@ -223,7 +224,7 @@ func TestDynamoConditionalWritesConsumeAndPagination(t *testing.T) {
 
 type fakeParameters struct {
 	mu                              sync.Mutex
-	values                          map[string]string
+	values                          testevidence.Parameters
 	put                             *ssm.PutParameterInput
 	gets, batches, writes, deletes  int
 	getErr, batchErr                error
@@ -262,25 +263,17 @@ func (p *fakeParameters) GetParameter(ctx context.Context, in *ssm.GetParameterI
 	return &ssm.GetParameterOutput{Parameter: param}, nil
 }
 
-func (p *fakeParameters) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+func (p *fakeParameters) GetParameters(ctx context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.batches++
 	if p.batchErr != nil {
 		return nil, p.batchErr
 	}
-	out := &ssm.GetParametersOutput{}
-	for _, name := range in.Names {
-		if v, ok := p.values[name]; ok {
-			out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(v)})
-		} else {
-			out.InvalidParameters = append(out.InvalidParameters, name)
-		}
-	}
-	return out, nil
+	return p.values.GetParameters(ctx, in)
 }
 
-func (p *fakeParameters) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+func (p *fakeParameters) PutParameter(ctx context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.put = in
@@ -293,16 +286,15 @@ func (p *fakeParameters) PutParameter(_ context.Context, in *ssm.PutParameterInp
 	}
 	maps.Copy(p.values, p.competingWrites)
 	p.competingWrites = nil
-	name := aws.ToString(in.Name)
-	if _, ok := p.values[name]; ok && !aws.ToBool(in.Overwrite) {
-		return nil, &ssmtypes.ParameterAlreadyExists{}
+	out, err := p.values.PutParameter(ctx, in)
+	if err != nil {
+		return nil, err
 	}
-	p.values[name] = aws.ToString(in.Value)
 	if p.loseWrite {
 		p.loseWrite = false
 		return nil, errors.New("write response was lost after saving")
 	}
-	return &ssm.PutParameterOutput{}, nil
+	return out, nil
 }
 
 func (p *fakeParameters) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {

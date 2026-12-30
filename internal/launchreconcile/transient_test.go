@@ -235,7 +235,7 @@ func TestHandleRawFailuresRemainErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store, event := fixture(t)
 			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID))
-			store.getErr[key] = tc.err
+			store.OnExists = failExistenceCheck(key, tc.err)
 			logs := captureReconcileLogs(t)
 			if _, err := invokeLambda(context.Background(), Reconciler{Store: store, ECR: fakeECR{}}, event); err == nil {
 				t.Fatal("storage failure succeeded")

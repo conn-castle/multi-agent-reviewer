@@ -215,10 +215,8 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 		return items
 	}
 	disableAll := func(d *reviewsettings.Document) {
-		for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
-			provider, r := fixtureReviewer.Provider, fixtureReviewer.Reviewer
-			r.Enabled = false
-			d.Defaults.Instances[providerIndex(provider)].Reviewer = r
+		for i := range d.Defaults.Instances {
+			d.Defaults.Instances[i].Reviewer.Enabled = false
 		}
 	}
 	unlistedMuse := func(d *reviewsettings.Document) {
@@ -286,10 +284,8 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 			d.Defaults.Instances[4].Reviewer = r
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
 		{name: "disabled other providers", configure: func(d *reviewsettings.Document) {
-			for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
-				p, r := fixtureReviewer.Provider, fixtureReviewer.Reviewer
-				r.Enabled = p == "grok"
-				d.Defaults.Instances[providerIndex(p)].Reviewer = r
+			for i, instance := range d.Defaults.Instances {
+				d.Defaults.Instances[i].Reviewer.Enabled = instance.Provider == "grok"
 			}
 		}, connected: []string{"codex", "grok"}, ready: true},
 		{name: "independent Claude stages need no Codex connection", configure: func(d *reviewsettings.Document) {
@@ -308,10 +304,8 @@ func TestWorkspaceReadinessRequiresEnabledReviewersAndStageAgents(t *testing.T) 
 			d.Repositories["1"] = reviewsettings.Override{Name: "acme/widget", ConsolidateFields: &reviewsettings.AgentSelectionOverride{Agent: &agent, Model: &model, Reasoning: &reasoning}}
 		}, connected: []string{"codex", "claude", "antigravity", "grok"}},
 		{name: "Codex required with reviewer disabled", configure: func(d *reviewsettings.Document) {
-			for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
-				p, r := fixtureReviewer.Provider, fixtureReviewer.Reviewer
-				r.Enabled = p == "grok"
-				d.Defaults.Instances[providerIndex(p)].Reviewer = r
+			for i, instance := range d.Defaults.Instances {
+				d.Defaults.Instances[i].Reviewer.Enabled = instance.Provider == "grok"
 			}
 		}, connected: []string{"grok"}},
 		{name: "duplicate instances and disabled Muse", configure: func(d *reviewsettings.Document) {

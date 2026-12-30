@@ -1,9 +1,7 @@
 package stage
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -13,6 +11,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
@@ -30,34 +29,6 @@ func (s putFailureStore) PutImmutable(ctx context.Context, bucket, key string, r
 		return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "req-1"})
 	}
 	return s.memStore.PutImmutable(ctx, bucket, key, r, size, sum, contentType)
-}
-
-// serviceFailureRecord installs the production logger, runs commit, and
-// returns the one service_failure record commit produced.
-func serviceFailureRecord(t *testing.T, commit func()) map[string]any {
-	t.Helper()
-	var buf bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(logctx.New(&buf, "report"))
-	defer slog.SetDefault(previous)
-	commit()
-	var found map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("log line is not JSON: %q", line)
-		}
-		if record["msg"] == "service_failure" {
-			if found != nil {
-				t.Fatalf("more than one service_failure: %s", buf.String())
-			}
-			found = record
-		}
-	}
-	if found == nil {
-		t.Fatalf("no service_failure record: %s", buf.String())
-	}
-	return found
 }
 
 // Commits outlive the caller's cancellation but not its correlation: a failed
@@ -124,7 +95,9 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 			// The caller's deadline has already ended: the commit still runs.
 			ctx, cancel := context.WithCancel(correlated())
 			cancel()
-			record := serviceFailureRecord(t, func() { tc.commit(ctx) })
+			logs := logctxtest.Capture(t, "report")
+			tc.commit(ctx)
+			record := logctxtest.OnlyRecord(t, logs.Bytes(), "service_failure")
 			if record["level"] != tc.level || record["aws_operation"] != "PutObject" || record["run_id"] != testRun || record["component"] != "report" || record["execution_arn"] != execution {
 				t.Fatalf("record lacks the caller's correlation or level: %v", record)
 			}
