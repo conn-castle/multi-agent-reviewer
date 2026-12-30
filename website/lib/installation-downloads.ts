@@ -39,14 +39,14 @@ export type DownloadAuthorization = {
   release: InstallationRelease;
   requestedAt: string;
   expiresAt: number;
+  selection?: import("./installation-selection.ts").InstallationSelection;
 };
 export function downloadGrant(
   account: AccountRecord,
   installation: string,
   use: AccountUse,
   release: InstallationRelease,
-  requestedMs: number,
-  expiryBaseMs = requestedMs,
+  now: number,
 ): DownloadAuthorization {
   return {
     account: account.id,
@@ -54,8 +54,8 @@ export function downloadGrant(
     installation,
     use,
     release,
-    requestedAt: new Date(requestedMs).toISOString(),
-    expiresAt: Math.floor(expiryBaseMs / 1000) + 8 * 3600,
+    requestedAt: new Date(now).toISOString(),
+    expiresAt: Math.floor(now / 1000) + 8 * 3600,
   };
 }
 export type DownloadDependencies = {
@@ -78,7 +78,7 @@ export type DownloadDependencies = {
   installation(id: string): Promise<Saved<Installation> | null>;
   save(
     hash: string,
-    authorization: DownloadAuthorization & Pick<Installation, "selection">,
+    authorization: DownloadAuthorization,
     existing?: Saved<Installation>,
   ): Promise<void>;
   load(hash: string): Promise<DownloadAuthorization | null>;
@@ -189,7 +189,7 @@ export async function handleInstallationDownload(
         "region",
       ]);
       const account = await deps.account(owner);
-      let selection: Installation["selection"];
+      let selection: DownloadAuthorization["selection"];
       if (
         value.admin_id !== undefined ||
         value.region !== undefined ||
@@ -344,13 +344,11 @@ export async function handleInstallationDownload(
       if (existing) selection = existing.data.selection;
       const token = randomBytes(32).toString("base64url");
       const installation = existing?.data.id ?? randomUUID();
-      // Launch samples the clock separately for the request and expiry.
       const grant = downloadGrant(
         account,
         installation,
         value.use as AccountUse,
         release,
-        deps.now(),
         deps.now(),
       );
       await deps.save(

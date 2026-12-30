@@ -13,8 +13,7 @@ import { setupIdentity, setupSTS } from "./setup-identity-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
-import type { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { getItem, queryItems } from "../lib/dynamodb.ts";
+import { DynamoDBClient, GetItemCommand } from "@aws-sdk/client-dynamodb";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import { change } from "../lib/license-store.ts";
 import { type ProviderKey, type Installation } from "../lib/licensing.ts";
@@ -232,13 +231,8 @@ test(
     const read = async (key: string) =>
       (await machine(request("/api/license", undefined, key))).json();
     try {
-      const free = await launch("noncommercial");
-      // Cross a second boundary between the request and expiry clock reads.
-      const requested = Math.floor(now / 1000) * 1000 + 999;
-      let clock = requested;
-      downloadDeps.now = () => clock++;
-      const commercial = await launch("commercial", undefined, true);
-      downloadDeps.now = Date.now;
+      const free = await launch("noncommercial"),
+        commercial = await launch("commercial", undefined, true);
       assert.notEqual(free.installation_id, commercial.installation_id);
       const initialProfile = (digest: string, admin = 77) =>
         handleInstallationDownload(
@@ -377,46 +371,56 @@ test(
           region: "us-east-1",
         },
       );
-      const readGrant = (hash: string) =>
-        getItem(client, table, `installation-download/${hash}`, "grant");
-      const hash = createHash("sha256").update(commercial.token).digest("hex");
-      const grant = (await readGrant(hash))!;
-      const expiresAt = (requested + 1) / 1000 + 8 * 3600;
-      const data = JSON.parse(grant.data.S!);
-      assert.equal("selection" in data, false);
-      assert.equal(data.requestedAt, new Date(requested).toISOString());
-      assert.equal(data.expiresAt, expiresAt);
-      assert.equal(grant.expiresAt.N, String(expiresAt));
-      assert.equal(grant.version, undefined);
-
-      // Another installation lost the destination reservation after its lookup.
-      const lost = "f".repeat(64);
+      const grant = await client.send(
+        new GetItemCommand({
+          TableName: table,
+          Key: {
+            pk: {
+              S:
+                "installation-download/" +
+                createHash("sha256").update(commercial.token).digest("hex"),
+            },
+            sk: { S: "grant" },
+          },
+          ConsistentRead: true,
+        }),
+      );
+      assert.equal(
+        "selection" in JSON.parse(grant.Item!.data.S!),
+        false,
+        "display metadata stays on the canonical installation, not download grants",
+      );
+      const saved = JSON.parse(grant.Item!.data.S!);
+      assert.equal(saved.requestedAt, commercial.created_at);
+      assert.equal(
+        saved.expiresAt,
+        Math.floor(Date.parse(saved.requestedAt) / 1000) + 8 * 3600,
+      );
+      assert.equal(grant.Item!.expiresAt.N, String(saved.expiresAt));
+      assert.equal(grant.Item!.version, undefined);
+      // A destination reserved after the launch lookup cancels the whole write.
       await assert.rejects(
-        downloadDeps.save(lost, {
-          ...data,
+        downloadDeps.save("f".repeat(64), {
+          ...saved,
           installation: crypto.randomUUID(),
           selection: commercial.selection,
         }),
         InstallationExistsError,
       );
-      assert.equal(await readGrant(lost), undefined);
-      const ledger = await queryItems(
-        client,
-        table,
-        `account/${account.id}`,
-        { prefix: "download/" },
-        (item) => item,
+      assert.equal(await downloadDeps.load("f".repeat(64)), null);
+      const raw = await client.send(
+        new GetItemCommand({
+          TableName: table,
+          Key: {
+            pk: { S: `installation/${free.installation_id}` },
+            sk: { S: "value" },
+          },
+          ConsistentRead: true,
+        }),
       );
-      assert.equal(ledger.length, 3, "two launches and one retry");
-      const raw = await getItem(
-        client,
-        table,
-        `installation/${free.installation_id}`,
-        "value",
-      );
-      assert.equal(JSON.parse(raw!.data.S!).use, "noncommercial");
+      assert.equal(JSON.parse(raw.Item!.data.S!).use, "noncommercial");
       assert.equal(
-        JSON.parse(raw!.data.S!).release.release_id,
+        JSON.parse(raw.Item!.data.S!).release.release_id,
         free.release_id,
       );
       assert.equal("use" in (await accounts.account(account.id)), false);

@@ -200,7 +200,7 @@ export function installationDownloads(): DownloadDependencies {
         grant,
         crypto.randomUUID(),
       );
-      const accountPk = ledger.pk;
+      const accountPk = `account/${grant.account}`;
       const membership = { installation: grant.installation };
       const create = (pk: string, sk: string, data: unknown) => ({
         Put: {
