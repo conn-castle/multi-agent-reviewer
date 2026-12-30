@@ -11,7 +11,7 @@ import {
   waitUntilAbsent,
 } from "./aws-cli.mjs";
 
-export function awsCLI(args, { region, profile } = {}) {
+function awsCLI(args, { region, profile } = {}) {
   return runAwsCLI(args, { region, profile, useTimeout: true });
 }
 
@@ -46,15 +46,6 @@ const { isNotFound, ignoreSyncNotFound } = createNotFoundHandlers([
   "StateMachineDoesNotExist",
   "ParameterNotFound",
 ]);
-
-async function ignoreMissing(fn, ...extraPatterns) {
-  try {
-    return await fn();
-  } catch (error) {
-    if (isNotFound(error, ...extraPatterns)) return null;
-    throw error;
-  }
-}
 
 export function parseCliArgs(argv = process.argv.slice(2)) {
   const { values } = parseArgs({
@@ -874,10 +865,6 @@ function isAwsAccessDenied(error) {
   return /AccessDeniedException/i.test(text);
 }
 
-function isKmsAccessDenied(error) {
-  return isAwsAccessDenied(error);
-}
-
 function isKmsInvalidKeyState(error) {
   if (!error) return false;
   if (error.awsCode && /^(NotFoundException|KMSInvalidStateException)$/i.test(error.awsCode)) {
@@ -885,10 +872,6 @@ function isKmsInvalidKeyState(error) {
   }
   const text = `${error.message ?? ""} ${error.stderr ?? ""}`;
   return /(NotFoundException|KMSInvalidStateException)/i.test(text);
-}
-
-function isKmsSkippableKeyError(error) {
-  return isKmsAccessDenied(error) || isKmsInvalidKeyState(error);
 }
 
 function isBackupNotFoundError(error) {
@@ -937,7 +920,7 @@ function listAllKmsResourceTags(call, keyRef) {
       if (isKmsInvalidKeyState(error)) {
         return { tags: null, accessDenied: false, notFoundOrInvalid: true };
       }
-      if (isKmsAccessDenied(error)) {
+      if (isAwsAccessDenied(error)) {
         return { tags: null, accessDenied: true, notFoundOrInvalid: false };
       }
       throw error;
@@ -1152,7 +1135,7 @@ function discoverLifecycleOrphans(call, lifecycleSnapshot) {
         /NotFoundException/i,
       );
     } catch (error) {
-      if (isKmsAccessDenied(error)) {
+      if (isAwsAccessDenied(error)) {
         seenKeyIds.add(normalized);
         return { meta: null, accessDenied: true };
       }
@@ -1221,7 +1204,7 @@ function discoverLifecycleOrphans(call, lifecycleSnapshot) {
       try {
         out = ignoreSyncNotFound(() => call(args));
       } catch (error) {
-        if (isKmsAccessDenied(error)) break;
+        if (isAwsAccessDenied(error)) break;
         throw error;
       }
       if (!out) break;
