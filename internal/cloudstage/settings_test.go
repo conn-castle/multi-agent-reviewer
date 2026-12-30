@@ -7,6 +7,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +41,7 @@ func TestConfiguredRunRetainsReviewerAndSeparateFindingsSelection(t *testing.T) 
 	}
 	d := reviewsettings.Empty()
 	d.Revision = 7
-	d.Defaults.Instances[providerIndex("codex")].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "review-model", Reasoning: "high"}}
+	d.Defaults.Instances[slices.Index(reviewsettings.Providers, "codex")].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "review-model", Reasoning: "high"}}
 	d.Defaults.Normalize = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
 	d.Defaults.Consolidate = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
 	snapshot, err := d.Resolve(1)
@@ -99,9 +100,8 @@ func TestConfiguredRunRetainsReviewerAndSeparateFindingsSelection(t *testing.T) 
 
 func TestHostedSelectionPreservesIndependentClaudeControls(t *testing.T) {
 	d := reviewsettings.Empty()
-	claude := d.Defaults.Instances[providerIndex("claude")].Reviewer
+	claude := &d.Defaults.Instances[slices.Index(reviewsettings.Providers, "claude")].Reviewer
 	claude.Model, claude.Reasoning, claude.ReviewIntensity = "opus", "high", "low"
-	d.Defaults.Instances[providerIndex("claude")].Reviewer = claude
 	snapshot, err := d.Resolve(42)
 	if err != nil {
 		t.Fatal(err)

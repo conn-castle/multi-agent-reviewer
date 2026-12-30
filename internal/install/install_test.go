@@ -1,7 +1,6 @@
 package install
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -23,7 +21,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cfnstack"
-	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -692,7 +691,7 @@ func routeDestination(t *testing.T, handler http.Handler) {
 	t.Cleanup(dst.Close)
 	host := strings.TrimPrefix(dst.URL, "http://")
 	previous := registryTransport
-	registryTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	registryTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host == ecrHost {
 			r = r.Clone(r.Context())
 			r.URL.Scheme, r.URL.Host, r.Host = "http", host, host
@@ -701,10 +700,6 @@ func routeDestination(t *testing.T, handler http.Handler) {
 	})
 	t.Cleanup(func() { registryTransport = previous })
 }
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // localRelease returns a bundle whose eight images are one linux/amd64 image
 // in a local registry, so Install can pass its image preflight offline.
@@ -739,34 +734,6 @@ func localRelease(t *testing.T) Bundle {
 	return b
 }
 
-func captureLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var logs bytes.Buffer
-	previous := slog.Default()
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	logctx.Start(&logs, "install")
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logs
-}
-
-func logRecords(t *testing.T, logs *bytes.Buffer, msg string) []map[string]any {
-	t.Helper()
-	var records []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-		var record map[string]any
-		if line == "" {
-			continue
-		}
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("non-JSON log line %q", line)
-		}
-		if record["msg"] == msg {
-			records = append(records, record)
-		}
-	}
-	return records
-}
-
 func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
 	uri := "123456789012.dkr.ecr.us-east-1.amazonaws.com/images"
 	for _, test := range []struct {
@@ -781,7 +748,7 @@ func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			b := localRelease(t)
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "install")
 			cloud := &fakeAWS{t: t, calls: map[string]int{}, assetOutputs: test.outputs, ecrToken: test.token}
 			useAWS(t, cloud)
 			err := BrowserPhase(context.Background(), b, Options{LambdaArchives: testArchives, Account: "123456789012", Region: "us-east-1"}, true)
@@ -798,7 +765,7 @@ func TestInstallStopsAfterPreflightBeforeUnsafeWrites(t *testing.T) {
 			if cloud.createdRelease != b.ID() {
 				t.Fatal("asset stack not tagged with the release identity")
 			}
-			statuses := logRecords(t, logs, "stack_status")
+			statuses := logctxtest.Records(t, logs.Bytes(), "stack_status")
 			if len(statuses) != 1 || statuses[0]["level"] != "DEBUG" || statuses[0]["stack"] != "MarAssets" || statuses[0]["status"] != "CREATE_COMPLETE" || statuses[0]["stack_id"] != "arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/1" || statuses[0]["release_id"] != b.ID() {
 				t.Fatalf("stack transition record: %v", statuses)
 			}
@@ -1224,7 +1191,7 @@ func TestCachedCompletionDeploysPreparedPrivatePinsWithExternalRegistryDisabled(
 				}
 			}
 			previous := registryTransport
-			registryTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			registryTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Host != ecrHost {
 					t.Errorf("cached completion accessed external registry %s", r.URL.Host)
 					return nil, errors.New("external registry disabled")

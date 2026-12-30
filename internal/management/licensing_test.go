@@ -18,15 +18,12 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func licenseTestParameters() *fakeParameters {
 	return &fakeParameters{private: true, values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://workspace123.lambda-url.us-east-1.on.aws/"}`}}
 }
-
-type licenseTestTransport func(*http.Request) (*http.Response, error)
-
-func (f licenseTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type licenseFixture struct {
 	*fixture
@@ -166,7 +163,7 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 	t.Cleanup(server.Close)
 	target, _ := url.Parse(server.URL)
 	previous := http.DefaultTransport
-	http.DefaultTransport = licenseTestTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Scheme+"://"+r.URL.Host != licensing.Origin {
 			return previous.RoundTrip(r)
 		}
@@ -1128,7 +1125,7 @@ func newEvaluatorTestEnv(t *testing.T, handler func(w http.ResponseWriter, r *ht
 	t.Cleanup(server.Close)
 	target, _ := url.Parse(server.URL)
 	previous := http.DefaultTransport
-	http.DefaultTransport = licenseTestTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Scheme+"://"+r.URL.Host != licensing.Origin {
 			return previous.RoundTrip(r)
 		}

@@ -7,12 +7,45 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-lambda-go/lambda"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
+
+// Capture installs a DEBUG process logger until test cleanup. Use only in
+// serial tests and read the buffer after logging has finished.
+func Capture(t *testing.T, component string, attrs ...any) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
+	logctx.Start(&logs, component, attrs...)
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &logs
+}
+
+// Records returns all records with the given message.
+func Records(t *testing.T, raw []byte, msg string) []map[string]any {
+	t.Helper()
+	if len(raw) == 0 {
+		return nil
+	}
+	return slices.DeleteFunc(Lines(t, raw), func(line map[string]any) bool { return line["msg"] != msg })
+}
+
+// OnlyRecord requires exactly one record with the given message.
+func OnlyRecord(t *testing.T, raw []byte, msg string) map[string]any {
+	t.Helper()
+	records := Records(t, raw, msg)
+	if len(records) != 1 {
+		t.Fatalf("want one %q record, got %d", msg, len(records))
+	}
+	return records[0]
+}
 
 func Lines(t *testing.T, raw []byte) []map[string]any {
 	t.Helper()

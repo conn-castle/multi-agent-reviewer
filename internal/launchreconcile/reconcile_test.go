@@ -10,11 +10,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
-	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +30,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -38,29 +38,8 @@ import (
 )
 
 type memoryStore struct {
-	artifactstest.Store
+	artifactstest.ProbedStore
 	getErr map[string]error
-	putErr error
-}
-
-func (s *memoryStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	if err := s.getErr[key]; err != nil {
-		return false, artifacts.ServiceFailure(context.Background(), "S3", "ListObjectsV2", key, err)
-	}
-	_, ok := s.Lookup(key)
-	return ok, nil
-}
-func (s *memoryStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
-	if s.putErr != nil {
-		return s.putErr
-	}
-	return s.Store.PutImmutable(ctx, bucket, key, body, size, sum, kind)
-}
-func (s *memoryStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if err := s.getErr[key]; err != nil {
-		return 0, "", err
-	}
-	return s.Store.GetExact(ctx, bucket, key, dest, max)
 }
 
 type fakeECR struct {
@@ -435,9 +414,7 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 		// the later selection_failed branch is unreachable from a stored run.
 		{name: "run manifest disables the reviewer", phase: "canonical_run", code: "run_manifest_invalid", detail: "Prepare result: run settings disable selected reviewer antigravity", mutate: func(store *memoryStore, event *Event) {
 			rewriteRun(t, store, event.RunID, func(run *prepare.Manifest) {
-				reviewer := run.Settings.Settings.Instances[providerIndex("antigravity")].Reviewer
-				reviewer.Enabled = false
-				run.Settings.Settings.Instances[providerIndex("antigravity")].Reviewer = reviewer
+				run.Settings.Settings.Instances[slices.Index(reviewsettings.Providers, "antigravity")].Reviewer.Enabled = false
 			})
 		}},
 		{name: "invalid existing evidence", phase: "launch_evidence_validation", code: "invalid_existing_evidence", detail: "existing launch evidence is invalid", mutate: func(store *memoryStore, event *Event) {
@@ -516,7 +493,8 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 func TestHandleRawLogsDiagnosticPersistenceFailureAndReturnsOriginalError(t *testing.T) {
 	store, event := fixture(t)
 	logs := captureReconcileLogs(t)
-	store.putErr = artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "diagnostic-target", &smithy.GenericAPIError{Code: "AccessDenied", Message: "secret-value"})
+	putErr := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "diagnostic-target", &smithy.GenericAPIError{Code: "AccessDenied", Message: "secret-value"})
+	store.OnPut = func(context.Context, string) error { return putErr }
 	raw, _ := json.Marshal(event)
 	_, err := (Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw(context.Background(), raw)
 	service, diagnosed := artifacts.ServiceDetails(err)
@@ -791,12 +769,7 @@ type capturedLogs struct{ buf *bytes.Buffer }
 // captureReconcileLogs installs the production slog JSON handler into a buffer.
 func captureReconcileLogs(t *testing.T) capturedLogs {
 	t.Helper()
-	var buf bytes.Buffer
-	previous := slog.Default()
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	logctx.Start(&buf, "launchreconcile")
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return capturedLogs{&buf}
+	return capturedLogs{logctxtest.Capture(t, "launchreconcile")}
 }
 
 func (l capturedLogs) raw() string { return l.buf.String() }
@@ -804,20 +777,7 @@ func (l capturedLogs) raw() string { return l.buf.String() }
 // one returns the single record with msg, failing on none or several.
 func (l capturedLogs) one(t *testing.T, msg string) map[string]any {
 	t.Helper()
-	var found []map[string]any
-	for _, line := range bytes.Split(bytes.TrimSpace(l.buf.Bytes()), []byte("\n")) {
-		var record map[string]any
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatalf("log line is not JSON: %s", line)
-		}
-		if record["msg"] == msg {
-			found = append(found, record)
-		}
-	}
-	if len(found) != 1 {
-		t.Fatalf("want one %s record, got %d: %s", msg, len(found), l.raw())
-	}
-	return found[0]
+	return logctxtest.OnlyRecord(t, l.buf.Bytes(), msg)
 }
 
 func assertFields(t *testing.T, record map[string]any, want map[string]any) {
@@ -1274,7 +1234,15 @@ func fixture(t *testing.T) (*memoryStore, Event) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &memoryStore{Store: artifactstest.Store{Objects: map[string][]byte{"runs/" + runID + "/" + artifacts.PrepareResultPath: testevidence.Preparation(t, raw, []byte("d"))}}, getErr: map[string]error{}}
+	store := &memoryStore{getErr: map[string]error{}}
+	store.Objects = map[string][]byte{"runs/" + runID + "/" + artifacts.PrepareResultPath: testevidence.Preparation(t, raw, []byte("d"))}
+	store.OnGetExact = func(_ context.Context, key string) error { return store.getErr[key] }
+	store.OnExists = func(ctx context.Context, key string) error {
+		if err := store.getErr[key]; err != nil {
+			return artifacts.ServiceFailure(ctx, "S3", "ListObjectsV2", key, err)
+		}
+		return nil
+	}
 	digest := "sha256:" + strings.Repeat("d", 64)
 	repoURI := "123456789012.dkr.ecr.us-east-1.amazonaws.com/mar-images"
 	task := "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id"

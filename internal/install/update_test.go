@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 var testNew = strings.Repeat("a", 64)
@@ -449,19 +450,19 @@ func TestFunctionURLAllowsOnlyProvenStableFunctionDependency(t *testing.T) {
 }
 
 func TestUpdateLogsPlanLifecycleWithCorrelation(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "install")
 	f := newUpdateCloud()
 	if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), testNew, true); err != nil {
 		t.Fatal(err)
 	}
 	changeSet := aws.ToString(f.plan.ChangeSetName)
 	for _, msg := range []string{"stack_update_planning", "stack_update_started"} {
-		records := logRecords(t, logs, msg)
+		records := logctxtest.Records(t, logs.Bytes(), msg)
 		if len(records) != 1 || records[0]["level"] != "INFO" || records[0]["stack"] != "MultiAgentReviewer" || records[0]["stack_id"] != "stack-identity" || records[0]["change_set"] != changeSet || records[0]["release_id"] != testNew {
 			t.Fatalf("%s record: %v", msg, records)
 		}
 	}
-	if statuses := logRecords(t, logs, "stack_status"); len(statuses) != 1 || statuses[0]["status"] != "UPDATE_COMPLETE" || statuses[0]["release_id"] != testNew {
+	if statuses := logctxtest.Records(t, logs.Bytes(), "stack_status"); len(statuses) != 1 || statuses[0]["status"] != "UPDATE_COMPLETE" || statuses[0]["release_id"] != testNew {
 		t.Fatalf("stack transition records: %v", statuses)
 	}
 }
@@ -486,7 +487,7 @@ func TestUpdateFailuresCarryReasonAndCorrelation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f := newUpdateCloud()
 			test.change(f)
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "install")
 			_, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), testNew, true)
 			var typed *Error
 			if !errors.As(err, &typed) || typed.Reason != test.reason || typed.StackID != "stack-identity" {
@@ -597,14 +598,14 @@ func TestBootstrapAdmissionRefusesInstalledOrForeignReleaseBeforeExecution(t *te
 
 // Stack ARNs can exceed Token's length; the apply receipt still names the stack.
 func TestStackApplyReceiptKeepsALongStackARN(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "install")
 	f := newUpdateCloud()
 	arn := "arn:aws:cloudformation:us-east-1:123456789012:stack/" + strings.Repeat("A", 100) + "/1c2fa620-982a-11e3-aff7-50e2416294e0"
 	f.stack.StackId = aws.String(arn)
 	if _, err := ensureStack(context.Background(), f.bootstrap(), updateInput(), testNew, true); err != nil {
 		t.Fatal(err)
 	}
-	receipts := logRecords(t, logs, "stack_apply_receipt")
+	receipts := logctxtest.Records(t, logs.Bytes(), "stack_apply_receipt")
 	if len(receipts) != 1 || receipts[0]["stack"] != arn || receipts[0]["change_set"] != "plan-identity" {
 		t.Fatalf("stack apply receipt: %v", receipts)
 	}

@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -236,7 +237,7 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 		{name: "key invalid", reason: "credentials_invalid", level: "ERROR", message: "private key is unusable", action: "GitHub connection diagnostics", params: &memoryParameters{values: map[string]string{PrivateKeyParameter: "not a key"}}, appID: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "githubonboarding")
 			status, err := Client{}.InstallationCheck(test.params, test.appID, 2)(context.Background())
 			if status.Disconnected != (test.reason == "setup_incomplete") {
 				t.Fatalf("unexpected disconnection state: %+v", status)
@@ -251,13 +252,13 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 			if test.reason == "credentials_unreadable" && strings.Contains(state.ReadinessAction(), "browser installation page") {
 				t.Fatal("retryable read failure told the operator to reconnect")
 			}
-			records := logRecords(t, logs, "github_readiness_failed")
+			records := logctxtest.Records(t, logs.Bytes(), "github_readiness_failed")
 			if len(records) != 1 || records[0]["level"] != test.level || records[0]["reason"] != test.reason || records[0]["app_id"] != float64(test.appID) || records[0]["installation_id"] != float64(2) {
 				t.Fatalf("readiness record: %v", records)
 			}
 			if test.reason == "credentials_unreadable" {
 				// The SDK failure is recorded once, at the readiness level.
-				service := logRecords(t, logs, "service_failure")
+				service := logctxtest.Records(t, logs.Bytes(), "service_failure")
 				if len(service) != 1 || service[0]["level"] != test.level || !strings.Contains(test.message, service[0]["error_code"].(string)) || records[0]["error_code"] != service[0]["error_code"] {
 					t.Fatalf("AWS failure records: readiness %v service %v", records[0], service)
 				}
@@ -319,7 +320,7 @@ func TestInstallationCheckLogsGitHubCallFailure(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	p := &memoryParameters{values: map[string]string{PrivateKeyParameter: private}}
 	check := Client{HTTP: server.Client(), APIURL: server.URL}.InstallationCheck(p, 1, 2)
 	_, err = check(context.Background())
@@ -331,7 +332,7 @@ func TestInstallationCheckLogsGitHubCallFailure(t *testing.T) {
 	if !errors.As(err, &state) || state.Operation != "create_installation_token" || state.HTTPStatus != 403 || state.GitHubRequestID != "BEEF:7" {
 		t.Fatalf("GitHub call identity: %#v", err)
 	}
-	records := logRecords(t, logs, "github_readiness_failed")
+	records := logctxtest.Records(t, logs.Bytes(), "github_readiness_failed")
 	if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != "github_rejected" || records[0]["github_operation"] != "create_installation_token" || records[0]["github_status"] != float64(403) || records[0]["github_request_id"] != "BEEF:7" {
 		t.Fatalf("GitHub readiness record: %v", records)
 	}
@@ -366,14 +367,14 @@ func TestInstallationCheckLogsGitHubWaitsAsWarnings(t *testing.T) {
 				w.Write([]byte(`{"message":"raw GitHub text"}`))
 			}))
 			defer server.Close()
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "githubonboarding")
 			p := &memoryParameters{values: map[string]string{PrivateKeyParameter: private}}
 			_, err := Client{HTTP: server.Client(), APIURL: server.URL}.InstallationCheck(p, 1, 2)(context.Background())
 			var state *Error
 			if !errors.As(err, &state) || state.Reason != test.reason || !strings.Contains(state.ReadinessAction(), test.action) || strings.Contains(err.Error(), "raw GitHub text") {
 				t.Fatalf("readiness state: %v", err)
 			}
-			records := logRecords(t, logs, "github_readiness_failed")
+			records := logctxtest.Records(t, logs.Bytes(), "github_readiness_failed")
 			if len(records) != 1 || records[0]["level"] != test.level || records[0]["reason"] != test.reason || records[0]["github_status"] != float64(test.status) || records[0]["github_operation"] != "read_installation" || records[0]["github_request_id"] != "BEEF:8" {
 				t.Fatalf("readiness record: %v", records)
 			}
@@ -426,7 +427,7 @@ func TestInstallationCheckLogsActionRequiredOwnerChoices(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "githubonboarding")
 			p := &memoryParameters{values: map[string]string{PrivateKeyParameter: private}}
 			status, err := (Client{HTTP: server.Client(), APIURL: server.URL}).InstallationCheck(p, 1, 2)(context.Background())
 			if err == nil {
@@ -435,7 +436,7 @@ func TestInstallationCheckLogsActionRequiredOwnerChoices(t *testing.T) {
 			if status.SettingsURL != installationURL || status.RecoveryURL() != test.settingsURL {
 				t.Fatalf("installation link: %q, recovery link: %q", status.SettingsURL, status.RecoveryURL())
 			}
-			records := logRecords(t, logs, "github_readiness_failed")
+			records := logctxtest.Records(t, logs.Bytes(), "github_readiness_failed")
 			if len(records) != 1 || records[0]["level"] != "ERROR" || records[0]["reason"] != test.reason {
 				t.Fatalf("readiness record: %v", records)
 			}

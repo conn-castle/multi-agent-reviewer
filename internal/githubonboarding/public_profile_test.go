@@ -14,12 +14,10 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
-
-type profileRoundTrip func(*http.Request) (*http.Response, error)
-
-func (f profileRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) {
 	now := time.Now().UTC()
@@ -46,7 +44,7 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 	var responseBody string
 	var readError error
 	starts := 0
-	http.DefaultTransport = profileRoundTrip(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
 		if r.URL.String() != "https://multiagentreviewer.com/api/installation-downloads/profile" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("d", 43) {
 			t.Fatalf("unscoped or unauthenticated lookup: %s", r.URL)
@@ -110,7 +108,7 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 		}
 	}
 	patch = map[string]any{}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	progress := p.values[SetupPrefix+"progress"]
 	for _, test := range []struct {
 		status int
@@ -132,7 +130,7 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 		if w.Code != 502 || strings.Contains(w.Body.String(), "private upstream detail") || p.values[SetupPrefix+"selection"] != "" || p.values[SetupPrefix+"progress"] != progress || starts != 0 {
 			t.Fatalf("unsafe vendor failure: %d %s", w.Code, w.Body.String())
 		}
-		records := logRecords(t, logs, "browser_setup_public_profile_failed")
+		records := logctxtest.Records(t, logs.Bytes(), "browser_setup_public_profile_failed")
 		if test.reason != "" {
 			if !strings.Contains(w.Body.String(), "temporarily unavailable. Retry shortly") || strings.Contains(w.Body.String(), "contact MAR support") || !strings.Contains(w.Body.String(), "Support reference: "+requestID) {
 				t.Fatalf("transient vendor failure has no correlated retry guidance: %s", w.Body.String())
@@ -157,7 +155,7 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 		} else if !strings.Contains(w.Body.String(), "invalid public profile; contact MAR support") || len(records) != 0 {
 			t.Fatalf("invalid success response no longer fails closed: %s", w.Body.String())
 		}
-		if strings.Contains(logs.String(), "private upstream detail") || len(logRecords(t, logs, "browser_setup_public_profile_unavailable")) != 0 {
+		if strings.Contains(logs.String(), "private upstream detail") || len(logctxtest.Records(t, logs.Bytes(), "browser_setup_public_profile_unavailable")) != 0 {
 			t.Fatalf("unexpected profile log: %s", logs)
 		}
 	}
@@ -226,7 +224,7 @@ func stubOrganizationProfile(t *testing.T, p *memoryParameters, release string, 
 	}
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
-	http.DefaultTransport = profileRoundTrip(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.String() != "https://multiagentreviewer.com/api/installation-downloads/profile" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("d", 43) {
 			t.Fatal("profile lookup did not use the scoped grant")
 		}
