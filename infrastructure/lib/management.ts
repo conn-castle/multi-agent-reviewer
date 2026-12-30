@@ -38,7 +38,7 @@ import {
   grantReadOnly,
   providerStage,
 } from "./tasks";
-import { WORKFLOW_RUNTIME, ecsTask } from "./workflow";
+import { WORKFLOW_RUNTIME, ecsTask, fargateRunTask } from "./workflow";
 
 interface ManagementProps {
   vpc: ec2.Vpc;
@@ -812,45 +812,23 @@ export function createManagement(
       Condition: `{% $states.input.provider = '${provider}' %}`,
       Next: state,
     });
+    const { Resource, Arguments } = fargateRunTask(
+      props.cluster,
+      props.vpc,
+      task,
+      props.modelSg,
+      {
+        MAR_CLOUD_REQUEST: "{% $string($states.input) %}",
+        MAR_EXECUTION_DEADLINE:
+          "{% $fromMillis($states.input.expires * 1000) %}",
+        MAR_LIFECYCLE_PARENT: "{% $states.context.Execution.Id %}",
+      },
+    );
     catalogStates[state] = {
       Type: "Task",
-      Resource: "arn:aws:states:::ecs:runTask.sync",
+      Resource,
       TimeoutSeconds: 600,
-      Arguments: {
-        Cluster: props.cluster.clusterArn,
-        TaskDefinition: task.definition.taskDefinitionArn,
-        Group: "{% $states.context.Execution.Id %}",
-        LaunchType: "FARGATE",
-        PlatformVersion: "LATEST",
-        NetworkConfiguration: {
-          AwsvpcConfiguration: {
-            Subnets: props.vpc.publicSubnets.map((subnet) => subnet.subnetId),
-            SecurityGroups: [props.modelSg.securityGroupId],
-            AssignPublicIp: "ENABLED",
-          },
-        },
-        Overrides: {
-          ContainerOverrides: [
-            {
-              Name: "host",
-              Environment: [
-                {
-                  Name: "MAR_CLOUD_REQUEST",
-                  Value: "{% $string($states.input) %}",
-                },
-                {
-                  Name: "MAR_EXECUTION_DEADLINE",
-                  Value: "{% $fromMillis($states.input.expires * 1000) %}",
-                },
-                {
-                  Name: "MAR_LIFECYCLE_PARENT",
-                  Value: "{% $states.context.Execution.Id %}",
-                },
-              ],
-            },
-          ],
-        },
-      },
+      Arguments,
       Catch: [
         {
           ErrorEquals: ["States.ALL"],
@@ -1162,7 +1140,6 @@ export function wireManagementOutputs(
       : {}),
     clusterName: props.cluster.clusterName,
     bucket: props.artifactBucketName,
-    claudeSetupTokenParameter: "/multi-agent-reviewer/claude/setup-token",
     authHandoffPrefix: "/multi-agent-reviewer/auth-handoff",
     auth: Object.fromEntries(
       Object.entries(props.authTasks).map(([provider, task]) => [

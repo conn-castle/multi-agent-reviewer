@@ -13,7 +13,13 @@ import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
-import { conditionalKeyPolicy } from "./iam";
+import {
+  BUCKET_LIFECYCLE_ACTION,
+  BUCKET_READ_ACTIONS,
+  BUCKET_UPDATE_ACTIONS,
+  VAULT_ACCESS_ACTIONS,
+  conditionalKeyPolicy,
+} from "./iam";
 import { GO_FUNCTION, LAMBDA_CODE_PREFIX, lambdaCodeKey } from "./lambda-code";
 import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
 import { parseFunctionUrlConcurrencyCap } from "./release";
@@ -1196,15 +1202,6 @@ export class LifecycleStack extends cdk.Stack {
       ],
     );
     allow(["sqs:*"], [arn("sqs", "MultiAgentReviewer-*")]);
-    // What CloudFormation needs to read and tag a vault that already exists.
-    const vaultAccess = [
-      "backup:DescribeBackupVault",
-      "backup:GetBackupVaultAccessPolicy",
-      "backup:GetBackupVaultNotifications",
-      "backup:ListTags",
-      "backup:TagResource",
-      "backup:UntagResource",
-    ];
     // The application's daily credentials backup plan, its vault, and the V2
     // pre-update vault created during two-release KMS retirement.
     allow(
@@ -1217,7 +1214,7 @@ export class LifecycleStack extends cdk.Stack {
         "backup:CreateBackupSelection",
         "backup:DeleteBackupSelection",
         "backup:CreateBackupVault",
-        ...vaultAccess,
+        ...VAULT_ACCESS_ACTIONS,
       ],
       [
         arn("backup", "backup-plan:*"),
@@ -1243,7 +1240,7 @@ export class LifecycleStack extends cdk.Stack {
     );
     // This stack's pre-update vault: the update functions use its name, which
     // CloudFormation reads from the vault whenever it updates them.
-    allow(vaultAccess, [activeVaultArn]);
+    allow(VAULT_ACCESS_ACTIONS, [activeVaultArn]);
     // CloudFormation's AWS::Backup::BackupVault and DynamoDB Table handlers also need these.
     // backup-storage actions have no resource-level form. Key use is allowed
     // only through AWS Backup and DynamoDB; reading key metadata is not conditioned, as in
@@ -1299,27 +1296,11 @@ export class LifecycleStack extends cdk.Stack {
     );
     allow(
       [
-        "s3:GetBucket*",
-        // CFN's read handler discovers metadata, including absent settings.
-        "s3:GetAccelerateConfiguration",
-        "s3:GetLifecycleConfiguration",
-        "s3:GetAnalyticsConfiguration",
-        "s3:GetEncryptionConfiguration",
-        "s3:GetInventoryConfiguration",
-        "s3:GetMetricsConfiguration",
-        "s3:GetReplicationConfiguration",
-        "s3:GetIntelligentTieringConfiguration",
-        "s3:ListTagsForResource",
-        "s3:ListBucket",
+        ...BUCKET_READ_ACTIONS,
         "s3:PutBucketPolicy",
         "s3:DeleteBucketPolicy",
-        "s3:PutBucketTagging",
-        "s3:TagResource",
-        "s3:UntagResource",
-        "s3:PutBucketVersioning",
-        "s3:PutEncryptionConfiguration",
-        "s3:PutBucketNotification",
-        "s3:PutLifecycleConfiguration",
+        ...BUCKET_UPDATE_ACTIONS,
+        BUCKET_LIFECYCLE_ACTION,
       ],
       [cache.bucketArn],
     );

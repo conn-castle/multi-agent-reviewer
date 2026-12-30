@@ -6,8 +6,8 @@ import { synthRelease } from "./synth";
 // the IAM grants for Prepare, Review, Normalize, Consolidate, and Publish results.
 // Regenerate them only for an intended change outside the recorder.
 const baseline = {
-  default: "ab0707ee47a35c0dca15cf4fd39c9cdcb2d911cc5c9245bd96d11ad564feb977",
-  canary: "e1703c808dabbb6b0446da7330c81f157bc381dfff8e1e5eefeeeadd9c2a1e60",
+  default: "d1476e7533e4fe2f71fa6ccd4c3aaa7ff1ee4f23a956cf3e44d1cbe10e403b15",
+  canary: "214a58cc36e00c9fc4d7bc709483d1b8ab5094a58aa266946e16dd3ffde41ea7",
 };
 
 test.each([false, true])(
