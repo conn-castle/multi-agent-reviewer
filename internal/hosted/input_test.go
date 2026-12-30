@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -22,7 +21,7 @@ import (
 )
 
 func TestEncodeExecutionRetainsCompactSchedule(t *testing.T) {
-	store := &recordingStore{}
+	store := &artifactstest.Store{}
 	first, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"})
 	if err != nil {
 		t.Fatal(err)
@@ -53,16 +52,6 @@ func TestEncodeExecutionRetainsCompactSchedule(t *testing.T) {
 	if bytes.Contains(raw1, []byte(`"path"`)) {
 		t.Fatal("fixed-name input repeats its path")
 	}
-}
-
-type recordingStore struct {
-	artifactstest.Store
-	puts int
-}
-
-func (s *recordingStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
-	s.puts++
-	return s.Store.PutImmutable(ctx, bucket, key, body, size, sum, kind)
 }
 
 // The Map merges one typed result per reviewer into the execution state, and
@@ -98,16 +87,18 @@ func TestAdmittedRosterFitsWorkflowStateAfterWorstCaseResults(t *testing.T) {
 	}
 	stale := roster(reviewsettings.MaxEnabledReviewers)
 	stale.Settings = &over
-	rejected := &recordingStore{}
+	rejected := &artifactstest.Store{}
+	puts := 0
+	rejected.OnPut = func(context.Context, string) error { puts++; return nil }
 	_, err := EncodeExecution(context.Background(), stale, rejected)
 	if !errors.Is(err, reviewsettings.ErrTooManyReviewers) || failure.Message(err) != "11 reviewers are enabled, but at most 10 reviewers can be enabled per repository; disable or remove reviewers in review settings" {
 		t.Fatalf("over-limit roster error = %v", err)
 	}
-	if rejected.puts != 0 || len(rejected.Objects) != 0 {
-		t.Fatalf("over-limit roster touched storage: puts=%d", rejected.puts)
+	if puts != 0 || len(rejected.Objects) != 0 {
+		t.Fatalf("over-limit roster touched storage: puts=%d", puts)
 	}
 	low := reviewsettings.MaxEnabledReviewers
-	raw, err := EncodeExecution(context.Background(), roster(low), &recordingStore{})
+	raw, err := EncodeExecution(context.Background(), roster(low), &artifactstest.Store{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,12 +140,14 @@ func TestEncodeExecutionRejectsScheduleOverStateQuotaBeforeStoring(t *testing.T)
 	for i := len(input.Providers); i < 1500; i++ {
 		input.Providers = append(input.Providers, cloudstage.ProviderWork{ReviewerID: fmt.Sprintf("r%063d", i), Provider: "antigravity", ProviderAttemptID: "abcdefghijklmnop"})
 	}
-	store := &recordingStore{}
+	store := &artifactstest.Store{}
+	puts := 0
+	store.OnPut = func(context.Context, string) error { puts++; return nil }
 	if _, err := EncodeExecution(context.Background(), input, store); failure.Message(err) != "reviewer schedule exceeds the Step Functions input payload quota; no reviewers were started" {
 		t.Fatalf("oversized schedule error = %v", err)
 	}
-	if store.puts != 0 || len(store.Objects) != 0 {
-		t.Fatalf("oversized schedule was frozen before rejection: puts=%d", store.puts)
+	if puts != 0 || len(store.Objects) != 0 {
+		t.Fatalf("oversized schedule was frozen before rejection: puts=%d", puts)
 	}
 }
 
@@ -194,22 +187,10 @@ func TestStoredInputStorageFailuresNameTheStepAndKeepServiceDetails(t *testing.T
 		t.Fatal(err)
 	}
 	putDenied := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/x", &smithy.GenericAPIError{Code: "AccessDenied", Message: "raw-service-text"})
-	_, err = EncodeExecution(context.Background(), input, &failingStore{putErr: putDenied})
+	_, err = EncodeExecution(context.Background(), input, &artifactstest.Store{OnPut: func(context.Context, string) error { return putDenied }})
 	if details, ok := artifacts.ServiceDetails(err); failure.Message(err) != "execution input could not be stored" || !ok || details.Operation != "PutObject" {
 		t.Fatalf("store failure = %v", err)
 	}
-}
-
-type failingStore struct {
-	recordingStore
-	putErr error
-}
-
-func (s *failingStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sha, contentType string) error {
-	if s.putErr != nil {
-		return s.putErr
-	}
-	return s.recordingStore.PutImmutable(ctx, bucket, key, body, size, sha, contentType)
 }
 
 func TestEncodeExecutionReportsImmutableWriteConflicts(t *testing.T) {
@@ -219,7 +200,7 @@ func TestEncodeExecutionReportsImmutableWriteConflicts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body, err := EncodeExecution(t.Context(), input, &failingStore{putErr: conflict})
+			body, err := EncodeExecution(t.Context(), input, &artifactstest.Store{OnPut: func(context.Context, string) error { return conflict }})
 			if body != nil || !errors.Is(err, conflict) || failure.Message(err) != "execution input could not be stored" {
 				t.Fatalf("body=%q, error=%v", body, err)
 			}

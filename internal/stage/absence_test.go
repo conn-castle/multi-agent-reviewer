@@ -7,6 +7,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"io"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -160,8 +161,8 @@ func TestConditionedListingStillRecordsNormalizationLaunchFailure(t *testing.T) 
 // configured selection for that reviewer, never a guessed default.
 func TestUnresolvedAttemptPublishesConfiguredSelection(t *testing.T) {
 	d := reviewsettings.Empty()
-	d.Defaults.Instances[providerIndex(reviewer.Codex)].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "codex-configured", Reasoning: "medium"}}
-	d.Defaults.Instances[providerIndex(reviewer.Claude)].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "claude-configured", Reasoning: "high", ReviewIntensity: "low"}}
+	d.Defaults.Instances[slices.Index(reviewsettings.Providers, reviewer.Codex)].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "codex-configured", Reasoning: "medium"}}
+	d.Defaults.Instances[slices.Index(reviewsettings.Providers, reviewer.Claude)].Reviewer = reviewsettings.Reviewer{Enabled: true, Selection: reviewsettings.Selection{Model: "claude-configured", Reasoning: "high", ReviewIntensity: "low"}}
 	snapshot, err := d.Resolve(1)
 	if err != nil {
 		t.Fatal(err)

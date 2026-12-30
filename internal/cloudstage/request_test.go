@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -75,9 +76,7 @@ func TestDecodePrepareRejectsDisabledAndUnknownReviewers(t *testing.T) {
 		t.Fatal(err)
 	}
 	disabled := snapshot()
-	value := disabled.Settings.Instances[providerIndex("codex")].Reviewer
-	value.Enabled = false
-	disabled.Settings.Instances[providerIndex("codex")].Reviewer = value
+	disabled.Settings.Instances[slices.Index(reviewsettings.Providers, "codex")].Reviewer.Enabled = false
 	_, err := DecodePrepare(encode([]ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, &disabled))
 	if err == nil || err.Error() != "selected reviewer codex is disabled" {
 		t.Fatalf("disabled reviewer: %v", err)

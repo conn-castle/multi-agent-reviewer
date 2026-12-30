@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
@@ -367,35 +366,6 @@ func TestExactResultAllowsMetadataAndReadOnlyIssues(t *testing.T) {
 	}
 }
 
-// captureLogs installs the production JSON handler into a buffer.
-func captureLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var logs bytes.Buffer
-	previous := slog.Default()
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	logctx.Start(&logs, "githubonboarding")
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logs
-}
-
-func logRecords(t *testing.T, logs *bytes.Buffer, msg string) []map[string]any {
-	t.Helper()
-	var records []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-		if line == "" {
-			continue
-		}
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("non-JSON log line %q", line)
-		}
-		if record["msg"] == msg {
-			records = append(records, record)
-		}
-	}
-	return records
-}
-
 // onlyRecord returns the single msg record and checks it never carries the
 // onboarding state (which authorizes the setup link) or the creation code.
 func onlyRecord(t *testing.T, logs *bytes.Buffer, msg, state string) map[string]any {
@@ -403,17 +373,13 @@ func onlyRecord(t *testing.T, logs *bytes.Buffer, msg, state string) map[string]
 	if strings.Contains(logs.String(), state) || strings.Contains(logs.String(), "one-time") {
 		t.Fatalf("log exposed onboarding state or code: %s", logs.String())
 	}
-	records := logRecords(t, logs, msg)
-	if len(records) != 1 {
-		t.Fatalf("want one %s record, got %v", msg, records)
-	}
-	return records[0]
+	return logctxtest.OnlyRecord(t, logs.Bytes(), msg)
 }
 
 func TestCallbackConversionFailureIsLoggedAndStoresNothing(t *testing.T) {
 	h, p, g, state, _ := fixture(t)
 	g.err = &Error{Reason: "github_rejected", Message: "GitHub conversion rejected (HTTP 422, convert_manifest, request ABCD:1234)", Operation: "convert_manifest", HTTPStatus: 422, GitHubRequestID: "ABCD:1234"}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/manifest/callback?state="+state+"&code=one-time", nil))
 	if w.Code != http.StatusBadGateway || p.values[path(state, "result")] != "" {
@@ -428,7 +394,7 @@ func TestCallbackConversionFailureIsLoggedAndStoresNothing(t *testing.T) {
 func TestCallbackResultStoreFailureRendersRecoveryAndLogs(t *testing.T) {
 	h, p, _, state, _ := fixture(t)
 	p.failPut = map[string]string{path(state, "result"): "ThrottlingException"}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/manifest/callback?state="+state+"&code=one-time", nil))
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "App created but setup needs recovery") || p.failedPuts != 3 {
@@ -449,7 +415,7 @@ func TestCallbackResultStoreFailureRendersRecoveryAndLogs(t *testing.T) {
 func TestCallbackCompleteMarkerFailureKeepsCredentialsAndLogs(t *testing.T) {
 	h, p, _, state, _ := fixture(t)
 	p.failPut = map[string]string{path(state, "complete"): "AccessDeniedException"}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/manifest/callback?state="+state+"&code=one-time", nil))
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "setup confirmation delayed") || p.values[path(state, "result")] == "" {
@@ -466,7 +432,7 @@ func TestSetupRecordsSwallowedCompleteMarkerFailure(t *testing.T) {
 	stored, _ := json.Marshal(g.result)
 	p.values[path(state, "result")] = string(stored)
 	p.failPut = map[string]string{path(state, "complete"): "ThrottlingException"}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Preparing your GitHub connection.") {
@@ -483,7 +449,7 @@ func TestHandlerStillRejectsExpiredRequestWithStoredResult(t *testing.T) {
 	stored, _ := json.Marshal(g.result)
 	p.values[path(state, "result")] = string(stored)
 	h.Now = func() time.Time { return time.Date(2026, 9, 9, 13, 0, 0, 0, time.UTC) }
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
 	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/setup" {
@@ -498,7 +464,7 @@ func TestHandlerStillRejectsExpiredRequestWithStoredResult(t *testing.T) {
 func TestRequestReadFailureIsRetryableNotExpired(t *testing.T) {
 	h, p, _, state, _ := fixture(t)
 	p.failGet = map[string]string{path(state, "request"): "AccessDeniedException"}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
 	if w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), "expired") {
@@ -512,7 +478,7 @@ func TestRequestReadFailureIsRetryableNotExpired(t *testing.T) {
 
 func TestInvalidStateIsLoggedWithoutState(t *testing.T) {
 	h, _, _, _, _ := fixture(t)
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state=short-secret", nil))
 	if w.Code != http.StatusBadRequest {
@@ -533,7 +499,7 @@ func (f *failingWriter) Write([]byte) (int, error) { return 0, errors.New("clien
 func TestRenderFailureIsLogged(t *testing.T) {
 	h, p, _, state, _ := fixture(t)
 	p.values[path(state, "complete")] = "mar-test"
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	h.ServeHTTP(&failingWriter{header: http.Header{}}, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
 	record := onlyRecord(t, logs, "github_onboarding_failed", state)
 	if record["level"] != "ERROR" || record["reason"] != "render_failed" || record["response_status"] != float64(200) {
@@ -590,7 +556,7 @@ func TestSetupSendsFailedAttemptToBrowserRecovery(t *testing.T) {
 		h, p, _, state, _ := fixture(t)
 		p.values[path(state, "complete")] = "mar-test"
 		p.values[path(state, "failed")] = marker
-		logs := captureLogs(t)
+		logs := logctxtest.Capture(t, "githubonboarding")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
 		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/setup" || strings.Contains(w.Body.String(), "installations/new") {

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -62,16 +63,12 @@ func fixtureRunWithID(t *testing.T, runID string, providers ...string) (*memStor
 	}
 	var selected []ProviderWork
 	d := reviewsettings.Empty()
-	for _, fixtureReviewer := range d.Defaults.ReviewerInstances() {
-		name, item := fixtureReviewer.Provider, fixtureReviewer.Reviewer
-		item.Enabled = false
-		d.Defaults.Instances[providerIndex(name)].Reviewer = item
+	for i := range d.Defaults.Instances {
+		d.Defaults.Instances[i].Reviewer.Enabled = false
 	}
 	for i, provider := range providers {
 		selected = append(selected, ProviderWork{Provider: provider, ReviewerID: provider, ProviderAttemptID: provider + strings.Repeat("0", 15-len(provider)) + string(rune('1'+i))})
-		item := d.Defaults.Instances[providerIndex(provider)].Reviewer
-		item.Enabled = true
-		d.Defaults.Instances[providerIndex(provider)].Reviewer = item
+		d.Defaults.Instances[slices.Index(reviewsettings.Providers, provider)].Reviewer.Enabled = true
 	}
 	d.Defaults.Normalize = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
 	d.Defaults.Consolidate = &reviewsettings.AgentSelection{Agent: "codex", Selection: reviewsettings.Selection{Model: "synthesis-model", Reasoning: "medium"}}
