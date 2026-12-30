@@ -144,6 +144,28 @@ func TestReplayPendingAndPoisonRequestsDoNotStarveOtherPRsAndManualSurvives(t *t
 func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(t *testing.T) {
 	store, api := localStore(t)
 	ctx := context.Background()
+	queue := "arn:aws:sqs:us-east-1:111122223333:status.fifo"
+	dlq := queue + "-dlq"
+	t.Setenv("MAR_STATUS_QUEUE_ARN", queue)
+	t.Setenv("MAR_STATUS_DLQ_ARN", dlq)
+	deliver := func(table, source, id string) error {
+		wrapped := maintenance.WrapWriter(func(context.Context, json.RawMessage) error {
+			t.Error("retained status reached the writer")
+			return nil
+		}, syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), table)
+		batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: id, EventSource: "aws:sqs", EventSourceARN: source, Body: `{"version":1,"kind":"refresh","event_id":"event","event":{"execution_arn":"execution"}}`, Attributes: map[string]string{"MessageGroupId": "review-status", "SentTimestamp": "100" + id}}}}
+		_, e := wrapped.Invoke(lambdacontext.NewContext(ctx, &lambdacontext.LambdaContext{AwsRequestID: "deliver-" + id}), mustJSON(batch))
+		return e
+	}
+	// With writers open the DLQ is still retained; a failed save is not acknowledged.
+	for _, failed := range []error{deliver(store.Table, dlq, ""), deliver(store.Table+"-missing", dlq, "0")} {
+		if !errors.Is(failed, maintenance.ErrStatusUnavailable) {
+			t.Fatalf("unretained DLQ delivery was acknowledged: %v", failed)
+		}
+	}
+	if e := deliver(store.Table, dlq, "0"); e != nil {
+		t.Fatal(e)
+	}
 	before, _ := store.Read(ctx)
 	after := before
 	after.AdmissionOpen = false
@@ -151,23 +173,13 @@ func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(
 	if e := store.Save(ctx, before, after); e != nil {
 		t.Fatal(e)
 	}
-	queue := "arn:aws:sqs:us-east-1:111122223333:status.fifo"
-	dlq := queue + "-dlq"
-	t.Setenv("MAR_STATUS_QUEUE_ARN", queue)
-	t.Setenv("MAR_STATUS_DLQ_ARN", dlq)
-	wrapped := maintenance.WrapWriter(func(context.Context, json.RawMessage) error {
-		t.Error("paused status writer ran before reopen")
-		return nil
-	}, syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), store.Table)
 	for n, source := range []string{queue, dlq} {
-		batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: fmt.Sprint(n), EventSource: "aws:sqs", EventSourceARN: source, Body: `{"version":1,"kind":"refresh","event_id":"event","event":{"execution_arn":"execution"}}`, Attributes: map[string]string{"MessageGroupId": "review-status", "SentTimestamp": fmt.Sprint(1000 + n)}}}}
-		invoke := lambdacontext.NewContext(ctx, &lambdacontext.LambdaContext{AwsRequestID: fmt.Sprint(n)})
-		if _, e := wrapped.Invoke(invoke, mustJSON(batch)); e != nil {
+		if e := deliver(store.Table, source, fmt.Sprint(n+1)); e != nil {
 			t.Fatal(e)
 		}
 	}
 	rows, e := store.query(ctx, "status/")
-	if e != nil || len(rows) != 2 {
+	if e != nil || len(rows) != 3 {
 		t.Fatalf("acknowledged messages have no durable storage: %d %v", len(rows), e)
 	}
 	for _, row := range rows {
@@ -204,7 +216,7 @@ func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(
 		t.Fatal(e)
 	}
 	rows, e = store.query(ctx, "status/")
-	if e != nil || len(rows) != 0 || invoked.Load() != 2 {
+	if e != nil || len(rows) != 0 || invoked.Load() != 3 {
 		t.Fatalf("retained status was not replayed: rows=%d invokes=%d %v", len(rows), invoked.Load(), e)
 	}
 }
