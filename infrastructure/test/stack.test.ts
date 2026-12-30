@@ -137,7 +137,9 @@ test("review task starts refresh canonical Checks across every stage without tas
   });
 
   const commands = new Set<string>();
-  for (const machine of Object.values(machinesOf(template))) {
+  for (const machine of Object.values(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  )) {
     const definition = JSON.parse(binding(machine.Properties.DefinitionString));
     walkStates(definition, (_name, state) => {
       if (state.Resource !== "arn:aws:states:::ecs:runTask.sync") return;
@@ -150,7 +152,7 @@ test("review task starts refresh canonical Checks across every stage without tas
       commands.add(JSON.stringify(args.TaskDefinition));
     });
   }
-  const tasks = tasksOf(template);
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
   for (const prefix of [
     "PrepareTask",
     "ExtractTask",
@@ -356,7 +358,9 @@ test("release task images and Lambda packages are pinned by parameter, never by 
     );
     seen.add(parameter);
   };
-  for (const [, task] of Object.entries(tasksOf(template))) {
+  for (const [, task] of Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  )) {
     for (const container of task.Properties.ContainerDefinitions) {
       assertDigest(container.Image);
     }
@@ -385,7 +389,9 @@ test("release task images and Lambda packages are pinned by parameter, never by 
       ).toBe(true);
     }
   }
-  const functions = Object.values(functionsOf(template));
+  const functions = Object.values(
+    template.findResources("AWS::Lambda::Function"),
+  );
   expect(functions).toHaveLength(12);
   const packages = new Set<string>();
   for (const { Properties: fn } of functions) {
@@ -527,7 +533,9 @@ function completionBindings(
 test("completion broker environments fit Lambda's 4 KB configuration limit", () => {
   for (const canary of [false, true]) {
     const template = releaseTemplate(canary);
-    const functions = Object.values(functionsOf(template)).filter((fn) =>
+    const functions = Object.values(
+      template.findResources("AWS::Lambda::Function"),
+    ).filter((fn) =>
       ["ecs-completion", "ecs-stopped"].includes(
         fn.Properties.Environment.Variables.MAR_HANDLER_MODE,
       ),
@@ -579,7 +587,7 @@ test("completion broker environments fit Lambda's 4 KB configuration limit", () 
 });
 
 function machineDefinitions(template: Template): string[] {
-  const machines = machinesOf(template);
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
   return Object.values(machines).map((resource) =>
     flatten(
       (
@@ -668,23 +676,17 @@ function taskRoleId(resource: Record<string, unknown>): string {
   return arn["Fn::GetAtt"][0];
 }
 
-const tasksOf = (template: Template) =>
-  template.findResources("AWS::ECS::TaskDefinition");
-const functionsOf = (template: Template) =>
-  template.findResources("AWS::Lambda::Function");
-const machinesOf = (template: Template) =>
-  template.findResources("AWS::StepFunctions::StateMachine");
 function byPrefix(resources: Record<string, any>, prefix: string) {
   const entry = Object.entries(resources).find(([id]) => id.startsWith(prefix));
   if (!entry) throw new Error("Missing resource " + prefix);
   return entry[1];
 }
 const taskFor = (template: Template, prefix: string) =>
-  byPrefix(tasksOf(template), prefix);
+  byPrefix(template.findResources("AWS::ECS::TaskDefinition"), prefix);
 function lambdaEntry(template: Template, name: string) {
-  const entry = Object.entries(functionsOf(template)).find(
-    ([id]) => id.slice(0, -8) === name && /[0-9A-F]{8}$/.test(id),
-  );
+  const entry = Object.entries(
+    template.findResources("AWS::Lambda::Function"),
+  ).find(([id]) => id.slice(0, -8) === name && /[0-9A-F]{8}$/.test(id));
   if (!entry) throw new Error("Missing Lambda " + name);
   return entry;
 }
@@ -750,7 +752,7 @@ test("webhook scales to zero and durably accepts requests for replay", () => {
     "runs/*/execution-input.json",
   ]);
   template.resourceCountIs("AWS::Lambda::Alias", 0);
-  const functions = functionsOf(template);
+  const functions = template.findResources("AWS::Lambda::Function");
   const logicalId = (prefix: string, type: string) =>
     Object.entries(template.findResources(type)).find(([id]) =>
       id.startsWith(prefix),
@@ -1008,9 +1010,9 @@ test.each(providerNames)(
     expect(task.Resource).toBe("arn:aws:states:::ecs:runTask.sync");
     expect(task.TimeoutSeconds).toBe(1200);
     expect(task.Retry).toBeUndefined();
-    const machine = Object.entries(machinesOf(template)).find(([id]) =>
-      id.startsWith(`${provider}Connection`),
-    )![1];
+    const machine = Object.entries(
+      template.findResources("AWS::StepFunctions::StateMachine"),
+    ).find(([id]) => id.startsWith(`${provider}Connection`))![1];
     const rawDefinition = JSON.stringify(machine.Properties.DefinitionString);
     expect(rawDefinition).toContain(`${provider}AuthTask`);
     expect(rawDefinition).not.toContain("ReviewTask");
@@ -1368,9 +1370,9 @@ test("status reporting is isolated, event-driven, and cannot fail a review", asy
   });
   // Terminal event delivery remains bounded to an hour; the asynchronous
   // reporter never replays application errors. Safe dependency helpers retry.
-  const reportingId = Object.keys(functionsOf(template)).find((id) =>
-    id.startsWith("ReviewStatus"),
-  )!;
+  const reportingId = Object.keys(
+    template.findResources("AWS::Lambda::Function"),
+  ).find((id) => id.startsWith("ReviewStatus"))!;
   const [, rule] = Object.entries(
     template.findResources("AWS::Events::Rule"),
   ).find(([id]) => id.startsWith("ReviewStatusTerminal"))!;
@@ -1608,7 +1610,9 @@ test("extraction reports use independent capacity without Check authority", () =
   expect(objectPatterns(policies, "s3:AbortMultipartUpload")).toEqual([]);
 
   for (const candidate of [template, synthCanary()]) {
-    const machines = machinesOf(candidate);
+    const machines = candidate.findResources(
+      "AWS::StepFunctions::StateMachine",
+    );
     for (const [name, machine] of Object.entries(machines)) {
       if (!/^(ReviewMachine|ResumeCanaryMachine)/.test(name)) continue;
       const parts = machine.Properties.DefinitionString["Fn::Join"][1];
@@ -1892,7 +1896,7 @@ async function evaluateField(
 }
 
 function boundMachines(template: Template): Record<string, any> {
-  const machines = machinesOf(template);
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
   const find = (prefix: string) => {
     const entry = Object.entries(machines).find(([id]) =>
       id.startsWith(prefix),
@@ -3332,7 +3336,9 @@ const reviewReads = (provider: string) =>
   );
 test("extraction, grouping, and reporting get only stage-scoped artifact and credential access", () => {
   const template = synthCanary();
-  const tasks = Object.entries(tasksOf(template));
+  const tasks = Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  );
   const task = (prefix: string) => taskFor(template, prefix);
   const access = (prefix: string) => {
     const statements = taskStatements(template, task(prefix));
@@ -3403,10 +3409,12 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
 
   // Both workflows may invoke reporting for extraction status, and reporting
   // may describe executions of both, never other workflows.
-  const machines = Object.entries(machinesOf(template));
-  const reportingLogicalId = Object.keys(functionsOf(template)).find((id) =>
-    id.startsWith("ReviewStatus"),
-  )!;
+  const machines = Object.entries(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  );
+  const reportingLogicalId = Object.keys(
+    template.findResources("AWS::Lambda::Function"),
+  ).find((id) => id.startsWith("ReviewStatus"))!;
   for (const prefix of ["ReviewMachine", "ResumeCanaryMachine"]) {
     const [, machine] = machines.find(([id]) => id.startsWith(prefix))!;
     const role = machine.Properties.RoleArn["Fn::GetAtt"][0];
@@ -3461,7 +3469,9 @@ const lambdaInvocationRetry = {
 
 test("all hosted reviews share a one-hour ceiling and independent parallel stage budgets", async () => {
   const template = synthCanary();
-  for (const resource of Object.values(machinesOf(template))) {
+  for (const resource of Object.values(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  )) {
     const definition = JSON.parse(
       binding(resource.Properties.DefinitionString),
     );
@@ -3540,7 +3550,7 @@ test("all hosted reviews share a one-hour ceiling and independent parallel stage
 
 test("launch reconciliation is isolated, bounded, and owns only diagnostic artifacts", async () => {
   const template = synth();
-  const functions = functionsOf(template);
+  const functions = template.findResources("AWS::Lambda::Function");
   const entry = Object.entries(functions).find(([id]) =>
     id.startsWith("LaunchReconciliation"),
   );
@@ -3654,9 +3664,13 @@ test("launch reconciliation is isolated, bounded, and owns only diagnostic artif
 
 test("every reconciler is bound to its paired ECS task and actual container image", () => {
   const template = synthCanary();
-  const tasks = Object.entries(tasksOf(template));
+  const tasks = Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  );
   let pairs = 0;
-  for (const machine of Object.values(machinesOf(template))) {
+  for (const machine of Object.values(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  )) {
     const definition = JSON.parse(binding(machine.Properties.DefinitionString));
     const roleID = machine.Properties.RoleArn["Fn::GetAtt"][0];
     const statements = statementsForRole(template, roleID);
@@ -3804,7 +3818,9 @@ test("task definitions use documented CPU, memory, disk, and architecture", () =
 
 test("every task definition is read-only, init-managed, x86_64 with task-local scratch", () => {
   const template = synth();
-  const tasks = Object.entries(tasksOf(template));
+  const tasks = Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  );
   expect(tasks.length).toBeGreaterThan(0);
   for (const [id, task] of tasks) {
     const props = task.Properties;
@@ -3901,7 +3917,9 @@ test("management alone stores license keys; every task is denied direct and recu
     "ssm:GetParameter",
     "ssm:PutParameter",
   ]);
-  for (const [id, task] of Object.entries(tasksOf(template))) {
+  for (const [id, task] of Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  )) {
     const statements = taskStatements(template, task);
     const direct = statements.some(
       (statement) =>
@@ -3925,7 +3943,7 @@ test("management alone stores license keys; every task is denied direct and recu
 
 test("every task role is denied artifact deletion", () => {
   const template = synth();
-  const tasks = tasksOf(template);
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
   for (const [id, resource] of Object.entries(tasks)) {
     const statements = taskStatements(template, resource);
     const denied = statements.some(
@@ -3942,7 +3960,9 @@ test("every task role is denied artifact deletion", () => {
 
 test("container tasks cannot persist review progress", () => {
   const template = synth();
-  for (const resource of Object.values(tasksOf(template))) {
+  for (const resource of Object.values(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  )) {
     expect(
       JSON.stringify(resource.Properties?.ContainerDefinitions),
     ).not.toContain("MAR_REVIEW_PROGRESS_TABLE");
@@ -3976,7 +3996,7 @@ test("trusted reporting can checkpoint failed workflows without granting provide
 
 test("provider, normalizer, and trusted task authority stays separated", () => {
   const template = synth();
-  const tasks = tasksOf(template);
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
 
   const prepareWrites = patterns(prepareProbes);
   const listings: Record<string, string[][]> = {
@@ -4146,9 +4166,13 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
     role(agent + "ReviewTask", [...prepared, ...own]);
   }
   const roleIds: Record<string, string> = {};
-  for (const [id, task] of Object.entries(tasksOf(template)))
+  for (const [id, task] of Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  ))
     roleIds[id.replace(/[0-9A-F]{8}$/, "")] = taskRoleId(task);
-  for (const [id, fn] of Object.entries(functionsOf(template)))
+  for (const [id, fn] of Object.entries(
+    template.findResources("AWS::Lambda::Function"),
+  ))
     roleIds[id.replace(/[0-9A-F]{8}$/, "")] = lambdaRoleId(fn);
   keys.queue_claim = "status-queue/" + "a".repeat(64) + "/claim.json";
   keys.queue_result = "status-queue/" + "a".repeat(64) + "/result.json";
@@ -4337,7 +4361,7 @@ test("only model tasks reach EFS and only the finalizer reaches Aurora", () => {
 
 test("log groups keep their documented retention", () => {
   const template = synth();
-  const tasks = Object.keys(tasksOf(template));
+  const tasks = Object.keys(template.findResources("AWS::ECS::TaskDefinition"));
   // Task log groups are named after their task definition.
   // Task groups are deleted with the stack; service groups are retained.
   const removalPolicies: Array<[RegExp, string]> = [
@@ -4390,7 +4414,7 @@ test.each([false, true])(
       expect(matches).toHaveLength(1);
       return { Ref: matches[0] };
     };
-    const tasks = tasksOf(template);
+    const tasks = template.findResources("AWS::ECS::TaskDefinition");
     expect(Object.keys(tasks)).toHaveLength(canary ? 31 : 28);
     for (const [id, task] of Object.entries(tasks)) {
       const construct = id.replace(/[A-F0-9]{8}$/, "");
@@ -4425,7 +4449,7 @@ test.each([false, true])(
         });
       }
     }
-    const functions = functionsOf(template);
+    const functions = template.findResources("AWS::Lambda::Function");
     expect(Object.keys(functions)).toHaveLength(12);
     for (const [id, fn] of Object.entries(functions)) {
       const construct = id.replace(/[A-F0-9]{8}$/, "");
@@ -4436,7 +4460,7 @@ test.each([false, true])(
         LogGroup: logGroup(construct),
       });
     }
-    const machines = machinesOf(template);
+    const machines = template.findResources("AWS::StepFunctions::StateMachine");
     const roles = template.findResources("AWS::IAM::Role");
     expect(Object.keys(machines)).toHaveLength(canary ? 8 : 7);
     for (const machine of Object.values(machines)) {
@@ -4504,7 +4528,9 @@ test("EFS has isolated provider access points and refuses anonymous NFS clients"
   // on this file system, conditioned to that access point. Tasks without a
   // mount hold no EFS client grant.
   const mounted: Record<string, string> = {};
-  for (const [id, task] of Object.entries(tasksOf(template))) {
+  for (const [id, task] of Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  )) {
     const volumes = (task.Properties.Volumes ?? []).filter(
       (volume: Record<string, any>) => volume.EFSVolumeConfiguration,
     );
@@ -4582,7 +4608,7 @@ test("EFS has isolated provider access points and refuses anonymous NFS clients"
 
 test("provider auth mounts one provider-specific shared EFS directory", () => {
   const template = synth();
-  const tasks = tasksOf(template);
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
   let mounts = 0;
   for (const [id, resource] of Object.entries(tasks)) {
     const container = (
@@ -4609,7 +4635,7 @@ test("provider auth mounts one provider-specific shared EFS directory", () => {
 test("Step Functions Standard Map has bounded concurrency 40 and no copied provider branches", () => {
   const template = synth();
   template.resourceCountIs("AWS::StepFunctions::StateMachine", 7);
-  const machines = machinesOf(template);
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
   for (const resource of Object.values(machines)) {
     expect(resource.Properties.StateMachineType).toBe("STANDARD");
   }
@@ -4950,7 +4976,7 @@ test("dropped capabilities match DROPPED_CAPABILITIES and never add SYS_PTRACE",
   expect(DROPPED_CAPABILITIES).not.toContain("SYS_PTRACE");
   expect(KEPT_CAPABILITIES).not.toContain("SYS_PTRACE");
   const template = synth();
-  const tasks = tasksOf(template);
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
   expect(Object.keys(tasks).length).toBeGreaterThan(0);
   for (const [id, resource] of Object.entries(tasks)) {
     const defs = (
@@ -5159,7 +5185,7 @@ test("workflow controls fixture mode and bounds elapsed review time", () => {
       }
     });
   }
-  const tasks = tasksOf(template);
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
   for (const resource of Object.values(tasks)) {
     const containers = (
       resource.Properties as {
@@ -5264,7 +5290,7 @@ test("Aurora and EFS use isolated subnets and tasks assign a public IP", () => {
 
 test("each task definition has a distinct task role", () => {
   const template = synth();
-  const tasks = tasksOf(template);
+  const tasks = template.findResources("AWS::ECS::TaskDefinition");
   const roles = new Set<string>();
   for (const [id, resource] of Object.entries(tasks)) {
     const role = JSON.stringify(
@@ -5280,7 +5306,7 @@ test("each task definition has a distinct task role", () => {
 
 test("release interruption can inventory every workflow and the dedicated cluster", () => {
   const template = synth();
-  const workflows = machinesOf(template);
+  const workflows = template.findResources("AWS::StepFunctions::StateMachine");
   expect(Object.keys(workflows).sort()).toEqual(
     workflowNames.map((name) =>
       expect.stringMatching(new RegExp(`^${name}[A-F0-9]{8}$`)),
@@ -5291,9 +5317,9 @@ test("release interruption can inventory every workflow and the dedicated cluste
   }
   const clusters = Object.keys(template.findResources("AWS::ECS::Cluster"));
   expect(clusters).toEqual([expect.stringMatching(/^Cluster[A-F0-9]{8}$/)]);
-  const reporters = Object.keys(functionsOf(template)).filter((id) =>
-    /^ReviewStatus[A-F0-9]{8}$/.test(id),
-  );
+  const reporters = Object.keys(
+    template.findResources("AWS::Lambda::Function"),
+  ).filter((id) => /^ReviewStatus[A-F0-9]{8}$/.test(id));
   expect(reporters).toHaveLength(1);
   template.resourceCountIs("AWS::ECS::Service", 0);
 });
@@ -5376,7 +5402,9 @@ test("recovery skips admission and retained native work but schedules every extr
 
 test("paid resume authorization has no public URL and keeps OAuth out of webhook and reporter", () => {
   const template = synth();
-  const functions = Object.entries(functionsOf(template));
+  const functions = Object.entries(
+    template.findResources("AWS::Lambda::Function"),
+  );
   const [authorizerID, authorizer] = functions.find(([id]) =>
     id.startsWith("ReviewAuthorizer"),
   )!;
@@ -5429,7 +5457,7 @@ function reviewerTemplate(
 }
 
 function canaryMachine(template: Template): Record<string, any> {
-  const machines = machinesOf(template);
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
   const [, machine] = Object.entries(machines).find(([id]) =>
     id.startsWith("ResumeCanaryMachine"),
   )!;
@@ -5439,9 +5467,9 @@ function canaryMachine(template: Template): Record<string, any> {
 test("the default synthesis has no resume canary and rejects an invalid target", () => {
   for (const template of [synth()]) {
     expect(
-      Object.keys(machinesOf(template)).some((id) =>
-        id.startsWith("ResumeCanaryMachine"),
-      ),
+      Object.keys(
+        template.findResources("AWS::StepFunctions::StateMachine"),
+      ).some((id) => id.startsWith("ResumeCanaryMachine")),
     ).toBe(false);
   }
   expect(() => reviewerTemplate("not a repository")).toThrow(
@@ -5681,7 +5709,9 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
     },
     State: { EnteredTime: redrive, RetryCount: 0 },
   };
-  for (const resource of Object.values(machinesOf(template))) {
+  for (const resource of Object.values(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  )) {
     const definition = JSON.parse(
       binding(resource.Properties.DefinitionString),
     );
@@ -5774,7 +5804,7 @@ test("finalization retains the trusted ECS sync path and IPv4 network", () => {
   template.resourceCountIs("AWS::EC2::NatGateway", 0);
   template.resourceCountIs("AWS::EC2::EgressOnlyInternetGateway", 0);
   template.resourceCountIs("AWS::EC2::VPCCidrBlock", 0);
-  const functions = functionsOf(template);
+  const functions = template.findResources("AWS::Lambda::Function");
   expect(
     Object.keys(functions).some((id) => /Finalize|Publisher/.test(id)),
   ).toBe(false);
@@ -5810,8 +5840,8 @@ test("finalization retains the trusted ECS sync path and IPv4 network", () => {
 
 test("native normal fixture and canary stages retain sync with root-only completion identity", () => {
   const template = completionTemplate();
-  const machines = machinesOf(template);
-  const taskDefinitions = tasksOf(template);
+  const machines = template.findResources("AWS::StepFunctions::StateMachine");
+  const taskDefinitions = template.findResources("AWS::ECS::TaskDefinition");
   const broker = lambdaEntry(template, "ECSCompletion");
   expect(broker[1].Properties.Environment.Variables.MAR_HANDLER_MODE).toBe(
     "ecs-completion",
@@ -5882,7 +5912,9 @@ test("completion namespaces match CloudFormation unnamed state machines across a
     [synth(), 1],
     [synthCanary(), 2],
   ] as const) {
-    const machines = Object.entries(machinesOf(template)).filter(([id]) =>
+    const machines = Object.entries(
+      template.findResources("AWS::StepFunctions::StateMachine"),
+    ).filter(([id]) =>
       /^(ReviewMachine|ResumeCanaryMachine)[0-9A-F]{8}$/.test(id),
     );
     expect(machines).toHaveLength(count);
@@ -5959,7 +5991,9 @@ test("completion namespaces match CloudFormation unnamed state machines across a
 test("paid native roles can invoke only the broker and cannot write retained stop proof", () => {
   const template = synthCanary();
   const resources = template.toJSON().Resources as Record<string, any>;
-  for (const [id, task] of Object.entries(tasksOf(template))) {
+  for (const [id, task] of Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  )) {
     if (
       !/ReviewTask|ExtractTask|NormalizeTask/.test(id) ||
       id.startsWith("Fixture")
@@ -6221,7 +6255,7 @@ test("all task families have one narrow STOPPED route and only native tasks are 
         "amazonaws.com",
       );
     const [[observerID, observer]] = Object.entries(
-      functionsOf(template),
+      template.findResources("AWS::Lambda::Function"),
     ).filter(
       ([, fn]) =>
         fn.Properties.Environment.Variables.MAR_HANDLER_MODE === "ecs-stopped",
@@ -6292,14 +6326,16 @@ test("all task families have one narrow STOPPED route and only native tasks are 
       });
     }
 
-    const taskDefinitions = tasksOf(template);
+    const taskDefinitions = template.findResources("AWS::ECS::TaskDefinition");
     expect(Object.keys(taskDefinitions)).toHaveLength(canary ? 31 : 28);
     expect([...routes.keys()].sort()).toEqual(
       Object.values(taskDefinitions)
         .map(({ Properties }) => `${taskPrefix}${Properties.Family}:`)
         .sort(),
     );
-    const machines = Object.keys(machinesOf(template));
+    const machines = Object.keys(
+      template.findResources("AWS::StepFunctions::StateMachine"),
+    );
     const machineGroup = (name: string) => {
       const id = machines.find((id) =>
         new RegExp(`^${name}[0-9A-F]{8}$`).test(id),
@@ -6424,7 +6460,9 @@ test("the synthesized stop-only allowlist satisfies the observer's decoder", () 
   };
   for (const canary of [false, true]) {
     const template = releaseTemplate(canary);
-    const [observer] = Object.values(functionsOf(template)).filter(
+    const [observer] = Object.values(
+      template.findResources("AWS::Lambda::Function"),
+    ).filter(
       (fn) =>
         fn.Properties.Environment.Variables.MAR_HANDLER_MODE === "ecs-stopped",
     );
@@ -6481,9 +6519,9 @@ test("the synthesized stop-only allowlist satisfies the observer's decoder", () 
 
 test("model catalogs discover metadata with isolated provider authority and fixed claim deadlines", async () => {
   const template = synth();
-  const tasks = Object.entries(tasksOf(template)).filter(([id]) =>
-    /CatalogTask[0-9A-F]{8}$/.test(id),
-  );
+  const tasks = Object.entries(
+    template.findResources("AWS::ECS::TaskDefinition"),
+  ).filter(([id]) => /CatalogTask[0-9A-F]{8}$/.test(id));
   expect(tasks).toHaveLength(5);
   for (const [id, task] of tasks) {
     const host = task.Properties.ContainerDefinitions[0];
@@ -6515,9 +6553,9 @@ test("model catalogs discover metadata with isolated provider authority and fixe
     }
     expect(id.startsWith("Claude")).toBe(provider === "claude");
   }
-  const resource = Object.entries(machinesOf(template)).find(([id]) =>
-    id.startsWith("ModelCatalogMachine"),
-  )![1];
+  const resource = Object.entries(
+    template.findResources("AWS::StepFunctions::StateMachine"),
+  ).find(([id]) => id.startsWith("ModelCatalogMachine"))![1];
   const definition = JSON.parse(binding(resource.Properties.DefinitionString));
   expect(definition.States.ChooseProvider.Choices).toHaveLength(5);
   for (const state of Object.values(definition.States) as any[]) {
@@ -6585,7 +6623,7 @@ test("one private FIFO status writer needs no positive Lambda reservation or dir
   });
   expect(queue.DeletionPolicy).toBe("Retain");
   expect(dlq.Properties.MessageRetentionPeriod).toBe(14 * 86400);
-  const functions = functionsOf(template);
+  const functions = template.findResources("AWS::Lambda::Function");
   for (const fn of Object.values(functions))
     expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
   const [reporterId, reporter] = lambdaEntry(template, "ReviewStatus");
@@ -6791,9 +6829,9 @@ test("application lifecycle writes cannot change update control and no secret ha
 
 test("ReviewStatus distinguishes the live workflow from the optional canary", () => {
   const defaultTemplate = synth();
-  const live = Object.keys(machinesOf(defaultTemplate)).find((id) =>
-    /^ReviewMachine[A-F0-9]{8}$/.test(id),
-  )!;
+  const live = Object.keys(
+    defaultTemplate.findResources("AWS::StepFunctions::StateMachine"),
+  ).find((id) => /^ReviewMachine[A-F0-9]{8}$/.test(id))!;
   for (const template of [defaultTemplate, synthCanary()]) {
     const env = lambdaFor(template, "ReviewStatus").Properties.Environment
       .Variables;
