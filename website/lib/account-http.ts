@@ -31,7 +31,7 @@ export async function publicGitHubAccount(
   return profile;
 }
 
-export type AccountDependencies = {
+type AccountDependencies = {
   owner(): Promise<string | null>;
   store(): AccountStore;
   lookup(login: string): Promise<GitHubAccount>;

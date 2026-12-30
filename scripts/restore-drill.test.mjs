@@ -3,7 +3,29 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { awsPages } from "./aws-cli.mjs";
 import { parseCliArgs, runRestoreDrill } from "./restore-drill.mjs";
+
+function runDrill(fake, args, options) {
+  return runRestoreDrill(parseCliArgs(["--region", "us-east-1", ...args]), {
+    aws: fake.aws,
+    sleep: async () => {},
+    log: () => {},
+    registerSignals: () => () => {},
+    waitIntervalMs: 0,
+    ...options,
+  });
+}
+
+function writeReceipt(file, drillId, { backupArn, resources, ...fields } = {}) {
+  const receipt = { account: "333344445555", region: "us-east-1", drillId, resources: { ...resources }, ...fields };
+  if (backupArn) {
+    receipt.dynamodbRestoreInitiated = true;
+    receipt.source = { dynamodbBackupArn: backupArn };
+    receipt.resources.tableName = `mar-restore-drill-${drillId}-auth`;
+  }
+  writeFileSync(file, JSON.stringify(receipt));
+}
 
 function awsError(service, op, code, message) {
   const err = new Error(`AWS ${service} ${op} failed (${code}): ${message}`);
@@ -368,6 +390,12 @@ function makeFakeAws(initial = {}) {
   return { aws, calls, clusters, instances, tables };
 }
 
+test("pagination rejects unsupported commands before calling AWS", () => {
+  for (const args of [["dynamodb", "scan"], ["s3api", "list-object-versions"]]) {
+    assert.throws(() => awsPages(assert.fail, args).next(), new RegExp(`Pagination.*${args.join(" ")}`));
+  }
+});
+
 test("parseCliArgs validates required flags, modes, and RDS-safe --drill-id rules", () => {
   assert.throws(() => parseCliArgs(["--latest-snapshot"]), /--region is required/);
   assert.throws(() => parseCliArgs(["--region", "us-east-1"]), /Specify --snapshot-id/);
@@ -409,10 +437,7 @@ test("parseCliArgs validates required flags, modes, and RDS-safe --drill-id rule
 
 test("--plan resolves latest snapshot and network defaults without mutating AWS", async () => {
   const fake = makeFakeAws();
-  const plan = await runRestoreDrill(
-    parseCliArgs(["--plan", "--region", "us-east-1", "--latest-snapshot", "--drill-id", "plan0"]),
-    { aws: fake.aws, log: () => {} },
-  );
+  const plan = await runDrill(fake, ["--plan", "--latest-snapshot", "--drill-id", "plan0"]);
 
   assert.equal(plan.source.snapshotId, "rds:live-2026-12-02");
   assert.equal(plan.network.dbSubnetGroup, "mar-subnet-group");
@@ -428,18 +453,7 @@ test("--plan resolves latest snapshot and network defaults without mutating AWS"
 
 test("--plan resolves explicit automated snapshots and shared snapshot ARNs without mutating AWS", async () => {
   const fake = makeFakeAws();
-  const plan = await runRestoreDrill(
-    parseCliArgs([
-      "--plan",
-      "--region",
-      "us-east-1",
-      "--snapshot-id",
-      "rds:live-2026-12-02",
-      "--drill-id",
-      "plan1",
-    ]),
-    { aws: fake.aws, log: () => {} },
-  );
+  const plan = await runDrill(fake, ["--plan", "--snapshot-id", "rds:live-2026-12-02", "--drill-id", "plan1"]);
 
   assert.equal(plan.source.snapshotId, "rds:live-2026-12-02");
   assert.equal(
@@ -471,27 +485,10 @@ test("--execute enables Data API separately, retries DatabaseResumingException, 
       },
     });
 
-    const result = await runRestoreDrill(
-      parseCliArgs([
-        "--execute",
-        "--region",
-        "us-east-1",
-        "--latest-snapshot",
-        "--dynamodb-backup-arn",
-        backupArn,
-        "--drill-id",
-        "ok1",
-        "--state-file",
-        stateFile,
-      ]),
-      {
-        aws: fake.aws,
-        sleep: async () => {},
-        log: () => {},
-        registerSignals: () => () => {},
-        waitIntervalMs: 0,
-      },
-    );
+    const result = await runDrill(fake, [
+      "--execute", "--latest-snapshot", "--dynamodb-backup-arn", backupArn,
+      "--drill-id", "ok1", "--state-file", stateFile,
+    ]);
 
     assert.equal(result.status, "passed");
     assert.equal(result.verification.aurora.reviewRunsCount, 199);
@@ -546,27 +543,10 @@ test("verification failure still tears down all restored drill resources", async
 
     await assert.rejects(
       () =>
-        runRestoreDrill(
-          parseCliArgs([
-            "--execute",
-            "--region",
-            "us-east-1",
-            "--latest-snapshot",
-            "--dynamodb-backup-arn",
-            backupArn,
-            "--drill-id",
-            "verifyfail",
-            "--state-file",
-            stateFile,
-          ]),
-          {
-            aws: fake.aws,
-            sleep: async () => {},
-            log: () => {},
-            registerSignals: () => () => {},
-            waitIntervalMs: 0,
-          },
-        ),
+        runDrill(fake, [
+          "--execute", "--latest-snapshot", "--dynamodb-backup-arn", backupArn,
+          "--drill-id", "verifyfail", "--state-file", stateFile,
+        ]),
       /review_runs does not exist/,
     );
 
@@ -599,19 +579,7 @@ test("--execute refuses to touch a pre-existing untagged resource matching --dri
 
     await assert.rejects(
       () =>
-        runRestoreDrill(
-          parseCliArgs([
-            "--execute",
-            "--region",
-            "us-east-1",
-            "--latest-snapshot",
-            "--drill-id",
-            "existing",
-            "--state-file",
-            stateFile,
-          ]),
-          { aws: fake.aws, sleep: async () => {}, log: () => {}, registerSignals: () => () => {} },
-        ),
+        runDrill(fake, ["--execute", "--latest-snapshot", "--drill-id", "existing", "--state-file", stateFile]),
       /already exists/,
     );
 
@@ -633,25 +601,7 @@ test("terminal restore cluster state fails fast and tears down the drill cluster
 
     await assert.rejects(
       () =>
-        runRestoreDrill(
-          parseCliArgs([
-            "--execute",
-            "--region",
-            "us-east-1",
-            "--latest-snapshot",
-            "--drill-id",
-            "badkms",
-            "--state-file",
-            stateFile,
-          ]),
-          {
-            aws: fake.aws,
-            sleep: async () => {},
-            log: () => {},
-            registerSignals: () => () => {},
-            waitIntervalMs: 0,
-          },
-        ),
+        runDrill(fake, ["--execute", "--latest-snapshot", "--drill-id", "badkms", "--state-file", stateFile]),
       /terminal status: inaccessible-encryption-credentials/,
     );
 
@@ -672,36 +622,21 @@ test("SIGINT during cluster creation aborts wait and tears down, while SIGINT du
       clusterStatusQueue: ["creating", "creating", "available"],
     });
     let sleepCalls = 0;
-    const err = await runRestoreDrill(
-      parseCliArgs([
-        "--execute",
-        "--region",
-        "us-east-1",
-        "--latest-snapshot",
-        "--drill-id",
-        "sig1",
-        "--state-file",
-        stateFile1,
-      ]),
-      {
-        aws: fake1.aws,
-        log: () => {},
-        waitIntervalMs: 0,
-        registerSignals: (fn) => {
-          signalHandler = fn;
-          return () => {};
-        },
-        sleep: async (_ms, signal) => {
-          sleepCalls++;
-          if (sleepCalls === 1 && signal) {
-            signalHandler("SIGINT");
-            const abortErr = new Error("Interrupted: SIGINT");
-            abortErr.name = "AbortError";
-            throw abortErr;
-          }
-        },
+    const err = await runDrill(fake1, ["--execute", "--latest-snapshot", "--drill-id", "sig1", "--state-file", stateFile1], {
+      registerSignals: (fn) => {
+        signalHandler = fn;
+        return () => {};
       },
-    ).catch((e) => e);
+      sleep: async (_ms, signal) => {
+        sleepCalls++;
+        if (sleepCalls === 1 && signal) {
+          signalHandler("SIGINT");
+          const abortErr = new Error("Interrupted: SIGINT");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+      },
+    }).catch((e) => e);
 
     assert.equal(err.exitCode, 130);
     assert.equal(fake1.clusters.has("mar-restore-drill-sig1"), false);
@@ -719,28 +654,12 @@ test("SIGINT during cluster creation aborts wait and tears down, while SIGINT du
         }
       },
     });
-    const res2 = await runRestoreDrill(
-      parseCliArgs([
-        "--execute",
-        "--region",
-        "us-east-1",
-        "--latest-snapshot",
-        "--drill-id",
-        "sig2",
-        "--state-file",
-        stateFile2,
-      ]),
-      {
-        aws: fake2.aws,
-        sleep: async () => {},
-        log: () => {},
-        waitIntervalMs: 0,
-        registerSignals: (fn) => {
-          teardownSigHandler = fn;
-          return () => {};
-        },
+    const res2 = await runDrill(fake2, ["--execute", "--latest-snapshot", "--drill-id", "sig2", "--state-file", stateFile2], {
+      registerSignals: (fn) => {
+        teardownSigHandler = fn;
+        return () => {};
       },
-    );
+    });
     assert.equal(res2.status, "passed");
     assert.equal(res2.interruptedDuringTeardown, "SIGINT");
     assert.equal(fake2.clusters.has("mar-restore-drill-sig2"), false);
@@ -763,27 +682,10 @@ test("teardown failure fails loudly and prints the exact --cleanup recovery comm
 
     await assert.rejects(
       () =>
-        runRestoreDrill(
-          parseCliArgs([
-            "--execute",
-            "--region",
-            "us-east-1",
-            "--profile",
-            "multi-agent-reviewer-dev-sso",
-            "--latest-snapshot",
-            "--drill-id",
-            "tdfail",
-            "--state-file",
-            stateFile,
-          ]),
-          {
-            aws: fake.aws,
-            sleep: async () => {},
-            log: () => {},
-            registerSignals: () => () => {},
-            waitIntervalMs: 0,
-          },
-        ),
+        runDrill(fake, [
+          "--execute", "--profile", "multi-agent-reviewer-dev-sso", "--latest-snapshot",
+          "--drill-id", "tdfail", "--state-file", stateFile,
+        ]),
       /--cleanup --execute --region us-east-1 --profile multi-agent-reviewer-dev-sso --drill-id tdfail/,
     );
   } finally {
@@ -796,24 +698,14 @@ test("--cleanup uses exact drill-ID matching, honors receipt scope, re-describes
   try {
     const backupArn = "arn:aws:dynamodb:us-east-1:333344445555:table/ManagementAuth/backup/0123456789";
     const stateFile = join(dir, "alpha.json");
-    writeFileSync(
-      stateFile,
-      JSON.stringify({
-        account: "333344445555",
-        region: "us-east-1",
-        status: "running",
-        pid: 999999,
-        dynamodbRestoreInitiated: true,
-        drillId: "alpha",
-        source: { dynamodbBackupArn: backupArn },
-        resources: {
-          clusterId: "mar-restore-drill-alpha",
-          writerId: "mar-restore-drill-alpha-writer",
-          tableName: "mar-restore-drill-alpha-auth",
-          tableId: "tid-alpha",
-        },
+    writeReceipt(stateFile, "alpha", {
+      status: "running", pid: 999999, backupArn,
+      resources: Object.freeze({
+        clusterId: "mar-restore-drill-alpha",
+        writerId: "mar-restore-drill-alpha-writer",
+        tableId: "tid-alpha",
       }),
-    );
+    });
 
     const fake = makeFakeAws({
       extraClusters: [
@@ -875,20 +767,14 @@ test("--cleanup uses exact drill-ID matching, honors receipt scope, re-describes
     });
 
     // Bare --cleanup --plan discovers receipt in stateDir and scopes cleanly when --drill-id alpha is passed.
-    const plan = await runRestoreDrill(
-      parseCliArgs(["--cleanup", "--plan", "--region", "us-east-1", "--drill-id", "alpha"]),
-      { aws: fake.aws, log: () => {}, stateDir: dir },
-    );
+    const plan = await runDrill(fake, ["--cleanup", "--plan", "--drill-id", "alpha"], { stateDir: dir });
     assert.deepEqual(plan.targets.clusters, ["mar-restore-drill-alpha"]);
     assert.deepEqual(plan.targets.instances, ["mar-restore-drill-alpha-writer"]);
     assert.deepEqual(plan.targets.tables, ["mar-restore-drill-alpha-auth"]);
     assert.equal(plan.targets.clusters.includes("mar-restore-drill-cfn"), false);
 
     // Passing --state-file without --drill-id also defaults scope to stateDoc.drillId ("alpha")!
-    const executed = await runRestoreDrill(
-      parseCliArgs(["--cleanup", "--execute", "--region", "us-east-1", "--state-file", stateFile]),
-      { aws: fake.aws, sleep: async () => {}, log: () => {}, waitIntervalMs: 0 },
-    );
+    const executed = await runDrill(fake, ["--cleanup", "--execute", "--state-file", stateFile]);
     assert.equal(executed.status, "cleaned");
     assert.equal(executed.drillIdFilter, "alpha");
     assert.equal(fake.clusters.has("mar-restore-drill-alpha"), false);
@@ -921,40 +807,19 @@ test("--cleanup rejects state files from a different AWS account or conflicting 
   const dir = mkdtempSync(join(tmpdir(), "mar-restore-drill-"));
   try {
     const otherAcctFile = join(dir, "other-acct.json");
-    writeFileSync(
-      otherAcctFile,
-      JSON.stringify({ account: "111122223333", region: "us-east-1", drillId: "d1", resources: {} }),
-    );
+    writeReceipt(otherAcctFile, "d1", { account: "111122223333" });
     const fake = makeFakeAws({ account: "333344445555" });
     await assert.rejects(
       () =>
-        runRestoreDrill(
-          parseCliArgs(["--cleanup", "--plan", "--region", "us-east-1", "--state-file", otherAcctFile]),
-          { aws: fake.aws, log: () => {} },
-        ),
+        runDrill(fake, ["--cleanup", "--plan", "--state-file", otherAcctFile]),
       /belongs to AWS account 111122223333/,
     );
 
     const sameAcctFile = join(dir, "d1.json");
-    writeFileSync(
-      sameAcctFile,
-      JSON.stringify({ account: "333344445555", region: "us-east-1", drillId: "d1", resources: {} }),
-    );
+    writeReceipt(sameAcctFile, "d1");
     await assert.rejects(
       () =>
-        runRestoreDrill(
-          parseCliArgs([
-            "--cleanup",
-            "--plan",
-            "--region",
-            "us-east-1",
-            "--drill-id",
-            "d2",
-            "--state-file",
-            sameAcctFile,
-          ]),
-          { aws: fake.aws, log: () => {} },
-        ),
+        runDrill(fake, ["--cleanup", "--plan", "--drill-id", "d2", "--state-file", sameAcctFile]),
       /belongs to drill "d1", not --drill-id "d2"/,
     );
 
@@ -962,10 +827,7 @@ test("--cleanup rejects state files from a different AWS account or conflicting 
     writeFileSync(incompleteFile, "{}");
     await assert.rejects(
       () =>
-        runRestoreDrill(
-          parseCliArgs(["--cleanup", "--plan", "--region", "us-east-1", "--state-file", incompleteFile]),
-          { aws: fake.aws, log: () => {} },
-        ),
+        runDrill(fake, ["--cleanup", "--plan", "--state-file", incompleteFile]),
       /missing required identity fields/,
     );
   } finally {
@@ -1002,27 +864,10 @@ test("teardown retries signal-interrupted AWS calls (both error.signal and exit 
       },
     });
 
-    const result = await runRestoreDrill(
-      parseCliArgs([
-        "--execute",
-        "--region",
-        "us-east-1",
-        "--latest-snapshot",
-        "--no-query",
-        "--drill-id",
-        "sr1",
-        "--state-file",
-        stateFile,
-      ]),
-      {
-        aws: fake.aws,
-        sleep: async () => {},
-        log: () => {},
-        registerSignals: () => () => {},
-        waitIntervalMs: 0,
-        maxTeardownWaitAttempts: 1,
-      },
-    );
+    const result = await runDrill(fake, [
+      "--execute", "--latest-snapshot", "--no-query",
+      "--drill-id", "sr1", "--state-file", stateFile,
+    ], { maxTeardownWaitAttempts: 1 });
 
     assert.equal(result.status, "passed");
     assert.equal(fake.clusters.has("mar-restore-drill-sr1"), false);
@@ -1037,36 +882,17 @@ test("--cleanup excludes active running drill resources from AWS tag sweeps and 
   try {
     const backupArn = "arn:aws:dynamodb:us-east-1:333344445555:table/ManagementAuth/backup/0123456789";
     // Active drill receipt (alive PID on same host)
-    writeFileSync(
-      join(dir, "active1.json"),
-      JSON.stringify({
-        account: "333344445555",
-        region: "us-east-1",
-        status: "running",
-        pid: 4242,
-        hostname: "test-host",
-        drillId: "active1",
-        resources: {
-          clusterId: "mar-restore-drill-active1",
-          writerId: "mar-restore-drill-active1-writer",
-        },
-      }),
-    );
+    writeReceipt(join(dir, "active1.json"), "active1", {
+      status: "running", pid: 4242, hostname: "test-host",
+      resources: {
+        clusterId: "mar-restore-drill-active1",
+        writerId: "mar-restore-drill-active1-writer",
+      },
+    });
     // Dead drill receipt whose DynamoDB table is still CREATING
-    writeFileSync(
-      join(dir, "dead1.json"),
-      JSON.stringify({
-        account: "333344445555",
-        region: "us-east-1",
-        status: "running",
-        pid: 9999,
-        hostname: "test-host",
-        dynamodbRestoreInitiated: true,
-        drillId: "dead1",
-        source: { dynamodbBackupArn: backupArn },
-        resources: { tableName: "mar-restore-drill-dead1-auth" },
-      }),
-    );
+    writeReceipt(join(dir, "dead1.json"), "dead1", {
+      status: "running", pid: 9999, hostname: "test-host", backupArn,
+    });
 
     const fake = makeFakeAws({
       extraClusters: [
@@ -1101,18 +927,11 @@ test("--cleanup excludes active running drill resources from AWS tag sweeps and 
       },
     });
 
-    const executed = await runRestoreDrill(
-      parseCliArgs(["--cleanup", "--execute", "--region", "us-east-1"]),
-      {
-        aws: fake.aws,
-        sleep: async () => {},
-        log: () => {},
-        waitIntervalMs: 0,
-        stateDir: dir,
-        currentHostname: "test-host",
-        checkPidAlive: (pid) => pid === 4242,
-      },
-    );
+    const executed = await runDrill(fake, ["--cleanup", "--execute"], {
+      stateDir: dir,
+      currentHostname: "test-host",
+      checkPidAlive: (pid) => pid === 4242,
+    });
 
     assert.equal(executed.status, "cleaned");
     assert.equal(fake.clusters.has("mar-restore-drill-active1"), true, "active drill cluster must be preserved");
@@ -1128,30 +947,8 @@ test("--cleanup handles conflicting receipts: ignores absent tables, fails on li
   try {
     const b1 = "arn:aws:dynamodb:us-east-1:333344445555:table/ManagementAuth/backup/1111";
     const b2 = "arn:aws:dynamodb:us-east-1:333344445555:table/ManagementAuth/backup/2222";
-    writeFileSync(
-      join(dir, "r1.json"),
-      JSON.stringify({
-        account: "333344445555",
-        region: "us-east-1",
-        status: "failed",
-        drillId: "dup",
-        dynamodbRestoreInitiated: true,
-        source: { dynamodbBackupArn: b1 },
-        resources: { tableName: "mar-restore-drill-dup-auth" },
-      }),
-    );
-    writeFileSync(
-      join(dir, "r2.json"),
-      JSON.stringify({
-        account: "333344445555",
-        region: "us-east-1",
-        status: "failed",
-        drillId: "dup",
-        dynamodbRestoreInitiated: true,
-        source: { dynamodbBackupArn: b2 },
-        resources: { tableName: "mar-restore-drill-dup-auth" },
-      }),
-    );
+    writeReceipt(join(dir, "r1.json"), "dup", { status: "failed", backupArn: b1 });
+    writeReceipt(join(dir, "r2.json"), "dup", { status: "failed", backupArn: b2 });
 
     // 1. Live untagged table with conflicting receipts -> fails as unresolved and preserves table.
     const fakeConflict = makeFakeAws({
@@ -1167,29 +964,14 @@ test("--cleanup handles conflicting receipts: ignores absent tables, fails on li
     });
     await assert.rejects(
       () =>
-        runRestoreDrill(parseCliArgs(["--cleanup", "--execute", "--region", "us-east-1"]), {
-          aws: fakeConflict.aws,
-          sleep: async () => {},
-          log: () => {},
-          waitIntervalMs: 0,
-          stateDir: dir,
-        }),
+        runDrill(fakeConflict, ["--cleanup", "--execute"], { stateDir: dir }),
       /conflicting-receipts/,
     );
     assert.equal(fakeConflict.tables.has("mar-restore-drill-dup-auth"), true);
 
     // 2. Same receipts when table is already absent -> cleans up cleanly without stuck unresolved error.
     const fakeAbsent = makeFakeAws();
-    const resAbsent = await runRestoreDrill(
-      parseCliArgs(["--cleanup", "--execute", "--region", "us-east-1"]),
-      {
-        aws: fakeAbsent.aws,
-        sleep: async () => {},
-        log: () => {},
-        waitIntervalMs: 0,
-        stateDir: dir,
-      },
-    );
+    const resAbsent = await runDrill(fakeAbsent, ["--cleanup", "--execute"], { stateDir: dir });
     assert.equal(resAbsent.status, "cleaned");
     assert.deepEqual(resAbsent.unresolved, []);
   } finally {
@@ -1218,9 +1000,6 @@ test("awsbackup snapshot lookup works without breaking shared snapshot resolutio
     },
   });
 
-  const plan = await runRestoreDrill(
-    parseCliArgs(["--plan", "--region", "us-east-1", "--snapshot-id", "awsbackup:job-1234", "--drill-id", "bkp1"]),
-    { aws: fake.aws, log: () => {} },
-  );
+  const plan = await runDrill(fake, ["--plan", "--snapshot-id", "awsbackup:job-1234", "--drill-id", "bkp1"]);
   assert.equal(plan.source.snapshotId, "awsbackup:job-1234");
 });

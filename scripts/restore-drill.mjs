@@ -14,6 +14,7 @@ import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import {
   awsCLI,
+  awsItems,
   createNotFoundHandlers,
   defaultSleep,
   getCallerIdentity,
@@ -471,20 +472,8 @@ function resolveSourceSnapshot(call, options, liveDefaults) {
       "--latest-snapshot requires a live MultiAgentReviewer Aurora cluster; pass --snapshot-id explicitly",
     );
   }
-  const snapshots = [];
-  let marker;
-  do {
-    const args = [
-      "rds",
-      "describe-db-cluster-snapshots",
-      "--db-cluster-identifier",
-      liveDefaults.liveClusterId,
-    ];
-    if (marker) args.push("--marker", marker);
-    const out = call(args);
-    snapshots.push(...(out?.DBClusterSnapshots ?? []));
-    marker = out?.Marker;
-  } while (marker);
+  const args = ["rds", "describe-db-cluster-snapshots", "--db-cluster-identifier", liveDefaults.liveClusterId];
+  const snapshots = [...awsItems(call, args, "DBClusterSnapshots")];
 
   const available = snapshots
     .filter((s) => String(s.Status ?? "").toLowerCase() === "available")
@@ -869,61 +858,40 @@ function discoverLeftoverDrillResources(
     return true;
   }
 
-  let clusterMarker;
-  do {
-    const args = ["rds", "describe-db-clusters"];
-    if (clusterMarker) args.push("--marker", clusterMarker);
-    const out = call(args);
-    for (const c of out?.DBClusters ?? []) {
-      const id = c?.DBClusterIdentifier;
-      if (!isDrillResource(id)) continue;
-      if (!consider(clusters, CLUSTER, id, normalizeTagMap(c.TagList))) continue;
-      for (const member of c.DBClusterMembers ?? []) {
-        const mId = member?.DBInstanceIdentifier;
-        if (isDrillResource(mId) && !liveIds.has(mId) && !activeResourceNames.has(mId)) {
-          instances.add(mId);
-        }
+  for (const c of awsItems(call, ["rds", "describe-db-clusters"], "DBClusters")) {
+    const id = c?.DBClusterIdentifier;
+    if (!isDrillResource(id)) continue;
+    if (!consider(clusters, CLUSTER, id, normalizeTagMap(c.TagList))) continue;
+    for (const member of c.DBClusterMembers ?? []) {
+      const mId = member?.DBInstanceIdentifier;
+      if (isDrillResource(mId) && !liveIds.has(mId) && !activeResourceNames.has(mId)) {
+        instances.add(mId);
       }
     }
-    clusterMarker = out?.Marker;
-  } while (clusterMarker);
+  }
 
-  let instMarker;
-  do {
-    const args = ["rds", "describe-db-instances"];
-    if (instMarker) args.push("--marker", instMarker);
-    const out = call(args);
-    for (const i of out?.DBInstances ?? []) {
-      const id = i?.DBInstanceIdentifier;
-      if (isDrillResource(id)) consider(instances, INSTANCE, id, normalizeTagMap(i.TagList));
-    }
-    instMarker = out?.Marker;
-  } while (instMarker);
+  for (const i of awsItems(call, ["rds", "describe-db-instances"], "DBInstances")) {
+    const id = i?.DBInstanceIdentifier;
+    if (isDrillResource(id)) consider(instances, INSTANCE, id, normalizeTagMap(i.TagList));
+  }
 
-  let lastTable;
-  do {
-    const args = ["dynamodb", "list-tables"];
-    if (lastTable) args.push("--exclusive-start-table-name", lastTable);
-    const out = call(args);
-    for (const tname of out?.TableNames ?? []) {
-      if (!isDrillResource(tname)) continue;
-      if (liveIds.has(tname) || activeResourceNames.has(tname)) {
-        consider(tables, TABLE, tname, {});
-        continue;
-      }
-      const table = ignoreSyncNotFound(() => TABLE.describe(call, tname));
-      if (!table?.TableArn) continue;
-      let tags = {};
-      try {
-        tags = tableTags(call, table);
-      } catch (error) {
-        const creating = String(table.TableStatus ?? "").toUpperCase() === "CREATING";
-        if (!creating || !RETRYABLE_DDB_DELETE_CODES.has(error.awsCode)) throw error;
-      }
-      consider(tables, TABLE, tname, tags, table);
+  for (const tname of awsItems(call, ["dynamodb", "list-tables"], "TableNames")) {
+    if (!isDrillResource(tname)) continue;
+    if (liveIds.has(tname) || activeResourceNames.has(tname)) {
+      consider(tables, TABLE, tname, {});
+      continue;
     }
-    lastTable = out?.LastEvaluatedTableName;
-  } while (lastTable);
+    const table = ignoreSyncNotFound(() => TABLE.describe(call, tname));
+    if (!table?.TableArn) continue;
+    let tags = {};
+    try {
+      tags = tableTags(call, table);
+    } catch (error) {
+      const creating = String(table.TableStatus ?? "").toUpperCase() === "CREATING";
+      if (!creating || !RETRYABLE_DDB_DELETE_CODES.has(error.awsCode)) throw error;
+    }
+    consider(tables, TABLE, tname, tags, table);
+  }
 
   return {
     effectiveDrillId,
