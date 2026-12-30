@@ -90,7 +90,54 @@ export const permits = (
       ),
     );
   return (
-    !statements.some((s) => s.Effect === "Deny" && matching(s)) &&
-    statements.some((s) => s.Effect === "Allow" && matching(s))
+    !statements.some(
+      (s) => literal(s.Effect, refs) === "Deny" && matching(s),
+    ) &&
+    statements.some((s) => literal(s.Effect, refs) === "Allow" && matching(s))
   );
 };
+
+type Target = string | readonly [string, Record<string, string>];
+export function expectPermitsOnly(
+  statements: any[],
+  actions: readonly string[],
+  {
+    allow = [],
+    deny = [],
+    refs,
+  }: { allow?: Target[]; deny?: Target[]; refs?: Record<string, string> },
+) {
+  for (const action of actions)
+    for (const [targets, expected] of [
+      [allow, true],
+      [deny, false],
+    ] as const)
+      for (const target of targets) {
+        const [resource, context] =
+          typeof target === "string" ? [target] : target;
+        const allowed = permits(statements, action, resource, context, refs);
+        expect({ action, target, allowed }).toEqual({
+          action,
+          target,
+          allowed: expected,
+        });
+      }
+}
+
+export function resourceId(
+  resources: Record<string, any>,
+  type: string,
+  prefix: string,
+) {
+  const id = Object.keys(resources).find(
+    (id) => id.startsWith(prefix) && resources[id].Type === type,
+  );
+  if (!id) throw new Error("Missing " + type + " with prefix " + prefix);
+  return id;
+}
+export function deploymentPolicies(resources: Record<string, any>) {
+  return policiesFor(
+    resources,
+    resourceId(resources, "AWS::IAM::Role", "DeploymentRole"),
+  );
+}

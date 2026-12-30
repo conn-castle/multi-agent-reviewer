@@ -41,15 +41,36 @@ type licenseFixture struct {
 	installation, attempt  string
 }
 
+const qaInstallation = "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
 const qaAttempt = "0c1283e7-a4d2-4757-87fa-8936d7a48189"
 const qaAccount = "f7240b7e-86f9-4c0e-b0f7-6dfe3edb8c87"
 const qaKey = "synthetic-key-for-private-license-tests"
 const qaClaim = "synthetic-claim-for-private-license-tests"
 
+func serveLicensing(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+	target, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := http.DefaultTransport
+	http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Scheme+"://"+r.URL.Host != licensing.Origin {
+			return previous.RoundTrip(r)
+		}
+		clone := r.Clone(r.Context())
+		clone.URL.Scheme, clone.URL.Host = target.Scheme, target.Host
+		return server.Client().Transport.RoundTrip(clone)
+	})
+	t.Cleanup(func() { http.DefaultTransport = previous })
+}
+
 func newLicenseFixture(t *testing.T) *licenseFixture {
 	t.Helper()
 	f := &licenseFixture{fixture: newFixture(t), parameters: licenseTestParameters(), attempt: qaAttempt}
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	serveLicensing(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "private, no-store")
 		switch r.URL.Path {
@@ -159,22 +180,7 @@ func newLicenseFixture(t *testing.T) *licenseFixture {
 			t.Errorf("unexpected license boundary %s", r.URL.Path)
 			w.WriteHeader(404)
 		}
-	}))
-	t.Cleanup(server.Close)
-	target, _ := url.Parse(server.URL)
-	previous := http.DefaultTransport
-	http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Scheme+"://"+r.URL.Host != licensing.Origin {
-			return previous.RoundTrip(r)
-		}
-		clone := r.Clone(r.Context())
-		u := *r.URL
-		u.Scheme = target.Scheme
-		u.Host = target.Host
-		clone.URL = &u
-		return server.Client().Transport.RoundTrip(clone)
 	})
-	t.Cleanup(func() { http.DefaultTransport = previous })
 	f.h.Licensing = &LicenseConnection{Store: f.store, Parameters: f.parameters, Client: licensing.NewClient()}
 	return f
 }
@@ -270,7 +276,7 @@ func TestLicenseResultRefreshDoesNotStartAnotherAttempt(t *testing.T) {
 }
 
 type pendingLicenseWriteFailure struct {
-	ConnectionStore
+	*memoryStore
 	failed bool
 }
 
@@ -279,22 +285,14 @@ func (s *pendingLicenseWriteFailure) Replace(ctx context.Context, pk, sk string,
 		s.failed = true
 		return errors.New("pending metadata write failed")
 	}
-	return s.ConnectionStore.Replace(ctx, pk, sk, before, after)
-}
-
-func (s *pendingLicenseWriteFailure) GetLicenseCache(ctx context.Context) (LicenseCache, string, error) {
-	return s.ConnectionStore.(LicenseCacheStore).GetLicenseCache(ctx)
-}
-
-func (s *pendingLicenseWriteFailure) PutLicenseCache(ctx context.Context, beforeRaw string, after LicenseCache) error {
-	return s.ConnectionStore.(LicenseCacheStore).PutLicenseCache(ctx, beforeRaw, after)
+	return s.memoryStore.Replace(ctx, pk, sk, before, after)
 }
 
 func TestLicenseInterruptedMetadataWriteRetainsDurableSecretCleanup(t *testing.T) {
 	f := newLicenseFixture(t)
 	cookie := f.login(t)
 	token := csrf(t, f.request("GET", "/license", nil, cookie))
-	f.h.Licensing.Store = &pendingLicenseWriteFailure{ConnectionStore: f.store}
+	f.h.Licensing.Store = &pendingLicenseWriteFailure{memoryStore: f.store}
 	w := f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
 	if w.Code != 503 || f.parameters.values[licensePrefix+"claim/"+qaAttempt] != qaClaim {
 		t.Fatal("fixture did not fail after the private secret was saved")
@@ -412,7 +410,7 @@ func TestLicenseAccountMismatchClearsOnlyCandidateAndAllowsReconnect(t *testing.
 }
 
 type licenseReleaseStore struct {
-	ConnectionStore
+	*memoryStore
 	cancel                 context.CancelFunc
 	releaseErr             error
 	releaseContextCanceled bool
@@ -423,7 +421,7 @@ func (s *licenseReleaseStore) Get(ctx context.Context, pk, sk string) (Record, e
 		s.cancel()
 		return Record{}, ctx.Err()
 	}
-	return s.ConnectionStore.Get(ctx, pk, sk)
+	return s.memoryStore.Get(ctx, pk, sk)
 }
 func (s *licenseReleaseStore) Replace(ctx context.Context, pk, sk string, before, after Record) error {
 	if pk == "licensing" && sk == "lock" && after.Expires == 0 {
@@ -435,15 +433,7 @@ func (s *licenseReleaseStore) Replace(ctx context.Context, pk, sk string, before
 			return s.releaseErr
 		}
 	}
-	return s.ConnectionStore.Replace(ctx, pk, sk, before, after)
-}
-
-func (s *licenseReleaseStore) GetLicenseCache(ctx context.Context) (LicenseCache, string, error) {
-	return s.ConnectionStore.(LicenseCacheStore).GetLicenseCache(ctx)
-}
-
-func (s *licenseReleaseStore) PutLicenseCache(ctx context.Context, beforeRaw string, after LicenseCache) error {
-	return s.ConnectionStore.(LicenseCacheStore).PutLicenseCache(ctx, beforeRaw, after)
+	return s.memoryStore.Replace(ctx, pk, sk, before, after)
 }
 
 func TestLicenseLockReleaseOutlivesCanceledClientRequest(t *testing.T) {
@@ -451,7 +441,7 @@ func TestLicenseLockReleaseOutlivesCanceledClientRequest(t *testing.T) {
 	cookie := f.login(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	store := &licenseReleaseStore{ConnectionStore: f.store, cancel: cancel}
+	store := &licenseReleaseStore{memoryStore: f.store, cancel: cancel}
 	f.h.Licensing.Store = store
 	r := httptest.NewRequest("GET", f.config.Origin+"/license", nil).WithContext(ctx)
 	r.AddCookie(cookie)
@@ -469,7 +459,7 @@ func TestLicenseLockReleaseFailurePreservesSuccessfulHTTPOutcomeAndLogsExpiry(t 
 	f := newLicenseFixture(t)
 	cookie := f.login(t)
 	logs := captureLogs(t)
-	f.h.Licensing.Store = &licenseReleaseStore{ConnectionStore: f.store, releaseErr: errors.New("PRIVATE_CLEANUP_CAUSE")}
+	f.h.Licensing.Store = &licenseReleaseStore{memoryStore: f.store, releaseErr: errors.New("PRIVATE_CLEANUP_CAUSE")}
 	w := f.request("GET", "/license", nil, cookie)
 	if w.Code != 200 {
 		t.Fatal("cleanup replaced primary success", w.Code)
@@ -687,7 +677,8 @@ func TestConnectionRetriesFailedInstallationDetailsReport(t *testing.T) {
 	}
 }
 
-func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *testing.T) {
+func connectedLicenseFixture(t *testing.T) (*licenseFixture, *http.Cookie) {
+	t.Helper()
 	f := newLicenseFixture(t)
 	owner := f.login(t)
 	token := csrf(t, f.request("GET", "/license", nil, owner))
@@ -696,6 +687,11 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 	if response := f.request("GET", "/license", nil, owner); response.Code != 200 {
 		t.Fatal(response.Body.String())
 	}
+	return f, owner
+}
+
+func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *testing.T) {
+	f, owner := connectedLicenseFixture(t)
 	f.h.Connections = &Connections{}
 	f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
 	account := licensing.InstalledAccount{ID: 555, Login: "installed-org", Type: "Organization"}
@@ -855,14 +851,7 @@ func (s *pauseAfterLifecycleRead) GetItem(ctx context.Context, in *dynamodb.GetI
 	return out, err
 }
 func TestReportLifecycleUsesItsSummaryAdmissionObservation(t *testing.T) {
-	f := newLicenseFixture(t)
-	owner := f.login(t)
-	token := csrf(t, f.request("GET", "/license", nil, owner))
-	f.approved = true
-	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, owner)
-	if response := f.request("GET", "/license", nil, owner); response.Code != 200 {
-		t.Fatal(response.Body.String())
-	}
+	f, _ := connectedLicenseFixture(t)
 	account := licensing.InstalledAccount{ID: 555, Login: "installed-org", Type: "Organization"}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return InstallationStatus{Account: account}, nil }
 	_, native, _ := nativeReentryClient(t, false, false)
@@ -899,90 +888,37 @@ func TestReportLifecycleUsesItsSummaryAdmissionObservation(t *testing.T) {
 // MAR recognizes gets MAR's explanation; any other failure keeps its screened
 // code, status and request ID, which find the service's own record.
 func TestInstallationReportFailureScreensTheServiceExplanation(t *testing.T) {
-	f := newLicenseFixture(t)
-	owner := f.login(t)
-	token := csrf(t, f.request("GET", "/license", nil, owner))
-	f.approved = true
-	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, owner)
-	if response := f.request("GET", "/license", nil, owner); response.Code != 200 {
-		t.Fatal(response.Body.String())
-	}
+	f, owner := connectedLicenseFixture(t)
 	f.h.Connections = &Connections{}
 	f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
 	f.h.Readiness = func(context.Context) (InstallationStatus, error) {
 		return InstallationStatus{Account: licensing.InstalledAccount{ID: 555, Login: "installed-org", Type: "Organization"}}, nil
 	}
 	logs := captureLogs(t)
-	f.detailsFailure, f.detailsMessage = true, "PRIVATE customer note"
-	if response := f.request("GET", "/api/workspace", nil, owner); response.Code != 200 {
-		t.Fatalf("workspace unavailable: %d", response.Code)
-	}
-	record := logs.find("installation_details_report_failed", "")
-	if record["error"] != nil || record["detail"] != "the MAR account service is temporarily unavailable" || record["service_code"] != "licensing_unavailable" ||
-		record["service_http_status"] != float64(503) || record["service_request_id"] != "meta-request" {
-		t.Fatalf("service message logged or the failure lost its service fields: %v", record)
-	}
-	logs.excludes("PRIVATE")
-
-	f.detailsCode, f.detailsID = "installation_disconnected", "meta-request-2"
-	if response := f.request("GET", "/api/workspace", nil, owner); response.Code != 200 {
-		t.Fatalf("workspace unavailable: %d", response.Code)
-	}
-	var recognized map[string]any
-	for _, line := range logs.all() {
-		if line["msg"] == "installation_details_report_failed" && line["service_code"] == "installation_disconnected" {
-			recognized = line
-		}
-	}
-	if recognized == nil || recognized["detail"] != "the MAR account service reports that this installation is disconnected" || recognized["service_request_id"] != "meta-request-2" {
-		t.Fatalf("recognized code lost MAR's explanation: %v", recognized)
-	}
-	logs.excludes("PRIVATE")
-
-	// PR #180 review: the account service's code and request ID are remote
-	// values too, so free text in either is left out.
-	f.detailsMessage, f.detailsCode, f.detailsID = "", "PRIVATE service code", "PRIVATE request id"
-	if response := f.request("GET", "/api/workspace", nil, owner); response.Code != 200 {
-		t.Fatalf("workspace unavailable: %d", response.Code)
-	}
-	reported := 0
-	for _, line := range logs.all() {
-		if line["msg"] == "installation_details_report_failed" {
-			reported++
-		}
-	}
-	if reported != 3 {
-		t.Fatalf("third report failure was not logged: %d records", reported)
-	}
-	logs.excludes("PRIVATE")
-
-	// PR #180 review: a region mismatch keeps MAR's explanation, and a
-	// credential-shaped code is neither a field nor part of the detail.
+	f.detailsFailure = true
 	pat := "ghp_" + strings.Repeat("a", 36)
-	for _, tc := range []struct{ code, id, detail string }{
-		{"installation_region_mismatch", "meta-request-4", "the dashboard address does not match this installation's AWS region"},
-		{pat, "meta-request-5", "the MAR account service returned an error MAR does not recognize"},
+	for _, tc := range []struct {
+		code, id         string
+		wantCode, wantID any
+		detail           string
+	}{
+		{"", "", "licensing_unavailable", "meta-request", "the MAR account service is temporarily unavailable"},
+		{"installation_disconnected", "meta-request-2", "installation_disconnected", "meta-request-2", "the MAR account service reports that this installation is disconnected"},
+		{"PRIVATE service code", "PRIVATE request id", nil, nil, ""},
+		{"installation_region_mismatch", "meta-request-4", "installation_region_mismatch", "meta-request-4", "the dashboard address does not match this installation's AWS region"},
+		{pat, "meta-request-5", nil, "meta-request-5", "the MAR account service returned an error MAR does not recognize"},
 	} {
+		logs.buf.Reset()
 		f.detailsMessage, f.detailsCode, f.detailsID = "PRIVATE customer note", tc.code, tc.id
 		if response := f.request("GET", "/api/workspace", nil, owner); response.Code != 200 {
 			t.Fatalf("workspace unavailable: %d", response.Code)
 		}
-		var line map[string]any
-		for _, candidate := range logs.all() {
-			if candidate["msg"] == "installation_details_report_failed" && candidate["service_request_id"] == tc.id {
-				line = candidate
-			}
+		record := logs.find("installation_details_report_failed", "")
+		if record["error"] != nil || record["service_http_status"] != float64(503) || record["service_code"] != tc.wantCode || record["service_request_id"] != tc.wantID || tc.detail != "" && record["detail"] != tc.detail {
+			t.Fatalf("report failure for %q: %v", tc.id, record)
 		}
-		wantCode := any(tc.code)
-		if tc.code == pat {
-			wantCode = nil
-		}
-		if line == nil || line["detail"] != tc.detail || line["service_code"] != wantCode {
-			t.Fatalf("%s: %v", tc.code, line)
-		}
+		logs.excludes("PRIVATE", "ghp_")
 	}
-	logs.excludes("PRIVATE")
-	logs.excludes("ghp_")
 }
 
 // PR #180 review: a licensing failure's code and request ID come from the MAR
@@ -1015,7 +951,7 @@ func TestLicenseServiceFailureScreensServiceIdentifiers(t *testing.T) {
 }
 
 type lockObservingStore struct {
-	ConnectionStore
+	*memoryStore
 	lockTouches int
 }
 
@@ -1023,41 +959,25 @@ func (s *lockObservingStore) Get(ctx context.Context, pk, sk string) (Record, er
 	if pk == "licensing" && sk == "lock" {
 		s.lockTouches++
 	}
-	return s.ConnectionStore.Get(ctx, pk, sk)
+	return s.memoryStore.Get(ctx, pk, sk)
 }
 
 func (s *lockObservingStore) Create(ctx context.Context, pk, sk string, r Record) error {
 	if pk == "licensing" && sk == "lock" {
 		s.lockTouches++
 	}
-	return s.ConnectionStore.Create(ctx, pk, sk, r)
+	return s.memoryStore.Create(ctx, pk, sk, r)
 }
 
 func (s *lockObservingStore) Replace(ctx context.Context, pk, sk string, before, after Record) error {
 	if pk == "licensing" && sk == "lock" {
 		s.lockTouches++
 	}
-	return s.ConnectionStore.Replace(ctx, pk, sk, before, after)
-}
-
-func (s *lockObservingStore) GetLicenseCache(ctx context.Context) (LicenseCache, string, error) {
-	return s.ConnectionStore.(LicenseCacheStore).GetLicenseCache(ctx)
-}
-
-func (s *lockObservingStore) PutLicenseCache(ctx context.Context, beforeRaw string, after LicenseCache) error {
-	return s.ConnectionStore.(LicenseCacheStore).PutLicenseCache(ctx, beforeRaw, after)
+	return s.memoryStore.Replace(ctx, pk, sk, before, after)
 }
 
 func TestActiveLicenseViewIsLocklessAndSeedsCacheOnReconnect(t *testing.T) {
-	f := newLicenseFixture(t)
-	owner := f.login(t)
-	token := csrf(t, f.request("GET", "/license", nil, owner))
-	f.approved = true
-	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, owner)
-	if w := f.request("GET", "/license", nil, owner); w.Code != 200 {
-		t.Fatalf("connect failed: %d %s", w.Code, w.Body.String())
-	}
-
+	f, owner := connectedLicenseFixture(t)
 	// Verify sk="cache" was populated on initial connection.
 	cache, _, err := f.store.GetLicenseCache(context.Background())
 	if err != nil || cache.Outcome != "license" || cache.KeyAttempt != qaAttempt || cache.License == nil || cache.License.Status != "trial_not_started" {
@@ -1071,7 +991,7 @@ func TestActiveLicenseViewIsLocklessAndSeedsCacheOnReconnect(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	obs := &lockObservingStore{ConnectionStore: f.store}
+	obs := &lockObservingStore{memoryStore: f.store}
 	f.h.Licensing.Store = obs
 	if w := f.request("GET", "/license", nil, owner); w.Code != 200 || !strings.Contains(w.Body.String(), "<h2>Connected</h2>") {
 		t.Fatalf("active view failed while lock held: %d %s", w.Code, w.Body.String())
@@ -1114,44 +1034,28 @@ func TestActiveLicenseViewIsLocklessAndSeedsCacheOnReconnect(t *testing.T) {
 	}
 }
 
-func newEvaluatorTestEnv(t *testing.T, handler func(w http.ResponseWriter, r *http.Request)) (*LicenseConnection, *memoryStore, *fakeParameters, *time.Time) {
+func newEvaluatorTestEnv(t *testing.T, handler http.HandlerFunc) (*LicenseConnection, *memoryStore, *time.Time) {
 	t.Helper()
 	store := newMemory()
 	params := licenseTestParameters()
 	params.values[licensePrefix+"key/"+qaAttempt] = qaKey
 	now := time.Date(2026, 11, 29, 1, 0, 0, 123000000, time.UTC)
 
-	server := httptest.NewTLSServer(http.HandlerFunc(handler))
-	t.Cleanup(server.Close)
-	target, _ := url.Parse(server.URL)
-	previous := http.DefaultTransport
-	http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Scheme+"://"+r.URL.Host != licensing.Origin {
-			return previous.RoundTrip(r)
-		}
-		clone := r.Clone(r.Context())
-		u := *r.URL
-		u.Scheme = target.Scheme
-		u.Host = target.Host
-		clone.URL = &u
-		return server.Client().Transport.RoundTrip(clone)
-	})
-	t.Cleanup(func() { http.DefaultTransport = previous })
-
+	serveLicensing(t, handler)
 	conn := &LicenseConnection{
 		Store:      store,
 		Parameters: params,
 		Client:     licensing.NewClient(),
 		Now:        func() time.Time { return now },
 	}
-	return conn, store, params, &now
+	return conn, store, &now
 }
 
-func seedConnectedState(t *testing.T, store *memoryStore, installationID string) {
+func seedConnectedState(t *testing.T, store *memoryStore) {
 	t.Helper()
 	if err := store.Create(context.Background(), "licensing", "state", Record{
 		License: &licenseState{
-			Installation: installationID,
+			Installation: qaInstallation,
 			KeyAttempt:   qaAttempt,
 			AccountID:    qaAccount,
 			Use:          "commercial",
@@ -1164,9 +1068,8 @@ func seedConnectedState(t *testing.T, store *memoryStore, installationID string)
 }
 
 func TestEvaluateReviewNeverConnectedAndOutageWithoutCache(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
 	calls := 0
-	conn, store, _, _ := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+	conn, store, _ := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(503)
@@ -1181,10 +1084,10 @@ func TestEvaluateReviewNeverConnectedAndOutageWithoutCache(t *testing.T) {
 
 	// 2. Connection == "unlinked" (even with injected pending_trial_start in cache) -> zero outage grace.
 	_ = store.Create(context.Background(), "licensing", "state", Record{
-		License: &licenseState{Installation: installation, Connection: "unlinked"},
+		License: &licenseState{Installation: qaInstallation, Connection: "unlinked"},
 	})
 	_ = store.PutLicenseCache(context.Background(), "", LicenseCache{
-		InstallationID:    installation,
+		InstallationID:    qaInstallation,
 		KeyAttempt:        qaAttempt,
 		Outcome:           "license",
 		License:           &licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"},
@@ -1202,7 +1105,7 @@ func TestEvaluateReviewNeverConnectedAndOutageWithoutCache(t *testing.T) {
 	// 3. Connected without prior sk="cache" + 503 outage -> zero outage grace.
 	delete(store.records, "licensing/cache")
 	store.records["licensing/state"] = Record{License: &licenseState{
-		Installation: installation, KeyAttempt: qaAttempt, AccountID: qaAccount, Connection: "connected",
+		Installation: qaInstallation, KeyAttempt: qaAttempt, AccountID: qaAccount, Connection: "connected",
 	}}
 	dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
 	if err != nil || dec.Allowed || dec.Reason != "outage_no_cache" || !dec.UsedOutageGrace {
@@ -1214,23 +1117,22 @@ func TestEvaluateReviewNeverConnectedAndOutageWithoutCache(t *testing.T) {
 }
 
 func TestEvaluateReviewPermanentRevocationsAndUseRequiredDenyOutageGrace(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
 	for _, tc := range []struct {
-		name           string
-		status         int
-		code           string
-		wantReason     string
-		wantDisconnect bool
+		name       string
+		status     int
+		code       string
+		wantReason string
+		connection string
 	}{
-		{"401_invalid_installation_key", 401, "invalid_installation_key", "disconnected", true},
-		{"401_invalid_credentials", 401, "invalid_credentials", "disconnected", true},
-		{"403_installation_disconnected", 403, "installation_disconnected", "disconnected", true},
-		{"403_installation_scope_required", 403, "installation_scope_required", "disconnected", true},
-		{"409_use_required", 409, "use_required", "use_required", false},
+		{"401_invalid_installation_key", 401, "invalid_installation_key", "disconnected", "disconnected"},
+		{"401_invalid_credentials", 401, "invalid_credentials", "disconnected", "disconnected"},
+		{"403_installation_disconnected", 403, "installation_disconnected", "disconnected", "disconnected"},
+		{"403_installation_scope_required", 403, "installation_scope_required", "disconnected", "disconnected"},
+		{"409_use_required", 409, "use_required", "use_required", "connected"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mode := "live_ok"
-			conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+			conn, store, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Cache-Control", "private, no-store")
 				switch mode {
@@ -1244,7 +1146,7 @@ func TestEvaluateReviewPermanentRevocationsAndUseRequiredDenyOutageGrace(t *test
 					json.NewEncoder(w).Encode(map[string]string{"error": "licensing_unavailable", "message": "down"})
 				}
 			})
-			seedConnectedState(t, store, installation)
+			seedConnectedState(t, store)
 
 			// Seed valid license cache first.
 			dec, err := conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100})
@@ -1261,18 +1163,7 @@ func TestEvaluateReviewPermanentRevocationsAndUseRequiredDenyOutageGrace(t *test
 			if err != nil || dec.Allowed || dec.Reason != tc.wantReason || dec.Denial == nil || dec.Denial.Code != tc.code || dec.Denial.HTTPStatus != tc.status {
 				t.Fatalf("explicit denial = %+v, %v", dec, err)
 			}
-			cache, _, err := store.GetLicenseCache(context.Background())
-			if err != nil || cache.Outcome != "denied" || cache.License != nil || cache.Denial == nil || cache.Denial.Code != tc.code {
-				t.Fatalf("cache after explicit denial = %+v, %v", cache, err)
-			}
-			stateRec, _ := store.Get(context.Background(), "licensing", "state")
-			wantConn := "connected"
-			if tc.wantDisconnect {
-				wantConn = "disconnected"
-			}
-			if stateRec.License.Connection != wantConn {
-				t.Fatalf("state.Connection = %q, want %q", stateRec.License.Connection, wantConn)
-			}
+			requireCachedDenial(t, store, tc.code, tc.connection)
 
 			// Subsequent outage NEVER bypasses the recorded denial.
 			mode = "outage"
@@ -1285,7 +1176,7 @@ func TestEvaluateReviewPermanentRevocationsAndUseRequiredDenyOutageGrace(t *test
 			}
 
 			// For 409 use_required (not disconnected), configuring use on the website recovers on next 200!
-			if !tc.wantDisconnect {
+			if tc.connection == "connected" {
 				mode = "live_ok"
 				*now = now.Add(time.Minute)
 				dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100})
@@ -1298,9 +1189,8 @@ func TestEvaluateReviewPermanentRevocationsAndUseRequiredDenyOutageGrace(t *test
 }
 
 func TestEvaluateReviewMissingNoStoreOn401IsTransientOutageNotDenial(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
 	mode := "live_ok"
-	conn, store, _, _ := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+	conn, store, _ := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if mode == "live_ok" {
 			w.Header().Set("Cache-Control", "no-store")
@@ -1311,7 +1201,7 @@ func TestEvaluateReviewMissingNoStoreOn401IsTransientOutageNotDenial(t *testing.
 		w.WriteHeader(401)
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid_installation_key", "message": "stale proxy"})
 	})
-	seedConnectedState(t, store, installation)
+	seedConnectedState(t, store)
 
 	if dec, err := conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100}); err != nil || !dec.Allowed {
 		t.Fatalf("seed failed: %+v, %v", dec, err)
@@ -1328,7 +1218,6 @@ func TestEvaluateReviewMissingNoStoreOn401IsTransientOutageNotDenial(t *testing.
 }
 
 func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
 	mode := "trial_not_started_with_trial_outage"
 	var sawPendingBeforeStartTrial bool
 	var trialStartCalls int
@@ -1336,7 +1225,7 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 	var trialStartTimes []string
 
 	var store *memoryStore
-	conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+	conn, store, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "private, no-store")
 		switch r.URL.Path {
@@ -1386,7 +1275,7 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 			})
 		}
 	})
-	seedConnectedState(t, store, installation)
+	seedConnectedState(t, store)
 
 	// 1. AllowTrialStart=false does not start trial or write pending_trial_start.
 	dec, err := conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: false})
@@ -1479,335 +1368,197 @@ func TestEvaluateReviewTrialActivationPendingFlushAndUnlimitedOutageGrace(t *tes
 	}
 }
 
-func TestEvaluateReviewClearsPendingTrialStartOnCommercialUseRequired(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
-	use := "commercial"
-	conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		switch r.URL.Path {
-		case "/api/license":
-			if use == "commercial" {
-				json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"})
-			} else {
-				json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "noncommercial", Status: "noncommercial"})
-			}
-		case "/api/license/trial-start":
-			use = "noncommercial"
-			w.WriteHeader(409)
-			json.NewEncoder(w).Encode(map[string]string{"error": "commercial_use_required", "message": "noncommercial"})
-		}
-	})
-	seedConnectedState(t, store, installation)
-	_ = store.PutLicenseCache(context.Background(), "", LicenseCache{
-		InstallationID:    installation,
-		KeyAttempt:        qaAttempt,
-		Outcome:           "license",
-		License:           &licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"},
-		PendingTrialStart: &PendingTrialStart{OperationID: "5920965c-2ff7-4b42-991f-bb7fb7aefea5", StartedAt: now.Add(-time.Hour).Format(time.RFC3339Nano)},
-		UpdatedAt:         now.Add(-time.Hour).Format(time.RFC3339),
-	})
+type trialResponse struct {
+	status int
+	code   string
+}
 
-	dec, err := conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
-	if err != nil || !dec.Allowed || dec.Use != "noncommercial" {
-		t.Fatalf("commercial_use_required recovery = %+v, %v", dec, err)
+func (resp trialResponse) write(w http.ResponseWriter) {
+	w.WriteHeader(resp.status)
+	json.NewEncoder(w).Encode(map[string]string{"error": resp.code, "message": "rejected", "request_id": "req_ref"})
+}
+
+// The first license read offers a trial. A commercial_use_required response
+// forces a fresh read before the evaluator can decide whether to admit work.
+type trialService struct {
+	start, refresh  trialResponse
+	started, outage bool
+}
+
+func (s *trialService) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if s.outage {
+		trialResponse{503, "licensing_unavailable"}.write(w)
+		return
 	}
-	c, _, _ := store.GetLicenseCache(context.Background())
-	if c.PendingTrialStart != nil || c.License.Use != "noncommercial" {
-		t.Fatalf("pending_trial_start not cleared: %+v", c)
+	switch r.URL.Path {
+	case "/api/license":
+		switch {
+		case !s.started || s.refresh.status == 0:
+			json.NewEncoder(w).Encode(unstartedTrial())
+		case s.refresh.status == 200:
+			json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "noncommercial", Status: "noncommercial"})
+		default:
+			s.refresh.write(w)
+		}
+	case "/api/license/trial-start":
+		s.started = true
+		if s.start.status == 200 {
+			// A trial started on a different account must stay pending.
+			json.NewEncoder(w).Encode(licensing.License{AccountID: qaInstallation, Use: "commercial", Status: "trial_active", TrialStartedAt: "2026-11-29T00:00:00Z", TrialEndsAt: "2026-12-13T00:00:00Z"})
+			return
+		}
+		s.start.write(w)
+	default:
+		http.NotFound(w, r)
 	}
 }
 
-func TestEvaluateReviewPostCommercialUseRequiredRefreshPersistsDenials(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
+func unstartedTrial() *licensing.License {
+	return &licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"}
+}
+
+func (s *trialService) connect(t *testing.T, pending bool) (*LicenseConnection, *memoryStore, *time.Time) {
+	t.Helper()
+	conn, store, now := newEvaluatorTestEnv(t, s.serve)
+	seedConnectedState(t, store)
+	if pending {
+		stamp := now.Add(-time.Hour)
+		if err := store.PutLicenseCache(t.Context(), "", LicenseCache{
+			InstallationID: qaInstallation, KeyAttempt: qaAttempt, Outcome: "license", License: unstartedTrial(),
+			PendingTrialStart: &PendingTrialStart{OperationID: "5920965c-2ff7-4b42-991f-bb7fb7aefea5", StartedAt: stamp.Format(time.RFC3339Nano)},
+			UpdatedAt:         stamp.Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return conn, store, now
+}
+
+func requireLicenseConnection(t *testing.T, store *memoryStore, want string) {
+	t.Helper()
+	state, err := store.Get(t.Context(), "licensing", "state")
+	if err != nil || state.License == nil || state.License.Connection != want {
+		t.Fatalf("want %s, got %+v, err=%v", want, state.License, err)
+	}
+}
+
+func requireCachedDenial(t *testing.T, store *memoryStore, code, connection string) {
+	t.Helper()
+	cache, _, err := store.GetLicenseCache(t.Context())
+	if err != nil || cache.Outcome != "denied" || cache.License != nil || cache.PendingTrialStart != nil || cache.Denial == nil || cache.Denial.Code != code {
+		t.Fatalf("want cached denial %s, got %+v, err=%v", code, cache, err)
+	}
+	requireLicenseConnection(t, store, connection)
+}
+
+func TestCommercialUseRequiredRefreshPersistsDenials(t *testing.T) {
+	req := ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true}
 	for _, tc := range []struct {
-		name           string
-		refreshStatus  int
-		refreshCode    string
-		wantReason     string
-		wantDisconnect bool
-		preseedPending bool
+		refresh                                   trialResponse
+		reason, connection, viewState, viewStatus string
 	}{
-		{"live_409_use_required", 409, "use_required", "use_required", false, false},
-		{"live_403_installation_disconnected", 403, "installation_disconnected", "disconnected", true, false},
-		{"live_401_invalid_installation_key", 401, "invalid_installation_key", "disconnected", true, false},
-		{"sync_flush_409_use_required", 409, "use_required", "use_required", false, true},
-		{"sync_flush_403_installation_disconnected", 403, "installation_disconnected", "disconnected", true, true},
+		{trialResponse{409, "use_required"}, "use_required", "connected", "Installation use required", "use_required"},
+		{trialResponse{403, "installation_disconnected"}, "disconnected", "disconnected", "Disconnected", ""},
+		{trialResponse{401, "invalid_installation_key"}, "disconnected", "disconnected", "Disconnected", ""},
+	} {
+		for _, path := range []string{"live", "sync_flush", "view"} {
+			t.Run(path+"/"+tc.refresh.code, func(t *testing.T) {
+				service := trialService{start: trialResponse{409, "commercial_use_required"}, refresh: tc.refresh}
+				conn, store, now := service.connect(t, path != "live")
+				if path == "view" {
+					view, err := conn.view(t.Context(), false, "", false)
+					if err != nil || view.State != tc.viewState || view.Status != tc.viewStatus {
+						t.Fatalf("view = %+v, err=%v", view, err)
+					}
+				} else {
+					dec, err := conn.EvaluateReview(t.Context(), req)
+					if err != nil || dec.Allowed || dec.Reason != tc.reason || dec.Denial == nil || dec.Denial.Code != tc.refresh.code || dec.Denial.HTTPStatus != tc.refresh.status {
+						t.Fatalf("refresh denial = %+v, err=%v", dec, err)
+					}
+				}
+				requireCachedDenial(t, store, tc.refresh.code, tc.connection)
+				service.outage = true
+				*now = now.Add(time.Minute)
+				dec, err := conn.EvaluateReview(t.Context(), req)
+				if err != nil || dec.Allowed || dec.Reason != tc.reason || dec.Denial == nil || dec.Denial.Code != tc.refresh.code {
+					t.Fatalf("503 outage bypassed denial: %+v, err=%v", dec, err)
+				}
+			})
+		}
+	}
+}
+
+func TestCommercialUseRequiredRefreshClearsPending(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pending bool
+		refresh trialResponse
+	}{
+		{"noncommercial", true, trialResponse{200, ""}},
+		{"live_outage", false, trialResponse{503, "licensing_unavailable"}},
+		{"sync_outage", true, trialResponse{503, "licensing_unavailable"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			licenseCalls := 0
-			outage := false
-			conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Cache-Control", "no-store")
-				if outage {
-					w.WriteHeader(503)
-					json.NewEncoder(w).Encode(map[string]string{"error": "licensing_unavailable", "message": "down"})
-					return
+			service := trialService{start: trialResponse{409, "commercial_use_required"}, refresh: tc.refresh}
+			conn, store, _ := service.connect(t, tc.pending)
+			dec, err := conn.EvaluateReview(t.Context(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
+			cache, _, cerr := store.GetLicenseCache(t.Context())
+			if cerr != nil || cache.Outcome != "license" || cache.PendingTrialStart != nil || cache.License == nil {
+				t.Fatalf("cache after refresh = %+v, err=%v", cache, cerr)
+			}
+			if tc.refresh.status == 200 {
+				if err != nil || !dec.Allowed || dec.Use != "noncommercial" || cache.License.Use != "noncommercial" {
+					t.Fatalf("recovery = %+v, cache=%+v, err=%v", dec, cache, err)
 				}
-				switch r.URL.Path {
-				case "/api/license":
-					licenseCalls++
-					if licenseCalls == 1 {
-						json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"})
-						return
-					}
-					w.WriteHeader(tc.refreshStatus)
-					json.NewEncoder(w).Encode(map[string]string{"error": tc.refreshCode, "message": "denied", "request_id": "req_ref"})
-				case "/api/license/trial-start":
-					w.WriteHeader(409)
-					json.NewEncoder(w).Encode(map[string]string{"error": "commercial_use_required", "message": "choose use"})
-				}
-			})
-			seedConnectedState(t, store, installation)
-			if tc.preseedPending {
-				if err := store.PutLicenseCache(context.Background(), "", LicenseCache{
-					InstallationID:    installation,
-					KeyAttempt:        qaAttempt,
-					Outcome:           "license",
-					License:           &licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"},
-					PendingTrialStart: &PendingTrialStart{OperationID: "5920965c-2ff7-4b42-991f-bb7fb7aefea5", StartedAt: now.Add(-time.Hour).Format(time.RFC3339Nano)},
-					UpdatedAt:         now.Add(-time.Hour).Format(time.RFC3339),
-				}); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			dec, err := conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
-			if err != nil || dec.Allowed || dec.Reason != tc.wantReason || dec.Denial == nil || dec.Denial.Code != tc.refreshCode || dec.Denial.HTTPStatus != tc.refreshStatus {
-				t.Fatalf("first EvaluateReview = %+v, err=%v", dec, err)
-			}
-			cache, _, cerr := store.GetLicenseCache(context.Background())
-			if cerr != nil || cache.Outcome != "denied" || cache.License != nil || cache.PendingTrialStart != nil || cache.Denial == nil || cache.Denial.Code != tc.refreshCode {
-				t.Fatalf("cache after refresh denial = %+v, err=%v", cache, cerr)
-			}
-			stateRec, _ := store.Get(context.Background(), "licensing", "state")
-			wantConn := "connected"
-			if tc.wantDisconnect {
-				wantConn = "disconnected"
-			}
-			if stateRec.License.Connection != wantConn {
-				t.Fatalf("state.Connection = %q, want %q", stateRec.License.Connection, wantConn)
-			}
-
-			// Subsequent 503 outage must NEVER grant trial_not_started outage grace.
-			outage = true
-			*now = now.Add(time.Minute)
-			dec, err = conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
-			if err != nil || dec.Allowed || dec.Reason != tc.wantReason || dec.Denial == nil || dec.Denial.Code != tc.refreshCode {
-				t.Fatalf("503 outage bypassed recorded denial: %+v, err=%v", dec, err)
-			}
-		})
-	}
-}
-
-func TestViewActivePostCommercialUseRequiredRefreshPersistsDenials(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
-	for _, tc := range []struct {
-		name           string
-		refreshStatus  int
-		refreshCode    string
-		wantViewState  string
-		wantViewStatus string
-		wantReason     string
-		wantDisconnect bool
-	}{
-		{"409_use_required", 409, "use_required", "Installation use required", "use_required", "use_required", false},
-		{"403_installation_disconnected", 403, "installation_disconnected", "Disconnected", "", "disconnected", true},
-		{"401_invalid_installation_key", 401, "invalid_installation_key", "Disconnected", "", "disconnected", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			licenseCalls := 0
-			outage := false
-			conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Cache-Control", "no-store")
-				if outage {
-					w.WriteHeader(503)
-					json.NewEncoder(w).Encode(map[string]string{"error": "licensing_unavailable", "message": "down"})
-					return
-				}
-				switch r.URL.Path {
-				case "/api/license":
-					licenseCalls++
-					if licenseCalls == 1 {
-						json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"})
-						return
-					}
-					w.WriteHeader(tc.refreshStatus)
-					json.NewEncoder(w).Encode(map[string]string{"error": tc.refreshCode, "message": "denied", "request_id": "req_view"})
-				case "/api/license/trial-start":
-					w.WriteHeader(409)
-					json.NewEncoder(w).Encode(map[string]string{"error": "commercial_use_required", "message": "choose use"})
-				}
-			})
-			seedConnectedState(t, store, installation)
-			if err := store.PutLicenseCache(context.Background(), "", LicenseCache{
-				InstallationID:    installation,
-				KeyAttempt:        qaAttempt,
-				Outcome:           "license",
-				License:           &licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"},
-				PendingTrialStart: &PendingTrialStart{OperationID: "5920965c-2ff7-4b42-991f-bb7fb7aefea5", StartedAt: now.Add(-time.Hour).Format(time.RFC3339Nano)},
-				UpdatedAt:         now.Add(-time.Hour).Format(time.RFC3339),
-			}); err != nil {
-				t.Fatal(err)
-			}
-
-			view, err := conn.view(context.Background(), false, "", false)
-			if err != nil || view.State != tc.wantViewState || view.Status != tc.wantViewStatus {
-				t.Fatalf("view() = %+v, err=%v", view, err)
-			}
-			cache, _, cerr := store.GetLicenseCache(context.Background())
-			if cerr != nil || cache.Outcome != "denied" || cache.License != nil || cache.PendingTrialStart != nil || cache.Denial == nil || cache.Denial.Code != tc.refreshCode {
-				t.Fatalf("cache after view() refresh denial = %+v, err=%v", cache, cerr)
-			}
-			stateRec, _ := store.Get(context.Background(), "licensing", "state")
-			wantConn := "connected"
-			if tc.wantDisconnect {
-				wantConn = "disconnected"
-			}
-			if stateRec.License.Connection != wantConn {
-				t.Fatalf("state.Connection = %q, want %q", stateRec.License.Connection, wantConn)
-			}
-
-			outage = true
-			*now = now.Add(time.Minute)
-			dec, err := conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
-			if err != nil || dec.Allowed || dec.Reason != tc.wantReason {
-				t.Fatalf("503 outage after view() bypassed denial: %+v, err=%v", dec, err)
-			}
-		})
-	}
-}
-
-func TestPostCommercialUseRequiredTransientRefreshKeepsCacheIntactAndClearsPending(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
-	for _, preseed := range []bool{false, true} {
-		name := "live"
-		if preseed {
-			name = "sync_flush"
-		}
-		t.Run(name, func(t *testing.T) {
-			licenseCalls := 0
-			conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Cache-Control", "no-store")
-				switch r.URL.Path {
-				case "/api/license":
-					licenseCalls++
-					if licenseCalls == 1 {
-						json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"})
-						return
-					}
-					w.WriteHeader(503)
-					json.NewEncoder(w).Encode(map[string]string{"error": "licensing_unavailable", "message": "down"})
-				case "/api/license/trial-start":
-					w.WriteHeader(409)
-					json.NewEncoder(w).Encode(map[string]string{"error": "commercial_use_required", "message": "choose use"})
-				}
-			})
-			seedConnectedState(t, store, installation)
-			if preseed {
-				if err := store.PutLicenseCache(context.Background(), "", LicenseCache{
-					InstallationID:    installation,
-					KeyAttempt:        qaAttempt,
-					Outcome:           "license",
-					License:           &licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"},
-					PendingTrialStart: &PendingTrialStart{OperationID: "5920965c-2ff7-4b42-991f-bb7fb7aefea5", StartedAt: now.Add(-time.Hour).Format(time.RFC3339Nano)},
-					UpdatedAt:         now.Add(-time.Hour).Format(time.RFC3339),
-				}); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			dec, err := conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
-			if err == nil || dec.Allowed {
-				t.Fatalf("transient post-409 refresh did not fail closed: %+v, err=%v", dec, err)
-			}
-			cache, _, cerr := store.GetLicenseCache(context.Background())
-			if cerr != nil || cache.Outcome != "license" || cache.PendingTrialStart != nil || cache.LastOutageAt == "" {
-				t.Fatalf("unexpected cache state after transient refresh: %+v, err=%v", cache, cerr)
+			} else if err == nil || dec.Allowed || cache.LastOutageAt == "" {
+				t.Fatalf("transient refresh = %+v, cache=%+v, err=%v", dec, cache, err)
 			}
 		})
 	}
 }
 
 func TestStartTrialDirectDenialsAndIdempotencyConflict(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
 	for _, tc := range []struct {
-		name           string
-		startStatus    int
-		startCode      string
-		preseed        bool
-		wantAllowed    bool
-		wantReason     string
-		wantErr        bool
-		wantOutcome    string
-		wantDisconnect bool
+		name                               string
+		start                              trialResponse
+		liveReason, syncReason, connection string
+		wantErr                            bool
 	}{
-		{"live_403_disconnected", 403, "installation_disconnected", false, false, "disconnected", false, "denied", true},
-		{"live_409_use_required", 409, "use_required", false, false, "use_required", false, "denied", false},
-		{"live_409_idempotency_conflict", 409, "idempotency_conflict", false, false, "", true, "license", false},
-		{"sync_403_disconnected", 403, "installation_disconnected", true, false, "disconnected", false, "denied", true},
-		{"sync_409_use_required", 409, "use_required", true, false, "use_required", false, "denied", false},
-		{"sync_409_idempotency_conflict", 409, "idempotency_conflict", true, false, "license_error", true, "license", false},
-		// A trial started on another account is refused and stays pending.
-		{"live_200_other_account", 200, "", false, false, "license_account_mismatch", true, "license", false},
-		{"sync_200_other_account", 200, "", true, false, "license_error", true, "license", false},
+		{"disconnected", trialResponse{403, "installation_disconnected"}, "disconnected", "disconnected", "disconnected", false},
+		{"use_required", trialResponse{409, "use_required"}, "use_required", "use_required", "connected", false},
+		{"idempotency_conflict", trialResponse{409, "idempotency_conflict"}, "", "license_error", "connected", true},
+		{"other_account", trialResponse{200, ""}, "license_account_mismatch", "license_error", "connected", true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Cache-Control", "no-store")
-				switch r.URL.Path {
-				case "/api/license":
-					json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"})
-				case "/api/license/trial-start":
-					if tc.startStatus == 200 {
-						json.NewEncoder(w).Encode(licensing.License{AccountID: installation, Use: "commercial", Status: "trial_active",
-							TrialStartedAt: "2026-11-29T00:00:00Z", TrialEndsAt: "2026-12-13T00:00:00Z"})
-						return
-					}
-					w.WriteHeader(tc.startStatus)
-					json.NewEncoder(w).Encode(map[string]string{"error": tc.startCode, "message": "rejected"})
+		for _, path := range []string{"live", "sync"} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				service := trialService{start: tc.start}
+				conn, store, _ := service.connect(t, path == "sync")
+				reason := tc.liveReason
+				if path == "sync" {
+					reason = tc.syncReason
 				}
+				dec, err := conn.EvaluateReview(t.Context(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
+				if (err != nil) != tc.wantErr || dec.Allowed || dec.Reason != reason {
+					t.Fatalf("EvaluateReview = %+v, err=%v", dec, err)
+				}
+				if !tc.wantErr {
+					requireCachedDenial(t, store, tc.start.code, tc.connection)
+					return
+				}
+				cache, _, err := store.GetLicenseCache(t.Context())
+				if err != nil || cache.Outcome != "license" || (cache.PendingTrialStart != nil) != (tc.start.status == 200) {
+					t.Fatalf("cache = %+v, err=%v", cache, err)
+				}
+				requireLicenseConnection(t, store, tc.connection)
 			})
-			seedConnectedState(t, store, installation)
-			if tc.preseed {
-				if err := store.PutLicenseCache(context.Background(), "", LicenseCache{
-					InstallationID:    installation,
-					KeyAttempt:        qaAttempt,
-					Outcome:           "license",
-					License:           &licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_not_started"},
-					PendingTrialStart: &PendingTrialStart{OperationID: "5920965c-2ff7-4b42-991f-bb7fb7aefea5", StartedAt: now.Add(-time.Hour).Format(time.RFC3339Nano)},
-					UpdatedAt:         now.Add(-time.Hour).Format(time.RFC3339),
-				}); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			dec, err := conn.EvaluateReview(context.Background(), ReviewAdmissionRequest{AuthorID: 100, AllowTrialStart: true})
-			if (err != nil) != tc.wantErr || dec.Allowed != tc.wantAllowed || dec.Reason != tc.wantReason {
-				t.Fatalf("EvaluateReview = %+v, err=%v", dec, err)
-			}
-			cache, _, _ := store.GetLicenseCache(context.Background())
-			if cache.Outcome != tc.wantOutcome || (cache.PendingTrialStart != nil) != (tc.startStatus == 200) {
-				t.Fatalf("cache = %+v, want outcome=%s and pending=%v", cache, tc.wantOutcome, tc.startStatus == 200)
-			}
-			stateRec, _ := store.Get(context.Background(), "licensing", "state")
-			wantConn := "connected"
-			if tc.wantDisconnect {
-				wantConn = "disconnected"
-			}
-			if stateRec.License.Connection != wantConn {
-				t.Fatalf("state.Connection = %q, want %q", stateRec.License.Connection, wantConn)
-			}
-		})
+		}
 	}
 }
 
 type raceDisconnectOnStateReplaceStore struct {
-	ConnectionStore
+	*memoryStore
 	injected bool
 }
 
@@ -1816,36 +1567,27 @@ func (s *raceDisconnectOnStateReplaceStore) Replace(ctx context.Context, pk, sk 
 		s.injected = true
 		disconnected := *before.License
 		disconnected.Connection = "disconnected"
-		if err := s.ConnectionStore.Replace(ctx, pk, sk, before, Record{License: &disconnected}); err != nil {
+		if err := s.memoryStore.Replace(ctx, pk, sk, before, Record{License: &disconnected}); err != nil {
 			return err
 		}
 	}
-	return s.ConnectionStore.Replace(ctx, pk, sk, before, after)
-}
-
-func (s *raceDisconnectOnStateReplaceStore) GetLicenseCache(ctx context.Context) (LicenseCache, string, error) {
-	return s.ConnectionStore.(LicenseCacheStore).GetLicenseCache(ctx)
-}
-
-func (s *raceDisconnectOnStateReplaceStore) PutLicenseCache(ctx context.Context, beforeRaw string, after LicenseCache) error {
-	return s.ConnectionStore.(LicenseCacheStore).PutLicenseCache(ctx, beforeRaw, after)
+	return s.memoryStore.Replace(ctx, pk, sk, before, after)
 }
 
 func TestUpdateAttemptStateRejectsSameAttemptDisconnectedToConnectedResurrection(t *testing.T) {
-	installation := "4b36e858-54bc-44a9-9221-e0b1a51cfe64"
-	conn, store, _, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+	conn, store, now := newEvaluatorTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		json.NewEncoder(w).Encode(licensing.License{AccountID: qaAccount, Use: "commercial", Status: "trial_active", TrialStartedAt: "2026-11-29T00:00:00Z", TrialEndsAt: "2026-12-13T00:00:00Z"})
 	})
-	seedConnectedState(t, store, installation)
+	seedConnectedState(t, store)
 	before, err := store.Get(context.Background(), "licensing", "state")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// 1. Concurrent markDisconnected wins CAS on the same KeyAttempt while syncConnectedLicense tries to update Use/Status with Connection="connected".
-	racedStore := &raceDisconnectOnStateReplaceStore{ConnectionStore: store}
+	racedStore := &raceDisconnectOnStateReplaceStore{memoryStore: store}
 	conn.Store = racedStore
 	_, _, syncErr := conn.syncConnectedLicense(context.Background(), before, qaKey, licensing.License{
 		AccountID:      qaAccount,

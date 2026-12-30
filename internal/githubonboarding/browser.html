@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Heading}} · MAR installation</title>{{template "brand-head"}}
-{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css"><script src="/setup/status.js" defer></script>{{if .Poll}}<noscript><meta http-equiv="refresh" content="10"></noscript>{{end}}</head><body>
+{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css"><script src="/setup/status.js" defer></script>{{if .Poll}}<noscript><meta http-equiv="refresh" content="10"></noscript>{{end}}</head><body class="aws-wizard">
 {{template "journey-header"}}
 <main data-poll-url="/setup{{if .GitHubReturned}}?github=returned{{end}}" data-poll="{{.Poll}}" data-state="{{.Progress.Phase}}-{{.Active}}-{{if .Onboarding}}ready{{end}}-{{.WorkspaceReady}}-{{.Deploying}}-{{.Unconfirmed}}-{{.Authorized}}-{{.Selected}}-{{.ResponseStatus}}-{{.GitHubReturned}}-{{if .GitHub.Action}}create{{else if .GitHub.InstallURL}}install{{else if .GitHub.Waiting}}saving{{end}}">
 <section aria-labelledby="journey-title">{{if .Welcome}}<p class="overline">Your self-hosted MAR</p><h1 id="journey-title">Welcome to your MAR installation.</h1><p class="intro">You’re now on MAR running in your own AWS account. Continue here to connect GitHub and finish setup.</p>{{else}}{{template "journey-intro"}}{{end}}

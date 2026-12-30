@@ -35,7 +35,7 @@ var statePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`)
 
 var setupPage = template.Must(template.New("github-setup").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · MAR installation</title>{{template "brand-head"}}{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css">{{if .Waiting}}<script src="/setup/status.js" defer></script><noscript><meta http-equiv="refresh" content="5"></noscript>{{end}}</head><body>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} · MAR installation</title>{{template "brand-head"}}{{template "journey-head"}}<link rel="stylesheet" href="/github/setup.css">{{if .Waiting}}<script src="/setup/status.js" defer></script><noscript><meta http-equiv="refresh" content="5"></noscript>{{end}}</head><body class="aws-wizard">
 {{template "journey-header"}}
 <main data-onboarding="true" data-state="{{.Title}}-{{.Waiting}}-{{.Attention}}" data-poll="{{.Waiting}}" data-poll-url="{{.PollURL}}">
 <section aria-labelledby="journey-title">{{template "journey-intro"}}{{template "journey-context" .Installation}}<div class="panel">{{template "journey-steps" .Steps}}

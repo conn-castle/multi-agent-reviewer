@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,39 +44,25 @@ type logRecords struct {
 // into a buffer for the rest of the test.
 func captureLogs(t *testing.T) *logRecords {
 	t.Helper()
-	buf := &bytes.Buffer{}
-	previous := slog.Default()
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	logctx.Start(buf, "management")
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logRecords{t: t, buf: buf}
+	return &logRecords{t: t, buf: logctxtest.Capture(t, "management")}
 }
 
 func (l *logRecords) all() []map[string]any {
 	l.t.Helper()
-	var out []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(l.buf.String()), "\n") {
-		if line == "" {
-			continue
-		}
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			l.t.Fatalf("log line is not JSON: %q", line)
-		}
-		out = append(out, record)
+	if l.buf.Len() == 0 {
+		return nil
 	}
-	return out
+	return logctxtest.Lines(l.t, l.buf.Bytes())
 }
 
 // find returns the single record with msg and reason ("" matches any).
 func (l *logRecords) find(msg, reason string) map[string]any {
 	l.t.Helper()
-	var found []map[string]any
-	for _, r := range l.all() {
-		if r["msg"] == msg && (reason == "" || r["reason"] == reason) {
-			found = append(found, r)
-		}
+	if reason == "" {
+		return logctxtest.OnlyRecord(l.t, l.buf.Bytes(), msg)
 	}
+	found := logctxtest.Records(l.t, l.buf.Bytes(), msg)
+	found = slices.DeleteFunc(found, func(r map[string]any) bool { return r["reason"] != reason })
 	if len(found) != 1 {
 		l.t.Fatalf("want one %s/%s record, found %d in:\n%s", msg, reason, len(found), l.buf.String())
 	}
@@ -84,10 +71,8 @@ func (l *logRecords) find(msg, reason string) map[string]any {
 
 func (l *logRecords) none(msg string) {
 	l.t.Helper()
-	for _, r := range l.all() {
-		if r["msg"] == msg {
-			l.t.Fatalf("unexpected %s record: %v", msg, r)
-		}
+	if matches := logctxtest.Records(l.t, l.buf.Bytes(), msg); len(matches) > 0 {
+		l.t.Fatalf("unexpected %s records: %v", msg, matches)
 	}
 }
 
@@ -483,8 +468,8 @@ func TestMuseApprovalStatusIsVisibleAndLoggedWithoutSecrets(t *testing.T) {
 	assertFields(t, logs.find("connection_status_rendered", ""), map[string]any{"approval_available": false, "polling": false, "state": "Connection task failed"})
 }
 
-func TestSubmittedAuthorizationResponseIsLoggedWithoutTheCode(t *testing.T) {
-	logs := captureLogs(t)
+func startClaudeApproval(t *testing.T) (*fixture, *connectionCloud, *http.Cookie, url.Values, cloudstage.AuthRequest) {
+	t.Helper()
 	f, cloud := connectionFixture(t)
 	f.h.Connections.Machines = map[string]string{"claude": "arn:aws:states:us-east-1:123456789012:stateMachine:claude"}
 	cookie := f.login(t)
@@ -500,6 +485,12 @@ func TestSubmittedAuthorizationResponseIsLoggedWithoutTheCode(t *testing.T) {
 	raw, _ := json.Marshal(authhandoff.Envelope{Kind: "checkpoint", Provider: "claude", AttemptID: req.AttemptID, HandoffID: req.HandoffID, Checkpoint: &checkpoint})
 	cloud.values[req.CheckpointParameter] = string(raw)
 	form := url.Values{"csrf": {token}, "action": {"respond"}, "attempt": {req.AttemptID}, "response": {"synthetic-authorization-code"}}
+	return f, cloud, cookie, form, req
+}
+
+func TestSubmittedAuthorizationResponseIsLoggedWithoutTheCode(t *testing.T) {
+	logs := captureLogs(t)
+	f, cloud, cookie, form, req := startClaudeApproval(t)
 	if out := f.invoke(t, "POST", "/connections/claude", form, cookie); out.StatusCode != 303 {
 		t.Fatalf("respond status=%d", out.StatusCode)
 	}
@@ -508,12 +499,8 @@ func TestSubmittedAuthorizationResponseIsLoggedWithoutTheCode(t *testing.T) {
 	assertFields(t, submitted, map[string]any{"level": "INFO", "provider": "claude", "attempt_id": req.AttemptID, "actor_id": 10})
 	// The auth handoff logs with the request context, so its record carries
 	// management's request correlation without an authhandoff change.
-	var stored []map[string]any
-	for _, r := range logs.all() {
-		if r["msg"] == "provider_auth_progress" && r["event"] == "response_stored" {
-			stored = append(stored, r)
-		}
-	}
+	stored := logctxtest.Records(t, logs.buf.Bytes(), "provider_auth_progress")
+	stored = slices.DeleteFunc(stored, func(r map[string]any) bool { return r["event"] != "response_stored" })
 	if len(stored) != 1 {
 		t.Fatalf("want one response_stored progress record:\n%s", logs.buf.String())
 	}
@@ -566,23 +553,9 @@ func TestLoginWriteContentionIsRateLimited(t *testing.T) {
 }
 
 func TestSubmittedResponseRaceRetainsHandoffAndRedirect(t *testing.T) {
-	f, cloud := connectionFixture(t)
-	f.h.Connections.Machines = map[string]string{"claude": "arn:aws:states:us-east-1:123456789012:stateMachine:claude"}
-	cookie := f.login(t)
-	token := csrf(t, f.request("GET", "/connections/claude", nil, cookie))
-	if out := f.request("POST", "/connections/claude", url.Values{"csrf": {token}}, cookie); out.Code != 303 {
-		t.Fatalf("start status=%d", out.Code)
-	}
-	req, err := cloudstage.DecodeAuth([]byte(*cloud.starts[0].Input))
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkpoint := authhandoff.Checkpoint{ResponseShape: "authorization-code", URL: "https://claude.com/cai/oauth/authorize?code=true&response_type=code&state=synthetic&code_challenge=synthetic"}
-	raw, _ := json.Marshal(authhandoff.Envelope{Kind: "checkpoint", Provider: "claude", AttemptID: req.AttemptID, HandoffID: req.HandoffID, Checkpoint: &checkpoint})
-	cloud.values[req.CheckpointParameter] = string(raw)
+	f, cloud, cookie, form, req := startClaudeApproval(t)
 	f.h.Connections.Store = submitRaceStore{f.store}
 	logs := captureLogs(t)
-	form := url.Values{"csrf": {token}, "action": {"respond"}, "attempt": {req.AttemptID}, "response": {"synthetic-authorization-code"}}
 	if out := f.request("POST", "/connections/claude", form, cookie); out.Code != 303 || out.Header().Get("Location") != "/connections/claude" {
 		t.Fatalf("respond: status=%d location=%q", out.Code, out.Header().Get("Location"))
 	}
@@ -597,38 +570,31 @@ func TestSubmittedResponseRaceRetainsHandoffAndRedirect(t *testing.T) {
 }
 
 func TestBenignConnectionStartNoopsKeepExistingState(t *testing.T) {
-	t.Run("execution already started", func(t *testing.T) {
-		f, cloud := connectionFixture(t)
-		cookie := f.login(t)
-		token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
-		cloud.startExists = true
-		logs := captureLogs(t)
-		if out := f.invoke(t, "POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); out.StatusCode != 303 || out.Headers["Location"] != "/connections/codex" {
-			t.Fatalf("start: status=%d headers=%v", out.StatusCode, out.Headers)
-		}
-		if attempt := currentAttempt(t, f); len(cloud.starts) != 1 || aws.ToString(cloud.starts[0].Name) != attempt.ID {
-			t.Fatal("start did not submit the saved attempt exactly once")
-		}
-		logs.none("connection_start_noop")
-		logs.none("connection_started")
-		logs.none("management_operation_failed")
-	})
-	t.Run("concurrent submit recorded first", func(t *testing.T) {
-		f, cloud := connectionFixture(t)
-		f.h.Connections.Store = raceStore{f.store}
-		cookie := f.login(t)
-		token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
-		logs := captureLogs(t)
-		if out := f.invoke(t, "POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); out.StatusCode != 303 || out.Headers["Location"] != "/connections/codex" {
-			t.Fatalf("start: status=%d headers=%v", out.StatusCode, out.Headers)
-		}
-		if len(cloud.starts) != 0 || f.recordCount("connection:codex/") != 0 {
-			t.Fatal("the losing attempt was recorded or started")
-		}
-		logs.none("connection_start_noop")
-		logs.none("connection_started")
-		logs.none("management_operation_failed")
-	})
+	for _, name := range []string{"execution already started", "concurrent submit recorded first"} {
+		t.Run(name, func(t *testing.T) {
+			f, cloud := connectionFixture(t)
+			cloud.startExists = name == "execution already started"
+			if !cloud.startExists {
+				f.h.Connections.Store = raceStore{f.store}
+			}
+			cookie := f.login(t)
+			token := csrf(t, f.request("GET", "/connections/codex", nil, cookie))
+			logs := captureLogs(t)
+			if out := f.invoke(t, "POST", "/connections/codex", url.Values{"csrf": {token}}, cookie); out.StatusCode != 303 || out.Headers["Location"] != "/connections/codex" {
+				t.Fatalf("start: status=%d headers=%v", out.StatusCode, out.Headers)
+			}
+			if cloud.startExists {
+				if attempt := currentAttempt(t, f); len(cloud.starts) != 1 || aws.ToString(cloud.starts[0].Name) != attempt.ID {
+					t.Fatal("start did not submit the saved attempt exactly once")
+				}
+			} else if len(cloud.starts) != 0 || f.recordCount("connection:codex/") != 0 {
+				t.Fatal("the losing attempt was recorded or started")
+			}
+			logs.none("connection_start_noop")
+			logs.none("connection_started")
+			logs.none("management_operation_failed")
+		})
+	}
 }
 
 func TestReadinessFailuresAreLoggedWithoutRawText(t *testing.T) {
@@ -784,27 +750,25 @@ func TestOAuthConfigurationRejectionsStayClientErrorsButLogError(t *testing.T) {
 	f.github = map[string]http.HandlerFunc{"/login/oauth/access_token": func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"error":"incorrect_client_credentials","error_description":"raw github description"}`)
 	}}
-	state, flow := f.start(t)
-	out := f.invoke(t, "GET", "/auth/callback?code=secret-code-value&state="+state, nil, flow)
-	if out.StatusCode != 400 || !strings.Contains(out.Body, "not configured correctly") {
-		t.Fatalf("exchange: %d %s", out.StatusCode, out.Body)
+	for _, tc := range []struct{ query, code string }{
+		{"code=secret-code-value", "incorrect_client_credentials"},
+		{"error=application_suspended", "application_suspended"},
+	} {
+		logs.buf.Reset()
+		state, flow := f.start(t)
+		out := f.invoke(t, "GET", "/auth/callback?"+tc.query+"&state="+state, nil, flow)
+		if out.StatusCode != 400 || !strings.Contains(out.Body, "not configured correctly") {
+			t.Fatalf("%s: %d %s", tc.code, out.StatusCode, out.Body)
+		}
+		record := logs.find("management_operation_failed", "oauth_configuration_rejected")
+		assertFields(t, record, correlated())
+		assertFields(t, record, map[string]any{"level": "ERROR", "operation": "sign_in", "github_error": tc.code, "response_status": 400})
+		logs.none("management_request_rejected")
+		logs.excludes("raw github description", "secret-code-value", f.config.ClientSecret)
 	}
-	r := logs.find("management_operation_failed", "oauth_configuration_rejected")
-	assertFields(t, r, correlated())
-	assertFields(t, r, map[string]any{"level": "ERROR", "operation": "sign_in", "github_error": "incorrect_client_credentials", "response_status": 400})
-
-	logs = captureLogs(t)
-	state, flow = f.start(t)
-	out = f.invoke(t, "GET", "/auth/callback?error=application_suspended&state="+state, nil, flow)
-	if out.StatusCode != 400 || !strings.Contains(out.Body, "not configured correctly") {
-		t.Fatalf("authorize: %d %s", out.StatusCode, out.Body)
-	}
-	assertFields(t, logs.find("management_operation_failed", "oauth_configuration_rejected"), map[string]any{"level": "ERROR", "operation": "sign_in", "github_error": "application_suspended", "response_status": 400})
-	logs.none("management_request_rejected")
 	if f.recordCount("session:") != 0 {
 		t.Fatal("misconfigured sign-in created a session")
 	}
-	logs.excludes("raw github description", "secret-code-value", f.config.ClientSecret)
 }
 
 func TestSettingsRepositoryAccessFailureStatusFollowsCause(t *testing.T) {
@@ -843,17 +807,26 @@ func TestSettingsRepositoryAccessFailureStatusFollowsCause(t *testing.T) {
 func TestClientOutcomesAreLoggedAsRejections(t *testing.T) {
 	f := newFixture(t)
 	logs := captureLogs(t)
-	if w := f.request("PUT", "/", nil); w.Code != 405 {
-		t.Fatalf("method status=%d", w.Code)
+	for _, tc := range []struct {
+		method, path, reason string
+		status               int
+	}{
+		{"PUT", "/", "method_not_allowed", 405}, {"GET", "/access", "sign_in_required", 401},
+	} {
+		if w := f.request(tc.method, tc.path, nil); w.Code != tc.status {
+			t.Fatalf("%s %s status=%d", tc.method, tc.path, w.Code)
+		}
+		assertFields(t, logs.find("management_request_rejected", tc.reason), map[string]any{"level": "DEBUG", "response_status": tc.status})
 	}
-	assertFields(t, logs.find("management_request_rejected", "method_not_allowed"), map[string]any{"level": "DEBUG", "response_status": 405})
-	if w := f.request("GET", "/access", nil); w.Code != 401 {
-		t.Fatalf("anonymous status=%d", w.Code)
-	}
-	assertFields(t, logs.find("management_request_rejected", "sign_in_required"), map[string]any{"level": "DEBUG", "response_status": 401})
+	d := reviewsettings.Empty()
+	d.Repositories["77"] = reviewsettings.Override{Name: "acme/gone"}
+	store := &settingsMemory{doc: d}
+	f.h.Settings = store
+	status := InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, Total: 1}
+	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return status, nil }
 	owner := f.login(t)
-	token := csrf(t, f.request("GET", "/", nil, owner))
-	logs.excludes("not-a-number", token)
+	token := csrf(t, f.request("GET", "/settings", nil, owner))
+	logs.excludes(token)
 	for _, tc := range []struct {
 		method, path string
 		form         url.Values
@@ -866,40 +839,6 @@ func TestClientOutcomesAreLoggedAsRejections(t *testing.T) {
 		{"POST", "/access/preview", url.Values{"csrf": {token}, "username": {"owner"}}, 409, "grant_owner", map[string]any{"subject_id": 10}},
 		{"POST", "/access/remove", url.Values{"csrf": {token}, "id": {"not-a-number"}}, 400, "grant_subject_invalid", nil},
 		{"POST", "/access/remove", url.Values{"csrf": {token}, "id": {"10"}}, 400, "owner_not_removable", map[string]any{"subject_id": 10}},
-	} {
-		logs.buf.Reset()
-		if w := f.request(tc.method, tc.path, tc.form, owner); w.Code != tc.status {
-			t.Fatalf("%s %s status=%d, want %d", tc.method, tc.path, w.Code, tc.status)
-		}
-		r := logs.find("management_request_rejected", tc.reason)
-		level := "INFO"
-		if tc.reason == "page_not_found" || tc.reason == "form_invalid" {
-			level = "DEBUG"
-		}
-		assertFields(t, r, map[string]any{"level": level, "actor_id": 10, "response_status": tc.status})
-		assertFields(t, r, tc.fields)
-		logs.excludes("not-a-number", token)
-	}
-}
-
-func TestSettingsClientOutcomesAreLoggedAsRejections(t *testing.T) {
-	f := newFixture(t)
-	d := reviewsettings.Empty()
-	d.Repositories["77"] = reviewsettings.Override{Name: "acme/gone"}
-	store := &settingsMemory{doc: d}
-	f.h.Settings = store
-	status := InstallationStatus{Repositories: []Repository{{ID: 42, Name: "acme/widget"}}, Total: 1}
-	f.h.Readiness = func(context.Context) (InstallationStatus, error) { return status, nil }
-	owner := f.login(t)
-	token := csrf(t, f.request("GET", "/settings", nil, owner))
-	logs := captureLogs(t)
-	for _, tc := range []struct {
-		method, path string
-		form         url.Values
-		status       int
-		reason       string
-		fields       map[string]any
-	}{
 		{"GET", "/settings?repository=99", nil, 403, "repository_inaccessible", nil},
 		{"POST", "/settings", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "remove_inaccessible": {"42"}, "revision": {"0"}}, 403, "repository_accessible", map[string]any{"repository_id": 42}},
 		{"POST", "/settings", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "remove_inaccessible": {"55"}, "revision": {"0"}}, 403, "override_absent", nil},
@@ -907,16 +846,18 @@ func TestSettingsClientOutcomesAreLoggedAsRejections(t *testing.T) {
 		{"POST", "/settings", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "remove_inaccessible": {"77"}, "revision": {"9"}}, 409, "settings_revision_conflict", map[string]any{"repository_id": "77", "detail": "settings changed in another session; reload before saving"}},
 		{"POST", "/settings", url.Values{"reviewer_list_version": {"4"}, "csrf": {token}, "revision": {"0"}, "reviewer_order": {"codex"}, "codex_provider": {"codex"}, "codex_label": {"Codex"}, "codex_model": {"--submitted-invalid"}, "codex_reasoning": {"low"}}, 400, "settings_invalid", map[string]any{"repository_id": 0, "field": "model"}},
 	} {
+		logs.buf.Reset()
 		if w := f.request(tc.method, tc.path, tc.form, owner); w.Code != tc.status {
 			t.Fatalf("%s %v status=%d, want %d", tc.path, tc.form, w.Code, tc.status)
 		}
 		r := logs.find("management_request_rejected", tc.reason)
 		level := "INFO"
-		if tc.reason == "page_not_found" || tc.reason == "form_invalid" {
+		if tc.reason == "page_not_found" {
 			level = "DEBUG"
 		}
 		assertFields(t, r, map[string]any{"level": level, "actor_id": 10, "response_status": tc.status})
 		assertFields(t, r, tc.fields)
+		logs.excludes("--submitted-invalid", "not-a-revision", "not-a-number", token)
 	}
 	if store.saves != 0 {
 		t.Fatal("rejected settings request saved")
@@ -926,7 +867,7 @@ func TestSettingsClientOutcomesAreLoggedAsRejections(t *testing.T) {
 		t.Fatalf("incomplete list status=%d", w.Code)
 	}
 	assertFields(t, logs.find("management_operation_failed", "repository_list_incomplete"), map[string]any{"level": "ERROR", "response_status": 503, "action": "load_repository"})
-	logs.excludes("--submitted-invalid", "not-a-revision", token)
+	logs.excludes("--submitted-invalid", "not-a-revision", "not-a-number", token)
 }
 
 func TestStaleOrUnofferedConnectionStartRedirectsToCurrentAttempt(t *testing.T) {
@@ -1141,12 +1082,8 @@ func TestRepositoryListReadinessStatesAreLoggedAndNamed(t *testing.T) {
 			if !strings.Contains(body, tc.message) || (tc.absent != "" && strings.Contains(body, tc.absent+" to finish")) {
 				t.Fatalf("page does not name the state:\n%s", body)
 			}
-			var matched []map[string]any
-			for _, r := range logs.all() {
-				if r["msg"] == "management_readiness_not_ready" && r["readiness_reason"] == tc.readinessReason {
-					matched = append(matched, r)
-				}
-			}
+			matched := logctxtest.Records(t, logs.buf.Bytes(), "management_readiness_not_ready")
+			matched = slices.DeleteFunc(matched, func(r map[string]any) bool { return r["readiness_reason"] != tc.readinessReason })
 			if len(matched) != 1 {
 				t.Fatalf("want one %s record:\n%s", tc.readinessReason, logs.buf.String())
 			}

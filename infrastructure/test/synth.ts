@@ -27,3 +27,14 @@ export function synthRelease(context?: Record<string, unknown>) {
     ).toJSON(),
   };
 }
+
+// Default release templates are shared within a suite. Treat them as read-only.
+let defaultRelease: ReturnType<typeof synthRelease>;
+let canaryRelease: ReturnType<typeof synthRelease>;
+export function release(canary = false) {
+  if (canary)
+    return (canaryRelease ??= synthRelease({
+      resumeCanaryRepository: "acme/canary",
+    }));
+  return (defaultRelease ??= synthRelease());
+}

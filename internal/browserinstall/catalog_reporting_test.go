@@ -13,12 +13,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
-
-type catalogReportHTTP func(*http.Request) (*http.Response, error)
-
-func (f catalogReportHTTP) Do(r *http.Request) (*http.Response, error)        { return f(r) }
-func (f catalogReportHTTP) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSetupReportingReadsInstalledLifecycleCatalog(t *testing.T) {
 	const installed = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -39,7 +35,7 @@ func TestSetupReportingReadsInstalledLifecycleCatalog(t *testing.T) {
 			catalogRead := ""
 			appReads, inventoryReads := 0, 0
 			cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
-			cfg.HTTPClient = catalogReportHTTP(func(r *http.Request) (*http.Response, error) {
+			transport := testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				body, status, contentType := "{}", 200, "application/x-amz-json-1.0"
 				switch r.Header.Get("X-Amz-Target") {
 				case "AmazonSSM.GetParameter":
@@ -102,7 +98,8 @@ func TestSetupReportingReadsInstalledLifecycleCatalog(t *testing.T) {
 			// This is a serial test. Cleanup restores the transport before parallel
 			// tests can run; both AWS and catalog transports are intercepted.
 			previous := http.DefaultTransport
-			http.DefaultTransport = cfg.HTTPClient.(catalogReportHTTP)
+			cfg.HTTPClient = &http.Client{Transport: transport}
+			http.DefaultTransport = transport
 			t.Cleanup(func() { http.DefaultTransport = previous })
 			err := reportLifecycle(context.Background(), cfg, ssm.NewFromConfig(cfg), nil)
 			if err == nil {
@@ -144,7 +141,7 @@ func TestReadAndReportLifecycleAllowsZeroKMSFreshInstall(t *testing.T) {
 			state, _ := json.Marshal(lifecycle.State{Binding: lifecycle.Binding{Account: "123456789012", AppStack: appStack, Installed: installed, Version: "v1.0.0"}, AdmissionOpen: true})
 			controls, _ := json.Marshal(lifecycleOutput{URL: "https://controls.example", Table: "lifecycle", Cache: "cache", Key: tc.controlsKey})
 			cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
-			cfg.HTTPClient = catalogReportHTTP(func(r *http.Request) (*http.Response, error) {
+			transport := testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				body, status, contentType := "{}", 200, "application/x-amz-json-1.0"
 				switch r.Header.Get("X-Amz-Target") {
 				case "AmazonSSM.GetParameter":
@@ -174,7 +171,8 @@ func TestReadAndReportLifecycleAllowsZeroKMSFreshInstall(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{contentType}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})
 			previous := http.DefaultTransport
-			http.DefaultTransport = cfg.HTTPClient.(catalogReportHTTP)
+			cfg.HTTPClient = &http.Client{Transport: transport}
+			http.DefaultTransport = transport
 			t.Cleanup(func() { http.DefaultTransport = previous })
 			out, err := readLifecycle(context.Background(), ssm.NewFromConfig(cfg))
 			if tc.wantInvalid {

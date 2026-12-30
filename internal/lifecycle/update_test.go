@@ -36,8 +36,10 @@ const machineARN = "arn:aws:states:us-east-1:111122223333:stateMachine:MultiAgen
 
 // memStore is the control record with the same revision check as Store.Save.
 type memStore struct {
-	mu    sync.Mutex
-	state State
+	mu     sync.Mutex
+	state  State
+	onSave func(before, after State) error
+	stales int
 }
 
 func (m *memStore) Read(context.Context) (State, error) {
@@ -49,9 +51,19 @@ func (m *memStore) Read(context.Context) (State, error) {
 	return st, nil
 }
 func (m *memStore) Save(_ context.Context, before, after State) error {
+	if m.onSave != nil {
+		if err := m.onSave(before, after); err != nil {
+			return err
+		}
+	}
+	return m.commit(before, after)
+}
+
+func (m *memStore) commit(before, after State) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if before.Revision != m.state.Revision {
+		m.stales++
 		return ErrStale
 	}
 	after.Revision = before.Revision + 1
@@ -332,41 +344,19 @@ func (f *fakeExecutions) DescribeExecution(_ context.Context, in *sfn.DescribeEx
 	return nil, &sfnt.ExecutionDoesNotExist{Message: aws.String("Execution Does Not Exist")}
 }
 
-// failingSave fails the first save that enters step; lostResponse commits every
-// save but reports an error, as when the write's response is lost.
-type failingSave struct {
-	*memStore
-	step   string
-	failed bool
-}
-
-func (s *failingSave) Save(ctx context.Context, before, after State) error {
-	if !s.failed && after.Operation != nil && after.Operation.Step == s.step && (before.Operation == nil || before.Operation.Step != s.step) {
-		s.failed = true
+func (m *memStore) failWhen(when func(before, after State) bool) {
+	m.onSave = func(before, after State) error {
+		if !when(before, after) {
+			return nil
+		}
+		m.onSave = nil
 		return errors.New("simulated DynamoDB write failure")
 	}
-	return s.memStore.Save(ctx, before, after)
 }
 
-// failNth fails the nth save (1-based) and counts every save.
-type failNth struct {
-	*memStore
-	n, saves int
-}
-
-func (s *failNth) Save(ctx context.Context, before, after State) error {
-	s.saves++
-	if s.saves == s.n {
-		return errors.New("simulated DynamoDB write failure")
-	}
-	return s.memStore.Save(ctx, before, after)
-}
-
-type lostResponse struct{ *memStore }
-
-func (s lostResponse) Save(ctx context.Context, before, after State) error {
-	if e := s.memStore.Save(ctx, before, after); e != nil {
-		return e
+func (m *memStore) loseResponse(before, after State) error {
+	if err := m.commit(before, after); err != nil {
+		return err
 	}
 	return errors.New("simulated lost DynamoDB response")
 }
@@ -968,13 +958,13 @@ func TestFailureAfterEveryStackUpdatedKeepsReviewsPausedUntilChecksPass(t *testi
 			h.start(t)
 			h.through(t, "prepare", "pause", "backup", "apply")
 			h.reviews = 0 // Check would fail: history was lost.
-			store := h.updater.Store
-			h.updater.Store = &failingSave{memStore: h.store, step: "check"}
+			h.store.failWhen(func(before, after State) bool {
+				return after.Operation != nil && after.Operation.Step == "check" && (before.Operation == nil || before.Operation.Step != "check")
+			})
 			_, cause := h.updater.Worker(context.Background(), h.input("check"))
 			if cause == nil {
 				t.Fatal("the failed write was not reported")
 			}
-			h.updater.Store = store
 			if ending == "fail" {
 				if _, e := h.fail(cause); e != nil {
 					t.Fatal(e)
@@ -1013,13 +1003,7 @@ func TestUpdateWhoseWorkflowNeverStartedIsRecordedWhenThePageLoads(t *testing.T)
 			h := newHarness(t)
 			page := h.page(nil)
 			c := h.controller()
-			c.Store = lostResponse{h.store}
-			if action == "start" {
-				st := h.state()
-				if e := c.Start(context.Background(), 1, Readiness(st, h.target), h.target); e == nil {
-					t.Fatal("the lost write was not reported")
-				}
-			} else {
+			if action == "retry-checks" {
 				h.start(t)
 				h.through(t, "prepare", "pause", "backup", "apply")
 				h.cloud.unhealthy = "https://webhook.test"
@@ -1028,10 +1012,19 @@ func TestUpdateWhoseWorkflowNeverStartedIsRecordedWhenThePageLoads(t *testing.T)
 					t.Fatal(e)
 				}
 				h.cloud.unhealthy = ""
+			}
+			h.store.onSave = h.store.loseResponse
+			if action == "start" {
+				st := h.state()
+				if e := c.Start(context.Background(), 1, Readiness(st, h.target), h.target); e == nil {
+					t.Fatal("the lost write was not reported")
+				}
+			} else {
 				if e := c.RetryChecks(context.Background(), 1, h.state().Revision); e == nil {
 					t.Fatal("the lost write was not reported")
 				}
 			}
+			h.store.onSave = nil
 			started := len(h.sfn.inputs)
 			if h.state().Operation.Phase != "running" {
 				t.Fatal("the lost write did not leave a running update")
@@ -1185,12 +1178,11 @@ func TestEveryFailedSaveFromPauseOnReopensReviewsOnlyIfTheCountMatches(t *testin
 	h := newHarness(t)
 	h.start(t)
 	h.through(t, "prepare")
-	counter := &failNth{memStore: h.store}
-	h.updater.Store = counter
+	total := 0
+	h.store.onSave = func(State, State) error { total++; return nil }
 	if e := h.runFrom(); e != nil {
 		t.Fatal(e)
 	}
-	total := counter.saves
 	if total < 15 {
 		t.Fatalf("only %d saves from Pause to Resume", total)
 	}
@@ -1200,12 +1192,12 @@ func TestEveryFailedSaveFromPauseOnReopensReviewsOnlyIfTheCountMatches(t *testin
 				h := newHarness(t)
 				h.start(t)
 				h.through(t, "prepare")
-				h.updater.Store = &failNth{memStore: h.store, n: n}
+				saves := 0
+				h.store.failWhen(func(State, State) bool { saves++; return saves == n })
 				cause := h.runFrom()
 				if cause == nil {
 					t.Fatal("the failed save was not reported")
 				}
-				h.updater.Store = h.store
 				if n%2 == 0 {
 					h.reviews = 7 // history changed while paused
 				}
@@ -1409,32 +1401,6 @@ func TestWorkerKeepsAuthoredErrorText(t *testing.T) {
 	}
 }
 
-// failWhen fails the first save for which when reports true.
-type failWhen struct {
-	*memStore
-	when   func(before, after State) bool
-	failed bool
-}
-
-func (s *failWhen) Save(ctx context.Context, before, after State) error {
-	if !s.failed && s.when(before, after) {
-		s.failed = true
-		return errors.New("simulated DynamoDB write failure")
-	}
-	return s.memStore.Save(ctx, before, after)
-}
-
-// slowSave runs on before each save, as a slow write would.
-type slowSave struct {
-	*memStore
-	on func(after State)
-}
-
-func (s *slowSave) Save(ctx context.Context, before, after State) error {
-	s.on(after)
-	return s.memStore.Save(ctx, before, after)
-}
-
 // PR #170 review: the limit holds when Update records its first stack update
 // just before 15 minutes and the request to CloudFormation would come after.
 // No stack is updated; once one has started, the limit no longer applies.
@@ -1444,11 +1410,12 @@ func TestTheLimitIsCheckedRightBeforeTheFirstStackUpdate(t *testing.T) {
 	h.start(t)
 	h.through(t, "prepare", "pause", "backup")
 	h.clock = started.Add(15*time.Minute - time.Second)
-	h.updater.Store = &slowSave{memStore: h.store, on: func(after State) {
+	h.store.onSave = func(_, after State) error {
 		if changeState(after, "MarAssets") == "executing" {
 			h.clock = h.clock.Add(2 * time.Second)
 		}
-	}}
+		return nil
+	}
 	_, e := h.updater.Worker(context.Background(), h.input("apply"))
 	if e == nil || !strings.Contains(e.Error(), "Updating the stacks had not started 15 minutes") || len(h.cloud.executed()) != 0 {
 		t.Fatalf("a stack update started after the limit: %v %v", e, h.cloud.calls)
@@ -1566,9 +1533,9 @@ func TestApplyRecordsEachStackUpdateBeforeStartingIt(t *testing.T) {
 			h := newHarness(t)
 			h.start(t)
 			h.through(t, "prepare", "pause", "backup")
-			h.updater.Store = &failWhen{memStore: h.store, when: func(before, after State) bool {
+			h.store.failWhen(func(before, after State) bool {
 				return changeState(after, "MarAssets") == lost && changeState(before, "MarAssets") != lost
-			}}
+			})
 			_, cause := h.step("apply")
 			if cause == nil {
 				t.Fatal("the failed save was not reported")
@@ -1576,7 +1543,6 @@ func TestApplyRecordsEachStackUpdateBeforeStartingIt(t *testing.T) {
 			if executed := h.cloud.executed(); (lost == "executing") != (len(executed) == 0) {
 				t.Fatalf("lost %s record: executed %v", lost, executed)
 			}
-			h.updater.Store = h.store
 			h.clock = h.clock.Add(30 * time.Minute)
 			_, cause = h.updater.Worker(context.Background(), h.input("apply"))
 			if lost == "executing" {
@@ -1609,14 +1575,13 @@ func TestReviewCountFromThePausedUpdateIsKeptByTheNextUpdate(t *testing.T) {
 	page := h.page(nil)
 	h.start(t)
 	h.through(t, "prepare", "pause", "backup")
-	h.updater.Store = &failWhen{memStore: h.store, when: func(before, after State) bool {
+	h.store.failWhen(func(before, after State) bool {
 		return changeState(after, LifecycleStack) == "updated" && changeState(before, LifecycleStack) != "updated"
-	}}
+	})
 	_, cause := h.step("apply")
 	if cause == nil || !h.atTarget() {
 		t.Fatal("did not reach a completed Apply with a failed save")
 	}
-	h.updater.Store = h.store
 	h.reviews, h.cloud.unreadable = 0, errors.New("simulated DescribeStacks failure")
 	if _, e := h.fail(cause); e != nil {
 		t.Fatal(e)
@@ -1924,14 +1889,8 @@ func TestUpdateRefusesToReplaceTheImageRepository(t *testing.T) {
 	}
 }
 
-// failPlanSave fails the save that records newly planned change sets.
-type failPlanSave struct{ *memStore }
-
-func (s failPlanSave) Save(ctx context.Context, before, after State) error {
-	if after.Operation != nil && len(after.Operation.Changes) > 0 && len(before.Operation.Changes) == 0 {
-		return errors.New("simulated DynamoDB write failure")
-	}
-	return s.memStore.Save(ctx, before, after)
+func recordsPlans(before, after State) bool {
+	return after.Operation != nil && len(after.Operation.Changes) > 0 && len(before.Operation.Changes) == 0
 }
 
 // Planning that does not finish deletes every change set it created; those
@@ -1942,7 +1901,12 @@ func TestUnfinishedPlanningLeavesNoChangeSets(t *testing.T) {
 			h := newHarness(t)
 			h.start(t)
 			if name == "save" {
-				h.updater.Store = failPlanSave{h.store}
+				h.store.onSave = func(before, after State) error {
+					if recordsPlans(before, after) {
+						return errors.New("simulated DynamoDB write failure")
+					}
+					return nil
+				}
 			} else {
 				h.cloud.stacks[LifecycleStack].StackStatus = ct.StackStatusUpdateInProgress
 			}
@@ -2082,25 +2046,20 @@ func TestUndeletableChangeSetDoesNotDelayTheOutcome(t *testing.T) {
 	}
 }
 
-// lostPlanSave writes the newly planned change sets but reports an error.
-type lostPlanSave struct{ *memStore }
-
-func (s lostPlanSave) Save(ctx context.Context, before, after State) error {
-	if e := s.memStore.Save(ctx, before, after); e != nil || len(after.Operation.Changes) == 0 || len(before.Operation.Changes) > 0 {
-		return e
-	}
-	return errors.New("simulated lost DynamoDB response")
-}
-
 // When the save recording planned change sets reports an error although it
 // was written, the update still ends safely: nothing executed, no change set
 // left, reviews reopened by the rule.
 func TestAmbiguousSaveOfPlannedChangeSetsEndsSafely(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)
-	h.updater.Store = lostPlanSave{h.store}
+	h.store.onSave = func(before, after State) error {
+		if recordsPlans(before, after) {
+			return h.store.loseResponse(before, after)
+		}
+		return nil
+	}
 	_, cause := h.updater.Worker(context.Background(), h.input("prepare"))
-	h.updater.Store = h.store
+	h.store.onSave = nil
 	if cause == nil || len(h.state().Operation.Changes) != 3 {
 		t.Fatalf("the planned change sets were not recorded behind an error: %v", cause)
 	}

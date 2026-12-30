@@ -1,12 +1,10 @@
 package lifecycleruntime
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -130,7 +128,7 @@ func TestEveryDeliveredEventAttemptsToWakeOrHandlesAnInterruption(t *testing.T) 
 				released bool
 			}{{"unconfirmed", false}, {"confirmed", true}} {
 				t.Run(confirmation.name, func(t *testing.T) {
-					logs := captureFailureLogs(t)
+					logs := logctxtest.Capture(t, "lifecycle")
 					r := &recorder{released: confirmation.released}
 					target := r.target()
 					recordWake := target.Wake
@@ -167,16 +165,6 @@ func TestEveryDeliveredEventAttemptsToWakeOrHandlesAnInterruption(t *testing.T) 
 	if delivered < 10 {
 		t.Fatalf("only %d delivered events are covered", delivered)
 	}
-}
-
-func captureFailureLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var logs bytes.Buffer
-	previous := slog.Default()
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	logctx.Start(&logs, "lifecycle")
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logs
 }
 
 func assertWakeLog(t *testing.T, raw []byte, event events.CloudWatchEvent, released bool) map[string]any {
@@ -230,7 +218,7 @@ func TestAFailedWakeNamesItsEvent(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			event := all[name]
-			logs := captureFailureLogs(t)
+			logs := logctxtest.Capture(t, "lifecycle")
 			tasks := &throttledTasks{}
 			u := lifecycle.Updater{Signals: &parkedWaiter{token: "PRIVATE-TASK-TOKEN"}, Tasks: tasks}
 			target := failureTarget{
@@ -296,7 +284,7 @@ func TestAReceiptFailureStillEndsTheWait(t *testing.T) {
 		{"both failures", receiptErr, wakeErr, false, map[string]string{"lifecycle_receipt_failed": "AccessDeniedException", "lifecycle_event_unrecorded": "ThrottlingException"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			logs := captureFailureLogs(t)
+			logs := logctxtest.Capture(t, "lifecycle")
 			r := &recorder{released: c.released, fail: map[string]error{}}
 			var joined []error
 			if c.native != nil {
@@ -377,7 +365,7 @@ func TestAnUnrecordedEventIsNamedAndWritesNoWakeLine(t *testing.T) {
 			if !ok {
 				t.Fatalf("missing fixture %s", name)
 			}
-			logs := captureFailureLogs(t)
+			logs := logctxtest.Capture(t, "lifecycle")
 			failed := errors.New("counter write failed")
 			target := (&recorder{}).target()
 			target.Wake = func(context.Context) (bool, error) { return true, failed }
@@ -412,7 +400,7 @@ func TestWakeLogVolume(t *testing.T) {
 		{"shared delivery with no wait", "stack-application-updated", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := captureFailureLogs(t)
+			logs := logbudgettest.Capture(t, "lifecycle")
 			event, ok := fixtures[tc.event]
 			if !ok {
 				t.Fatalf("missing %s fixture", tc.event)
@@ -481,10 +469,7 @@ func TestLifecycleHTTPDependencyFailureIsAnError(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "lifecycle"))
-			t.Cleanup(func() { slog.SetDefault(prior) })
+			logs := logbudgettest.Capture(t, "lifecycle")
 			serve := handler.(func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error))
 			response, err := serve(context.Background(), events.LambdaFunctionURLRequest{RawPath: "/", RequestContext: events.LambdaFunctionURLRequestContext{
 				RequestID: "http-one", DomainName: "controller.example", HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: http.MethodGet},
@@ -496,7 +481,7 @@ func TestLifecycleHTTPDependencyFailureIsAnError(t *testing.T) {
 			if tc.empty {
 				if len(lines) != 1 || lines[0]["level"] != "INFO" || lines[0]["msg"] != "lifecycle_http_unavailable" ||
 					lines[0]["operation"] != "read_installation_binding" || lines[0]["reason"] != "binding_missing" || lines[0]["http_request_id"] != "http-one" {
-					t.Fatalf("missing binding records: %s", &logs)
+					t.Fatalf("missing binding records: %s", logs)
 				}
 				return
 			}
@@ -509,7 +494,7 @@ func TestLifecycleHTTPDependencyFailureIsAnError(t *testing.T) {
 			if len(errors) != 1 || errors[0]["msg"] != "lifecycle_http_unavailable" || errors[0]["operation"] != tc.operation ||
 				errors[0]["reason"] != "read_failed" || errors[0]["http_request_id"] != "http-one" || errors[0]["error_code"] != "ResourceNotFoundException" ||
 				strings.Contains(logs.String(), "PRIVATE_SERVICE_TEXT") {
-				t.Fatalf("dependency failure records: %s", &logs)
+				t.Fatalf("dependency failure records: %s", logs)
 			}
 		})
 	}

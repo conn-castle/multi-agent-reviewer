@@ -25,6 +25,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 // fakeCloudFormation completes an update immediately unless script lists the
@@ -46,7 +47,7 @@ type fakeCloudFormation struct {
 // parameters in name order, as SSM does with NextToken; afterList runs once
 // each listing page has been read, standing in for a concurrent writer.
 type memoryParameters struct {
-	values                       map[string]string
+	values                       testevidence.Parameters
 	after                        string
 	then                         func()
 	secure                       map[string]bool
@@ -59,7 +60,7 @@ type memoryParameters struct {
 	incompleteRead               string
 }
 
-func (s *memoryParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+func (s *memoryParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	name := aws.ToString(in.Name)
 	// Run the competing write once, after this read has captured its result.
 	if s.then != nil && name == s.after {
@@ -72,23 +73,15 @@ func (s *memoryParameters) GetParameter(_ context.Context, in *ssm.GetParameterI
 	if code := s.failGet[name]; code != "" {
 		return nil, &smithy.GenericAPIError{Code: code, Message: "raw service text"}
 	}
-	value, ok := s.values[name]
-	if !ok {
-		return nil, &smithy.GenericAPIError{Code: "ParameterNotFound", Message: "missing"}
+	out, err := s.values.GetParameter(ctx, in)
+	if err == nil && s.secure[name] && !aws.ToBool(in.WithDecryption) {
+		out.Parameter.Value = aws.String("opaque encrypted value")
 	}
-	if s.secure[name] && !aws.ToBool(in.WithDecryption) {
-		value = "opaque encrypted value"
-	}
-	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Name: in.Name, Value: aws.String(value)}}, nil
+	return out, err
 }
-func (s *memoryParameters) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
-	out := &ssm.GetParametersOutput{}
-	for _, name := range in.Names {
-		if value, ok := s.values[name]; ok {
-			out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(value)})
-		}
-	}
-	return out, nil
+
+func (s *memoryParameters) GetParameters(ctx context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	return s.values.GetParameters(ctx, in)
 }
 func (s *memoryParameters) GetParametersByPath(_ context.Context, in *ssm.GetParametersByPathInput, _ ...func(*ssm.Options)) (*ssm.GetParametersByPathOutput, error) {
 	if s.afterList != nil {
@@ -118,7 +111,7 @@ func (s *memoryParameters) GetParametersByPath(_ context.Context, in *ssm.GetPar
 	}
 	return out, nil
 }
-func (s *memoryParameters) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+func (s *memoryParameters) PutParameter(ctx context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
 	name := aws.ToString(in.Name)
 	if code := s.failPut[name]; code != "" {
 		s.failedPuts++
@@ -130,30 +123,27 @@ func (s *memoryParameters) PutParameter(_ context.Context, in *ssm.PutParameterI
 			return nil, &smithy.GenericAPIError{Code: code, Message: "raw service text"}
 		}
 	}
-	if _, ok := s.values[name]; ok && !aws.ToBool(in.Overwrite) {
-		return nil, &ssmtypes.ParameterAlreadyExists{}
+	out, err := s.values.PutParameter(ctx, in)
+	if err != nil {
+		return nil, err
 	}
-	if s.values == nil {
-		s.values = map[string]string{}
-	}
-	s.values[name] = aws.ToString(in.Value)
 	if s.secure != nil {
 		s.secure[name] = in.Type == ssmtypes.ParameterTypeSecureString
 	}
 	s.puts = append(s.puts, name)
-	return &ssm.PutParameterOutput{}, nil
+	return out, nil
 }
-func (s *memoryParameters) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
+func (s *memoryParameters) DeleteParameter(ctx context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
 	name := aws.ToString(in.Name)
 	if code := s.failDelete[name]; code != "" {
 		return nil, &smithy.GenericAPIError{Code: code, Message: "raw service text"}
 	}
-	if _, ok := s.values[name]; !ok {
-		return nil, &smithy.GenericAPIError{Code: "ParameterNotFound", Message: "missing"}
+	out, err := s.values.DeleteParameter(ctx, in)
+	if err != nil {
+		return nil, err
 	}
-	delete(s.values, name)
 	s.deletes = append(s.deletes, name)
-	return &ssm.DeleteParameterOutput{}, nil
+	return out, nil
 }
 
 func (f *fakeCloudFormation) DescribeStacks(context.Context, *cloudformation.DescribeStacksInput, ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error) {

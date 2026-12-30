@@ -9,6 +9,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
@@ -182,8 +183,8 @@ func TestReportDeadlineCauseMatrix(t *testing.T) {
 				return reviewstatus.Result{}, context.Cause(work)
 			}}
 			_, err := h.handle(ctx, event)
-			got := records(t, logs, "review_status_update_failed")
-			if invokeError(t, err).Type != want || len(got) != 1 || got[0]["level"] != "ERROR" || got[0]["classification"] != classification || got[0]["phase"] != phase || (noWork && calls != 0) {
+			got := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+			if invokeError(t, err).Type != want || got["level"] != "ERROR" || got["classification"] != classification || got["phase"] != phase || (noWork && calls != 0) {
 				t.Fatalf("calls=%d error=%v logs=%v", calls, err, got)
 			}
 		})

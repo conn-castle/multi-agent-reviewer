@@ -79,13 +79,22 @@ export default function ManageGuide() {
 
       <h2 id="billing">Billing, seats, and account lifecycle</h2>
       <p>
-        Non-commercial use is free for personal, educational, open-source, or
-        non-profit projects (evaluated per installation). Commercial
-        installations receive a 14-day no-card free trial starting on the first
-        qualifying commercial review (no automatic charge when the trial ends),
-        then cost <strong>$5 USD per licensed GitHub account per month</strong>{" "}
-        with no minimum seat count via Stripe Checkout. Commercial seats cover
-        GitHub accounts that author commercial PRs MAR reviews (human, agent, or
+        MAR is dual-licensed: non-commercial use is free under the{" "}
+        <a
+          href="https://github.com/conn-castle/multi-agent-reviewer/blob/main/LICENSE"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          PolyForm Noncommercial License 1.0.0
+        </a>{" "}
+        (use status is declared per connected installation), and commercial use
+        requires a Commercial License under the{" "}
+        <a href="/terms">Terms of Service</a>. Commercial installations receive
+        a 14-day no-card free trial starting on the first qualifying commercial
+        review (no automatic charge when the trial ends), then cost{" "}
+        <strong>$5 USD per licensed GitHub account per month</strong> with no
+        minimum seat count via Stripe Checkout. Commercial seats cover GitHub
+        accounts that author commercial PRs MAR reviews (human, agent, or
         automation), counted once across repositories and linked installations;
         read-only viewers and genuine GitHub Dependabot PRs do not require a
         seat.

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -341,32 +340,6 @@ func TestEarlyCompletionRecoveryUsesRetainedStoppedDespiteLiveMissing(t *testing
 	}
 }
 
-type stopProofServiceFailure struct {
-	*memory
-	err      error
-	failRead bool
-	calls    []string
-}
-
-func (s *stopProofServiceFailure) ExactObjectExists(ctx context.Context, bucket, key string) (bool, error) {
-	s.calls = append(s.calls, "probe "+key)
-	if key == taskproof.ReportKey(retainedTask) {
-		if s.failRead {
-			return true, nil
-		}
-		return false, s.err
-	}
-	return s.memory.ExactObjectExists(ctx, bucket, key)
-}
-
-func (s *stopProofServiceFailure) GetExact(ctx context.Context, bucket, key string, w io.Writer, max int64) (int64, string, error) {
-	s.calls = append(s.calls, "read "+key)
-	if key == taskproof.ReportKey(retainedTask) {
-		return 0, "", s.err
-	}
-	return s.memory.GetExact(ctx, bucket, key, w, max)
-}
-
 func TestStoppedRefusesFullReportServiceFailure(t *testing.T) {
 	fullKey := taskproof.ReportKey(retainedTask)
 	for _, tc := range []struct {
@@ -383,47 +356,43 @@ func TestStoppedRefusesFullReportServiceFailure(t *testing.T) {
 			tasks.describe = func(*ecs.DescribeTasksInput) (*ecs.DescribeTasksOutput, error) {
 				return &ecs.DescribeTasksOutput{Failures: []et.Failure{{Arn: aws.String(retainedTask), Reason: aws.String("MISSING")}}}, nil
 			}
-			store := &stopProofServiceFailure{
-				memory: artifactstest.NewProbedStore(),
-				err:    &smithy.GenericAPIError{Code: "SlowDown"}, failRead: tc.failRead,
+			store := artifactstest.NewProbedStore()
+			store.Objects[fullKey] = nil
+			failure := &smithy.GenericAPIError{Code: "SlowDown"}
+			var calls []string
+			store.OnExists = func(_ context.Context, key string) error {
+				calls = append(calls, "probe "+key)
+				if key == fullKey && !tc.failRead {
+					return failure
+				}
+				return nil
+			}
+			store.OnGetExact = func(_ context.Context, key string) error {
+				calls = append(calls, "read "+key)
+				if key == fullKey {
+					return failure
+				}
+				return nil
 			}
 			err := Stopped(t.Context(), ex, tasks, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: "mar-dev-bucket"})
-			if !errors.Is(err, store.err) || !strings.Contains(err.Error(), "retained STOPPED evidence unavailable") {
+			if !errors.Is(err, failure) || !strings.Contains(err.Error(), "retained STOPPED evidence unavailable") {
 				t.Fatalf("wanted explicit refusal with the service failure, got %v", err)
 			}
-			if !reflect.DeepEqual(store.calls, tc.calls) {
-				t.Fatalf("proof requests = %v, want %v", store.calls, tc.calls)
+			if !reflect.DeepEqual(calls, tc.calls) {
+				t.Fatalf("proof requests = %v, want %v", calls, tc.calls)
 			}
 		})
 	}
 }
 
-type noECSExecutions struct{}
-
-func (noECSExecutions) DescribeExecution(context.Context, *sfn.DescribeExecutionInput, ...func(*sfn.Options)) (*sfn.DescribeExecutionOutput, error) {
-	return &sfn.DescribeExecutionOutput{Status: st.ExecutionStatusSucceeded}, nil
-}
-
-func (noECSExecutions) GetExecutionHistory(context.Context, *sfn.GetExecutionHistoryInput, ...func(*sfn.Options)) (*sfn.GetExecutionHistoryOutput, error) {
-	return &sfn.GetExecutionHistoryOutput{Events: []st.HistoryEvent{{}}}, nil
-}
-
-type noECSTasks struct{}
-
-func (noECSTasks) ListTasks(context.Context, *ecs.ListTasksInput, ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
-	return &ecs.ListTasksOutput{}, nil
-}
-
-func (noECSTasks) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
-	return &ecs.DescribeTasksOutput{}, nil
-}
-
 func TestStoppedAllowNoECSRequiresExplicitOptIn(t *testing.T) {
+	ex, tasks := stoppedServices()
+	ex.pages[""].out.Events = []st.HistoryEvent{{}}
 	store := artifactstest.NewProbedStore()
-	if err := Stopped(t.Context(), noECSExecutions{}, noECSTasks{}, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: bucket}); err == nil {
+	if err := Stopped(t.Context(), ex, tasks, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: bucket}); err == nil {
 		t.Fatal("Stopped succeeded with zero ECS tasks when AllowNoECS=false")
 	}
-	if err := Stopped(t.Context(), noECSExecutions{}, noECSTasks{}, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: bucket, AllowNoECS: true}); err != nil {
+	if err := Stopped(t.Context(), ex, tasks, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: bucket, AllowNoECS: true}); err != nil {
 		t.Fatalf("Stopped with AllowNoECS=true failed: %v", err)
 	}
 }

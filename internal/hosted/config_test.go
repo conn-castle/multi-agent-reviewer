@@ -6,25 +6,28 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
-type fakeSSM struct {
-	val *string
-	err error
+type unavailableParameter struct{ err error }
+
+func (f unavailableParameter) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &ssm.GetParameterOutput{}, nil
 }
 
 func TestLoadDeploymentFailsOnMissingOrInvalidConfiguration(t *testing.T) {
-	for _, api := range []*fakeSSM{
-		{err: errors.New("missing")}, {},
-		{val: aws.String(`not json`)},
-		{val: aws.String(`{"schema_version":1}`)},
+	for _, api := range []ParameterReader{
+		testevidence.Parameters{}, unavailableParameter{},
+		testevidence.Parameters{deployment.Parameter: `not json`},
+		testevidence.Parameters{deployment.Parameter: `{"schema_version":1}`},
 	} {
 		if _, err := LoadDeployment(context.Background(), api, deployment.Parameter); err == nil {
 			t.Fatal("accepted unavailable or invalid deployment configuration")
@@ -36,7 +39,7 @@ func TestLoadDeploymentFailsOnMissingOrInvalidConfiguration(t *testing.T) {
 }
 
 func TestLoadDeploymentPreservesSafeServiceDiagnosis(t *testing.T) {
-	_, err := LoadDeployment(context.Background(), &fakeSSM{err: &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "sensitive response must not escape"}}, deployment.Parameter)
+	_, err := LoadDeployment(context.Background(), unavailableParameter{err: &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "sensitive response must not escape"}}, deployment.Parameter)
 	details, ok := artifacts.ServiceDetails(err)
 	if !ok || details.Service != "SSM" || details.Operation != "GetParameter" || details.Code != "AccessDeniedException" || strings.Contains(err.Error(), "sensitive response") {
 		t.Fatalf("lost safe service diagnosis: %+v %v", details, err)
@@ -47,21 +50,9 @@ func TestLoadDeploymentPreservesSafeServiceDiagnosis(t *testing.T) {
 	}
 }
 
-func (f *fakeSSM) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	if f.val == nil {
-		return &ssm.GetParameterOutput{}, nil
-	}
-	return &ssm.GetParameterOutput{
-		Parameter: &ssmtypes.Parameter{Value: f.val},
-	}, nil
-}
-
 func TestLoadOutputsValid(t *testing.T) {
 	jsonVal := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","bucket":"test-bucket"}`
-	api := &fakeSSM{val: aws.String(jsonVal)}
+	api := testevidence.Parameters{OutputsParameter: jsonVal}
 	outputs, err := LoadOutputs(context.Background(), api)
 	if err != nil {
 		t.Fatalf("LoadOutputs err=%v", err)
@@ -82,7 +73,7 @@ func TestLoadOutputsRetainsLifecycleConfiguration(t *testing.T) {
 		"githubInstallationId":"156094796",
 		"lifecycleTable":"mar-lifecycle"
 	}`
-	outputs, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(jsonVal)})
+	outputs, err := LoadOutputs(context.Background(), testevidence.Parameters{OutputsParameter: jsonVal})
 	if err != nil {
 		t.Fatalf("LoadOutputs err=%v", err)
 	}
@@ -92,34 +83,22 @@ func TestLoadOutputsRetainsLifecycleConfiguration(t *testing.T) {
 }
 
 func TestLoadOutputsMissingParameterOrError(t *testing.T) {
-	api := &fakeSSM{err: errors.New("parameter not found")}
-	_, err := LoadOutputs(context.Background(), api)
-	if err == nil || !strings.Contains(err.Error(), "could not be read") {
-		t.Fatalf("unexpected err=%v", err)
-	}
-
-	nilValApi := &fakeSSM{val: nil}
-	_, err = LoadOutputs(context.Background(), nilValApi)
-	if err == nil || !strings.Contains(err.Error(), "could not be read") {
-		t.Fatalf("unexpected err=%v", err)
+	for _, api := range []ParameterReader{testevidence.Parameters{}, unavailableParameter{}} {
+		if _, err := LoadOutputs(t.Context(), api); err == nil || !strings.Contains(err.Error(), "could not be read") {
+			t.Fatalf("%T: unexpected err=%v", api, err)
+		}
 	}
 }
 
 func TestLoadOutputsInvalidJSONOrMissingFields(t *testing.T) {
-	badJSON := &fakeSSM{val: aws.String(`not json`)}
-	_, err := LoadOutputs(context.Background(), badJSON)
-	if err == nil || !strings.Contains(err.Error(), "invalid") {
-		t.Fatalf("unexpected err=%v", err)
-	}
-
-	missingField := &fakeSSM{val: aws.String(`{"state_machine_arn":"arn:sm","bucket":"b"}`)}
-	_, err = LoadOutputs(context.Background(), missingField)
-	if err == nil || !strings.Contains(err.Error(), "invalid") {
-		t.Fatalf("unexpected err=%v", err)
+	for _, value := range []string{`not json`, `{"state_machine_arn":"arn:sm","bucket":"b"}`} {
+		if _, err := LoadOutputs(t.Context(), testevidence.Parameters{OutputsParameter: value}); err == nil || !strings.Contains(err.Error(), "invalid") {
+			t.Fatalf("%s: unexpected err=%v", value, err)
+		}
 	}
 	// A resume canary is deployed with its one repository or not at all.
 	for _, canary := range []string{`"resumeCanaryStateMachineArn":"arn:canary"`, `"resumeCanaryRepository":"acme/canary"`} {
-		half := &fakeSSM{val: aws.String(`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","bucket":"b","githubAppId":1,"githubInstallationId":2,` + canary + `}`)}
+		half := testevidence.Parameters{OutputsParameter: `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","bucket":"b","githubAppId":1,"githubInstallationId":2,` + canary + `}`}
 		if _, err := LoadOutputs(context.Background(), half); err == nil || !strings.Contains(err.Error(), "invalid") {
 			t.Fatalf("%s: err=%v", canary, err)
 		}
@@ -131,12 +110,12 @@ func TestLoadOutputsAcceptsNumericOrStringGitHubIDs(t *testing.T) {
 		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","bucket":"test-bucket","githubAppId":4697897,"githubInstallationId":156094796}`,
 		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","bucket":"test-bucket","githubAppId":"4697897","githubInstallationId":"156094796"}`,
 	} {
-		outputs, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(val)})
+		outputs, err := LoadOutputs(context.Background(), testevidence.Parameters{OutputsParameter: val})
 		if err != nil || outputs.GitHubAppID != 4697897 || outputs.GitHubInstallationID != 156094796 {
 			t.Fatalf("%s: %+v %v", val, outputs, err)
 		}
 	}
-	_, err := LoadOutputs(context.Background(), &fakeSSM{val: aws.String(`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","bucket":"test-bucket","githubAppId":"not-a-number"}`)})
+	_, err := LoadOutputs(context.Background(), testevidence.Parameters{OutputsParameter: `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:sm","bucket":"test-bucket","githubAppId":"not-a-number"}`})
 	if err == nil || !strings.Contains(err.Error(), "invalid") {
 		t.Fatalf("invalid github id accepted: %v", err)
 	}
@@ -144,7 +123,7 @@ func TestLoadOutputsAcceptsNumericOrStringGitHubIDs(t *testing.T) {
 
 func TestLoadOutputsKeepsServiceCodeNotSDKText(t *testing.T) {
 	cause := &smithy.GenericAPIError{Code: "ParameterNotFound", Message: "sensitive SDK text"}
-	_, err := LoadOutputs(context.Background(), &fakeSSM{err: cause})
+	_, err := LoadOutputs(context.Background(), unavailableParameter{err: cause})
 	detail, ok := artifacts.ServiceDetails(err)
 	if !ok || detail.Service != "SSM" || detail.Operation != "GetParameter" || detail.Code != "ParameterNotFound" || !errors.Is(err, cause) {
 		t.Fatalf("detail=%+v err=%v", detail, err)
