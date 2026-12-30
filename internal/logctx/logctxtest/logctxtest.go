@@ -42,7 +42,7 @@ func OnlyRecord(t *testing.T, raw []byte, msg string) map[string]any {
 	t.Helper()
 	records := Records(t, raw, msg)
 	if len(records) != 1 {
-		t.Fatalf("want one %q record, got %d", msg, len(records))
+		t.Fatalf("want one %q record, got %d. Captured logs:\n%s", msg, len(records), raw)
 	}
 	return records[0]
 }

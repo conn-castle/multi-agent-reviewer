@@ -37,9 +37,15 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-type memoryStore struct {
-	artifactstest.ProbedStore
-	getErr map[string]error
+type memoryStore = artifactstest.ProbedStore
+
+func failExistenceCheck(target string, err error) func(context.Context, string) error {
+	return func(ctx context.Context, key string) error {
+		if key != target {
+			return nil
+		}
+		return artifacts.ServiceFailure(ctx, "S3", "ListObjectsV2", key, err)
+	}
 }
 
 type fakeECR struct {
@@ -246,7 +252,7 @@ func TestReconcileDoesNotInventOutcomesForDeniedCorruptOrStartedTasks(t *testing
 	t.Run("denied existence", func(t *testing.T) {
 		store, event := fixture(t)
 		key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-		store.getErr[key] = testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"}
+		store.OnExists = failExistenceCheck(key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"})
 		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "existence check") {
 			t.Fatalf("AccessDenied was hidden: %v", err)
 		}
@@ -342,7 +348,7 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 	}{
 		{name: "denied", phase: "provider_manifest_existence", code: "existence_check_failed", detail: "provider completion existence check failed", mutate: func(store *memoryStore, event *Event) {
 			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-			store.getErr[key] = testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"}
+			store.OnExists = failExistenceCheck(key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"})
 		}},
 		{name: "corrupt", phase: "provider_manifest_validation", code: "invalid_existing_manifest", detail: "existing provider completion manifest is invalid", mutate: func(store *memoryStore, event *Event) {
 			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
@@ -532,7 +538,7 @@ func TestHandleRawReturnsTransientTypeOnlyForRetryableStorageFailures(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			store, event := fixture(t)
 			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-			store.getErr[key] = tc.err
+			store.OnExists = failExistenceCheck(key, tc.err)
 			raw, _ := json.Marshal(event)
 			logs := captureReconcileLogs(t)
 			_, err := lambda.NewHandler((Reconciler{Store: store, ECR: fakeECR{}}).HandleRaw).Invoke(context.Background(), raw)
@@ -1234,15 +1240,8 @@ func fixture(t *testing.T) (*memoryStore, Event) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &memoryStore{getErr: map[string]error{}}
-	store.Objects = map[string][]byte{"runs/" + runID + "/" + artifacts.PrepareResultPath: testevidence.Preparation(t, raw, []byte("d"))}
-	store.OnGetExact = func(_ context.Context, key string) error { return store.getErr[key] }
-	store.OnExists = func(ctx context.Context, key string) error {
-		if err := store.getErr[key]; err != nil {
-			return artifacts.ServiceFailure(ctx, "S3", "ListObjectsV2", key, err)
-		}
-		return nil
-	}
+	store := artifactstest.NewProbedStore()
+	store.Objects["runs/"+runID+"/"+artifacts.PrepareResultPath] = testevidence.Preparation(t, raw, []byte("d"))
 	digest := "sha256:" + strings.Repeat("d", 64)
 	repoURI := "123456789012.dkr.ecr.us-east-1.amazonaws.com/mar-images"
 	task := "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id"
