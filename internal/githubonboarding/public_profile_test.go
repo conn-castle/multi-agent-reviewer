@@ -26,7 +26,7 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 	release := strings.Repeat("a", 64)
 	installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for k, v := range map[string]any{
 		"identity":               BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
 		"attempt":                BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
@@ -213,7 +213,7 @@ func TestBrowserOrganizationUsesScopedGrantAndFreezesExactProfile(t *testing.T) 
 }
 
 // The browser setup resolves organizations using a current scoped MAR grant.
-func stubOrganizationProfile(t *testing.T, p *connectSSM, release string, now time.Time, visit func(string)) {
+func stubOrganizationProfile(t *testing.T, p *memoryParameters, release string, now time.Time, visit func(string)) {
 	t.Helper()
 	const installation = "c39b4041-1eb8-4811-9654-23ebd3e24a43"
 	for key, value := range map[string]any{

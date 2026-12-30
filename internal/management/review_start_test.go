@@ -126,7 +126,7 @@ func liveStartFixture(t *testing.T) (*fixture, *reviewCloud, *pullsFixture, *mem
 	}
 	body, _ := json.Marshal(snapshot)
 	f.h.Reviews.Artifacts = store
-	f.h.Reviews.Parameters = &connectionCloud{values: map[string]string{deployment.Parameter: string(body)}}
+	f.h.Reviews.Parameters = &fakeParameters{values: map[string]string{deployment.Parameter: string(body)}}
 	f.h.Reviews.Outputs = func(context.Context) (hosted.Outputs, error) {
 		return hosted.Outputs{StateMachineArn: f.h.Reviews.Machine, Bucket: f.h.Reviews.Bucket, DeploymentParameter: deployment.Parameter}, nil
 	}
@@ -260,7 +260,7 @@ func TestWorkspaceRefusedPreparationLeavesNoWorkOrWriter(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f, _, _, store, form, post := liveStartFixture(t)
 			client, native, starts := nativeReentryClient(t, false, false)
-			parameter := &fakeParameters{absent: true}
+			parameter := &fakeParameters{}
 			f.h.Lifecycle, f.h.Reviews.Executions, f.h.Reviews.Parameters = native, client, parameter
 			doc := reviewsettings.Empty()
 			reviewer, _ := doc.Defaults.FindInstance("claude")
@@ -286,7 +286,7 @@ func TestWorkspaceRefusedPreparationLeavesNoWorkOrWriter(t *testing.T) {
 
 func connectWorkspaceProviders(t *testing.T, f *fixture) {
 	t.Helper()
-	cloud := &connectionCloud{states: map[string]sfntypes.ExecutionStatus{}, values: map[string]string{}}
+	cloud := newConnectionCloud()
 	f.h.Connections = &Connections{
 		Store: f.store, Executions: cloud, Parameters: cloud,
 		Machine:  "arn:aws:states:us-east-1:123456789012:stateMachine:CodexConnection",

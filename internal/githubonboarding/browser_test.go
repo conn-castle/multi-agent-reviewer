@@ -13,8 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
@@ -23,7 +21,7 @@ import (
 func TestBrowserSetupRequiresAWSAttemptAndFreezesSelectedOwner(t *testing.T) {
 	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	ctx := context.Background()
 	for k, v := range map[string]any{"identity": BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}, "progress": BrowserProgress{Phase: "connect_github", Message: "Connect GitHub"}} {
 		if err := WriteSetup(ctx, p, k, v, false); err != nil {
@@ -136,7 +134,7 @@ func TestBrowserSetupRecoveryStates(t *testing.T) {
 		{name: "valid unconfirmed submission", method: "POST", path: "/setup/owner", phase: "failed", status: "START_UNCONFIRMED", code: 403, action: "not confirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &connectSSM{values: map[string]string{}}
+			p := &memoryParameters{values: map[string]string{}}
 			expires := now.Add(time.Hour).Unix()
 			if tc.expired {
 				expires = now.Unix()
@@ -217,7 +215,7 @@ func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
 		{"expired request", Owner{ID: 42, Login: "example-org", Type: "Organization"}, "https://github.com/organizations/example-org/settings/apps/mar-test", now.Add(-time.Minute)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &connectSSM{values: map[string]string{}}
+			p := &memoryParameters{values: map[string]string{}}
 			for key, value := range map[string]any{
 				"identity":   BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: admin, Release: strings.Repeat("a", 64)},
 				"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
@@ -322,7 +320,7 @@ func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
 func TestBrowserSetupClaimUsesOneExpirationSnapshot(t *testing.T) {
 	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{}}
+	p := &memoryParameters{values: map[string]string{}}
 	for key, value := range map[string]any{"progress": BrowserProgress{Phase: "connect_github"}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Second).Unix()}} {
 		if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
 			t.Fatal(err)
@@ -349,7 +347,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	defer slog.SetDefault(old)
 	now := time.Now()
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for key, value := range map[string]any{
 		"identity":  BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
 		"attempt":   BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
@@ -608,26 +606,6 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	}
 }
 
-// Personal ownership is fixed to the approved administrator; only an
-// organization is looked up by name.
-// interleavedSSM runs one action right after a named read returns, standing
-// in for a writer that acts between two reads of the same page.
-type interleavedSSM struct {
-	*connectSSM
-	after string
-	then  func()
-}
-
-func (s *interleavedSSM) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	out, err := s.connectSSM.GetParameter(ctx, in, opts...)
-	if s.then != nil && aws.ToString(in.Name) == s.after {
-		then := s.then
-		s.then = nil
-		then()
-	}
-	return out, err
-}
-
 // A successful connection cleans up its attempt while the user waits on the
 // installation status or holds an old GitHub link. A request that read the
 // attempt before cleanup began must neither offer another App nor report a
@@ -638,8 +616,8 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 	state := strings.Repeat("a", 43)
 	req := Request{State: state, Owner: "example-org", OwnerType: "Organization", OwnerID: 42, Admin: "admin", AdminID: 77, AppName: "MAR example-org", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: now.Add(time.Hour)}
 	raw, _ := json.Marshal(req)
-	attempt := func(t *testing.T, after string) *interleavedSSM {
-		base := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	attempt := func(t *testing.T, after string) *memoryParameters {
+		base := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 		for key, value := range map[string]any{
 			"identity":   BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
 			"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
@@ -656,11 +634,13 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 		}
 		// Connect saved the App's management sign-in before its ready marker.
 		base.values[managementconfig.ConfigParameter] = `{"client_id":"Iv1.test"}`
-		return &interleavedSSM{connectSSM: base, after: after, then: func() {
+		base.after = after
+		base.then = func() {
 			if err := cleanupAttempt(context.Background(), base, state, connectedCleanupFailure); err != nil {
 				t.Error(err)
 			}
-		}}
+		}
+		return base
 	}
 	running := func(context.Context) (BuildStatus, error) { return BuildStatus{State: "RUNNING"}, nil }
 	for _, after := range []string{SetupPrefix + "onboarding", path(state, "request")} {
@@ -688,11 +668,11 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 	t.Run("installation status, run finished after the progress read", func(t *testing.T) {
 		p := attempt(t, SetupPrefix+"progress")
 		p.then = func() {
-			if err := cleanupAttempt(context.Background(), p.connectSSM, state, connectedCleanupFailure); err != nil {
+			if err := cleanupAttempt(context.Background(), p, state, connectedCleanupFailure); err != nil {
 				t.Error(err)
 			}
 			for key, value := range map[string]any{"github-connected": strings.Repeat("a", 64), "progress": BrowserProgress{Phase: "confirm_installation", Message: "GitHub is connected."}} {
-				if err := WriteSetup(context.Background(), p.connectSSM, key, value, true); err != nil {
+				if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
 					t.Error(err)
 				}
 			}
@@ -719,19 +699,18 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 	// saved yet) while the callback and installer save the credentials and
 	// clean up. Whatever it observed, its last read before offering creation
 	// must be the credentials, which are never deleted.
-	inFlight := func(t *testing.T) *interleavedSSM {
+	inFlight := func(t *testing.T) *memoryParameters {
 		p := attempt(t, managementconfig.ConfigParameter)
-		base := p.connectSSM
 		for _, name := range []string{"result", "complete", "ready"} {
-			delete(base.values, path(state, name))
+			delete(p.values, path(state, name))
 		}
-		delete(base.values, managementconfig.ConfigParameter)
+		delete(p.values, managementconfig.ConfigParameter)
 		p.then = func() {
 			for name, value := range map[string]string{"result": `{"slug":"mar-test"}`, "complete": "mar-test", "ready": "mar-test"} {
-				base.values[path(state, name)] = value
+				p.values[path(state, name)] = value
 			}
-			base.values[managementconfig.ConfigParameter] = `{"client_id":"Iv1.test"}`
-			if err := cleanupAttempt(context.Background(), base, state, connectedCleanupFailure); err != nil {
+			p.values[managementconfig.ConfigParameter] = `{"client_id":"Iv1.test"}`
+			if err := cleanupAttempt(context.Background(), p, state, connectedCleanupFailure); err != nil {
 				t.Error(err)
 			}
 		}
@@ -762,21 +741,22 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 // final report, never an earlier step as if no run were working on it.
 func TestFinishedRunIsShownFromItsFinalReport(t *testing.T) {
 	token := strings.Repeat("s", 43)
-	base := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for key, value := range map[string]any{
 		"identity": BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
 		"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
 		"progress": BrowserProgress{Phase: "installing", Message: "Creating your MAR dashboard."},
 	} {
-		if err := WriteSetup(context.Background(), base, key, value, true); err != nil {
+		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p := &interleavedSSM{connectSSM: base, after: SetupPrefix + "progress", then: func() {
-		if err := WriteSetup(context.Background(), base, "progress", BrowserProgress{Phase: "connect_github", Message: "AWS endpoints are ready."}, true); err != nil {
+	p.after = SetupPrefix + "progress"
+	p.then = func() {
+		if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "connect_github", Message: "AWS endpoints are ready."}, true); err != nil {
 			t.Error(err)
 		}
-	}}
+	}
 	succeeded := func(context.Context) (BuildStatus, error) { return BuildStatus{State: "SUCCEEDED"}, nil }
 	r := httptest.NewRequest("GET", "https://customer.example/setup", nil)
 	r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
@@ -790,7 +770,7 @@ func TestFinishedRunIsShownFromItsFinalReport(t *testing.T) {
 
 func TestBrowserSetupOwnerChoiceUsesFixedAdministrator(t *testing.T) {
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for key, value := range map[string]any{
 		"identity": BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
 		"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
@@ -832,7 +812,7 @@ func TestBrowserSetupOwnerChoiceUsesFixedAdministrator(t *testing.T) {
 func TestBrowserSetupFailedFinishRecoversFinalStep(t *testing.T) {
 	token, release := strings.Repeat("s", 43), strings.Repeat("a", 64)
 	for _, final := range []bool{false, true} {
-		p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+		p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 		for key, value := range map[string]any{
 			"identity":         BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
 			"attempt":          BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
@@ -891,7 +871,7 @@ func TestBrowserSetupFailedFinishRecoversFinalStep(t *testing.T) {
 func TestBrowserSetupCompletionStripsSetupToken(t *testing.T) {
 	token, release := strings.Repeat("s", 43), strings.Repeat("a", 64)
 	for name, expires := range map[string]time.Duration{"valid": time.Hour, "expired": -time.Hour} {
-		p := &connectSSM{values: map[string]string{}}
+		p := &memoryParameters{values: map[string]string{}}
 		for key, value := range map[string]any{
 			"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(expires).Unix()},
 			"progress": BrowserProgress{Phase: "complete", Release: release},
@@ -919,7 +899,7 @@ func TestBrowserSetupCompletionStripsSetupToken(t *testing.T) {
 // A transient status read failure keeps automatic refresh going, including
 // without JavaScript, so the page recovers when AWS answers again.
 func TestBrowserSetupTransientFailureKeepsRefreshing(t *testing.T) {
-	p := &connectSSM{values: map[string]string{}}
+	p := &memoryParameters{values: map[string]string{}}
 	if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "completing", Release: strings.Repeat("a", 64)}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -990,7 +970,7 @@ func TestBrowserSetupStepsFollowReportedWork(t *testing.T) {
 			reject: []string{"continue GitHub setup", "<form"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+			p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 			values := map[string]any{
 				"identity":   BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
 				"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
@@ -1045,7 +1025,7 @@ func TestSetupRecoveryLinksUseOnlyValidatedAWSResources(t *testing.T) {
 		"arn:aws:states:eu-west-1:123456789012:execution:MultiAgentReviewerInstaller:other-region",
 	} {
 		t.Run(execution, func(t *testing.T) {
-			p := &connectSSM{values: map[string]string{}}
+			p := &memoryParameters{values: map[string]string{}}
 			if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "failed", Execution: execution, Message: "Installation stopped.", Reason: "lambda_quota_insufficient"}, false); err != nil {
 				t.Fatal(err)
 			}
@@ -1086,7 +1066,7 @@ func TestFailedSetupKeepsConsoleLinksInItsAccountAndRegion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("AWS_REGION", tc.region)
-			p := &connectSSM{values: map[string]string{}}
+			p := &memoryParameters{values: map[string]string{}}
 			for key, value := range map[string]any{
 				"progress": BrowserProgress{Phase: "failed", Reason: "github_connection_failed", Message: "private raw failure must not appear", Execution: tc.execution},
 				"identity": BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}},
@@ -1121,7 +1101,7 @@ func TestFailedSetupKeepsConsoleLinksInItsAccountAndRegion(t *testing.T) {
 func TestPreflightFailureShowsSafeCodeBuildReasonAndFinalRecoveryStripsExpiredToken(t *testing.T) {
 	ctx := context.Background()
 	release := strings.Repeat("a", 64)
-	p := &connectSSM{values: map[string]string{}}
+	p := &memoryParameters{values: map[string]string{}}
 	for key, value := range map[string]any{
 		"progress": BrowserProgress{Phase: "paused", Release: release, Reason: "build_capacity_exceeded", Message: "private upstream cause must not appear"},
 		"complete": release,

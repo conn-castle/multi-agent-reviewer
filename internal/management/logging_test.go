@@ -19,8 +19,6 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
@@ -329,44 +327,20 @@ func TestAccessLookupFailuresUseStatusClassAndGrantNothing(t *testing.T) {
 	}
 }
 
-type configParameters struct {
-	values map[string]string
-	err    error
-}
-
-func (p configParameters) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	return nil, errors.New("unused")
-}
-func (p configParameters) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
-	if p.err != nil {
-		return nil, p.err
-	}
-	out := &ssm.GetParametersOutput{}
-	for _, name := range in.Names {
-		if v, ok := p.values[name]; ok {
-			out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(v)})
-		}
-	}
-	return out, nil
-}
-func (p configParameters) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	return nil, errors.New("unused")
-}
-
 func TestConfigFailuresAreDistinguishable(t *testing.T) {
 	valid := `{"client_id":"client","client_secret":"config-secret-value","owner":{"id":10,"login":"owner","type":"User"},"generation":"` + strings.Repeat("g", 43) + `"}`
 	outputs := `{"url":"https://workspace.example/"}`
 	for _, tc := range []struct {
 		name   string
-		params configParameters
+		params *fakeParameters
 		reason string
 		code   string
 	}{
-		{"read denied", configParameters{err: &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-ssm-message"}}, "config_read_failed", "AccessDeniedException"},
-		{"malformed", configParameters{values: map[string]string{managementconfig.ConfigParameter: "{config-secret-value", managementconfig.OutputsParameter: outputs}}, "config_malformed", ""},
-		{"outputs missing", configParameters{values: map[string]string{managementconfig.ConfigParameter: valid}}, "outputs_missing", ""},
-		{"outputs malformed", configParameters{values: map[string]string{managementconfig.ConfigParameter: valid, managementconfig.OutputsParameter: "not-json"}}, "outputs_malformed", ""},
-		{"invalid", configParameters{values: map[string]string{managementconfig.ConfigParameter: strings.Replace(valid, `"type":"User"`, `"type":"Bot"`, 1), managementconfig.OutputsParameter: outputs}}, "config_invalid", ""},
+		{"read denied", &fakeParameters{batchErr: &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-ssm-message"}}, "config_read_failed", "AccessDeniedException"},
+		{"malformed", &fakeParameters{values: map[string]string{managementconfig.ConfigParameter: "{config-secret-value", managementconfig.OutputsParameter: outputs}}, "config_malformed", ""},
+		{"outputs missing", &fakeParameters{values: map[string]string{managementconfig.ConfigParameter: valid}}, "outputs_missing", ""},
+		{"outputs malformed", &fakeParameters{values: map[string]string{managementconfig.ConfigParameter: valid, managementconfig.OutputsParameter: "not-json"}}, "outputs_malformed", ""},
+		{"invalid", &fakeParameters{values: map[string]string{managementconfig.ConfigParameter: strings.Replace(valid, `"type":"User"`, `"type":"Bot"`, 1), managementconfig.OutputsParameter: outputs}}, "config_invalid", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)

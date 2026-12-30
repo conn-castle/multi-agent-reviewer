@@ -6,10 +6,8 @@ import { AccountError } from "../lib/account.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import { projectBillingLicense } from "../lib/stripe-projection.ts";
 import { StripeBillingStore } from "../lib/stripe-store.ts";
+import { makeBilling } from "./billing-fixture.ts";
 import {
-  BILLING_CURRENCY,
-  BILLING_UNIT_AMOUNT_CENTS,
-  type AccountBillingRecord,
   type BillingOperation,
   type PendingSeatRecord,
   type ProrationQuote,
@@ -39,32 +37,15 @@ test(
       });
 
       // Stale lease recovery after 120s
-      const initialRecord: AccountBillingRecord = {
+      const initialRecord = makeBilling({
         accountId: account.id,
         stripeCustomerId: "cus_local_1",
         stripeSubscriptionId: "sub_local_1",
         stripeSubscriptionItemId: "si_local_1",
-        stripeScheduleId: null,
         priceId: "price_local_500",
-        currency: BILLING_CURRENCY,
-        unitAmountCents: BILLING_UNIT_AMOUNT_CENTS,
-        subscriptionStatus: "active",
-        paidCapacity: 2,
-        scheduledQuantity: null,
-        currentPeriodStart: 1_760_000_000,
-        currentPeriodEnd: 1_762_678_400,
-        cancelAtPeriodEnd: false,
-        canceledAt: null,
-        endedAt: null,
-        hasEverPaid: true,
-        recoveryStartedAt: null,
-        recoveryAnchorInvoiceId: null,
-        recoveryEndsAt: null,
-        lastStripeEventCreated: 1_760_000_000,
         lastReconciledAt: nowMs,
-        staleReason: null,
         updatedAt: nowMs,
-      };
+      });
 
       const savedBilling = await billingStore.withBillingLock(
         account.id,
