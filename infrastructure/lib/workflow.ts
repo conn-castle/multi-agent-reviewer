@@ -27,6 +27,7 @@ import {
   NORMALIZE_LAUNCH,
   NORMALIZE_RESULT,
   PREPARE_RESULT,
+  PROVIDERS,
   RECOVERY_READS,
   REPORTING_READS,
   REVIEW_LAUNCH,
@@ -1397,7 +1398,7 @@ function branch(
   const reviewChoice = new sfn.Choice(scope, `${id}ReviewChoice`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
-  for (const provider of ["codex", "claude", "antigravity", "grok", "muse"]) {
+  for (const provider of PROVIDERS) {
     const review = providerLaunchFlow(
       scope,
       `${id}${capitalize(provider)}`,
