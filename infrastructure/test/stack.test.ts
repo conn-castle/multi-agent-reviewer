@@ -17,7 +17,11 @@ import jsonata from "jsonata";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { actions as actionsOf, matches, policiesFor } from "./iam";
+import {
+  actions as actionsOf,
+  matches as iamMatches,
+  policiesFor,
+} from "./iam";
 import { shippedApp, synthRelease } from "./synth";
 
 const releaseImages = {
@@ -210,10 +214,11 @@ test("release parameters match required installer inputs and the optional catalo
 });
 
 test("release templates need no development account or local Docker assets", () => {
-  const { application: template, assets: assetsTemplate } = synthRelease();
+  const stacks = releaseStacks(shippedApp());
+  const template = Template.fromStack(stacks.reviewer).toJSON();
   for (const serialized of [
     JSON.stringify(template),
-    JSON.stringify(assetsTemplate),
+    JSON.stringify(Template.fromStack(stacks.assets).toJSON()),
   ]) {
     for (const forbidden of [
       "333344445555",
@@ -249,7 +254,7 @@ test("release templates need no development account or local Docker assets", () 
   }
   expect(webhookUrls).toBeGreaterThan(0);
   expect(webhookPermissions).toBeGreaterThan(0);
-  const assets = Template.fromJSON(assetsTemplate);
+  const assets = Template.fromStack(stacks.assets);
   assets.resourceCountIs("AWS::S3::Bucket", 1);
   assets.resourceCountIs("AWS::ECR::Repository", 1);
   assets.hasResourceProperties("AWS::S3::Bucket", {
@@ -287,7 +292,7 @@ test("release templates need no development account or local Docker assets", () 
 });
 
 test("release GitHub ID parameters remain CloudFormation references in runtime environment", () => {
-  const { application: template } = synthRelease();
+  const template = synthRelease().application;
   const appIds: unknown[] = [];
   const installationIds: unknown[] = [];
   const visit = (node: unknown) => {
@@ -680,6 +685,9 @@ function taskRoleId(resource: Record<string, unknown>): string {
   return arn["Fn::GetAtt"][0];
 }
 
+const statementsForRole = (template: Template, role: string) =>
+  policiesFor(template.toJSON().Resources, role);
+
 test("synthesizes without NAT, ECS service, or load balancer", () => {
   const template = synth();
   template.resourceCountIs("AWS::EC2::NatGateway", 0);
@@ -1007,7 +1015,7 @@ test.each(["Codex", "Claude", "Antigravity", "Grok", "Muse"])(
     const role = Object.keys(template.findResources("AWS::IAM::Role")).find(
       (k) => k.startsWith(`${provider}ConnectionRole`),
     )!;
-    const statements = policiesFor(template.toJSON().Resources, role);
+    const statements = statementsForRole(template, role);
     const runs = statements.filter((s) => actionsOf(s).includes("ecs:RunTask"));
     expect(runs).toHaveLength(1);
     expect(JSON.stringify(runs[0].Resource)).toContain(`${provider}AuthTask`);
@@ -1063,7 +1071,7 @@ test("management reads history only as a provisioned read-only role, never with 
   expect(managementEnv.MAR_HISTORY_SECRET_ARN).toEqual({ Ref: reader });
   const roleOf = (id: string) => resources[id].Properties.Role["Fn::GetAtt"][0];
   const managementPolicy = JSON.stringify(
-    policiesFor(template.toJSON().Resources, roleOf(management)),
+    statementsForRole(template, roleOf(management)),
   );
   expect(managementPolicy).toContain(`"Ref":"${reader}"`);
   for (const forbidden of [master, attachment])
@@ -1078,10 +1086,7 @@ test("management reads history only as a provisioned read-only role, never with 
     (r) => r.Type === "AWS::Lambda::Url",
   ))
     expect(JSON.stringify(url)).not.toContain(provisioner);
-  const statements = policiesFor(
-    template.toJSON().Resources,
-    roleOf(provisioner),
-  );
+  const statements = statementsForRole(template, roleOf(provisioner));
   expect(
     statements
       .flatMap(actionsOf)
@@ -1188,7 +1193,7 @@ test("Claude login writes its canonical token without reading tokens or mounting
   const role = Object.keys(template.findResources("AWS::IAM::Role")).find(
     (id) => id.startsWith("ClaudeAuthTaskTaskRole"),
   )!;
-  const statements = policiesFor(template.toJSON().Resources, role);
+  const statements = statementsForRole(template, role);
   const token = statements.filter((s) =>
     JSON.stringify(s.Resource).includes("claude/setup-token"),
   );
@@ -1289,8 +1294,8 @@ test("admission skips finish before Fargate and accepted work carries a verified
   const [, fn] = Object.entries(
     template.findResources("AWS::Lambda::Function"),
   ).find(([id]) => id.startsWith("ReviewAdmission"))!;
-  const statements = policiesFor(
-    template.toJSON().Resources,
+  const statements = statementsForRole(
+    template,
     fn.Properties.Role["Fn::GetAtt"][0],
   );
   const writes = [
@@ -1602,7 +1607,7 @@ test("extraction reports use independent capacity without Check authority", () =
 
   const extractionRole =
     functions[extractionId].Properties.Role["Fn::GetAtt"][0];
-  const policies = policiesFor(template.toJSON().Resources, extractionRole);
+  const policies = statementsForRole(template, extractionRole);
   const actions = policies.flatMap(actionsOf);
   expect(actions).toContain("states:DescribeExecution");
   expect(actions).not.toContain("states:GetExecutionHistory");
@@ -2114,31 +2119,22 @@ const claudeItem = {
   reviewer_id: "claude-medium",
   provider_attempt_id: "a0000000000000001",
 };
-const codexStageAgents = {
-  stage_agents: { normalization: "codex", combination: "codex" },
-};
-const workflowExecution = (
-  providers: Array<Record<string, unknown>>,
-  overrides: Record<string, unknown> = {},
-) => ({
+const workflowInput = {
   run_id: "r0000000000000001",
   bucket: "mar-artifacts",
   repository: "acme/widgets",
   pull_number: 7,
   normalization_attempt_id: "n0000000000000001",
-  providers,
-  ...overrides,
-});
+};
+const claudeExecution = {
+  ...workflowInput,
+  stage_agents: { normalization: "codex", combination: "codex" },
+  providers: [claudeItem],
+};
 
 test("each branch extracts after its own review and maps every outcome to a typed result", async () => {
   const machines = boundMachines(synthCanary());
-  const item = claudeItem;
-  const execution = workflowExecution([item], codexStageAgents);
-  const identity = {
-    reviewer_id: "claude-medium",
-    provider: "claude",
-    provider_attempt_id: "a0000000000000001",
-  };
+  const identity = claudeItem;
   const taskArn = "arn:aws:ecs:us-east-1:333344445555:task/c/0123abcd";
   const derived = (
     extraction: unknown,
@@ -2413,8 +2409,8 @@ test("each branch extracts after its own review and maps every outcome to a type
     for (const scenario of scenarios) {
       const { result, calls } = await runBranch(
         definition,
-        execution,
-        item,
+        claudeExecution,
+        claudeItem,
         (call) => {
           if (call.kind === "reporting" && !call.args.Payload.extraction) {
             return scenario.responses.progress ?? { result: { Payload: {} } };
@@ -2934,7 +2930,7 @@ test("Finalize retries only proven pre-start pulls and preserves publication rou
 
 test("a proven pre-start extraction pull retries without retaining the old failure", async () => {
   const identity = { ...claudeItem, reviewer_id: "claude-low" };
-  const execution = workflowExecution([identity], codexStageAgents);
+  const execution = { ...claudeExecution, providers: [identity] };
   for (const definition of Object.values(boundMachines(synthCanary()))) {
     for (const recover of [true, false]) {
       const { result, calls } = await runBranch(
@@ -3028,7 +3024,7 @@ test("relaunch loop is bounded by the launch-attempt contract and names each unr
     }
   }
   const item = claudeItem;
-  const execution = workflowExecution([item], codexStageAgents);
+  const execution = claudeExecution;
   const retry = (next: number): TaskOutcome => ({
     result: { Payload: { status: "retry", launch_attempt: next } },
   });
@@ -3194,7 +3190,7 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
       product_outcome: provider === "grok" ? "uncommitted" : "success",
     }),
   );
-  const execution = workflowExecution(providers);
+  const execution = { ...workflowInput, providers };
   // Follows the join gate through its non-blocking reporting task.
   const afterGate = async (input: unknown) => {
     let name: string = map.Next;
@@ -3283,7 +3279,7 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
 
 test("synthesized extraction handoff round-trips the actual Go reporting API", async () => {
   const item = claudeItem;
-  const execution = workflowExecution([item], codexStageAgents);
+  const execution = claudeExecution;
   for (const [machine, definition] of Object.entries(
     boundMachines(synthCanary()),
   )) {
@@ -3375,7 +3371,7 @@ test("siblings finish independently and the join admits failed extraction to gro
         provider_attempt_id: `a000000000000000${i}`,
       }),
     );
-    const execution = workflowExecution(providers, codexStageAgents);
+    const execution = { ...claudeExecution, providers };
     const statuses: Record<string, unknown> = {
       codex: "recorded",
       claude: "failed",
@@ -3446,10 +3442,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   const task = (prefix: string) =>
     tasks.find(([id]) => id.startsWith(prefix))![1];
   const access = (prefix: string) => {
-    const statements = policiesFor(
-      template.toJSON().Resources,
-      taskRoleId(task(prefix)),
-    );
+    const statements = statementsForRole(template, taskRoleId(task(prefix)));
     return {
       reads: objectPatterns(statements, "s3:GetObject"),
       writes: objectPatterns(statements, "s3:PutObject"),
@@ -3503,7 +3496,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   for (const [id, resource] of tasks) {
     if (!/ReviewTask/.test(id)) continue;
     const statements = JSON.stringify(
-      policiesFor(template.toJSON().Resources, taskRoleId(resource)),
+      statementsForRole(template, taskRoleId(resource)),
     );
     expect({
       id,
@@ -3562,7 +3555,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
   for (const prefix of ["ReviewMachine", "ResumeCanaryMachine"]) {
     const [, machine] = machines.find(([id]) => id.startsWith(prefix))!;
     const role = machine.Properties.RoleArn["Fn::GetAtt"][0];
-    const invokes = policiesFor(template.toJSON().Resources, role)
+    const invokes = statementsForRole(template, role)
       .filter((s) => actionsOf(s).includes("lambda:InvokeFunction"))
       .flatMap((s) => [s.Resource].flat())
       .map(binding)
@@ -3570,7 +3563,7 @@ test("extraction, grouping, and reporting get only stage-scoped artifact and cre
     expect(decodeURIComponent(invokes)).not.toContain(
       `"${reportingLogicalId}"`,
     );
-    const sends = policiesFor(template.toJSON().Resources, role).filter((s) =>
+    const sends = statementsForRole(template, role).filter((s) =>
       actionsOf(s).includes("sqs:SendMessage"),
     );
     expect(JSON.stringify(sends)).toContain("ReviewStatusQueue");
@@ -4021,7 +4014,7 @@ test("Claude review runs at 1 vCPU and 4 GiB without EFS or provider auth", () =
   expect(text).not.toContain("EFSVolumeConfiguration");
   expect(text).not.toContain("/var/lib/mar/auth");
   expect(
-    JSON.stringify(policiesFor(template.toJSON().Resources, taskRoleId(task))),
+    JSON.stringify(statementsForRole(template, taskRoleId(task))),
   ).not.toContain("elasticfilesystem:");
 });
 
@@ -4060,7 +4053,7 @@ test("management alone stores license keys; every task is denied direct and recu
   const role = Object.keys(template.findResources("AWS::IAM::Role")).find(
     (id) => id.startsWith("ManagementServiceRole"),
   )!;
-  const grants = policiesFor(template.toJSON().Resources, role).filter(
+  const grants = statementsForRole(template, role).filter(
     (statement) =>
       statement.Effect === "Allow" &&
       JSON.stringify(statement.Resource).includes(
@@ -4076,10 +4069,7 @@ test("management alone stores license keys; every task is denied direct and recu
   for (const [id, task] of Object.entries(
     template.findResources("AWS::ECS::TaskDefinition"),
   )) {
-    const statements = policiesFor(
-      template.toJSON().Resources,
-      taskRoleId(task),
-    );
+    const statements = statementsForRole(template, taskRoleId(task));
     const direct = statements.some(
       (statement) =>
         statement.Effect === "Deny" &&
@@ -4104,10 +4094,7 @@ test("every task role is denied artifact deletion", () => {
   const template = synth();
   const tasks = template.findResources("AWS::ECS::TaskDefinition");
   for (const [id, resource] of Object.entries(tasks)) {
-    const statements = policiesFor(
-      template.toJSON().Resources,
-      taskRoleId(resource),
-    );
+    const statements = statementsForRole(template, taskRoleId(resource));
     const denied = statements.some(
       (statement) =>
         statement.Effect === "Deny" &&
@@ -4128,10 +4115,9 @@ test("container tasks cannot persist review progress", () => {
     expect(
       JSON.stringify(resource.Properties?.ContainerDefinitions),
     ).not.toContain("MAR_REVIEW_PROGRESS_TABLE");
-    const grants = policiesFor(
-      template.toJSON().Resources,
-      taskRoleId(resource),
-    ).filter((s) => JSON.stringify(s).includes("review-progress"));
+    const grants = statementsForRole(template, taskRoleId(resource)).filter(
+      (s) => JSON.stringify(s).includes("review-progress"),
+    );
     expect(grants).toHaveLength(0);
   }
 });
@@ -4253,10 +4239,7 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
     );
     expect(secretNames.includes("CLAUDE_CODE_OAUTH_TOKEN")).toBe(isClaude);
 
-    const statements = policiesFor(
-      template.toJSON().Resources,
-      taskRoleId(resource),
-    );
+    const statements = statementsForRole(template, taskRoleId(resource));
     const puts = statements
       .filter((statement) => actionsOf(statement).includes("s3:PutObject"))
       .flatMap(resourcesOf)
@@ -4548,27 +4531,27 @@ test("S3 key grants match the keys the Go code reads and probes", () => {
         key,
         known: true,
       });
-    const statements = policiesFor(template.toJSON().Resources, roleIds[name]);
+    const statements = statementsForRole(template, roleIds[name]);
     const gets = objectPatterns(statements, "s3:GetObject");
     const lists = listPrefixes(statements).flat();
     for (const key of want.reads)
       expect({
         name,
         key,
-        readable: gets.some((p) => matches(p, keys[key])),
+        readable: gets.some((p) => iamMatches(p, keys[key])),
       }).toEqual({ name, key, readable: true });
     for (const key of want.probes)
       expect({
         name,
         key,
-        listable: lists.some((p) => matches(p, keys[key])),
+        listable: lists.some((p) => iamMatches(p, keys[key])),
       }).toEqual({ name, key, listable: true });
     // No listing grant outlives the probe it served.
     for (const pattern of lists)
       expect({
         name,
         pattern,
-        probed: want.probes.some((key) => matches(pattern, keys[key])),
+        probed: want.probes.some((key) => iamMatches(pattern, keys[key])),
       }).toEqual({ name, pattern, probed: true });
   }
   // The Assets service role has a separate bucket-level CloudFormation
@@ -4835,10 +4818,7 @@ test.each([false, true])(
       });
       const roleId = machine.Properties.RoleArn["Fn::GetAtt"][0];
       expect(
-        JSON.stringify([
-          roles[roleId],
-          ...policiesFor(template.toJSON().Resources, roleId),
-        ]),
+        JSON.stringify([roles[roleId], ...statementsForRole(template, roleId)]),
       ).not.toMatch(/"logs:/i);
     }
   },
@@ -4902,13 +4882,11 @@ test("EFS has isolated provider access points and refuses anonymous NFS clients"
     const volumes = (task.Properties.Volumes ?? []).filter(
       (volume: Record<string, any>) => volume.EFSVolumeConfiguration,
     );
-    const grants = policiesFor(
-      template.toJSON().Resources,
-      taskRoleId(task),
-    ).filter((statement) =>
-      actionsOf(statement).some((action) =>
-        action.startsWith("elasticfilesystem:"),
-      ),
+    const grants = statementsForRole(template, taskRoleId(task)).filter(
+      (statement) =>
+        actionsOf(statement).some((action) =>
+          action.startsWith("elasticfilesystem:"),
+        ),
     );
     if (volumes.length === 0) {
       expect({ id, grants }).toEqual({ id, grants: [] });
@@ -5104,7 +5082,7 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     id.startsWith("ReviewAdmission"),
   )!;
   const role = admission.Properties.Role["Fn::GetAtt"][0];
-  const grants = policiesFor(template.toJSON().Resources, role).filter(
+  const grants = statementsForRole(template, role).filter(
     (s) =>
       s.Effect === "Allow" &&
       resourcesOf(s).some((r) => r.includes("/deployments/*.json")),
@@ -5116,10 +5094,7 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     const [, task] = Object.entries(tasks).find(([id]) =>
       id.startsWith(prefix),
     )!;
-    const grants = policiesFor(
-      template.toJSON().Resources,
-      taskRoleId(task),
-    ).filter(
+    const grants = statementsForRole(template, taskRoleId(task)).filter(
       (s) =>
         s.Effect === "Allow" &&
         resourcesOf(s).some((r) => r.includes("/deployments/*.json")),
@@ -5135,9 +5110,7 @@ test("deployment snapshot derives configured runtime identities and scopes read/
     id.startsWith("ExtractTask"),
   )!;
   expect(
-    JSON.stringify(
-      policiesFor(template.toJSON().Resources, taskRoleId(extract)),
-    ),
+    JSON.stringify(statementsForRole(template, taskRoleId(extract))),
   ).not.toContain("deployments/");
 });
 
@@ -5831,8 +5804,8 @@ test("paid resume authorization has no public URL and keeps OAuth out of webhook
   expect(authorizer.Properties.Environment.Variables.MAR_HANDLER_MODE).toBe(
     "authorize-review",
   );
-  const policies = policiesFor(
-    template.toJSON().Resources,
+  const policies = statementsForRole(
+    template,
     authorizer.Properties.Role["Fn::GetAtt"][0],
   );
   const text = JSON.stringify(policies);
@@ -5847,10 +5820,7 @@ test("paid resume authorization has no public URL and keeps OAuth out of webhook
   for (const prefix of ["Webhook", "ReviewStatus"]) {
     const [, fn] = functions.find(([id]) => id.startsWith(prefix))!;
     const access = JSON.stringify(
-      policiesFor(
-        template.toJSON().Resources,
-        fn.Properties.Role["Fn::GetAtt"][0],
-      ),
+      statementsForRole(template, fn.Properties.Role["Fn::GetAtt"][0]),
     );
     expect(access).not.toContain("management/oauth");
     expect(access).toContain(authorizerID);
@@ -5977,10 +5947,7 @@ test("resume canary grouping can verify retained deployment and recovery inputs"
   const [, grouping] = Object.entries(tasks).find(([id]) =>
     id.startsWith("FixtureNormalizeTask"),
   )!;
-  const statements = policiesFor(
-    template.toJSON().Resources,
-    taskRoleId(grouping),
-  );
+  const statements = statementsForRole(template, taskRoleId(grouping));
   // The deployed original attempt failed reading its frozen deployment;
   // recovery also verifies its own immutable execution input before grouping.
   for (const pattern of [
@@ -6203,7 +6170,7 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
 
 test("expired branches retain local catches and do not run extraction or abort siblings", async () => {
   const item = claudeItem;
-  const execution = workflowExecution([item]);
+  const execution = { ...workflowInput, providers: [item] };
   for (const definition of Object.values(boundMachines(synthCanary()))) {
     const { result, calls } = await runBranch(
       definition,
@@ -6514,8 +6481,8 @@ test("completion namespaces match CloudFormation unnamed state machines across a
     expect(
       observer.Properties.Environment.Variables.MAR_BUCKET,
     ).toBeUndefined();
-    const observerActions = policiesFor(
-      template.toJSON().Resources,
+    const observerActions = statementsForRole(
+      template,
       observer.Properties.Role["Fn::GetAtt"][0],
     ).flatMap(actionsOf);
     expect(observerActions.filter((a) => a.startsWith("s3:"))).toEqual([]);
@@ -6534,8 +6501,8 @@ test("completion namespaces match CloudFormation unnamed state machines across a
       }
     }
     const brokerRole = broker.Properties.Role["Fn::GetAtt"][0];
-    const grants = policiesFor(template.toJSON().Resources, brokerRole).filter(
-      (statement) => actionsOf(statement).includes("states:DescribeExecution"),
+    const grants = statementsForRole(template, brokerRole).filter((statement) =>
+      actionsOf(statement).includes("states:DescribeExecution"),
     );
     expect(grants).toHaveLength(1);
     expect([grants[0].Resource].flat().map(binding).sort()).toEqual(
@@ -6996,17 +6963,14 @@ test("all task families have one narrow STOPPED route and only native tasks are 
       }
       expect(routes.get(prefix)).toEqual(expected);
       expect(allowed.get(family)).toEqual(expected);
-      const statements = policiesFor(
-        template.toJSON().Resources,
-        taskRoleId(task),
-      );
+      const statements = statementsForRole(template, taskRoleId(task));
       expect(statements.flatMap(actionsOf)).not.toContain(
         "lambda:InvokeFunction",
       );
     }
     expect(native.sort()).toEqual(expectedNative.sort());
-    const observerStatements = policiesFor(
-      template.toJSON().Resources,
+    const observerStatements = statementsForRole(
+      template,
       observer.Properties.Role["Fn::GetAtt"][0],
     );
     expect(objectPatterns(observerStatements, "s3:PutObject")).toEqual([]);
@@ -7108,10 +7072,7 @@ test("model catalogs discover metadata with isolated provider authority and fixe
     const provider = host.Environment.find(
       (env: any) => env.Name === "MAR_STAGE_AGENT",
     ).Value;
-    const statements = policiesFor(
-      template.toJSON().Resources,
-      taskRoleId(task),
-    );
+    const statements = statementsForRole(template, taskRoleId(task));
     expect(objectPatterns(statements, "s3:GetObject")).toEqual([]);
     expect(objectPatterns(statements, "s3:PutObject")).toEqual([]);
     const writes = statements.filter(
@@ -7225,7 +7186,7 @@ test("one private FIFO status writer needs no positive Lambda reservation or dir
     ScalingConfig: { MaximumConcurrency: 2 },
   });
   const role = reporter.Properties.Role["Fn::GetAtt"][0];
-  const statements = policiesFor(template.toJSON().Resources, role);
+  const statements = statementsForRole(template, role);
   for (const action of [
     "states:SendTaskHeartbeat",
     "states:SendTaskSuccess",
@@ -7246,8 +7207,8 @@ test("one private FIFO status writer needs no positive Lambda reservation or dir
   expect(webhook.Properties.Environment.Variables.MAR_STATUS_QUEUE_URL).toEqual(
     { Ref: queueId },
   );
-  const webhookStatements = policiesFor(
-    template.toJSON().Resources,
+  const webhookStatements = statementsForRole(
+    template,
     webhook.Properties.Role["Fn::GetAtt"][0],
   );
   expect(webhookStatements.flatMap(actionsOf)).toContain("sqs:SendMessage");
@@ -7358,7 +7319,7 @@ test("application lifecycle writes cannot change update control and no secret ha
         ? resource.Properties.Role?.["Fn::GetAtt"]?.[0]
         : resource.Properties.TaskRoleArn?.["Fn::GetAtt"]?.[0];
     if (!role) continue;
-    const writes = policiesFor(template.toJSON().Resources, role).filter(
+    const writes = statementsForRole(template, role).filter(
       (s: any) =>
         JSON.stringify(s.Resource).includes("MultiAgentReviewerLifecycle") &&
         actionsOf(s).some((a) =>
@@ -7399,8 +7360,8 @@ test("application lifecycle writes cannot change update control and no secret ha
       r.Properties.Environment?.Variables?.MAR_HANDLER_MODE ===
         "lifecycle-schema-provision",
   ) as any;
-  const statements = policiesFor(
-    template.toJSON().Resources,
+  const statements = statementsForRole(
+    template,
     provisioner.Properties.Role["Fn::GetAtt"][0],
   );
   const lists = statements.filter((s: any) =>
@@ -7541,10 +7502,7 @@ test("ReviewAdmission gets least-privilege licensing IAM while ReviewStatus, Web
     Ref: authTable,
   });
   const admissionRole = admission.Properties.Role["Fn::GetAtt"][0];
-  const admissionStatements = policiesFor(
-    template.toJSON().Resources,
-    admissionRole,
-  );
+  const admissionStatements = statementsForRole(template, admissionRole);
   const licenseSSM = admissionStatements.filter(
     (s) =>
       s.Effect === "Allow" &&
@@ -7571,8 +7529,8 @@ test("ReviewAdmission gets least-privilege licensing IAM while ReviewStatus, Web
     const [, fn] = Object.entries(functions).find(([id]) =>
       id.startsWith(prefix),
     )!;
-    const roleStatements = policiesFor(
-      template.toJSON().Resources,
+    const roleStatements = statementsForRole(
+      template,
       fn.Properties.Role["Fn::GetAtt"][0],
     );
     const text = JSON.stringify(roleStatements);

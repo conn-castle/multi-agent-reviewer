@@ -518,7 +518,7 @@ const resolveLegacyKey = (v: any, enabled: boolean): any => {
 
 // Bucket provider read permissions also cover metadata whose properties
 // are unchanged or absent in the template.
-const bucketReadActions = [
+const bucketReads = [
   "s3:GetAccelerateConfiguration",
   "s3:GetLifecycleConfiguration",
   "s3:GetBucketPublicAccessBlock",
@@ -590,11 +590,7 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
     ...secure,
     "aws:PrincipalArn": `arn:aws:iam::${owner}:role/MultiAgentReviewerInstallation`,
   };
-  for (const action of [
-    ...writes,
-    ...bucketReadActions,
-    "s3:PutBucketVersioning",
-  ]) {
+  for (const action of [...writes, ...bucketReads, "s3:PutBucketVersioning"]) {
     expect(
       permits([...statements, ...policy], action, bucket, assetContext, refs),
     ).toBe(true);
@@ -936,7 +932,7 @@ test.each([
     arn: "arn:aws:s3:::marassets-artifacts82dd59a1-4ukiglzx4ptw",
     unrelated: "arn:aws:s3:::other-application-artifacts",
     actions: [
-      ...bucketReadActions,
+      ...bucketReads,
       "s3:PutBucketTagging",
       "s3:TagResource",
       "s3:UntagResource",
