@@ -44,7 +44,7 @@ var reviewerOptionCatalog = func() map[string]reviewerChoices {
 const customChoice = "__custom__"
 
 type settingsRow struct {
-	Repository, HasDefault                  bool
+	Repository                              bool
 	DefaultLabel                            string
 	Provider, Label                         string
 	DefaultProvider                         string
@@ -334,13 +334,12 @@ func fillSettingsRows(v *settingsView, doc reviewsettings.Document, effective re
 	for _, instance := range effective.ReviewerInstances() {
 		p := instance.ID
 		value := instance.Reviewer
-		defaults, hasDefault := doc.Defaults.FindInstance(p)
-		hasDefault = hasDefault && defaults.Provider == instance.Provider
-		v.Rows = append(v.Rows, settingsRow{Repository: v.Repository.ID > 0, HasDefault: hasDefault, DefaultLabel: defaults.Label, ID: p, Provider: instance.Provider, Label: instance.Label, Name: providerNames[instance.Provider], Inherited: v.Repository.ID > 0 && v.ReviewersInherited, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
+		defaults, _ := doc.Defaults.FindInstance(p)
+		v.Rows = append(v.Rows, settingsRow{Repository: v.Repository.ID > 0, DefaultLabel: defaults.Label, ID: p, Provider: instance.Provider, Label: instance.Label, Name: providerNames[instance.Provider], Inherited: v.Repository.ID > 0 && v.ReviewersInherited, Enabled: value.Enabled, Model: value.Model, Reasoning: value.Reasoning, ReviewIntensity: value.EffectiveReviewIntensity(), DefaultReviewIntensity: defaults.EffectiveReviewIntensity(), DefaultModel: defaults.Model, DefaultReasoning: defaults.Reasoning, DefaultEnabled: defaults.Enabled})
 	}
 	v.Rows = append(v.Rows, agentSettingsRows(effective, doc.Defaults, override, v.Repository.ID > 0)...)
 	for _, item := range doc.Defaults.ReviewerInstances() {
-		v.InstallationRows = append(v.InstallationRows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, DefaultLabel: item.Label, Enabled: item.Enabled, DefaultEnabled: item.Enabled, Model: item.Model, DefaultModel: item.Model, Reasoning: item.Reasoning, DefaultReasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), DefaultReviewIntensity: item.EffectiveReviewIntensity(), Repository: v.Repository.ID > 0, HasDefault: true})
+		v.InstallationRows = append(v.InstallationRows, settingsRow{ID: item.ID, Provider: item.Provider, Name: providerNames[item.Provider], Label: item.Label, DefaultLabel: item.Label, Enabled: item.Enabled, DefaultEnabled: item.Enabled, Model: item.Model, DefaultModel: item.Model, Reasoning: item.Reasoning, DefaultReasoning: item.Reasoning, ReviewIntensity: item.EffectiveReviewIntensity(), DefaultReviewIntensity: item.EffectiveReviewIntensity(), Repository: v.Repository.ID > 0})
 	}
 }
 
