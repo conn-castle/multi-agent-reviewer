@@ -539,11 +539,11 @@ func Run(ctx context.Context, opts Options) (result error) {
 	connection := management.LicenseConnection{Store: management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Parameters: p, Client: licensing.NewClient(), SignSetup: func(ctx context.Context, binding string) (map[string]string, error) {
 		return setupAWSIdentity(ctx, cfg, binding)
 	}}
-	proof, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/license/setup-link/" + opts.Installation), WithDecryption: aws.Bool(true)})
-	if err != nil || proof == nil || proof.Parameter == nil || proof.Parameter.Type != ssmtypes.ParameterTypeSecureString || len(aws.ToString(proof.Parameter.Value)) != 43 {
+	proof, err := readConnectionProof(ctx, p, opts.Installation)
+	if err != nil {
 		return failure.Wrap("private initial account-link authorization is unavailable", err)
 	}
-	if err := connection.ConnectSetup(ctx, opts.Installation, opts.ReleaseID, aws.ToString(proof.Parameter.Value), "AWS account "+opts.Account); err != nil {
+	if err := connection.ConnectSetup(ctx, opts.Installation, opts.ReleaseID, proof, "AWS account "+opts.Account); err != nil {
 		return err
 	}
 	if err := reportLifecycle(ctx, cfg, p, &connection); err != nil {
@@ -723,24 +723,29 @@ func writeAttempt(ctx context.Context, p management.Parameters, next githubonboa
 	} else if !errors.Is(err, management.ErrMissing) {
 		return err
 	}
-	return githubonboarding.WriteSetup(ctx, p, "attempt", next, err == nil)
+	return githubonboarding.WriteSetup(ctx, p, "attempt", next, false)
+}
+
+func connectionProofName(installation string) string {
+	return "/multi-agent-reviewer/license/setup-link/" + installation
 }
 
 // Only the trusted preflight/installer can read this write-once secret. Public
 // setup/control and progress roles never receive it or permission to read it.
-func prepareConnectionProof(ctx context.Context, p management.Parameters, installation string) (string, error) {
-	name := "/multi-agent-reviewer/license/setup-link/" + installation
-	read := func() (string, error) {
-		out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name), WithDecryption: aws.Bool(true)})
-		if err != nil {
-			return "", failure.Wrap(fmt.Sprintf("private initial account-link authorization could not be read (%T)", err), err)
-		}
-		if out == nil || out.Parameter == nil || out.Parameter.Type != ssmtypes.ParameterTypeSecureString || len(aws.ToString(out.Parameter.Value)) != 43 {
-			return "", failure.New("private initial account-link authorization is invalid")
-		}
-		return aws.ToString(out.Parameter.Value), nil
+func readConnectionProof(ctx context.Context, p management.Parameters, installation string) (string, error) {
+	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(connectionProofName(installation)), WithDecryption: aws.Bool(true)})
+	if err != nil {
+		return "", failure.Wrap(fmt.Sprintf("private initial account-link authorization could not be read (%T)", err), err)
 	}
-	if proof, err := read(); err == nil {
+	if out == nil || out.Parameter == nil || out.Parameter.Type != ssmtypes.ParameterTypeSecureString || len(aws.ToString(out.Parameter.Value)) != 43 {
+		return "", failure.New("private initial account-link authorization is invalid")
+	}
+	return aws.ToString(out.Parameter.Value), nil
+}
+
+// prepareConnectionProof returns the saved proof, creating it when absent.
+func prepareConnectionProof(ctx context.Context, p management.Parameters, installation string) (string, error) {
+	if proof, err := readConnectionProof(ctx, p, installation); err == nil {
 		return proof, nil
 	} else {
 		var missing *ssmtypes.ParameterNotFound
@@ -753,8 +758,8 @@ func prepareConnectionProof(ctx context.Context, p management.Parameters, instal
 		return "", err
 	}
 	proof := base64.RawURLEncoding.EncodeToString(bytes[:])
-	if _, err := p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(name), Value: aws.String(proof), Type: ssmtypes.ParameterTypeSecureString, Overwrite: aws.Bool(false)}); err != nil {
-		return read()
+	if _, err := p.PutParameter(ctx, &ssm.PutParameterInput{Name: aws.String(connectionProofName(installation)), Value: aws.String(proof), Type: ssmtypes.ParameterTypeSecureString, Overwrite: aws.Bool(false)}); err != nil {
+		return readConnectionProof(ctx, p, installation)
 	}
 	return proof, nil
 }

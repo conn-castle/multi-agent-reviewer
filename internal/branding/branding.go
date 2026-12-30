@@ -19,7 +19,10 @@ import (
 
 var errMissingMarker = errors.New("brand asset is missing a required marker")
 
-//go:embed assets/*
+// installation-failures.json is shared with the website and scripts but no Go
+// code reads it, so it is deliberately not embedded.
+//
+//go:embed assets/*.css assets/*.ico assets/*.otf assets/*.png assets/*.svg assets/*.ttf assets/*.txt assets/install-timings.json
 var assets embed.FS
 
 // brandAssets is the asset source ServeHTTP reads; tests substitute it.
@@ -63,7 +66,7 @@ const Templates = `{{define "brand-head"}}<link rel="icon" href="/favicon.ico" s
 func ServeHTTP(w http.ResponseWriter, r *http.Request) bool {
 	var name, contentType string
 	switch r.URL.Path {
-	case "/favicon.svg", "/assets/logo.svg", "/assets/logo-dark.svg":
+	case "/favicon.svg", "/assets/logo.svg":
 		name, contentType = "logo.svg", "image/svg+xml"
 	case "/favicon.ico":
 		name, contentType = "favicon.ico", "image/x-icon"
@@ -116,31 +119,23 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func applyPathTransform(path string, data []byte) ([]byte, error) {
-	switch path {
-	case "/assets/logo-dark.svg":
-		if !bytes.Contains(data, []byte("#485159")) || !bytes.Contains(data, []byte("#353e46")) {
-			return nil, errMissingMarker
-		}
-		data = bytes.ReplaceAll(data, []byte("#485159"), []byte("#c3cbd0"))
-		return bytes.ReplaceAll(data, []byte("#353e46"), []byte("#e1e7ea")), nil
-	case "/favicon.svg":
-		// Derive adaptive colors from the canonical mark rather than maintaining
-		// another copy of its geometry. SVG favicons have their own color scheme.
-		if !bytes.Contains(data, []byte("<defs>")) {
-			return nil, errMissingMarker
-		}
-		return []byte(strings.Replace(string(data), "<defs>", `<style>@media(prefers-color-scheme:dark){.tone-stroke{stroke:#c3cbd0}.tone-stroke[stroke="#353e46"]{stroke:#e1e7ea}}</style><defs>`, 1)), nil
-	default:
+	if path != "/favicon.svg" {
 		return data, nil
 	}
+	// Derive adaptive colors from the canonical mark rather than maintaining
+	// another copy of its geometry. SVG favicons have their own color scheme.
+	if !bytes.Contains(data, []byte("<defs>")) {
+		return nil, errMissingMarker
+	}
+	return []byte(strings.Replace(string(data), "<defs>", `<style>@media(prefers-color-scheme:dark){.tone-stroke{stroke:#c3cbd0}.tone-stroke[stroke="#353e46"]{stroke:#e1e7ea}}</style><defs>`, 1)), nil
 }
+
+const alertIcon = `<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 18H2ZM12 9v4"/><path d="M12 17h.01"/></svg>`
 
 // Journey is the shared chrome of the private installation pages (setup,
 // GitHub App and dashboard sign-in/finish), matching the website's
 // installation wizard so the origins read as one flow. Pages link
 // /github/setup.css for its styles.
-const AlertIcon = `<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 10 18H2ZM12 9v4"/><path d="M12 17h.01"/></svg>`
-
 const Journey = `{{define "sign-in-form"}}
 <script src="/assets/sign-in.js" defer></script>
 <form method="post" action="/auth/login" autocomplete="off" data-sign-in-form>
@@ -162,7 +157,7 @@ const Journey = `{{define "sign-in-form"}}
 	`{{define "journey-steps"}}<ol class="milestones" aria-label="Installation progress">{{range .}}<li{{if .Class}} class="{{.Class}}"{{end}}{{if .Current}} aria-current="step"{{end}}><span class="step-number" aria-hidden="true">{{.Number}}</span><span>{{.Label}}<small>{{.State}}</small></span></li>{{end}}</ol>{{end}}` +
 	`{{define "action-icon"}}<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 9 11 4.5-4.6 1.1-1.1 4.6zM7.6 2.6l.8 2.9M2.6 7.6l2.9.8M13.6 4.1l-2 2M6.1 11.6l-2 2"/></svg>{{end}}` +
 	`{{define "wait-icon"}}<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12M6 21h12M7 3v4l10 10v4M17 3v4L7 17v4M8 7h8M8 17h8"/></svg>{{end}}` +
-	`{{define "alert-icon"}}` + AlertIcon + `{{end}}` +
+	`{{define "alert-icon"}}` + alertIcon + `{{end}}` +
 	`{{define "journey-guidance"}}<dl class="guidance"><div><dt>Your action</dt><dd>{{template "action-icon"}}<span>{{.Action}}</span></dd></div><div><dt>What happens next</dt><dd>{{template "wait-icon"}}<span>{{.Next}}</span></dd></div></dl>{{end}}`
 
 var journeySteps = [3]string{"Prepare AWS", "Connect GitHub", "Finish setup"}

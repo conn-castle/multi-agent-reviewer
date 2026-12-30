@@ -9,10 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -47,10 +45,6 @@ func NewGitHub() GitHub {
 // MAR message and never contains GitHub response text.
 type GitHubError struct {
 	Upstream bool
-	// RetryAfter is the minimum wait before retrying: GitHub's parsed timing,
-	// or one minute for a rate limit without timing. Never the raw header.
-	// RetryUnrepresentable means GitHub's valid timing exceeds Duration's range.
-	RetryAfter time.Duration
 	// OperatorAction marks a rejection the visitor sees as a client outcome
 	// but only an operator can repair (GitHub rejecting this installation's
 	// OAuth client configuration), so it is logged at ERROR.
@@ -81,10 +75,6 @@ func upstream(reason, message string, cause error) *GitHubError {
 	return &GitHubError{Upstream: true, Reason: reason, Message: message, Cause: cause}
 }
 
-// RetryUnrepresentable is GitHubError.RetryAfter for valid retry timing beyond
-// time.Duration's range. time.Until saturates far HTTP dates and resets to it.
-const RetryUnrepresentable = time.Duration(math.MaxInt64)
-
 func rejectedBy(reason, message string) *GitHubError {
 	return &GitHubError{Reason: reason, Message: message}
 }
@@ -114,33 +104,6 @@ func (g GitHub) request(ctx context.Context, method, endpoint, token string, for
 	defer resp.Body.Close()
 	failed := func(e *GitHubError) *GitHubError {
 		e.Status = resp.StatusCode
-		retrySpecified := false
-		// RFC 9110 permits only non-negative integer seconds or an HTTP date.
-		if value := resp.Header.Get("Retry-After"); value != "" {
-			if seconds, err := strconv.ParseUint(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
-				e.RetryAfter = RetryUnrepresentable
-				if err == nil && seconds <= uint64(RetryUnrepresentable/time.Second) {
-					e.RetryAfter = time.Duration(seconds) * time.Second
-				}
-				retrySpecified = true
-			} else if when, err := http.ParseTime(value); err == nil {
-				e.RetryAfter = max(time.Until(when), 0)
-				retrySpecified = true
-			}
-		}
-		if resp.Header.Get("X-RateLimit-Remaining") == "0" {
-			if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-				retrySpecified = true
-				if delay := time.Until(time.Unix(reset, 0)); delay > e.RetryAfter {
-					e.RetryAfter = delay
-				}
-			}
-		}
-		// GitHub guidance is to wait at least a minute after a rate limit with
-		// no retry timing. A bare 403 can also be a secondary rate limit.
-		if !retrySpecified && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) {
-			e.RetryAfter = time.Minute
-		}
 		if id := resp.Header.Get("X-GitHub-Request-Id"); id != "" {
 			e.RequestID = safeToken(id)
 		}
@@ -169,24 +132,17 @@ func (g GitHub) request(ctx context.Context, method, endpoint, token string, for
 	return nil
 }
 
+// Lookup resolves only a public personal profile. It does not prove authority
+// to create or install an App.
 func (g GitHub) Lookup(ctx context.Context, name string) (User, error) {
-	return g.LookupAccount(ctx, name, "User")
-}
-
-// LookupAccount resolves only a public profile of the requested type. It does
-// not prove organization membership or authority to create/install an App.
-func (g GitHub) LookupAccount(ctx context.Context, name, kind string) (User, error) {
 	var user User
 	if !identifier.ValidGitHubLogin(name) {
 		return user, rejectedBy("username_invalid", "enter a GitHub account name, not an email or URL")
 	}
-	if kind != "User" && kind != "Organization" {
-		return user, rejectedBy("account_type_invalid", "choose a personal account or an organization")
-	}
 	if err := g.request(ctx, "GET", g.APIURL+"/users/"+name, "", nil, &user); err != nil {
 		return user, err
 	}
-	if user.ID <= 0 || user.Type != kind || !identifier.ValidGitHubLogin(user.Login) || !strings.EqualFold(name, user.Login) {
+	if user.ID <= 0 || user.Type != "User" || !identifier.ValidGitHubLogin(user.Login) || !strings.EqualFold(name, user.Login) {
 		return User{}, rejectedBy("account_not_user", "GitHub account does not match the requested profile type")
 	}
 	return user, nil

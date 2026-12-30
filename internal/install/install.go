@@ -305,16 +305,12 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return err
 		}
 	}
-	authorization, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
+	destinationAuth, err := destinationAuthenticator(ctx, cfg)
 	if err != nil {
-		failure := awsFailure(ctx, "ecr_authorization_failed", "authorize destination ECR", "ECR", "GetAuthorizationToken", "registry", err)
-		if bootstrap {
-			return preparationFailure(failure)
+		var authored *Error
+		if !errors.As(err, &authored) {
+			err = awsFailure(ctx, "ecr_authorization_failed", "authorize destination ECR", "ECR", "GetAuthorizationToken", "registry", err)
 		}
-		return failure
-	}
-	destinationAuth, err := ecrAuthenticator(authorization)
-	if err != nil {
 		if bootstrap {
 			return preparationFailure(err)
 		}
@@ -329,19 +325,8 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	}
 	prepareCtx, cancelPrepare := context.WithDeadline(ctx, prepareDeadline)
 	defer cancelPrepare()
-	var sourceAuth authn.Authenticator
-	source := func() (authn.Authenticator, error) {
-		if sourceAuth == nil {
-			var e error
-			sourceAuth, e = PublicECRAuthenticator(prepareCtx, cfg)
-			if e != nil {
-				return nil, e
-			}
-		}
-		return sourceAuth, nil
-	}
 	if bootstrap {
-		if err = prepareTargets(prepareCtx, b, expectedURI, source, destinationAuth, opts.NativeProgress); err != nil {
+		if err = prepareTargets(prepareCtx, b, expectedURI, publicECRSource(prepareCtx, cfg), destinationAuth, opts.NativeProgress); err != nil {
 			return err
 		}
 	} else {
@@ -465,6 +450,16 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		return err
 	}
 	return nil
+}
+
+// destinationAuthenticator authorizes the destination registry. A failed AWS
+// request is returned as is; an unusable response is an *Error.
+func destinationAuthenticator(ctx context.Context, cfg aws.Config) (authn.Authenticator, error) {
+	authorization, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
+	if err != nil {
+		return nil, err
+	}
+	return ecrAuthenticator(authorization)
 }
 
 // ecrAuthenticator decodes the single destination-registry credential.

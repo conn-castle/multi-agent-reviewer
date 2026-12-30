@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -106,11 +105,7 @@ func privateAuth(ctx context.Context, cfg aws.Config, repository string) (authn.
 	if !strings.HasPrefix(repository, prefix) || repository == prefix || !accountPattern.MatchString(strings.Split(repository, ".")[0]) {
 		return nil, fail("image_copy_binding", "the image destination for this release is invalid", nil)
 	}
-	token, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
-	if err != nil {
-		return nil, err
-	}
-	return ecrAuthenticator(token)
+	return destinationAuthenticator(ctx, cfg)
 }
 
 // PrepareImages prepares all release images in repository, the installation's
@@ -120,16 +115,7 @@ func PrepareImages(ctx context.Context, cfg aws.Config, b Bundle, repository str
 	if err != nil {
 		return preparationFailure(err)
 	}
-	var sourceAuth authn.Authenticator
-	return prepareTargets(ctx, b, repository, func() (authn.Authenticator, error) {
-		if sourceAuth == nil {
-			var e error
-			if sourceAuth, e = PublicECRAuthenticator(ctx, cfg); e != nil {
-				return nil, e
-			}
-		}
-		return sourceAuth, nil
-	}, destination, progress)
+	return prepareTargets(ctx, b, repository, publicECRSource(ctx, cfg), destination, progress)
 }
 
 // NativeFailureCode is safe diagnostic metadata; it never contains URLs,

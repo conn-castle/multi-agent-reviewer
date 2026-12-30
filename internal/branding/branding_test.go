@@ -55,10 +55,10 @@ func TestRejectedMethodIsLoggedWithRequestCorrelation(t *testing.T) {
 func TestUnavailableAssetIsLoggedByCause(t *testing.T) {
 	previous := brandAssets
 	t.Cleanup(func() { brandAssets = previous })
-	// A logo without the tone markers the dark variant rewrites, and no favicon.
+	// A logo without the marker the adaptive favicon needs, and no favicon.ico.
 	brandAssets = fstest.MapFS{"assets/logo.svg": {Data: []byte("<svg></svg>")}}
 	for _, test := range []struct{ path, reason, asset string }{
-		{"/assets/logo-dark.svg", "asset_marker_missing", "logo.svg"},
+		{"/favicon.svg", "asset_marker_missing", "logo.svg"},
 		{"/favicon.ico", "asset_read_failed", "favicon.ico"},
 	} {
 		records := captureRecords(t)
@@ -73,25 +73,14 @@ func TestUnavailableAssetIsLoggedByCause(t *testing.T) {
 	}
 }
 
-func TestDarkLogoAndFaviconRequireMarkers(t *testing.T) {
-	if _, err := applyPathTransform("/assets/logo-dark.svg", []byte(`<svg></svg>`)); err == nil {
-		t.Fatal("missing tone colors were accepted")
-	}
+func TestFaviconRequiresMarker(t *testing.T) {
 	if _, err := applyPathTransform("/favicon.svg", []byte(`<svg></svg>`)); err == nil {
 		t.Fatal("missing defs marker was accepted")
 	}
 }
 
-func TestCanonicalLogoTransforms(t *testing.T) {
+func TestFaviconAdaptsCanonicalLogo(t *testing.T) {
 	w := httptest.NewRecorder()
-	if !ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/assets/logo-dark.svg", nil)) || w.Code != 200 {
-		t.Fatal(w.Code)
-	}
-	body := w.Body.String()
-	if strings.Contains(body, "#485159") || strings.Contains(body, "#353e46") || !strings.Contains(body, "#c3cbd0") || !strings.Contains(body, "#e1e7ea") {
-		t.Fatal("dark logo retained light colors")
-	}
-	w = httptest.NewRecorder()
 	if !ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/favicon.svg", nil)) || w.Code != 200 || !strings.Contains(w.Body.String(), "prefers-color-scheme:dark") || !strings.Contains(w.Body.String(), "<defs>") {
 		t.Fatal("favicon lost adaptive colors")
 	}

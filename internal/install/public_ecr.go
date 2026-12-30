@@ -27,3 +27,18 @@ func PublicECRAuthenticator(ctx context.Context, cfg aws.Config) (authn.Authenti
 	}
 	return authn.FromConfig(authn.AuthConfig{Username: user, Password: token}), nil
 }
+
+// publicECRSource authorizes ECR Public on first use and reuses the result, so
+// images already in the destination need no public access.
+func publicECRSource(ctx context.Context, cfg aws.Config) func() (authn.Authenticator, error) {
+	var auth authn.Authenticator
+	return func() (authn.Authenticator, error) {
+		if auth == nil {
+			var err error
+			if auth, err = PublicECRAuthenticator(ctx, cfg); err != nil {
+				return nil, err
+			}
+		}
+		return auth, nil
+	}
+}

@@ -226,6 +226,7 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 		seen[id] = true
 	}
 	pending := int64(0)
+	requested := map[string]int64{}
 	for _, phase := range []string{"github", "complete"} {
 		attempt, _, err := store.LoadBuild(ctx, release, phase)
 		if errors.Is(err, managementconfig.ErrMissing) {
@@ -237,6 +238,7 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 		if attempt == nil || attempt.Release != release || attempt.Phase != phase {
 			return BuildStatus{}, fail("setup_workflow_invalid", "Saved installation execution is invalid", nil)
 		}
+		requested[attempt.ID] = max(requested[attempt.ID], attempt.Requested)
 		if !seen[attempt.ID] {
 			ids = append(ids, attempt.ID)
 			seen[attempt.ID] = true
@@ -249,12 +251,7 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 		execution, err := describeBuild(ctx, client, id)
 		var absent *types.ExecutionDoesNotExist
 		if errors.As(err, &absent) {
-			for _, phase := range []string{"github", "complete"} {
-				r, _, e := store.LoadBuild(ctx, release, phase)
-				if e == nil && r != nil && r.ID == id && r.Requested > pending {
-					pending = r.Requested
-				}
-			}
+			pending = max(pending, requested[id])
 			continue
 		}
 		if err != nil {
