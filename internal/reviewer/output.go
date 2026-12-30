@@ -42,7 +42,7 @@ type InspectedOutput struct {
 // A successful result borrows body without copying or modifying it. Callers must
 // discard and zero rejected bytes themselves.
 func InspectNativeBytes(provider string, body []byte) InspectedOutput {
-	if len(bytesTrimSpace(body)) == 0 {
+	if len(bytes.TrimSpace(body)) == 0 {
 		return InspectedOutput{Classification: InvalidOutput, Message: "the provider returned an empty review"}
 	}
 	if !utf8.Valid(body) {
@@ -204,8 +204,4 @@ func isAuthenticationBody(body []byte) bool {
 		}
 	}
 	return false
-}
-
-func bytesTrimSpace(body []byte) []byte {
-	return bytes.TrimSpace(body)
 }

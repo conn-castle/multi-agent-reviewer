@@ -61,7 +61,7 @@ func TestStartupFailuresLogStableReasonWithoutCauseText(t *testing.T) {
 			logs := captureLogs(t)
 			env := validEnvironment()
 			tc.env(env)
-			if _, err := configure(context.Background(), environment(env), tc.load); err == nil {
+			if _, err := invocation(context.Background(), environment(env), tc.load); err == nil {
 				t.Fatal("invalid startup configuration accepted")
 			}
 			var record map[string]any
@@ -83,7 +83,7 @@ func TestStartupFailuresLogStableReasonWithoutCauseText(t *testing.T) {
 
 func TestStartupWiresHandlerFromEnvironment(t *testing.T) {
 	logs := captureLogs(t)
-	handler, err := configure(context.Background(), environment(validEnvironment()), loaded)
+	handler, err := configure(context.Background(), environment(validEnvironment()), aws.Config{Region: "us-east-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestResumeEnqueuesWithFreshIngressIdentityAndRequiresAcknowledgment(t *test
 	values := validEnvironment()
 	values["MAR_STATUS_QUEUE_URL"] = "https://sqs.us-east-1.amazonaws.com/123456789012/status.fifo"
 	cfg := aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL)}
-	handler, err := configure(t.Context(), environment(values), func(context.Context) (aws.Config, error) { return cfg, nil })
+	handler, err := configure(t.Context(), environment(values), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,9 +161,16 @@ func TestProductionWebhookHealthIsSilent(t *testing.T) {
 			logs := captureLogs(t)
 			env := validEnvironment()
 			env["MAR_BOOTSTRAP"] = bootstrap
-			handler, err := invocation(context.Background(), environment(env), loaded)
+			loads := 0
+			handler, err := invocation(context.Background(), environment(env), func(ctx context.Context) (aws.Config, error) {
+				loads++
+				return loaded(ctx)
+			})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if (bootstrap == "1" && loads != 0) || (bootstrap == "" && loads != 1) {
+				t.Fatalf("AWS config loaded %d times", loads)
 			}
 			health, _ := json.Marshal(events.LambdaFunctionURLRequest{RawPath: "/health", RequestContext: events.LambdaFunctionURLRequestContext{HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: "GET"}}})
 			ctx := lambdacontext.NewContext(t.Context(), &lambdacontext.LambdaContext{AwsRequestID: "health-test"})
@@ -235,7 +242,7 @@ func TestCommentAuthorizer(t *testing.T) {
 	values := validEnvironment()
 	values["MAR_REVIEW_AUTHORIZER"] = "arn:aws:lambda:us-east-1:123456789012:function:ReviewAuthorizer"
 	cfg := aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, BaseEndpoint: aws.String(server.URL)}
-	handler, err := configure(t.Context(), environment(values), func(context.Context) (aws.Config, error) { return cfg, nil })
+	handler, err := configure(t.Context(), environment(values), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

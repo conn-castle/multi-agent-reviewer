@@ -545,7 +545,7 @@ func TestSendScopesMessageGroupIDAndWorkerAcceptsScopedAndLegacyGroups(t *testin
 		t.Fatal(err)
 	}
 	gotLong := aws.ToString(sender.inputs[1].MessageGroupId)
-	if !strings.HasPrefix(gotLong, "review-status/run/") || len(gotLong) > 83 || !ValidGroup(gotLong) {
+	if !strings.HasPrefix(gotLong, "review-status/run/") || len(gotLong) > 83 || !maintenance.ValidStatusGroup(gotLong) {
 		t.Fatalf("long RunID MessageGroupId = %q (len=%d)", gotLong, len(gotLong))
 	}
 
@@ -556,7 +556,7 @@ func TestSendScopesMessageGroupIDAndWorkerAcceptsScopedAndLegacyGroups(t *testin
 		t.Fatal(err)
 	}
 	gotExec := aws.ToString(sender.inputs[2].MessageGroupId)
-	if !strings.HasPrefix(gotExec, "review-status/exec/") || len(gotExec) > 83 || !ValidGroup(gotExec) {
+	if !strings.HasPrefix(gotExec, "review-status/exec/") || len(gotExec) > 83 || !maintenance.ValidStatusGroup(gotExec) {
 		t.Fatalf("ExecutionARN MessageGroupId = %q (len=%d)", gotExec, len(gotExec))
 	}
 

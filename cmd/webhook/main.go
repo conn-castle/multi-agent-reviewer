@@ -19,6 +19,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/management"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
@@ -47,13 +48,13 @@ func invocation(ctx context.Context, getenv func(string) string, loadConfig func
 	if getenv("MAR_BOOTSTRAP") == "1" {
 		return logctx.Lambda(webhook.SetupIncomplete), nil
 	}
-	handler, err := configure(ctx, getenv, loadConfig)
-	if err != nil {
-		return nil, err
-	}
 	rawConfig, err := loadConfig(ctx)
 	if err != nil {
 		return nil, startupFailure(ctx, "aws_config_unavailable", err)
+	}
+	handler, err := configure(ctx, getenv, rawConfig)
+	if err != nil {
+		return nil, err
 	}
 	return logctx.Lambda(maintenance.Wrap(handler.Handle, rawConfig, getenv("MAR_LIFECYCLE_TABLE"))), nil
 }
@@ -68,13 +69,9 @@ func startupFailure(ctx context.Context, reason string, cause error) error {
 }
 
 // configure builds the handler from the Lambda environment.
-func configure(ctx context.Context, getenv func(string) string, loadConfig func(context.Context) (aws.Config, error)) (webhook.Handler, error) {
+func configure(ctx context.Context, getenv func(string) string, rawCfg aws.Config) (webhook.Handler, error) {
 	fail := func(reason string, cause error) (webhook.Handler, error) {
 		return webhook.Handler{}, startupFailure(ctx, reason, cause)
-	}
-	cfg, err := loadConfig(ctx)
-	if err != nil {
-		return fail("aws_config_unavailable", err)
 	}
 	installation, err := strconv.ParseInt(getenv("MAR_GITHUB_INSTALLATION_ID"), 10, 64)
 	if err != nil || installation < 0 {
@@ -84,17 +81,14 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 	if table == "" {
 		return fail("lifecycle_table_missing", nil)
 	}
-	rawCfg := cfg
-	cfg = maintenance.Configure(cfg, table)
+	cfg := maintenance.Configure(rawCfg, table)
 	parameters := ssm.NewFromConfig(cfg)
 	queue := sqs.NewFromConfig(cfg)
 	rawLambda := awslambda.NewFromConfig(rawCfg)
 	secretParameter := getenv("MAR_WEBHOOK_SECRET_PARAMETER")
 	life := lifecycle.Store{API: dynamodb.NewFromConfig(rawCfg), Table: table}
-	handler := webhook.Handler{Lifecycle: life, KickReplay: func(ctx context.Context) error {
-		_, e := rawLambda.Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_LIFECYCLE_REPLAY")), InvocationType: "Event", Payload: []byte(`{}`)})
-		return e
-	}, Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
+	handler := webhook.Handler{Lifecycle: life, KickReplay: lifecycle.ReplayTrigger(rawLambda, getenv("MAR_LIFECYCLE_REPLAY")),
+		Bucket: getenv("MAR_BUCKET"), InstallationID: installation,
 		Resume: func(ctx context.Context, a reviewstatus.CheckActionRequest) error {
 			nonce, err := statusqueue.Nonce()
 			if err != nil {
@@ -105,14 +99,14 @@ func configure(ctx context.Context, getenv func(string) string, loadConfig func(
 		},
 		Store: &artifacts.S3{Client: s3.NewFromConfig(cfg)},
 		Secret: func(ctx context.Context) ([]byte, error) {
-			out, err := parameters.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(secretParameter), WithDecryption: aws.Bool(true)})
+			secret, _, err := hosted.LoadSecret(ctx, parameters, secretParameter)
 			if err != nil {
 				return nil, failure.Wrap("webhook secret could not be read", err)
 			}
-			if out.Parameter == nil || out.Parameter.Value == nil {
+			if secret == nil {
 				return nil, failure.New("webhook secret unavailable")
 			}
-			return []byte(*out.Parameter.Value), nil
+			return []byte(*secret), nil
 		},
 	}
 	if authorizer := getenv("MAR_REVIEW_AUTHORIZER"); authorizer != "" {

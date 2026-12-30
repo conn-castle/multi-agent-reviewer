@@ -18,33 +18,24 @@ import (
 )
 
 func TestWebhookConfigurationFailuresWriteJSON(t *testing.T) {
-	if failRead := os.Getenv("MAR_TEST_WEBHOOK_STARTUP"); failRead != "" {
-		calls := 0
+	if os.Getenv("MAR_TEST_WEBHOOK_STARTUP") == "1" {
 		os.Exit(run(func(context.Context) (aws.Config, error) {
-			calls++
-			if failRead == "first" || calls == 2 {
-				return aws.Config{}, errors.New("private config failure")
-			}
-			return aws.Config{Region: "us-east-1"}, nil
+			return aws.Config{}, errors.New("private config failure")
 		}))
 	}
-	for _, read := range []string{"first", "second"} {
-		t.Run(read, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWebhookConfigurationFailuresWriteJSON$")
-			cmd.Env = append(os.Environ(), "MAR_TEST_WEBHOOK_STARTUP="+read, "MAR_BOOTSTRAP=", "MAR_GITHUB_INSTALLATION_ID=1", "MAR_LIFECYCLE_TABLE=lifecycle")
-			raw, err := cmd.CombinedOutput()
-			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
-				t.Fatalf("unexpected startup exit: %v %s", err, raw)
-			}
-			lines := logctxtest.Lines(t, raw)
-			logctxtest.RequireCommon(t, lines, "webhook")
-			if len(lines) != 1 || lines[0]["msg"] != "webhook_startup_failed" || lines[0]["level"] != "ERROR" ||
-				lines[0]["reason"] != "aws_config_unavailable" || bytes.Contains(raw, []byte("private config failure")) {
-				t.Fatalf("unexpected configuration log: %v", lines)
-			}
-		})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWebhookConfigurationFailuresWriteJSON$")
+	cmd.Env = append(os.Environ(), "MAR_TEST_WEBHOOK_STARTUP=1", "MAR_BOOTSTRAP=", "MAR_GITHUB_INSTALLATION_ID=1", "MAR_LIFECYCLE_TABLE=lifecycle")
+	raw, err := cmd.CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+		t.Fatalf("unexpected startup exit: %v %s", err, raw)
+	}
+	lines := logctxtest.Lines(t, raw)
+	logctxtest.RequireCommon(t, lines, "webhook")
+	if len(lines) != 1 || lines[0]["msg"] != "webhook_startup_failed" || lines[0]["level"] != "ERROR" ||
+		lines[0]["reason"] != "aws_config_unavailable" || bytes.Contains(raw, []byte("private config failure")) {
+		t.Fatalf("unexpected configuration log: %v", lines)
 	}
 }
 

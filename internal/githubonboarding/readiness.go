@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
@@ -159,7 +159,7 @@ func installationCheck(ctx context.Context, c Client, p Parameters, appID, insta
 	if appID <= 0 || installationID <= 0 {
 		return InstallationStatus{Disconnected: true}, fail("setup_incomplete", "GitHub App setup is incomplete", nil)
 	}
-	out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(PrivateKeyParameter), WithDecryption: aws.Bool(true)})
+	key, found, err := hosted.LoadSecret(ctx, p, PrivateKeyParameter)
 	if err != nil {
 		// Only an absent key means the App must be reconnected; a throttled or
 		// denied read is retryable and reconnecting could not repair it.
@@ -172,10 +172,10 @@ func installationCheck(ctx context.Context, c Client, p Parameters, appID, insta
 		ctx = artifacts.WithExpectedFailure(ctx, slog.LevelWarn, awsOutage)
 		return InstallationStatus{}, awsFailure(ctx, "credentials_unreadable", "SSM", "GetParameter", PrivateKeyParameter, err, "GitHub App credentials could not be read (%s)")
 	}
-	if out == nil || out.Parameter == nil {
+	if !found {
 		return InstallationStatus{}, fail("credentials_missing", "the GitHub App private key is missing from Parameter Store", nil)
 	}
-	return c.CheckInstallation(ctx, appID, installationID, aws.ToString(out.Parameter.Value))
+	return c.CheckInstallation(ctx, appID, installationID, aws.ToString(key))
 }
 
 // CheckInstallation verifies current access using a metadata-only installation
