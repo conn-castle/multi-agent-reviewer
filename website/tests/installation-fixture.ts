@@ -53,19 +53,20 @@ export function installationRelease(): InstallationRelease {
   return {
     installer_interface: 5,
     version: "v1.2.3",
-    qualified: true,
     release_id: "a".repeat(64),
-    template_url: "https://release.s3.amazonaws.com/starter.json",
+    template_url:
+      "https://downloads.s3.us-east-1.amazonaws.com/bootstrap/v1.2.3/starter.json",
+    qualified: true,
     artifacts: {
       worker: {
         key: "releases/v1.2.3/worker",
-        version: "worker",
+        version: "immutable-worker",
         sha256: "b".repeat(64),
         bytes: 100,
       },
       release: {
-        key: "releases/v1.2.3/bundle",
-        version: "bundle",
+        key: "releases/v1.2.3/release.json",
+        version: "immutable-release",
         sha256: "c".repeat(64),
         bytes: 1000,
       },

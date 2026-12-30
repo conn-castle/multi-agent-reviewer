@@ -6,14 +6,14 @@ import { secureStringLoader } from "../lib/secure-string.ts";
 import { reconcileBillingAccounts } from "../lib/stripe-aws.ts";
 import type { ReconcileSummary } from "../lib/stripe-types.ts";
 
-export const DEFAULT_RECONCILE_MAX_AGE_MS = 15 * 60_000;
-export const DEFAULT_RECONCILE_STALE_AGE_MS = 30 * 60_000;
+const DEFAULT_RECONCILE_MAX_AGE_MS = 15 * 60_000;
+const DEFAULT_RECONCILE_STALE_AGE_MS = 30 * 60_000;
 export const INCIDENT_PK = "license-monitor";
 export const INCIDENT_SK = "incident";
 
 const VALID_SYNTHETIC_KEY = /^[A-Za-z0-9_.-]{20,512}$/;
 
-export type LicenseMonitorSignal =
+type LicenseMonitorSignal =
   | "pairing_cleanup_failed"
   | "billing_reconciliation_failed"
   | "billing_reconciliation_failures"
@@ -34,9 +34,9 @@ type StoredMonitorIncident = Omit<LicenseMonitorIncident, "status"> & {
   status: LicenseMonitorIncident["status"] | "recovering";
 };
 
-export type SyntheticProbeResult = { ok: true } | { ok: false; reason: string };
+type SyntheticProbeResult = { ok: true } | { ok: false; reason: string };
 
-export type LicenseMaintenanceDeps = {
+type LicenseMaintenanceDeps = {
   cleanup: () => Promise<{ processed: number; deferred: number }>;
   reconcile: () => Promise<ReconcileSummary>;
   probeSyntheticLicense: () => Promise<SyntheticProbeResult>;
@@ -49,7 +49,7 @@ export type LicenseMaintenanceDeps = {
   reconcileStaleAgeMs?: number;
 };
 
-export type LicenseMaintenanceRunResult = {
+type LicenseMaintenanceRunResult = {
   incident: LicenseMonitorIncident;
   cleanupResult: { processed: number; deferred: number } | null;
   reconcileSummary: ReconcileSummary | null;

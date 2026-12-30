@@ -1,4 +1,4 @@
-export type AWSSSO = { portal: string; accountId: string };
+type AWSSSO = { portal: string; accountId: string };
 
 export function parseAWSSSO(portal: string, accountId: string): AWSSSO {
   const value = portal.trim();

@@ -1,67 +1,21 @@
+import { bundleModule } from "./bundle-fixture.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { build } from "esbuild";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-const require = createRequire(import.meta.url);
-
 async function renderModule(entry: string, pathname = "/") {
-  const directory = mkdtempSync(join(tmpdir(), "website-legal-frame-"));
-  const outfile = join(directory, "bundle.mjs");
-  try {
-    await build({
-      entryPoints: [fileURLToPath(new URL(`../${entry}`, import.meta.url))],
-      outfile,
-      bundle: true,
-      platform: "node",
-      format: "esm",
-      jsx: "automatic",
-      plugins: [
-        {
-          name: "frame-fixtures",
-          setup(build) {
-            build.onResolve({ filter: /^@clerk\/nextjs$/ }, () => ({
-              path: "clerk",
-              namespace: "fixture",
-            }));
-            build.onResolve({ filter: /^next\/navigation$/ }, () => ({
-              path: "navigation",
-              namespace: "fixture",
-            }));
-            build.onResolve({ filter: /\.css$/ }, () => ({
-              path: "css",
-              namespace: "fixture",
-            }));
-            build.onLoad(
-              { filter: /.*/, namespace: "fixture" },
-              ({ path }) => ({
-                contents:
-                  path === "clerk"
-                    ? "export function SignOutButton({children}){return children}; export function Show(){return null}"
-                    : path === "navigation"
-                      ? `export function usePathname(){return ${JSON.stringify(pathname)}}`
-                      : "",
-                loader: "js",
-              }),
-            );
-            build.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
-              path: require.resolve(path),
-              external: true,
-            }));
-          },
-        },
-      ],
-    });
-    return await import(pathToFileURL(outfile).href);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  return bundleModule(entry, [
+    [
+      /^@clerk\/nextjs$/,
+      "export function SignOutButton({children}){return children}; export function Show(){return null}",
+    ],
+    [
+      /^next\/navigation$/,
+      `export function usePathname(){return ${JSON.stringify(pathname)}}`,
+    ],
+    [/\.css$/, ""],
+  ]);
 }
 
 const forbiddenPersonalOrPlaceholderPattern =
