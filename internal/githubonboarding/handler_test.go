@@ -14,31 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
-	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
-
-type memoryParameters struct{ values map[string]string }
-
-func (m *memoryParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	v, ok := m.values[aws.ToString(in.Name)]
-	if !ok {
-		return nil, &smithy.GenericAPIError{Code: "ParameterNotFound", Message: "missing"}
-	}
-	return &ssm.GetParameterOutput{Parameter: &types.Parameter{Name: in.Name, Value: aws.String(v)}}, nil
-}
-func (m *memoryParameters) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	name := aws.ToString(in.Name)
-	if _, ok := m.values[name]; ok && !aws.ToBool(in.Overwrite) {
-		return nil, &types.ParameterAlreadyExists{}
-	}
-	m.values[name] = aws.ToString(in.Value)
-	return &ssm.PutParameterOutput{}, nil
-}
 
 type fakeConverter struct {
 	result Result
@@ -81,7 +59,7 @@ func browserCreationPage(t *testing.T, h Handler, p *memoryParameters, req Reque
 	r := httptest.NewRequest("GET", "https://management.example/setup", nil)
 	r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
 	w := httptest.NewRecorder()
-	BrowserSetup{Parameters: &connectSSM{values: p.values}, Now: h.Now}.ServeHTTP(w, r)
+	BrowserSetup{Parameters: p, Now: h.Now}.ServeHTTP(w, r)
 	return w
 }
 
@@ -126,7 +104,7 @@ func TestPersonalManifestUsesDocumentedStateAction(t *testing.T) {
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.AddCookie(&http.Cookie{Name: setupCookie, Value: strings.Repeat("s", 43)})
 	w := httptest.NewRecorder()
-	BrowserSetup{Parameters: &connectSSM{values: p.values}, Now: h.Now}.ServeHTTP(w, r)
+	BrowserSetup{Parameters: p, Now: h.Now}.ServeHTTP(w, r)
 	if w.Code != http.StatusTemporaryRedirect || w.Header().Get("Location") != "https://github.com/settings/apps/new?state="+state {
 		t.Fatal("personal action or CSRF state missing")
 	}
@@ -303,34 +281,12 @@ func TestCallbackDoesNotConvertWhenResultAlreadyStored(t *testing.T) {
 	}
 }
 
-type resultRaceParameters struct {
-	*memoryParameters
-	resultGets int
-}
-
-func (r *resultRaceParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if strings.HasSuffix(aws.ToString(in.Name), "/result") {
-		r.resultGets++
-		if r.resultGets == 1 {
-			return nil, &smithy.GenericAPIError{Code: "ParameterNotFound", Message: "missing"}
-		}
-	}
-	return r.memoryParameters.GetParameter(ctx, in, opts...)
-}
-
-func (r *resultRaceParameters) PutParameter(ctx context.Context, in *ssm.PutParameterInput, opts ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	if strings.HasSuffix(aws.ToString(in.Name), "/result") {
-		return nil, &types.ParameterAlreadyExists{}
-	}
-	return r.memoryParameters.PutParameter(ctx, in, opts...)
-}
-
 func TestCallbackRejectsMismatchedStoredConversion(t *testing.T) {
 	h, p, g, state, _ := fixture(t)
 	first := g.result
 	stored, _ := json.Marshal(first)
-	p.values[path(state, "result")] = string(stored)
-	h.Parameters = &resultRaceParameters{memoryParameters: p}
+	p.after = path(state, "result")
+	p.then = func() { p.values[path(state, "result")] = string(stored) }
 	g.result = Result{ID: 999, Slug: "other-app", ClientID: "Iv1.other", ClientSecret: "other-secret", WebhookSecret: "other-hook", PEM: "-----BEGIN RSA PRIVATE KEY-----\nother\n-----END RSA PRIVATE KEY-----", Owner: Owner{Login: "conn-castle", ID: 9, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/manifest/callback?state="+state+"&code=second-app", nil))
@@ -454,30 +410,6 @@ func onlyRecord(t *testing.T, logs *bytes.Buffer, msg, state string) map[string]
 	return records[0]
 }
 
-// failingParameters fails GetParameter or PutParameter for names ending in a
-// suffix, with an AWS API error whose message must never be logged.
-type failingParameters struct {
-	*memoryParameters
-	getSuffix, putSuffix string
-	code                 string
-	puts                 int
-}
-
-func (f *failingParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if f.getSuffix != "" && strings.HasSuffix(aws.ToString(in.Name), f.getSuffix) {
-		return nil, &smithy.GenericAPIError{Code: f.code, Message: "raw service text"}
-	}
-	return f.memoryParameters.GetParameter(ctx, in, opts...)
-}
-
-func (f *failingParameters) PutParameter(ctx context.Context, in *ssm.PutParameterInput, opts ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	if f.putSuffix != "" && strings.HasSuffix(aws.ToString(in.Name), f.putSuffix) {
-		f.puts++
-		return nil, &smithy.GenericAPIError{Code: f.code, Message: "raw service text"}
-	}
-	return f.memoryParameters.PutParameter(ctx, in, opts...)
-}
-
 func TestCallbackConversionFailureIsLoggedAndStoresNothing(t *testing.T) {
 	h, p, g, state, _ := fixture(t)
 	g.err = &Error{Reason: "github_rejected", Message: "GitHub conversion rejected (HTTP 422, convert_manifest, request ABCD:1234)", Operation: "convert_manifest", HTTPStatus: 422, GitHubRequestID: "ABCD:1234"}
@@ -495,13 +427,12 @@ func TestCallbackConversionFailureIsLoggedAndStoresNothing(t *testing.T) {
 
 func TestCallbackResultStoreFailureRendersRecoveryAndLogs(t *testing.T) {
 	h, p, _, state, _ := fixture(t)
-	params := &failingParameters{memoryParameters: p, putSuffix: "/result", code: "ThrottlingException"}
-	h.Parameters = params
+	p.failPut = map[string]string{path(state, "result"): "ThrottlingException"}
 	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/manifest/callback?state="+state+"&code=one-time", nil))
-	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "App created but setup needs recovery") || params.puts != 3 {
-		t.Fatalf("store failure: %d puts=%d %s", w.Code, params.puts, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "App created but setup needs recovery") || p.failedPuts != 3 {
+		t.Fatalf("store failure: %d puts=%d %s", w.Code, p.failedPuts, w.Body.String())
 	}
 	if _, ok := p.values[path(state, "result")]; ok {
 		t.Fatal("result stored despite failure")
@@ -517,7 +448,7 @@ func TestCallbackResultStoreFailureRendersRecoveryAndLogs(t *testing.T) {
 
 func TestCallbackCompleteMarkerFailureKeepsCredentialsAndLogs(t *testing.T) {
 	h, p, _, state, _ := fixture(t)
-	h.Parameters = &failingParameters{memoryParameters: p, putSuffix: "/complete", code: "AccessDeniedException"}
+	p.failPut = map[string]string{path(state, "complete"): "AccessDeniedException"}
 	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/manifest/callback?state="+state+"&code=one-time", nil))
@@ -534,7 +465,7 @@ func TestSetupRecordsSwallowedCompleteMarkerFailure(t *testing.T) {
 	h, p, g, state, _ := fixture(t)
 	stored, _ := json.Marshal(g.result)
 	p.values[path(state, "result")] = string(stored)
-	h.Parameters = &failingParameters{memoryParameters: p, putSuffix: "/complete", code: "ThrottlingException"}
+	p.failPut = map[string]string{path(state, "complete"): "ThrottlingException"}
 	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
@@ -566,7 +497,7 @@ func TestHandlerStillRejectsExpiredRequestWithStoredResult(t *testing.T) {
 
 func TestRequestReadFailureIsRetryableNotExpired(t *testing.T) {
 	h, p, _, state, _ := fixture(t)
-	h.Parameters = &failingParameters{memoryParameters: p, getSuffix: "/request", code: "AccessDeniedException"}
+	p.failGet = map[string]string{path(state, "request"): "AccessDeniedException"}
 	logs := captureLogs(t)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://management.example/github/setup?state="+state, nil))
@@ -697,30 +628,9 @@ func TestCallbackKeepsOneManifestCodeAcrossUncertainConversion(t *testing.T) {
 	}
 }
 
-// Model SSM's ciphertext-on-read behavior instead of letting the memory fake
-// silently decrypt every parameter. Non-secret markers must survive a retry.
-type encryptedMarkers struct {
-	*memoryParameters
-	secure map[string]bool
-}
-
-func (p *encryptedMarkers) PutParameter(ctx context.Context, in *ssm.PutParameterInput, opts ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	out, err := p.memoryParameters.PutParameter(ctx, in, opts...)
-	if err == nil {
-		p.secure[aws.ToString(in.Name)] = in.Type == types.ParameterTypeSecureString
-	}
-	return out, err
-}
-func (p *encryptedMarkers) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	out, err := p.memoryParameters.GetParameter(ctx, in, opts...)
-	if err == nil && p.secure[aws.ToString(in.Name)] && !aws.ToBool(in.WithDecryption) {
-		out.Parameter.Value = aws.String("opaque encrypted value")
-	}
-	return out, err
-}
 func TestSameManifestCodeRetriesWithSSMEncryptionSemantics(t *testing.T) {
 	h, p, g, state, _ := fixture(t)
-	h.Parameters = &encryptedMarkers{memoryParameters: p, secure: map[string]bool{}}
+	p.secure = map[string]bool{}
 	g.err = errors.New("transient GitHub failure")
 	target := "https://management.example/github/manifest/callback?state=" + state + "&code=original"
 	first := httptest.NewRecorder()

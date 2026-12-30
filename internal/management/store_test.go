@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -220,54 +222,102 @@ func TestDynamoConditionalWritesConsumeAndPagination(t *testing.T) {
 }
 
 type fakeParameters struct {
-	value   string
-	put     *ssm.PutParameterInput
-	absent  bool
-	gets    int
-	batches int
+	mu                              sync.Mutex
+	values                          map[string]string
+	put                             *ssm.PutParameterInput
+	gets, batches, writes, deletes  int
+	getErr, batchErr                error
+	competingWrites                 map[string]string
+	observeGet                      func(context.Context)
+	private, loseWrite, failCleanup bool
 }
 
-func (p *fakeParameters) lookup(name string) (*ssmtypes.Parameter, error) {
-	if name == managementconfig.OutputsParameter {
-		return &ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(`{"url":"https://workspace.example/"}`)}, nil
+func ownerParameters() *fakeParameters {
+	return &fakeParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://workspace.example/"}`}}
+}
+
+func (p *fakeParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	if p.observeGet != nil {
+		p.observeGet(ctx)
 	}
-	if p.absent {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gets++
+	if p.getErr != nil {
+		return nil, p.getErr
+	}
+	name := aws.ToString(in.Name)
+	param := &ssmtypes.Parameter{Name: in.Name}
+	if p.private && name != managementconfig.OutputsParameter {
+		if !aws.ToBool(in.WithDecryption) {
+			return nil, errors.New("private read requires decryption")
+		}
+		param.Type = ssmtypes.ParameterTypeSecureString
+	}
+	value, ok := p.values[name]
+	if !ok {
 		return nil, &ssmtypes.ParameterNotFound{}
 	}
-	return &ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(p.value)}, nil
-}
-func (p *fakeParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	p.gets++
-	param, err := p.lookup(aws.ToString(in.Name))
-	if err != nil {
-		return nil, err
-	}
+	param.Value = aws.String(value)
 	return &ssm.GetParameterOutput{Parameter: param}, nil
 }
+
 func (p *fakeParameters) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.batches++
+	if p.batchErr != nil {
+		return nil, p.batchErr
+	}
 	out := &ssm.GetParametersOutput{}
 	for _, name := range in.Names {
-		param, err := p.lookup(name)
-		if err != nil {
+		if v, ok := p.values[name]; ok {
+			out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(v)})
+		} else {
 			out.InvalidParameters = append(out.InvalidParameters, name)
-			continue
 		}
-		out.Parameters = append(out.Parameters, *param)
 	}
 	return out, nil
 }
+
 func (p *fakeParameters) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.put = in
-	if p.value != "" && !aws.ToBool(in.Overwrite) {
+	p.writes++
+	if p.private && (in.Type != ssmtypes.ParameterTypeSecureString || aws.ToBool(in.Overwrite)) {
+		return nil, errors.New("credentials require create-only SecureString")
+	}
+	if p.values == nil {
+		p.values = map[string]string{}
+	}
+	maps.Copy(p.values, p.competingWrites)
+	p.competingWrites = nil
+	name := aws.ToString(in.Name)
+	if _, ok := p.values[name]; ok && !aws.ToBool(in.Overwrite) {
 		return nil, &ssmtypes.ParameterAlreadyExists{}
 	}
-	p.value = aws.ToString(in.Value)
+	p.values[name] = aws.ToString(in.Value)
+	if p.loseWrite {
+		p.loseWrite = false
+		return nil, errors.New("write response was lost after saving")
+	}
 	return &ssm.PutParameterOutput{}, nil
 }
 
+func (p *fakeParameters) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deletes++
+	if p.failCleanup {
+		return nil, errors.New("delete denied")
+	}
+	delete(p.values, aws.ToString(in.Name))
+	return &ssm.DeleteParameterOutput{}, nil
+}
+
 func TestConfigureGeneratedOwnerSecureStorageAndPreservesIdentity(t *testing.T) {
-	p := &fakeParameters{}
+	p := ownerParameters()
 	ctx := context.Background()
 	err := managementconfig.ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
 	if err != nil {
@@ -304,48 +354,16 @@ func TestConfigureGeneratedOwnerSecureStorageAndPreservesIdentity(t *testing.T) 
 		}
 	}
 	var stored map[string]any
-	if json.Unmarshal([]byte(p.value), &stored) != nil {
+	if json.Unmarshal([]byte(p.values[managementconfig.ConfigParameter]), &stored) != nil {
 		t.Fatal("invalid stored config")
 	}
 	if _, exists := stored["origin"]; exists {
 		t.Fatal("deployment origin duplicated in secret")
 	}
-	p.absent = true
+	delete(p.values, managementconfig.ConfigParameter)
 	if _, err := managementconfig.LoadConfig(ctx, p); !errors.Is(err, ErrMissing) {
 		t.Fatal("missing config not distinguished")
 	}
-}
-
-type generatedRaceParameters struct {
-	stored      string
-	configLoads int
-}
-
-func (p *generatedRaceParameters) outputs() ssmtypes.Parameter {
-	return ssmtypes.Parameter{Name: aws.String(managementconfig.OutputsParameter), Value: aws.String(`{"url":"https://workspace.example/"}`)}
-}
-
-func (p *generatedRaceParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if aws.ToString(in.Name) != managementconfig.OutputsParameter {
-		return nil, &ssmtypes.ParameterNotFound{}
-	}
-	out := p.outputs()
-	return &ssm.GetParameterOutput{Parameter: &out}, nil
-}
-
-func (p *generatedRaceParameters) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
-	p.configLoads++
-	out := &ssm.GetParametersOutput{Parameters: []ssmtypes.Parameter{p.outputs()}}
-	if p.configLoads > 1 {
-		out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(managementconfig.ConfigParameter), Value: aws.String(p.stored)})
-		return out, nil
-	}
-	out.InvalidParameters = append(out.InvalidParameters, managementconfig.ConfigParameter)
-	return out, nil
-}
-
-func (p *generatedRaceParameters) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	return nil, &ssmtypes.ParameterAlreadyExists{}
 }
 
 func TestConfigureGeneratedResumesMatchingConcurrentWrite(t *testing.T) {
@@ -356,7 +374,12 @@ func TestConfigureGeneratedResumesMatchingConcurrentWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	p := &generatedRaceParameters{stored: string(raw)}
+	race := func() *fakeParameters {
+		p := ownerParameters()
+		p.competingWrites = map[string]string{managementconfig.ConfigParameter: string(raw)}
+		return p
+	}
+	p := race()
 	err = managementconfig.ConfigureGeneratedOwner(ctx, p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
 	if err != nil {
 		t.Fatal(err)
@@ -365,27 +388,9 @@ func TestConfigureGeneratedResumesMatchingConcurrentWrite(t *testing.T) {
 	if err != nil || storedConfig.Owner.ID != 10 || storedConfig.Origin != "https://workspace.example" {
 		t.Fatalf("matching concurrent write: %+v %v", storedConfig, err)
 	}
-	if err = managementconfig.ConfigureGeneratedOwner(ctx, &generatedRaceParameters{stored: string(raw)}, User{ID: 10, Login: "owner", Type: "User"}, "client", "different"); err == nil {
+	if err = managementconfig.ConfigureGeneratedOwner(ctx, race(), User{ID: 10, Login: "owner", Type: "User"}, "client", "different"); err == nil {
 		t.Fatal("mismatched concurrent write accepted")
 	}
-}
-
-// outputsParameters fails the deployment-outputs read with err and records
-// whether configuration was written.
-type outputsParameters struct {
-	err   error
-	wrote bool
-}
-
-func (p *outputsParameters) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	return nil, p.err
-}
-func (p *outputsParameters) GetParameters(context.Context, *ssm.GetParametersInput, ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
-	return &ssm.GetParametersOutput{}, nil
-}
-func (p *outputsParameters) PutParameter(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	p.wrote = true
-	return &ssm.PutParameterOutput{}, nil
 }
 
 func TestConfigureDistinguishesMissingFromUnreadableOutputs(t *testing.T) {
@@ -398,7 +403,7 @@ func TestConfigureDistinguishesMissingFromUnreadableOutputs(t *testing.T) {
 		{"denied", "outputs_read_failed", "management deployment outputs could not be read (AccessDeniedException); retry the saved browser setup", "AccessDeniedException", &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-ssm-message"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &outputsParameters{err: tc.err}
+			p := &fakeParameters{getErr: tc.err}
 			err := managementconfig.ConfigureGeneratedOwner(context.Background(), p, User{ID: 10, Login: "owner", Type: "User"}, "client", "secret")
 			if err == nil || !strings.Contains(err.Error(), tc.message) || strings.Contains(err.Error(), "raw-ssm-message") {
 				t.Fatalf("configure error: %v", err)
@@ -413,7 +418,7 @@ func TestConfigureDistinguishesMissingFromUnreadableOutputs(t *testing.T) {
 			if tc.code != "" && strings.Contains(err.Error(), "install a release") {
 				t.Fatal("retryable read told the operator to install a release")
 			}
-			if p.wrote {
+			if p.put != nil {
 				t.Fatal("configuration written without deployment outputs")
 			}
 		})
@@ -422,7 +427,7 @@ func TestConfigureDistinguishesMissingFromUnreadableOutputs(t *testing.T) {
 
 func TestGeneratedOwnerKeepsApprovedIDAfterUsernameReassignment(t *testing.T) {
 	ctx := context.Background()
-	p := &fakeParameters{}
+	p := ownerParameters()
 	// No GitHub lookup client is passed: a later owner of this handle must
 	// never become the installation's administrator.
 	approved := User{ID: 77, Login: "reassigned-handle", Type: "User"}

@@ -11,11 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
@@ -23,55 +20,8 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
-type privateLicenseParameters struct {
-	values                map[string]string
-	loseWrite, failDelete bool
-}
-
-func (s *privateLicenseParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if aws.ToString(in.Name) == managementconfig.OutputsParameter {
-		return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Value: aws.String(`{"url":"https://workspace123.lambda-url.us-east-1.on.aws/"}`)}}, nil
-	}
-	if !aws.ToBool(in.WithDecryption) {
-		return nil, errors.New("private read requires decryption")
-	}
-	value, ok := s.values[aws.ToString(in.Name)]
-	if !ok {
-		return nil, &ssmtypes.ParameterNotFound{}
-	}
-	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Type: ssmtypes.ParameterTypeSecureString, Value: aws.String(value)}}, nil
-}
-func (s *privateLicenseParameters) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	if in.Type != ssmtypes.ParameterTypeSecureString || aws.ToBool(in.Overwrite) {
-		return nil, errors.New("credentials require create-only SecureString")
-	}
-	name := aws.ToString(in.Name)
-	if _, ok := s.values[name]; ok {
-		return nil, &ssmtypes.ParameterAlreadyExists{}
-	}
-	s.values[name] = aws.ToString(in.Value)
-	if s.loseWrite {
-		s.loseWrite = false
-		return nil, errors.New("write response was lost after saving")
-	}
-	return &ssm.PutParameterOutput{}, nil
-}
-func (s *privateLicenseParameters) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
-	if s.failDelete {
-		return nil, errors.New("cleanup temporarily unavailable")
-	}
-	delete(s.values, aws.ToString(in.Name))
-	return &ssm.DeleteParameterOutput{}, nil
-}
-
-type deadlineLicenseParameters struct {
-	licenseParameters
-	observe func(context.Context)
-}
-
-func (p deadlineLicenseParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	p.observe(ctx)
-	return p.licenseParameters.GetParameter(ctx, in, opts...)
+func licenseTestParameters() *fakeParameters {
+	return &fakeParameters{private: true, values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://workspace123.lambda-url.us-east-1.on.aws/"}`}}
 }
 
 type licenseTestTransport func(*http.Request) (*http.Response, error)
@@ -80,7 +30,7 @@ func (f licenseTestTransport) RoundTrip(r *http.Request) (*http.Response, error)
 
 type licenseFixture struct {
 	*fixture
-	parameters             *privateLicenseParameters
+	parameters             *fakeParameters
 	approved, outage, deny bool
 	htmlFailure            bool
 	claimRateOnce          bool
@@ -101,7 +51,7 @@ const qaClaim = "synthetic-claim-for-private-license-tests"
 
 func newLicenseFixture(t *testing.T) *licenseFixture {
 	t.Helper()
-	f := &licenseFixture{fixture: newFixture(t), parameters: &privateLicenseParameters{values: map[string]string{}}, attempt: qaAttempt}
+	f := &licenseFixture{fixture: newFixture(t), parameters: licenseTestParameters(), attempt: qaAttempt}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -352,11 +302,11 @@ func TestLicenseInterruptedMetadataWriteRetainsDurableSecretCleanup(t *testing.T
 	if w.Code != 503 || f.parameters.values[licensePrefix+"claim/"+qaAttempt] != qaClaim {
 		t.Fatal("fixture did not fail after the private secret was saved")
 	}
-	f.parameters.failDelete = true
+	f.parameters.failCleanup = true
 	if f.request("GET", "/license", nil, cookie).Code != 503 {
 		t.Fatal("cleanup failure was silently discarded")
 	}
-	f.parameters.failDelete = false
+	f.parameters.failCleanup = false
 	if f.request("GET", "/license", nil, cookie).Code != 200 || f.parameters.values[licensePrefix+"claim/"+qaAttempt] != "" {
 		t.Fatal("refresh did not remove the unreferenced claim secret")
 	}
@@ -386,12 +336,12 @@ func TestLicenseConfirmedStateSurvivesCleanupFailure(t *testing.T) {
 	token := csrf(t, f.request("GET", "/license", nil, cookie))
 	f.request("POST", "/license", url.Values{"csrf": {token}, "action": {"connect"}}, cookie)
 	f.approved = true
-	f.parameters.failDelete = true
+	f.parameters.failCleanup = true
 	confirmed := f.request("GET", "/license", nil, cookie)
 	if confirmed.Code != 503 || !strings.Contains(confirmed.Body.String(), "<h2>Connected</h2>") || !strings.Contains(confirmed.Body.String(), "refresh this page to finish") {
 		t.Fatal("confirmed connection facts disappeared after cleanup failure")
 	}
-	f.parameters.failDelete = false
+	f.parameters.failCleanup = false
 	if recovered := f.request("GET", "/license", nil, cookie); recovered.Code != 200 {
 		t.Fatal("credential cleanup did not recover")
 	}
@@ -544,7 +494,8 @@ func TestLicenseLockReleaseFailurePreservesSuccessfulHTTPOutcomeAndLogsExpiry(t 
 
 func TestBrowserInstallationLicenseIdentityIsDurableAndCannotBeReplaced(t *testing.T) {
 	ctx := context.Background()
-	parameters := &privateLicenseParameters{values: map[string]string{}, loseWrite: true}
+	parameters := licenseTestParameters()
+	parameters.loseWrite = true
 	if err := SeedLicenseIdentity(ctx, parameters, qaAccount); err != nil {
 		t.Fatal(err)
 	}
@@ -838,12 +789,12 @@ func TestWorkspaceReportsInstalledAccountAndRetriesWithoutChangingConnection(t *
 	f.detailsScope = false
 	f.h.LifecycleURL = "https://syntheticupdate.lambda-url.us-east-1.on.aws/"
 	var summaryDeadline time.Time
-	f.h.Licensing.Parameters = deadlineLicenseParameters{f.parameters, func(ctx context.Context) {
+	f.parameters.observeGet = func(ctx context.Context) {
 		deadline, ok := ctx.Deadline()
 		if !ok || !deadline.After(summaryDeadline) {
 			t.Fatal("reporting reused the summary's spent budget")
 		}
-	}}
+	}
 	f.h.UpdateSummary = func(ctx context.Context) (lifecycle.Summary, error) {
 		summaryDeadline, _ = ctx.Deadline()
 		if d, ok := ctx.Deadline(); !ok || time.Until(d) > 2*time.Second {
@@ -1166,12 +1117,11 @@ func TestActiveLicenseViewIsLocklessAndSeedsCacheOnReconnect(t *testing.T) {
 	}
 }
 
-func newEvaluatorTestEnv(t *testing.T, handler func(w http.ResponseWriter, r *http.Request)) (*LicenseConnection, *memoryStore, *privateLicenseParameters, *time.Time) {
+func newEvaluatorTestEnv(t *testing.T, handler func(w http.ResponseWriter, r *http.Request)) (*LicenseConnection, *memoryStore, *fakeParameters, *time.Time) {
 	t.Helper()
 	store := newMemory()
-	params := &privateLicenseParameters{values: map[string]string{
-		licensePrefix + "key/" + qaAttempt: qaKey,
-	}}
+	params := licenseTestParameters()
+	params.values[licensePrefix+"key/"+qaAttempt] = qaKey
 	now := time.Date(2026, 11, 29, 1, 0, 0, 123000000, time.UTC)
 
 	server := httptest.NewTLSServer(http.HandlerFunc(handler))
