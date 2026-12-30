@@ -39,8 +39,25 @@ export type DownloadAuthorization = {
   release: InstallationRelease;
   requestedAt: string;
   expiresAt: number;
-  selection?: import("./installation-selection.ts").InstallationSelection;
 };
+export function downloadGrant(
+  account: AccountRecord,
+  installation: string,
+  use: AccountUse,
+  release: InstallationRelease,
+  requestedMs: number,
+  expiryBaseMs = requestedMs,
+): DownloadAuthorization {
+  return {
+    account: account.id,
+    owner: account.owner,
+    installation,
+    use,
+    release,
+    requestedAt: new Date(requestedMs).toISOString(),
+    expiresAt: Math.floor(expiryBaseMs / 1000) + 8 * 3600,
+  };
+}
 export type DownloadDependencies = {
   profileReady?(): Promise<unknown>;
   registerConnection?(
@@ -61,7 +78,7 @@ export type DownloadDependencies = {
   installation(id: string): Promise<Saved<Installation> | null>;
   save(
     hash: string,
-    authorization: DownloadAuthorization,
+    authorization: DownloadAuthorization & Pick<Installation, "selection">,
     existing?: Saved<Installation>,
   ): Promise<void>;
   load(hash: string): Promise<DownloadAuthorization | null>;
@@ -172,7 +189,7 @@ export async function handleInstallationDownload(
         "region",
       ]);
       const account = await deps.account(owner);
-      let selection: DownloadAuthorization["selection"];
+      let selection: Installation["selection"];
       if (
         value.admin_id !== undefined ||
         value.region !== undefined ||
@@ -327,19 +344,18 @@ export async function handleInstallationDownload(
       if (existing) selection = existing.data.selection;
       const token = randomBytes(32).toString("base64url");
       const installation = existing?.data.id ?? randomUUID();
-      const requestedAt = new Date(deps.now()).toISOString();
+      // Launch samples the clock separately for the request and expiry.
+      const grant = downloadGrant(
+        account,
+        installation,
+        value.use as AccountUse,
+        release,
+        deps.now(),
+        deps.now(),
+      );
       await deps.save(
         digest(token),
-        {
-          account: account.id,
-          owner: account.owner,
-          installation,
-          use: value.use as AccountUse,
-          release,
-          requestedAt,
-          expiresAt: Math.floor(deps.now() / 1000) + 8 * 3600,
-          ...(selection ? { selection } : {}),
-        },
+        selection ? { ...grant, selection } : grant,
         existing,
       );
       return json(200, {
@@ -352,7 +368,7 @@ export async function handleInstallationDownload(
         worker_sha256: release.artifacts.worker.sha256,
         release_sha256: release.artifacts.release.sha256,
         revision: existing?.version ?? 0,
-        created_at: existing ? existing.data.createdAt : requestedAt,
+        created_at: existing ? existing.data.createdAt : grant.requestedAt,
         selection: selection ?? null,
       });
     }

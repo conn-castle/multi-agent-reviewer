@@ -12,7 +12,9 @@ import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
-import { DeleteItemCommand, QueryCommand } from "@aws-sdk/client-dynamodb";
+import { DeleteItemCommand } from "@aws-sdk/client-dynamodb";
+import { getItem, queryItems } from "../lib/dynamodb.ts";
+import { isUUIDv4 } from "../lib/identifiers.ts";
 import { LicenseStore, change } from "../lib/license-store.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import {
@@ -314,6 +316,23 @@ finally:
       "installer_not_ready",
     );
     deps.release = async () => release;
+    // Race each revision after preview but before the approval transaction.
+    const ready = deps.profileReady;
+    for (const pk of [`download-renewal/${id}`, originalSetup.pk]) {
+      const row = (await store.get(pk))!;
+      deps.profileReady = () => store.save([change(pk, row.data, row)]);
+      assert.equal(
+        (await (await browser(approval)).json()).error,
+        "connection_changed",
+      );
+      const current = await service.preview(id, account);
+      assert.equal(current.saved.data.status, "pending");
+      approval.revision = current.saved.version;
+      approval.installation_revision = current.installation.version;
+    }
+    deps.profileReady = ready;
+    for (const token of encrypted.values())
+      assert.equal((await download(token)).status, 401);
     const concurrent = await Promise.all([
       browser(approval),
       browser(approval),
@@ -327,18 +346,38 @@ finally:
       for (const token of encrypted.values())
         assert.equal(browserBody.includes(token), false);
     }
-    const ledger = await client.send(
-      new QueryCommand({
-        TableName: table,
-        KeyConditionExpression: "pk = :pk AND begins_with(sk, :download)",
-        ExpressionAttributeValues: {
-          ":pk": { S: `account/${account.id}` },
-          ":download": { S: "download/" },
-        },
-        Select: "COUNT",
-      }),
+    const ledger = await queryItems(
+      client,
+      table,
+      `account/${account.id}`,
+      { prefix: "download/" },
+      (item) => item,
     );
-    assert.equal(ledger.Count, 2, "one launch and one renewal ledger entry");
+    assert.equal(ledger.length, 2, "one launch and one renewal ledger entry");
+    const requestedAt = new Date(now).toISOString();
+    const fields = {
+      account: account.id,
+      installation: launch.installation_id,
+      release: release.release_id,
+      requestedAt,
+    };
+    const suffix = ledger[0].sk.S!.split("/").at(-1);
+    assert.ok(isUUIDv4(suffix));
+    const { data, version, ...renewed } = ledger[1];
+    assert.equal(version.N, "0");
+    assert.deepEqual(JSON.parse(data.S!), fields);
+    for (const [item, at, end] of [
+      [ledger[0], launch.created_at, suffix],
+      [renewed, requestedAt, id],
+    ] as const)
+      assert.deepEqual(item, {
+        pk: { S: `account/${account.id}` },
+        sk: { S: `download/${at}/${end}` },
+        account: { S: account.id },
+        installation: { S: launch.installation_id },
+        release: { S: release.release_id },
+        requestedAt: { S: at },
+      });
     now += 2100;
     const delivered = await (
       await machine({ request_id: id, claim_secret: secret })
@@ -349,6 +388,21 @@ finally:
       delivered.expires_at,
       Math.floor((now - 2100) / 1000) + 8 * 3600,
     );
+    const grant = (await getItem(
+      client,
+      table,
+      `installation-download/${hash(delivered.token)}`,
+      "grant",
+    ))!;
+    assert.equal(grant.version.N, "0");
+    assert.equal(grant.expiresAt.N, String(delivered.expires_at));
+    assert.deepEqual(JSON.parse(grant.data.S!), {
+      ...fields,
+      release,
+      use: "commercial",
+      owner: account.owner,
+      expiresAt: delivered.expires_at,
+    });
     assert.equal((await download(delivered.token)).status, 200);
     now += 2100;
     assert.equal(

@@ -12,7 +12,11 @@ import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { getItem, key, conditionalCancellation } from "./dynamodb.ts";
 import { versionCondition, versionedItem } from "./versioned-store.ts";
-import { LicenseStore } from "./license-store.ts";
+import {
+  downloadChanges,
+  LicenseStore,
+  extraAttributes,
+} from "./license-store.ts";
 import { statusCredentialChange } from "./installation-status.ts";
 import { renewalVerifierChange } from "./download-renewal.ts";
 import {
@@ -187,12 +191,16 @@ export function installationDownloads(): DownloadDependencies {
     installation(id) {
       return store.get(`installation/${id}`);
     },
-    async save(hash, grant, existing) {
-      const { selection: _selection, ...downloadGrant } = grant;
-      const awsAccount = grant.selection?.awsAccountId;
+    async save(hash, { selection, ...grant }, existing) {
+      const awsAccount = selection?.awsAccountId;
       const statusKey = statusCredentialChange(hash, grant);
       const renewalKey = renewalVerifierChange(hash, grant);
-      const accountPk = `account/${grant.account}`;
+      const { download, ledger } = downloadChanges(
+        hash,
+        grant,
+        crypto.randomUUID(),
+      );
+      const accountPk = ledger.pk;
       const membership = { installation: grant.installation };
       const create = (pk: string, sk: string, data: unknown) => ({
         Put: {
@@ -234,9 +242,9 @@ export function installationDownloads(): DownloadDependencies {
                 Put: {
                   TableName: table,
                   Item: {
-                    ...key(`installation-download/${hash}`, "grant"),
-                    data: { S: JSON.stringify(downloadGrant) },
-                    expiresAt: { N: String(grant.expiresAt) },
+                    ...key(download.pk, download.sk),
+                    data: { S: JSON.stringify(download.data) },
+                    ...extraAttributes(download),
                   },
                   ConditionExpression: "attribute_not_exists(pk)",
                 },
@@ -261,9 +269,7 @@ export function installationDownloads(): DownloadDependencies {
                       use: grant.use,
                       release: grant.release,
                       createdAt: grant.requestedAt,
-                      ...(grant.selection
-                        ? { selection: grant.selection }
-                        : {}),
+                      ...(selection ? { selection } : {}),
                       status: "unlinked",
                     }),
                     create(
@@ -272,19 +278,12 @@ export function installationDownloads(): DownloadDependencies {
                       membership,
                     ),
                   ]),
-              // The temporary bearer and its hash are not part of this ledger.
               {
                 Put: {
                   TableName: table,
                   Item: {
-                    ...key(
-                      accountPk,
-                      `download/${grant.requestedAt}/${crypto.randomUUID()}`,
-                    ),
-                    account: { S: grant.account },
-                    installation: { S: grant.installation },
-                    release: { S: grant.release.release_id },
-                    requestedAt: { S: grant.requestedAt },
+                    ...key(ledger.pk, ledger.sk),
+                    ...extraAttributes(ledger),
                   },
                   ConditionExpression: "attribute_not_exists(pk)",
                 },
