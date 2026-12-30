@@ -40,6 +40,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 const bucket = "resume-test-bucket"
@@ -720,12 +721,12 @@ func TestRerunOfFailedCheck(t *testing.T) {
 		f.pr.r.LatestCheckID, f.action.Generation, f.action.CheckID, f.action.Delivery = 8, 1, 8, strings.Repeat("f", 64)
 	}
 	unreadable := func(f *fixture) {
-		f.controller.Store = storeScript{Store: f.s, get: func(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
+		f.s.OnGetExact = func(_ context.Context, k string) error {
 			if strings.Contains(k, "/normalize/") {
-				return 0, "", snapshotReadFailure(http.StatusServiceUnavailable)
+				return testevidence.APIError{Status: http.StatusServiceUnavailable}
 			}
-			return f.s.GetExact(ctx, b, k, w, max)
-		}}
+			return nil
+		}
 	}
 	for _, tc := range []struct {
 		name, conclusion string
@@ -935,23 +936,18 @@ func TestStoppedUsesDurableCompletionAfterECSTaskExpiry(t *testing.T) {
 	}
 }
 
-type simultaneousClaims struct {
-	*progress
-	arrived atomic.Int32
-	ready   chan struct{}
-}
-
-func (p *simultaneousClaims) ClaimRecovery(ctx context.Context, r reviewprogress.Recovery, d string) (bool, error) {
-	if p.arrived.Add(1) == 2 {
-		close(p.ready)
-	}
-	<-p.ready
-	return p.progress.ClaimRecovery(ctx, r, d)
-}
 func TestConcurrentClicksJoinAndConsumeBothDeliveries(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	f.controller.Progress = &simultaneousClaims{progress: f.pr, ready: make(chan struct{})}
+	var arrived atomic.Int32
+	ready := make(chan struct{})
+	f.controller.Progress = &claimScript{progress: f.pr, claim: func(ctx context.Context, r reviewprogress.Recovery, d string) (bool, error) {
+		if arrived.Add(1) == 2 {
+			close(ready)
+		}
+		<-ready
+		return f.pr.ClaimRecovery(ctx, r, d)
+	}}
 	second := f.action
 	second.Delivery = strings.Repeat("e", 64)
 	done := make(chan error, 2)
@@ -1082,25 +1078,6 @@ func (s executionScript) GetExecutionHistory(ctx context.Context, in *sfn.GetExe
 		return s.history(ctx, in)
 	}
 	return s.Executions.GetExecutionHistory(ctx, in)
-}
-
-type storeScript struct {
-	artifacts.Store
-	put func(context.Context, string, string, io.Reader, int64, string, string) error
-	get func(context.Context, string, string, io.Writer, int64) (int64, string, error)
-}
-
-func (s storeScript) PutImmutable(ctx context.Context, b, k string, body io.Reader, n int64, h, content string) error {
-	if s.put != nil {
-		return s.put(ctx, b, k, body, n, h, content)
-	}
-	return s.Store.PutImmutable(ctx, b, k, body, n, h, content)
-}
-func (s storeScript) GetExact(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
-	if s.get != nil {
-		return s.get(ctx, b, k, w, max)
-	}
-	return s.Store.GetExact(ctx, b, k, w, max)
 }
 
 type tasksScript struct {
@@ -1262,12 +1239,12 @@ func TestHandleReusesInterruptedRecoveryInput(t *testing.T) {
 				changeDeployment(f)
 			}
 			if mode == "wrapped conditional conflict" {
-				f.controller.Store = storeScript{Store: f.s, put: func(ctx context.Context, b, k string, r io.Reader, n int64, h, content string) error {
-					if _, ok := f.s.Objects[k]; ok {
+				f.s.OnPut = func(_ context.Context, k string) error {
+					if _, ok := f.s.Lookup(k); ok {
 						return fmt.Errorf("%w: %w", artifacts.ErrConditionalConflict, errors.New("409"))
 					}
-					return f.s.PutImmutable(ctx, b, k, r, n, h, content)
-				}}
+					return nil
+				}
 			}
 			arn, err := f.controller.Handle(context.Background(), f.action)
 			if arn != executionARN(f.controller.Machine, "resume-"+runID+"-1") || f.pr.r.Input != (manifests.ObjectIdentity{Path: previous.StoredInputPath, SizeBytes: size, SHA256: sum}) {
@@ -1313,12 +1290,12 @@ func TestHandleRejectsConflictingRecoveryInput(t *testing.T) {
 			case "undecodable":
 				f.s.Objects[key] = []byte("{")
 			case "read error":
-				f.controller.Store = storeScript{Store: f.s, get: func(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
+				f.s.OnGetExact = func(_ context.Context, k string) error {
 					if k == key {
-						return 0, "", injected
+						return injected
 					}
-					return f.s.GetExact(ctx, b, k, w, max)
-				}}
+					return nil
+				}
 			}
 			arn, err := f.controller.Handle(context.Background(), f.action)
 			if arn != "" || err == nil || f.pr.r.Generation != 0 || f.ex.starts != 0 || len(f.pr.receipts) != 0 {
@@ -1481,13 +1458,13 @@ func TestRecoveryEvidenceReads(t *testing.T) {
 	f := newFixture(t)
 	reads := map[string]int{}
 	var unavailable string
-	f.controller.Store = storeScript{Store: f.s, get: func(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
+	f.s.OnGetExact = func(_ context.Context, k string) error {
 		if unavailable != "" && strings.Contains(k, unavailable) {
-			return 0, "", snapshotReadFailure(http.StatusServiceUnavailable)
+			return testevidence.APIError{Status: http.StatusServiceUnavailable}
 		}
 		reads[k]++
-		return f.s.GetExact(ctx, b, k, w, max)
-	}}
+		return nil
+	}
 	got, err := Inspect(t.Context(), f.controller.Store, f.request)
 	if err != nil || got.LicenseBlocked || !slices.Equal(got.ReuseNative, []bool{true, true, true, true, true, false}) {
 		t.Fatalf("inspection=%+v err=%v", got, err)
@@ -1501,7 +1478,7 @@ func TestRecoveryEvidenceReads(t *testing.T) {
 		}
 	}
 	for _, unavailable = range []string{artifacts.PrepareResultPath, "/review/", "/normalize/", "/consolidate/"} {
-		if ok, err := f.controller.Offer(t.Context(), f.request, originalARN); ok || !errors.Is(err, snapshotReadFailure(http.StatusServiceUnavailable)) {
+		if ok, err := f.controller.Offer(t.Context(), f.request, originalARN); ok || !errors.Is(err, testevidence.APIError{Status: http.StatusServiceUnavailable}) {
 			t.Errorf("%s unavailable: offer=%v err=%v", unavailable, ok, err)
 		}
 	}
@@ -1660,14 +1637,11 @@ func TestLicenseBlockedOfferHandleAndReusePreservation(t *testing.T) {
 	}
 }
 
-type deletedAfterProbe struct{ memory }
-
-func (*deletedAfterProbe) ExactObjectExists(context.Context, string, string) (bool, error) {
-	return true, nil
-}
-
 func TestReadsOfRecordDeletedAfterProbe(t *testing.T) {
-	store := &deletedAfterProbe{}
+	store := artifactstest.NewProbedStore()
+	put(t, store, cloudstage.AdmissionPath, nil)
+	put(t, store, cloudstage.LicenseBlockPath(0), nil)
+	store.OnGetExact = func(context.Context, string) error { return testevidence.APIError{Code: "NoSuchKey", Status: 404} }
 	if h, err := (Controller{Store: store, Bucket: bucket}).readAdmission(t.Context(), runID); h != nil || err != nil {
 		t.Fatalf("admission=%v err=%v", h, err)
 	}

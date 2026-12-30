@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"path/filepath"
@@ -20,43 +19,34 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/conn-castle/multi-agent-reviewer/internal/webhook"
 )
 
 const snapshotNotice = "The saved code snapshot is no longer available. Start a new review to review the current pull request."
 
-type snapshotReadFailure int
-
-func (s snapshotReadFailure) Error() string       { return http.StatusText(int(s)) }
-func (s snapshotReadFailure) HTTPStatusCode() int { return int(s) }
-
-type snapshotFault struct {
-	*memory
-	key      string
-	readErr  error
-	probeErr error
-	probes   int
-	reads    int
+type snapshotCalls struct {
+	readErr, probeErr error
+	probes, reads     int
 }
 
-func (s *snapshotFault) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sum string) error {
-	if key == s.key {
-		s.reads++
-		if s.readErr != nil {
-			return s.readErr
+func (f *fixture) trackSnapshot(key string) *snapshotCalls {
+	calls := &snapshotCalls{}
+	f.s.OnGetVerified = func(_ context.Context, k string) error {
+		if k != key {
+			return nil
 		}
+		calls.reads++
+		return calls.readErr
 	}
-	return s.memory.GetVerified(ctx, bucket, key, dest, size, sum)
-}
-
-func (s *snapshotFault) ExactObjectExists(ctx context.Context, bucket, key string) (bool, error) {
-	if key == s.key {
-		s.probes++
-		if s.probeErr != nil {
-			return false, s.probeErr
+	f.s.OnExists = func(_ context.Context, k string) error {
+		if k != key {
+			return nil
 		}
+		calls.probes++
+		return calls.probeErr
 	}
-	return s.memory.ExactObjectExists(ctx, bucket, key)
+	return calls
 }
 
 func snapshotCheckFIFO(t *testing.T, f *fixture) (*githubState, func(string)) {
@@ -105,9 +95,9 @@ func snapshotCheckFIFO(t *testing.T, f *fixture) (*githubState, func(string)) {
 }
 
 func TestSignedResumeSnapshotAvailabilityThroughFIFO(t *testing.T) {
-	denied := snapshotReadFailure(http.StatusForbidden)
-	notFound := snapshotReadFailure(http.StatusNotFound)
-	transient := snapshotReadFailure(http.StatusServiceUnavailable)
+	denied := testevidence.APIError{Status: http.StatusForbidden}
+	notFound := testevidence.APIError{Status: http.StatusNotFound}
+	transient := testevidence.APIError{Status: http.StatusServiceUnavailable}
 	for _, tc := range []struct {
 		name        string
 		missing     bool
@@ -132,8 +122,7 @@ func TestSignedResumeSnapshotAvailabilityThroughFIFO(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			key := f.snapshotKey(t)
-			store := &snapshotFault{memory: f.s, key: key}
-			f.controller.Store = store
+			snapshot := f.trackSnapshot(key)
 			gh, click := snapshotCheckFIFO(t, f)
 			const delivery = "resume-delivery"
 			digest := fmt.Sprintf("%x", sha256.Sum256([]byte(delivery)))
@@ -153,7 +142,7 @@ func TestSignedResumeSnapshotAvailabilityThroughFIFO(t *testing.T) {
 			if tc.missing {
 				delete(f.s.Objects, key)
 			}
-			store.readErr, store.probeErr = tc.read, tc.probe
+			snapshot.readErr, snapshot.probeErr = tc.read, tc.probe
 			lineage, objects := f.pr.r, maps.Clone(f.s.Objects)
 			receipts := len(f.pr.receipts)
 			if tc.patchFails {
@@ -170,15 +159,15 @@ func TestSignedResumeSnapshotAvailabilityThroughFIFO(t *testing.T) {
 					t.Fatalf("unexpired recovery: starts=%d, lineage=%+v, patches=%d", f.ex.starts, f.pr.r, gh.patches)
 				}
 				delete(f.s.Objects, key)
-				store.readErr = denied
+				snapshot.readErr = denied
 				click("running-recovery")
-				if f.ex.starts != 1 || gh.patches != 0 || store.probes != 0 {
-					t.Fatalf("running recovery was not joined: starts=%d patches=%d probes=%d", f.ex.starts, gh.patches, store.probes)
+				if f.ex.starts != 1 || gh.patches != 0 || snapshot.probes != 0 {
+					t.Fatalf("running recovery was not joined: starts=%d patches=%d probes=%d", f.ex.starts, gh.patches, snapshot.probes)
 				}
 				return
 			}
-			if f.ex.starts != 0 || f.pr.r != lineage || !reflect.DeepEqual(f.s.Objects, objects) || store.probes != tc.wantProbes {
-				t.Fatalf("failure changed recovery or probed incorrectly: starts=%d lineage=%+v probes=%d", f.ex.starts, f.pr.r, store.probes)
+			if f.ex.starts != 0 || f.pr.r != lineage || !reflect.DeepEqual(f.s.Objects, objects) || snapshot.probes != tc.wantProbes {
+				t.Fatalf("failure changed recovery or probed incorrectly: starts=%d lineage=%+v probes=%d", f.ex.starts, f.pr.r, snapshot.probes)
 			}
 			check := gh.checks[0]
 			if tc.wantNotice {
@@ -238,8 +227,7 @@ func TestAgedExecutionStillClearsExpiredSnapshotAction(t *testing.T) {
 func TestClaimedResumeUsesSnapshotProbeAndIgnoresCheckProse(t *testing.T) {
 	f := newFixture(t)
 	key := f.snapshotKey(t)
-	store := &snapshotFault{memory: f.s, key: key}
-	f.controller.Store = store
+	snapshot := f.trackSnapshot(key)
 	gh, click := snapshotCheckFIFO(t, f)
 	calls := 0
 	f.controller.Authorize = func(context.Context, int64) (bool, error) {
@@ -252,11 +240,11 @@ func TestClaimedResumeUsesSnapshotProbeAndIgnoresCheckProse(t *testing.T) {
 	}
 	f.controller.Authorize = func(context.Context, int64) (bool, error) { return true, nil }
 	gh.checks[0]["output"].(map[string]any)["summary"] = snapshotNotice
-	store.reads = 0
-	store.readErr = errors.New("body must not be read by pre-launch availability check")
+	snapshot.reads = 0
+	snapshot.readErr = errors.New("body must not be read by pre-launch availability check")
 	click("resume-delivery")
-	if f.ex.starts != 1 || store.probes != 1 || store.reads != 0 || gh.patches != 0 {
-		t.Fatalf("claimed relaunch: starts=%d probes=%d reads=%d patches=%d", f.ex.starts, store.probes, store.reads, gh.patches)
+	if f.ex.starts != 1 || snapshot.probes != 1 || snapshot.reads != 0 || gh.patches != 0 {
+		t.Fatalf("claimed relaunch: starts=%d probes=%d reads=%d patches=%d", f.ex.starts, snapshot.probes, snapshot.reads, gh.patches)
 	}
 }
 
@@ -293,12 +281,10 @@ func TestSnapshotExpiryDuringOfferAndStageInput(t *testing.T) {
 	f := newFixture(t)
 	key := f.snapshotKey(t)
 	delete(f.s.Objects, key)
-	store := &snapshotFault{memory: f.s, key: key, readErr: &smithy.GenericAPIError{Code: "NoSuchKey"}}
-	f.controller.Store = store
 	if ok, err := f.controller.Offer(t.Context(), f.request, originalARN); ok || !errors.Is(err, stage.ErrSnapshotUnavailable) || err.Error() != snapshotNotice {
 		t.Fatalf("offer: %t %v", ok, err)
 	}
-	if _, err := stage.ConsumeRun(t.Context(), store, bucket, filepath.Join(t.TempDir(), "input"), runID); !errors.Is(err, stage.ErrSnapshotUnavailable) || err.Error() != snapshotNotice {
+	if _, err := stage.ConsumeRun(t.Context(), f.s, bucket, filepath.Join(t.TempDir(), "input"), runID); !errors.Is(err, stage.ErrSnapshotUnavailable) || err.Error() != snapshotNotice {
 		t.Fatalf("checkout consumption: %v", err)
 	}
 }

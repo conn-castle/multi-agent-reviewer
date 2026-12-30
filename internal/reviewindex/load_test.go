@@ -182,7 +182,7 @@ func (s fixtureStore) ExactObjectExists(_ context.Context, _, key string) (bool,
 func (s fixtureStore) GetExact(_ context.Context, _, key string, dst io.Writer, max int64) (int64, string, error) {
 	b, err := os.ReadFile(s.path(key))
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, "", fixtureNotFound{err}
+		return 0, "", errors.Join(err, testevidence.APIError{Status: 404})
 	}
 	if err != nil {
 		return 0, "", err
@@ -194,11 +194,6 @@ func (s fixtureStore) GetExact(_ context.Context, _, key string, dst io.Writer, 
 	_, err = dst.Write(b)
 	return n, h, err
 }
-
-type fixtureNotFound struct{ error }
-
-func (e fixtureNotFound) Unwrap() error     { return e.error }
-func (fixtureNotFound) HTTPStatusCode() int { return 404 }
 
 func (s fixtureStore) GetVerified(ctx context.Context, bucket, key string, dst io.Writer, size int64, sum string) error {
 	var b bytes.Buffer

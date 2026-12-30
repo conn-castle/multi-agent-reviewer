@@ -1,12 +1,9 @@
 package publish
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +11,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
-	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -76,10 +73,7 @@ func TestPublicationDiagnosticsDistinguishPublicationAndHistory(t *testing.T) {
 	db := NewMemoryDB()
 	db.FailCommit = true
 	publisher := &FakePublisher{Login: "mar[bot]"}
-	var logs bytes.Buffer
-	prior := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	defer slog.SetDefault(prior)
+	logs := logctxtest.Capture(t, "finalize")
 	deps := Deps{Store: fx.store, DB: db, Publisher: publisher}
 	for _, recovery := range []bool{false, true} {
 		logs.Reset()
@@ -88,39 +82,19 @@ func TestPublicationDiagnosticsDistinguishPublicationAndHistory(t *testing.T) {
 		if (err == nil) != recovery || result.Publication == nil || publisher.Creates != 1 {
 			t.Fatalf("result=%+v error=%v", result, err)
 		}
-		var summary struct {
-			Message  string `json:"msg"`
-			Created  bool   `json:"publication_created"`
-			Reused   bool   `json:"publication_reused"`
-			History  bool   `json:"history_recorded"`
-			Failed   bool   `json:"failed"`
-			ReviewID int64  `json:"review_id"`
-		}
-		decodeCompletion(t, &logs, &summary)
 		if recovery {
-			if summary.Message != "" || !strings.Contains(logs.String(), `"operation":"commit_review_history"`) {
-				t.Fatalf("recovery should emit the history phase without a completion summary: %s", &logs)
+			if len(logctxtest.Records(t, logs.Bytes(), "finalization_completed")) != 0 || !strings.Contains(logs.String(), `"operation":"commit_review_history"`) {
+				t.Fatalf("expected history phase without a completion summary: %s", logs)
 			}
-		} else if summary.Message == "" || !summary.Created || summary.Reused || summary.History || !summary.Failed || summary.ReviewID < 1 {
-			t.Fatalf("wrong partial publication diagnostics: %+v", summary)
+		} else {
+			summary := logctxtest.OnlyRecord(t, logs.Bytes(), "finalization_completed")
+			id, _ := summary["review_id"].(float64)
+			if summary["publication_created"] != true || summary["publication_reused"] != false || summary["history_recorded"] != false || summary["failed"] != true || id < 1 {
+				t.Fatalf("wrong partial publication diagnostics: %+v", summary)
+			}
 		}
 		if strings.Contains(logs.String(), "Looks good.") {
 			t.Fatal("review body in operational logs")
-		}
-	}
-}
-
-// decodeCompletion decodes the finalization_completed record into dest.
-func decodeCompletion(t *testing.T, logs *bytes.Buffer, dest any) {
-	t.Helper()
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var item struct {
-			Msg string `json:"msg"`
-		}
-		if json.Unmarshal(line, &item) == nil && item.Msg == "finalization_completed" {
-			if err := json.Unmarshal(line, dest); err != nil {
-				t.Fatal(err)
-			}
 		}
 	}
 }
@@ -138,17 +112,9 @@ func (d lookupFailureDB) ExistingPublication(context.Context, string) (*postgres
 // decoded finalization_completed record after run.
 func publicationSummary(t *testing.T, run func(ctx context.Context)) map[string]any {
 	t.Helper()
-	var logs bytes.Buffer
-	prior := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "finalize"))
-	defer slog.SetDefault(prior)
+	logs := logctxtest.Capture(t, "finalize")
 	run(telemetry.Local(context.Background(), "finalize", "abcdefghijklmnop"))
-	var summary map[string]any
-	decodeCompletion(t, &logs, &summary)
-	if summary == nil {
-		t.Fatalf("no finalization_completed record: %s", logs.String())
-	}
-	return summary
+	return logctxtest.OnlyRecord(t, logs.Bytes(), "finalization_completed")
 }
 
 func TestPublicationSummaryCarriesAttemptAndDeadline(t *testing.T) {
@@ -241,21 +207,13 @@ func TestHistoryFailureIsVisibleWhenBoundaryRejectsWrite(t *testing.T) {
 	fx := newFixture(t)
 	ctx, cancel := context.WithCancel(telemetry.Local(context.Background(), "finalize", fx.runID))
 	defer cancel()
-	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	defer slog.SetDefault(old)
+	logs := logctxtest.Capture(t, "finalize")
 	deps := Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "bot"}, AfterGitHub: func() error { cancel(); return nil }}
 	if _, err := Run(ctx, fx.request(true), deps); err == nil {
 		t.Fatal("rejected history write succeeded")
 	}
-	var failed struct {
-		Msg     string `json:"msg"`
-		Phase   string `json:"phase"`
-		Failure string `json:"failure"`
-	}
-	decodeCompletion(t, &logs, &failed)
-	if failed.Msg != "finalization_completed" || failed.Failure == "" {
-		t.Fatalf("missing history write failure: %s", &logs)
+	failed := logctxtest.OnlyRecord(t, logs.Bytes(), "finalization_completed")
+	if failure, _ := failed["failure"].(string); failure == "" {
+		t.Fatalf("missing history write failure: %s", logs)
 	}
 }

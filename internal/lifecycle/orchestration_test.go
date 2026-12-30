@@ -84,31 +84,18 @@ func TestFailureBeforeUpdateWaitsForPlanningThenDeletesEveryChangeSet(t *testing
 	}
 }
 
-// staleOnce lets another save win the race once, before the save that
-// matches when, as when Prepare and Pause save at the same time.
-type staleOnce struct {
-	*memStore
-	when   func(after State) bool
-	other  func(*State)
-	raced  bool
-	stales int
-}
-
-func (s *staleOnce) Save(ctx context.Context, before, after State) error {
-	if !s.raced && s.when(after) {
-		s.raced = true
-		st, _ := s.memStore.Read(ctx)
-		won := st
-		s.other(&won)
-		if e := s.memStore.Save(ctx, st, won); e != nil {
-			return e
+// Let another step commit once just before Prepare records its plans.
+func (h *harness) racePrepare(other func(*State)) {
+	h.store.onSave = func(_, after State) error {
+		if after.Operation == nil || len(after.Operation.Changes) != 3 {
+			return nil
 		}
+		h.store.onSave = nil
+		st := h.state()
+		won := st
+		other(&won)
+		return h.store.commit(st, won)
 	}
-	e := s.memStore.Save(ctx, before, after)
-	if e == ErrStale {
-		s.stales++
-	}
-	return e
 }
 
 // Prepare runs beside Pause and Back up. When their saves collide, the step
@@ -117,27 +104,23 @@ func (s *staleOnce) Save(ctx context.Context, before, after State) error {
 func TestPrepareBesidePauseKeepsBothStepsProgress(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)
-	race := &staleOnce{memStore: h.store, when: func(after State) bool {
-		return after.Operation != nil && len(after.Operation.Changes) == 3
-	}, other: func(st *State) { // Pause closes admission meanwhile
+	h.racePrepare(func(st *State) { // Pause closes admission meanwhile
 		o := st.Operation.clone()
 		o.Step = "pause"
 		st.Operation, st.AdmissionOpen = &o, false
 		st.AdmissionEpoch++
-	}}
-	h.updater.Store = race
+	})
 	if out, e := h.updater.Worker(context.Background(), h.input("prepare")); e != nil || !out.Done {
 		t.Fatalf("prepare did not survive a concurrent save: %+v %v", out, e)
 	}
 	st := h.state()
-	if race.stales != 1 || st.AdmissionOpen || st.Operation.Step != "pause" || len(st.Operation.Changes) != 3 {
-		t.Fatalf("concurrent progress lost: stales=%d %+v", race.stales, st)
+	if h.store.stales != 1 || st.AdmissionOpen || st.Operation.Step != "pause" || len(st.Operation.Changes) != 3 {
+		t.Fatalf("concurrent progress lost: stales=%d %+v", h.store.stales, st)
 	}
 	// PR #170 review, round 3: the retry uses the change sets it created.
 	if plans := strings.Count(strings.Join(h.cloud.calls, ","), "plan "); plans != 3 {
 		t.Fatalf("the retried plan created change sets again: %v", h.cloud.calls)
 	}
-	h.updater.Store = h.store
 	h.through(t, "pause", "backup")
 	if _, e := h.updater.Worker(context.Background(), h.input("prepared")); e != nil {
 		t.Fatal(e)
@@ -237,14 +220,11 @@ func TestChangeSetsCreatedAfterTheFailureStepAreDeleted(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)
 	h.cloud.slow = true
-	race := &staleOnce{memStore: h.store, when: func(after State) bool {
-		return after.Operation != nil && len(after.Operation.Changes) == 3
-	}, other: func(st *State) { // the failure step finished meanwhile
+	h.racePrepare(func(st *State) { // the failure step finished meanwhile
 		o := st.Operation.clone()
 		o.Phase, o.Step, o.Failure = "failed", "pause", "Pause reviews failed: simulated. Nothing was changed. Reviews were reopened."
 		st.Operation = &o
-	}}
-	h.updater.Store = race
+	})
 	h.cloud.settleIn = 4 // still being created when Prepare first looks
 	_, e := h.updater.Worker(context.Background(), h.input("prepare"))
 	if e == nil || !strings.Contains(e.Error(), "the update is failed") {
@@ -263,14 +243,12 @@ func TestAStalePrepareStopsWaitingAtTheLimit(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)
 	h.cloud.slow = true
-	h.updater.Store = &staleOnce{memStore: h.store, when: func(after State) bool {
-		return after.Operation != nil && len(after.Operation.Changes) == 3
-	}, other: func(st *State) {
+	h.racePrepare(func(st *State) {
 		o := st.Operation.clone()
 		o.Phase, o.Step, o.Failure = "failed", "pause", "Pause reviews failed: simulated. Nothing was changed. Reviews were reopened."
 		st.Operation = &o
 		h.cloud.stall = true
-	}}
+	})
 	done := make(chan error, 1)
 	go func() { _, e := h.updater.Worker(context.Background(), h.input("prepare")); done <- e }()
 	select {
@@ -290,14 +268,13 @@ func TestUnsavedChangeSetsAreFoundByNameAndDeletedOnceCreated(t *testing.T) {
 	h := newHarness(t)
 	h.start(t)
 	h.cloud.slow = true
-	h.updater.Store = &failWhen{memStore: h.store, when: func(_, after State) bool {
+	h.store.failWhen(func(_, after State) bool {
 		return after.Operation != nil && len(after.Operation.Changes) == 3
-	}}
+	})
 	_, cause := h.updater.Worker(context.Background(), h.input("prepare"))
 	if cause == nil || len(h.state().Operation.Changes) != 0 || len(h.cloud.changeSets) != 3 {
 		t.Fatalf("prepare: %v, %d recorded, %d created", cause, len(h.state().Operation.Changes), len(h.cloud.changeSets))
 	}
-	h.updater.Store = h.store
 	out, e := h.fail(cause)
 	if e != nil || out.Done || out.Wait != int64(planRecheck/time.Second) {
 		t.Fatalf("failure step did not wait for change sets being created: %+v %v", out, e)
@@ -804,16 +781,13 @@ func TestAReplacedAttemptsPrepareDeletesItsChangeSets(t *testing.T) {
 	h.start(t)
 	h.cloud.slow = true
 	old := h.state().Operation
-	race := &staleOnce{memStore: h.store, when: func(after State) bool {
-		return after.Operation != nil && len(after.Operation.Changes) == 3
-	}, other: func(st *State) { // failed, and the next attempt started
+	h.racePrepare(func(st *State) { // failed, and the next attempt started
 		o := st.Operation.clone()
 		o.Attempt++
 		o.Execution = strings.TrimSuffix(o.Execution, "-1") + "-2"
 		o.Changes, o.Step = nil, "prepare"
 		st.Operation = &o
-	}}
-	h.updater.Store = race
+	})
 	h.cloud.settleIn = 4 // still being created when Prepare first looks
 	_, e := h.updater.Worker(context.Background(), StepInput{Operation: old.ID, Execution: old.Execution, Step: "prepare"})
 	if e == nil || !strings.Contains(e.Error(), "does not own the current update") {
@@ -823,7 +797,6 @@ func TestAReplacedAttemptsPrepareDeletesItsChangeSets(t *testing.T) {
 		t.Fatalf("the replaced attempt's change sets remain: %d %v", len(h.cloud.changeSets), h.cloud.calls)
 	}
 	// The new attempt plans under its own names, untouched.
-	h.updater.Store = h.store
 	if _, e := h.updater.Worker(context.Background(), h.input("prepare")); e != nil || len(h.cloud.changeSets) != 3 {
 		t.Fatalf("new attempt: %v, %d change sets", e, len(h.cloud.changeSets))
 	}

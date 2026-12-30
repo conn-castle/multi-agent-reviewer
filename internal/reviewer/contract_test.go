@@ -551,54 +551,50 @@ func TestAdaptersRejectInvalidAndCredentialOutput(t *testing.T) {
 	}
 }
 
-func TestAdaptersRejectAuthenticationBodyInsideSuccessEnvelope(t *testing.T) {
+func TestAdapterFailures(t *testing.T) {
 	bin := buildFakeCLI(t)
-	for _, provider := range reviewsettings.Providers {
-		provider := provider
-		t.Run(provider, func(t *testing.T) {
-			req, root := testRequest(t)
-			adapter := testAdapter(t, provider, Config{
-				Binary:     bin,
-				AuthSource: filepath.Join(root, "auth"),
-				Runtime:    filepath.Join(root, "runtime"),
-				Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
-					{Name: "REVIEW_FAKE_BEHAVIOR", Value: "auth-success"},
-				}},
+	for _, tc := range []struct {
+		behavior  string
+		providers []string
+		want      Classification
+	}{
+		{"auth-success", reviewsettings.Providers, AuthenticationRequired},
+		{"limit-success", []string{Claude}, UsageLimit},
+		{"rejected-arguments", reviewsettings.Providers, NativeFailed},
+	} {
+		for _, provider := range tc.providers {
+			t.Run(provider+"/"+tc.behavior, func(t *testing.T) {
+				req, root := testRequest(t)
+				adapter := testAdapter(t, provider, Config{
+					Binary:     bin,
+					AuthSource: filepath.Join(root, "auth"),
+					Runtime:    filepath.Join(root, "runtime"),
+					Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
+						{Name: "REVIEW_FAKE_BEHAVIOR", Value: tc.behavior},
+					}},
+				})
+				if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				err := adapter.Review(context.Background(), req)
+				if Classify(err) != tc.want {
+					t.Fatalf("want %s, got %s: %v", tc.want, Classify(err), err)
+				}
+				if tc.want != NativeFailed {
+					if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+						t.Fatal("failure message retained as native output")
+					}
+					return
+				}
+				var nativeErr *Error
+				if !errors.As(err, &nativeErr) || nativeErr.ExitCode == nil || *nativeErr.ExitCode != 2 {
+					t.Fatalf("native process metadata=%+v", nativeErr)
+				}
+				if strings.Contains(err.Error(), "--broken") || strings.Contains(err.Error(), "Usage:") {
+					t.Fatalf("native text leaked through safe error: %v", err)
+				}
 			})
-			if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			err := adapter.Review(context.Background(), req)
-			if Classify(err) != AuthenticationRequired {
-				t.Fatalf("class=%s err=%v", Classify(err), err)
-			}
-			if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
-				t.Fatal("authentication message was retained as native output")
-			}
-		})
-	}
-}
-
-func TestClaudeRejectsSessionLimitBodyInsideSuccessEnvelope(t *testing.T) {
-	bin := buildFakeCLI(t)
-	req, root := testRequest(t)
-	adapter := testAdapter(t, Claude, Config{
-		Binary:     bin,
-		AuthSource: filepath.Join(root, "auth"),
-		Runtime:    filepath.Join(root, "runtime"),
-		Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
-			{Name: "REVIEW_FAKE_BEHAVIOR", Value: "limit-success"},
-		}},
-	})
-	if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	err := adapter.Review(context.Background(), req)
-	if Classify(err) != UsageLimit {
-		t.Fatalf("class=%s err=%v", Classify(err), err)
-	}
-	if _, statErr := os.Stat(req.OutputPath); !os.IsNotExist(statErr) {
-		t.Fatal("provider limit message was retained as native output")
+		}
 	}
 }
 
@@ -617,38 +613,6 @@ func TestNativeUsageDiagnosticsRequireProviderStderr(t *testing.T) {
 		if got, _, ok := classifyProcessFailure(test.provider, ProcessResult{ExitCode: 1, Stdout: []byte(test.diagnostic)}); ok || got != "" {
 			t.Fatalf("%s review text was treated as a terminal diagnostic", test.provider)
 		}
-	}
-}
-
-func TestAdaptersRecordNativeExitCodeWithoutReturningNativeText(t *testing.T) {
-	bin := buildFakeCLI(t)
-	for _, provider := range reviewsettings.Providers {
-		provider := provider
-		t.Run(provider, func(t *testing.T) {
-			req, root := testRequest(t)
-			adapter := testAdapter(t, provider, Config{
-				Binary:     bin,
-				AuthSource: filepath.Join(root, "auth"),
-				Runtime:    filepath.Join(root, "runtime"),
-				Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
-					{Name: "REVIEW_FAKE_BEHAVIOR", Value: "rejected-arguments"},
-				}},
-			})
-			if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			err := adapter.Review(context.Background(), req)
-			if Classify(err) != NativeFailed {
-				t.Fatalf("class=%s err=%v", Classify(err), err)
-			}
-			var nativeErr *Error
-			if !errors.As(err, &nativeErr) || nativeErr.ExitCode == nil || *nativeErr.ExitCode != 2 {
-				t.Fatalf("native process metadata=%+v", nativeErr)
-			}
-			if strings.Contains(err.Error(), "--broken") || strings.Contains(err.Error(), "Usage:") {
-				t.Fatalf("native text leaked through safe error: %v", err)
-			}
-		})
 	}
 }
 

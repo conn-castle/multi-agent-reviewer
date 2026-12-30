@@ -580,14 +580,20 @@ func TestAntigravityRecoveryDeadlineCancellationAndMutation(t *testing.T) {
 const splitKeyPayload = "QUJDREVGR0hJSktMTU5PUA=="
 
 func TestAntigravityContinuationWithholdsPrivateKeySplitAcrossInvocations(t *testing.T) {
-	for _, firstDelta := range []string{"-----BEGIN PRIVATE KEY-----", "note -----BEGIN PRIVATE KEY-----"} {
-		t.Run(firstDelta, func(t *testing.T) {
+	for _, tc := range []struct{ name, firstDelta, stderr string }{
+		{"bare", "-----BEGIN PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----\n"},
+		{"prose", "note -----BEGIN PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----\n"},
+		{"unterminated stderr", "", "-----BEGIN PRIVATE KEY-----"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			process := successfulRecoveryProcess()
-			process.initial = recoveryStreamEvents(recoveryConversation, "ERROR", "Never publish this original answer-shaped text.", antigravityStreamInterrupted,
-				recoveryJSONDelta(recoveryConversation, firstDelta))
-			process.continuation = recoveryStreamEvents(recoveryConversation, "SUCCESS", "Recovered native review.\n", "",
-				recoveryJSONDelta(recoveryConversation, splitKeyPayload+"\n"))
-			process.stderr = "-----BEGIN PRIVATE KEY-----\n"
+			if tc.firstDelta != "" {
+				process.initial = recoveryStreamEvents(recoveryConversation, "ERROR", "Never publish this original answer-shaped text.", antigravityStreamInterrupted,
+					recoveryJSONDelta(recoveryConversation, tc.firstDelta))
+				process.continuation = recoveryStreamEvents(recoveryConversation, "SUCCESS", "Recovered native review.\n", "",
+					recoveryJSONDelta(recoveryConversation, splitKeyPayload+"\n"))
+			}
+			process.stderr = tc.stderr
 			process.continuationStderr = splitKeyPayload + "\n-----END PRIVATE KEY-----\n"
 			adapter, req, dir, ref := recoveryAdapter(t, process)
 			if err := adapter.Review(context.Background(), req); err != nil {
@@ -600,46 +606,10 @@ func TestAntigravityContinuationWithholdsPrivateKeySplitAcrossInvocations(t *tes
 			if !ref.Complete {
 				t.Fatalf("capture incomplete: %+v", ref)
 			}
-			var retained strings.Builder
-			for _, chunk := range readEvidenceIndex(t, dir).Chunks {
-				data, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
-				if err != nil {
-					t.Fatal(err)
-				}
-				retained.Write(data)
-			}
-			if strings.Contains(retained.String(), splitKeyPayload) {
+			if strings.Contains(evidenceText(t, dir, readEvidenceIndex(t, dir)), splitKeyPayload) {
 				t.Fatal("continuation uploaded unredacted private-key payload")
 			}
 		})
-	}
-}
-
-func TestAntigravityContinuationWithholdsUnterminatedPrivateKeyHeader(t *testing.T) {
-	process := successfulRecoveryProcess()
-	process.stderr = "-----BEGIN PRIVATE KEY-----"
-	process.continuationStderr = splitKeyPayload + "\n-----END PRIVATE KEY-----\n"
-	adapter, req, dir, ref := recoveryAdapter(t, process)
-	if err := adapter.Review(context.Background(), req); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(req.OutputPath)
-	if err != nil || string(body) != "Recovered native review.\n" {
-		t.Fatalf("normalization received %q, err=%v", body, err)
-	}
-	if !ref.Complete {
-		t.Fatalf("capture incomplete: %+v", ref)
-	}
-	var retained strings.Builder
-	for _, chunk := range readEvidenceIndex(t, dir).Chunks {
-		data, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		retained.Write(data)
-	}
-	if strings.Contains(retained.String(), splitKeyPayload) {
-		t.Fatal("unterminated private-key header leaked continuation payload")
 	}
 }
 
