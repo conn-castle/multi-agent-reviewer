@@ -55,7 +55,6 @@ func TestRejectedMethodIsLoggedWithRequestCorrelation(t *testing.T) {
 func TestUnavailableAssetIsLoggedByCause(t *testing.T) {
 	previous := brandAssets
 	t.Cleanup(func() { brandAssets = previous })
-	// A logo without the marker the adaptive favicon needs, and no favicon.ico.
 	brandAssets = fstest.MapFS{"assets/logo.svg": {Data: []byte("<svg></svg>")}}
 	for _, test := range []struct{ path, reason, asset string }{
 		{"/favicon.svg", "asset_marker_missing", "logo.svg"},
@@ -70,12 +69,6 @@ func TestUnavailableAssetIsLoggedByCause(t *testing.T) {
 		if len(got) != 1 || got[0]["level"] != "ERROR" || got[0]["msg"] != "brand_asset_unavailable" || got[0]["reason"] != test.reason || got[0]["asset"] != test.asset || got[0]["response_status"] != float64(500) {
 			t.Fatalf("%s record: %v", test.path, got)
 		}
-	}
-}
-
-func TestFaviconRequiresMarker(t *testing.T) {
-	if _, err := applyPathTransform("/favicon.svg", []byte(`<svg></svg>`)); err == nil {
-		t.Fatal("missing defs marker was accepted")
 	}
 }
 

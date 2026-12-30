@@ -305,10 +305,9 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 			return err
 		}
 	}
-	destinationAuth, err := destinationAuthenticator(ctx, cfg)
+	destinationAuth, err := privateAuth(ctx, cfg, expectedURI)
 	if err != nil {
-		var authored *Error
-		if !errors.As(err, &authored) {
+		if _, ok := err.(*Error); !ok {
 			err = awsFailure(ctx, "ecr_authorization_failed", "authorize destination ECR", "ECR", "GetAuthorizationToken", "registry", err)
 		}
 		if bootstrap {
@@ -326,7 +325,7 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 	prepareCtx, cancelPrepare := context.WithDeadline(ctx, prepareDeadline)
 	defer cancelPrepare()
 	if bootstrap {
-		if err = prepareTargets(prepareCtx, b, expectedURI, publicECRSource(prepareCtx, cfg), destinationAuth, opts.NativeProgress); err != nil {
+		if err = prepareTargets(prepareCtx, cfg, b, expectedURI, destinationAuth, opts.NativeProgress); err != nil {
 			return err
 		}
 	} else {
@@ -450,16 +449,6 @@ func BrowserPhase(ctx context.Context, b Bundle, opts Options, bootstrap bool) e
 		return err
 	}
 	return nil
-}
-
-// destinationAuthenticator authorizes the destination registry. A failed AWS
-// request is returned as is; an unusable response is an *Error.
-func destinationAuthenticator(ctx context.Context, cfg aws.Config) (authn.Authenticator, error) {
-	authorization, err := ecr.NewFromConfig(cfg).GetAuthorizationToken(ctx, &ecr.GetAuthorizationTokenInput{})
-	if err != nil {
-		return nil, err
-	}
-	return ecrAuthenticator(authorization)
 }
 
 // ecrAuthenticator decodes the single destination-registry credential.

@@ -217,16 +217,14 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 		}
 	}
 	ids := []string{}
-	seen := map[string]bool{}
+	requested := map[string]int64{}
 	var id string
 	if err := ReadSetup(ctx, p, "execution", &id); err != nil && !errors.Is(err, managementconfig.ErrMissing) {
 		return BuildStatus{}, err
 	} else if err == nil {
 		ids = append(ids, id)
-		seen[id] = true
+		requested[id] = 0
 	}
-	pending := int64(0)
-	requested := map[string]int64{}
 	for _, phase := range []string{"github", "complete"} {
 		attempt, _, err := store.LoadBuild(ctx, release, phase)
 		if errors.Is(err, managementconfig.ErrMissing) {
@@ -238,12 +236,13 @@ func BrowserBuildStatus(ctx context.Context, client BrowserBuilds, p Parameters,
 		if attempt == nil || attempt.Release != release || attempt.Phase != phase {
 			return BuildStatus{}, fail("setup_workflow_invalid", "Saved installation execution is invalid", nil)
 		}
-		requested[attempt.ID] = max(requested[attempt.ID], attempt.Requested)
-		if !seen[attempt.ID] {
+		previous, seen := requested[attempt.ID]
+		if !seen {
 			ids = append(ids, attempt.ID)
-			seen[attempt.ID] = true
 		}
+		requested[attempt.ID] = max(previous, attempt.Requested)
 	}
+	var pending int64
 	for _, id := range ids {
 		if !strings.HasPrefix(id, prefix) {
 			return BuildStatus{}, fail("setup_workflow_invalid", "Installation execution belongs to another workflow", nil)
