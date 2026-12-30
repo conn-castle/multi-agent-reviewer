@@ -63,8 +63,15 @@ test("terms page renders LICENSE-aligned terms, third-party AI provider responsi
   assert.doesNotMatch(html, forbiddenPersonalOrPlaceholderPattern);
   assert.doesNotMatch(html, /\b(Delaware|Texas|California|New York|Wyoming)\b/);
 
+  assert.doesNotMatch(html, /Multi-Agent Reviewer Source-Available License/);
+
   for (const required of [
     /Conn Castle Studios/,
+    /PolyForm Noncommercial License 1\.0\.0/,
+    /Commercial License/,
+    /inspect, copy, modify, and self-host MAR/,
+    /prior to starting your 14-day commercial trial/,
+    /NOTICE/,
     /Non-Commercial Use/,
     /Commercial Use/,
     /Dependabot/,

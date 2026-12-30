@@ -17,14 +17,20 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Only GitHub is substituted here. The Publish task, AWS SDK, S3 HTTP service,
-// immutable object verification, migrations and PostgreSQL transactions are real.
-func TestLocalServicesPublication(t *testing.T) {
+type qualificationServices struct {
+	ctx                          context.Context
+	endpoint, dsn, runID, bucket string
+	client                       *s3.Client
+	db                           *postgres.DB
+}
+
+func localServices(t *testing.T) qualificationServices {
+	t.Helper()
 	if os.Getenv("MAR_SERVICE_QUALIFICATION") != "1" {
 		t.Skip("explicit local service qualification required")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 	endpoint := os.Getenv("MAR_QUALIFICATION_S3_ENDPOINT")
 	dsn := postgres.URLFromEnv()
 	for name, raw := range map[string]string{"S3": endpoint, "PostgreSQL": dsn} {
@@ -38,7 +44,7 @@ func TestLocalServicesPublication(t *testing.T) {
 			return aws.Credentials{AccessKeyID: "test", SecretAccessKey: "test"}, nil
 		}),
 	})
-	store := &artifacts.S3{Client: client}
+
 	id, err := artifacts.NewID()
 	if err != nil {
 		t.Fatal(err)
@@ -53,8 +59,17 @@ func TestLocalServicesPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	conn, err := pgx.Connect(ctx, dsn)
+	t.Cleanup(db.Close)
+	return qualificationServices{ctx, endpoint, dsn, id, bucket, client, db}
+}
+
+// Only GitHub is substituted here. The Publish task, AWS SDK, S3 HTTP service,
+// immutable object verification, migrations and PostgreSQL transactions are real.
+func TestLocalServicesPublication(t *testing.T) {
+	q := localServices(t)
+	ctx, db, bucket := q.ctx, q.db, q.bucket
+	store := &artifacts.S3{Client: q.client}
+	conn, err := pgx.Connect(ctx, q.dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
