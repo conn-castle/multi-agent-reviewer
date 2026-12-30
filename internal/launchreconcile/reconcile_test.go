@@ -574,7 +574,7 @@ func TestHandleRawReturnsTransientTypeOnlyForRetryableStorageFailures(t *testing
 			if !errors.As(err, &transient) || transient.Phase != "provider_manifest_existence" || transient.Code != "existence_check_failed" || !errors.Is(err, tc.err) {
 				t.Fatalf("transient lost its classification or cause: %#v", err)
 			}
-			if !strings.Contains(err.Error(), "provider completion existence check failed") || strings.Contains(err.Error(), "redacted") {
+			if !strings.Contains(err.Error(), "provider completion existence check failed") || strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") {
 				t.Fatalf("transient message is not MAR-authored: %s", err)
 			}
 		})

@@ -453,7 +453,7 @@ func TestAdmissionWriteLogsSafeDiagnosis(t *testing.T) {
 			if tc.serviceLog {
 				onlyRecord(t, rows, "service_failure")
 			}
-			if strings.Contains(fmt.Sprint(rows), "PRIVATE_ADMISSION_ERROR") || strings.Contains(fmt.Sprint(rows), "redacted") {
+			if strings.Contains(fmt.Sprint(rows), "PRIVATE_ADMISSION_ERROR") || strings.Contains(fmt.Sprint(rows), "PRIVATE_SDK_TEXT") {
 				t.Fatalf("raw error leaked: %v", rows)
 			}
 		})
