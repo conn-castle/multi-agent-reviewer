@@ -29,6 +29,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
@@ -138,7 +139,7 @@ func TestPutImmutableCollisionIsExplicit(t *testing.T) {
 	_, hexSum := HashBytes(body)
 	fake := &memoryS3{t: t, objects: map[string][]byte{"runs/abcdefghijklmnop/publish/0-0/result.json": body}}
 	store := &S3{Client: fake}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	err := store.PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/publish/0-0/result.json", bytes.NewReader(body), int64(len(body)), hexSum, "text/plain")
 	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("err=%v", err)
@@ -146,8 +147,8 @@ func TestPutImmutableCollisionIsExplicit(t *testing.T) {
 	if strings.Contains(err.Error(), "PreconditionFailed") || strings.Contains(err.Error(), "AKIA") {
 		t.Fatalf("leaked AWS detail: %v", err)
 	}
-	if strings.Contains(logs(), "service_failure") {
-		t.Fatalf("logged normal collision: %s", logs())
+	if strings.Contains(logs.String(), "service_failure") {
+		t.Fatalf("logged normal collision: %s", logs.String())
 	}
 }
 
@@ -159,7 +160,7 @@ func (conflictClient) PutObject(context.Context, *s3.PutObjectInput, ...func(*s3
 func TestConditionalConflictHasSecretSafeTypedError(t *testing.T) {
 	body := []byte("claim")
 	size, sum := HashBytes(body)
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	err := (&S3{Client: conflictClient{}}).PutImmutable(context.Background(), "mar-dev-bucket", "runs/abcdefghijklmnop/admission.json", bytes.NewReader(body), size, sum, "application/json")
 	if !errors.Is(err, ErrConditionalConflict) || strings.Contains(err.Error(), "sensitive-detail") {
 		t.Fatalf("err=%v", err)
@@ -168,8 +169,8 @@ func TestConditionalConflictHasSecretSafeTypedError(t *testing.T) {
 	if d, ok := ServiceDetails(err); !ok || d.Service != "S3" || d.Operation != "PutObject" || d.Code != "ConditionalRequestConflict" {
 		t.Fatalf("conflict lost its service diagnosis: %+v %v", d, ok)
 	}
-	if strings.Contains(logs(), "service_failure") {
-		t.Fatalf("logged normal conflict: %s", logs())
+	if strings.Contains(logs.String(), "service_failure") {
+		t.Fatalf("logged normal conflict: %s", logs.String())
 	}
 }
 
@@ -232,7 +233,7 @@ func TestReadsEndingAtDeadlineAreStorageTimeouts(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "artifacts")
 			store := &S3{Client: stallingS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{key: body}}, bodyStall: tc.body}}
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel()
@@ -244,22 +245,11 @@ func TestReadsEndingAtDeadlineAreStorageTimeouts(t *testing.T) {
 			if !ok || d.Service != "S3" || d.Operation != tc.op || d.Transport != "timeout" {
 				t.Fatalf("deadline lost its storage diagnosis: %+v %v %v", d, ok, err)
 			}
-			if !strings.Contains(logs(), `"transport":"timeout"`) || strings.Contains(logs(), "request canceled") {
-				t.Fatalf("timeout was not logged safely: %s", logs())
+			if !strings.Contains(logs.String(), `"transport":"timeout"`) || strings.Contains(logs.String(), "request canceled") {
+				t.Fatalf("timeout was not logged safely: %s", logs.String())
 			}
 		})
 	}
-}
-
-// captureLogs installs the production JSON logger into a buffer.
-func captureLogs(t *testing.T) func() string {
-	t.Helper()
-	var buf bytes.Buffer
-	previous := slog.Default()
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	logctx.Start(&buf, "artifacts")
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return buf.String
 }
 
 func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
@@ -271,12 +261,9 @@ func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
 		{name: "missing", code: "NoSuchKey", status: 404, level: "DEBUG"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "artifacts")
 			err := ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/prepare/result.json.gz", fmt.Errorf("wrapped: %w", testevidence.APIError{Code: tc.code, Status: tc.status, RequestID: "req-1"}))
-			var record map[string]any
-			if decodeErr := json.Unmarshal([]byte(strings.TrimSpace(logs())), &record); decodeErr != nil {
-				t.Fatalf("service failure is not one JSON record: %v %q", decodeErr, logs())
-			}
+			record := decodeServiceFailure(t, logs.Bytes())
 			for key, want := range map[string]any{"level": tc.level, "msg": "service_failure", "aws_service": "S3", "aws_operation": "GetObject", "key": "runs/abcdefghijklmnop/prepare/result.json.gz", "error_code": tc.code, "service_http_status": float64(tc.status), "service_request_id": "req-1", "transport": "service"} {
 				if record[key] != want {
 					t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
@@ -286,8 +273,8 @@ func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
 			if len(types) != 2 || types[0] != "*fmt.wrapError" || types[1] != "testevidence.APIError" {
 				t.Fatalf("error_types=%v", record["error_types"])
 			}
-			if strings.Contains(logs(), "sensitive") || strings.Contains(logs(), "wrapped:") {
-				t.Fatalf("logged raw service text: %s", logs())
+			if strings.Contains(logs.String(), "sensitive") || strings.Contains(logs.String(), "wrapped:") {
+				t.Fatalf("logged raw service text: %s", logs.String())
 			}
 			if message, ok := ServiceMessage(err); !ok || !strings.Contains(message, "code="+tc.code) {
 				t.Fatalf("returned diagnosis changed: %q", message)
@@ -307,14 +294,14 @@ func TestServiceFailureNamesWrappedNetworkTransportWithoutRawText(t *testing.T) 
 		{"unreachable", syscall.ENETUNREACH, "network_unreachable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "artifacts")
 			cause := &url.Error{Op: "Put", URL: "https://private.example/secret", Err: &net.OpError{Op: "write", Err: &os.SyscallError{Syscall: "write", Err: test.code}}}
 			err := ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/publish/0-0/result.json", cause)
-			record := decodeServiceFailure(t, logs())
+			record := decodeServiceFailure(t, logs.Bytes())
 			if record["transport"] != test.transport || record["error_code"] != nil || record["level"] != "ERROR" {
 				t.Fatalf("network diagnosis=%v", record)
 			}
-			if strings.Contains(logs(), "private.example") || strings.Contains(err.Error(), "private.example") {
+			if strings.Contains(logs.String(), "private.example") || strings.Contains(err.Error(), "private.example") {
 				t.Fatalf("raw endpoint leaked through service failure")
 			}
 		})
@@ -330,17 +317,17 @@ func TestServiceFailureKeepsFieldsOfJoinedFailures(t *testing.T) {
 	}
 }
 
-func decodeServiceFailure(t *testing.T, logs string) map[string]any {
+func decodeServiceFailure(t *testing.T, logs []byte) map[string]any {
 	t.Helper()
-	var record map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(logs)), &record); err != nil || record["msg"] != "service_failure" {
-		t.Fatalf("want one service_failure record: %v %q", err, logs)
+	lines := logctxtest.Lines(t, logs)
+	if len(lines) != 1 || lines[0]["msg"] != "service_failure" {
+		t.Fatalf("want one service_failure record: %s", logs)
 	}
-	return record
+	return lines[0]
 }
 
 func TestStoreServiceFailureCarriesCallerCorrelation(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	store := &S3{Client: &memoryS3{t: t, objects: map[string][]byte{}, listErr: testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "req-1"}}}
 	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop", "lambda_request_id", "lambda-req-1")
 
@@ -348,7 +335,7 @@ func TestStoreServiceFailureCarriesCallerCorrelation(t *testing.T) {
 		t.Fatal("denied listing reported success")
 	}
 
-	record := decodeServiceFailure(t, logs())
+	record := decodeServiceFailure(t, logs.Bytes())
 	for key, want := range map[string]any{"level": "ERROR", "aws_operation": "ListObjectsV2", "error_code": "AccessDenied", "run_id": "abcdefghijklmnop", "lambda_request_id": "lambda-req-1"} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
@@ -378,7 +365,7 @@ func TestExpectedFailureOnlyLowersMatchingServiceFailures(t *testing.T) {
 		{name: "unmatched denial stays error", code: "AccessDenied", status: 403, hint: slog.LevelWarn, match: serverSide, level: "ERROR"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "artifacts")
 			store := &S3{Client: &memoryS3{t: t, objects: map[string][]byte{}, listErr: testevidence.APIError{Code: tc.code, Status: tc.status, RequestID: "req-1"}}}
 			ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop")
 			if tc.match == nil {
@@ -391,7 +378,7 @@ func TestExpectedFailureOnlyLowersMatchingServiceFailures(t *testing.T) {
 				t.Fatal("failed listing reported success")
 			}
 
-			record := decodeServiceFailure(t, logs())
+			record := decodeServiceFailure(t, logs.Bytes())
 			if record["level"] != tc.level || record["run_id"] != "abcdefghijklmnop" || record["error_code"] != tc.code {
 				t.Fatalf("record = %v", record)
 			}
@@ -509,9 +496,9 @@ func TestPutObjectOverwritesOnlyLicenseStatus(t *testing.T) {
 	if len(fake.puts) != 2 {
 		t.Fatalf("rejected writes reached S3: %d puts", len(fake.puts))
 	}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	err := (&S3{Client: conflictClient{}}).PutObject(t.Context(), bucket, key, nil, contentType)
-	if record := decodeServiceFailure(t, logs()); err == nil || record["aws_operation"] != "PutObject" || record["s3_phases"] == nil {
+	if record := decodeServiceFailure(t, logs.Bytes()); err == nil || record["aws_operation"] != "PutObject" || record["s3_phases"] == nil {
 		t.Fatalf("failed write lost its transport diagnosis: err=%v record=%v", err, record)
 	}
 }
@@ -707,17 +694,17 @@ func (m *memoryS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _
 }
 
 func TestServiceFailureRetainsJoinedCauseTypesWithoutText(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	marker := errors.New("PRIVATE_DEADLINE_CAUSE")
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(marker)
 	err := ServiceFailure(ctx, "S3", "PutObject", "runs/abcdefghijklmnop/publish/0-0/result.json", fmt.Errorf("PRIVATE_SDK_TEXT: %w", context.Canceled))
-	record := decodeServiceFailure(t, logs())
+	record := decodeServiceFailure(t, logs.Bytes())
 	types, _ := record["error_types"].([]any)
 	if len(types) != 4 || types[0] != "*errors.joinError" || types[1] != "*fmt.wrapError" || types[2] != "*errors.errorString" || types[3] != "*errors.errorString" {
 		t.Fatalf("cause tree lost: %v", types)
 	}
-	if !errors.Is(err, context.Canceled) || !errors.Is(err, marker) || strings.Contains(logs(), "PRIVATE_") || strings.Contains(err.Error(), "PRIVATE_") {
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, marker) || strings.Contains(logs.String(), "PRIVATE_") || strings.Contains(err.Error(), "PRIVATE_") {
 		t.Fatalf("cause lost or text leaked: %v", err)
 	}
 }
@@ -765,7 +752,7 @@ func (s throttledAtDeadlineS3) GetObject(ctx context.Context, _ *s3.GetObjectInp
 // the context error keeps both facts on service_failure: the timeout and the
 // S3 error's code and operation.
 func TestTimedOutReadKeepsTheServiceErrorCode(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	key := "runs/abcdefghijklmnop/prepare/result.json.gz"
 	store := &S3{Client: throttledAtDeadlineS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -775,20 +762,17 @@ func TestTimedOutReadKeepsTheServiceErrorCode(t *testing.T) {
 		t.Fatalf("deadline is not reachable: %v", err)
 	}
 	var last map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(logs()), "\n") {
-		var record map[string]any
-		if json.Unmarshal([]byte(line), &record) == nil && record["msg"] == "service_failure" {
-			last = record
-		}
+	for _, record := range logctxtest.Records(t, logs.Bytes(), "service_failure") {
+		last = record
 	}
 	if last == nil || last["transport"] != "timeout" || last["error_code"] != "SlowDown" || last["aws_operation"] != "GetObject" || last["aws_service"] != "S3" {
-		t.Fatalf("timed-out read lost a fact: %s", logs())
+		t.Fatalf("timed-out read lost a fact: %s", logs.String())
 	}
 	if d, ok := ServiceDetails(err); !ok || d.Transport != "timeout" || d.Code != "SlowDown" {
 		t.Fatalf("stored diagnosis = %+v %v", d, ok)
 	}
-	if strings.Contains(logs(), "PRIVATE") {
-		t.Fatalf("S3 text leaked: %s", logs())
+	if strings.Contains(logs.String(), "PRIVATE") {
+		t.Fatalf("S3 text leaked: %s", logs.String())
 	}
 }
 

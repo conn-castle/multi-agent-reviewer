@@ -97,7 +97,7 @@ func TestReporterLogsSafeCheckTimingWithoutWritingObjects(t *testing.T) {
 		types.HistoryEvent{Id: 3, Type: types.HistoryEventTypeTaskSubmitted, TaskSubmittedEventDetails: &types.TaskSubmittedEventDetails{Output: aws.String(`{"MAR_ECS_COMPLETION_TOKEN":"PRIVATE_COMPLETION_TOKEN"}`)}},
 		types.HistoryEvent{Id: 4, Type: types.HistoryEventTypeTaskFailed, TaskFailedEventDetails: &types.TaskFailedEventDetails{Cause: aws.String(`{"MAR_ECS_COMPLETION_TOKEN":"PRIVATE_COMPLETION_TOKEN"}`)}},
 	)
-	logs := captureDebugLogs(t)
+	logs := logctxtest.Capture(t, "report")
 	h.report(t)
 	if strings.Contains(logs.String(), "secret input") || strings.Contains(logs.String(), "PRIVATE_COMPLETION_TOKEN") ||
 		!strings.Contains(logs.String(), "github_check_update") || len(s.Objects) != 0 {
@@ -562,7 +562,7 @@ func TestOperationalOutcomes(t *testing.T) {
 			h.normalized(tc.norm)
 			h.execution.description.Status = tc.status
 			h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, tc.final)}
-			logs := captureLogs(t)
+			logs := logbudgettest.Capture(t, "reviewstatus")
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
 			if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), Event{ExecutionARN: executionARN}); err != nil {
 				t.Fatal(err)
@@ -614,7 +614,7 @@ func TestFourReviewerCompletedReportLogBudget(t *testing.T) {
 	h.normalized("success")
 	h.execution.description.Status = types.ExecutionStatusSucceeded
 	h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, types.HistoryEventTypeTaskSucceeded)}
-	logs := captureLogs(t)
+	logs := logbudgettest.Capture(t, "reviewstatus")
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
 	if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), Event{ExecutionARN: executionARN}); err != nil {
 		t.Fatal(err)
@@ -1054,7 +1054,7 @@ func TestRejectedResumeCanaryTargetOpensNoCheck(t *testing.T) {
 	h.execution.description.Input = aws.String(string(raw))
 	h.execution.description.Status = types.ExecutionStatusFailed
 	h.execution.description.Error = aws.String("resume_canary_target_rejected")
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
 	if err != nil {
 		t.Fatal(err)
@@ -1065,7 +1065,7 @@ func TestRejectedResumeCanaryTargetOpensNoCheck(t *testing.T) {
 	if h.requests != 0 || len(h.checks) != 0 {
 		t.Fatalf("requests=%d checks=%d", h.requests, len(h.checks))
 	}
-	rejected := oneRecord(t, logs, "review_report_canary_target_rejected")
+	rejected := logctxtest.OnlyRecord(t, logs.Bytes(), "review_report_canary_target_rejected")
 	if rejected["level"] != "INFO" || rejected["execution_arn"] != executionARN {
 		t.Fatalf("rejection record = %v", rejected)
 	}
@@ -1083,12 +1083,12 @@ func TestRejectedResumeCanaryTargetLogsItsJoinDecision(t *testing.T) {
 	h := newHarness(t)
 	h.execution.description.Status = types.ExecutionStatusFailed
 	h.execution.description.Error = aws.String("resume_canary_target_rejected")
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Join: &JoinObservation{Decision: "blocked"}})
 	if err != nil || result.Status != "ignored" {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
-	join := oneRecord(t, logs, "review_join_unretained")
+	join := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join_unretained")
 	if join["level"] != "INFO" || join["execution_arn"] != executionARN || join["decision"] != "blocked" || join["reason"] != "canary_target_rejected" {
 		t.Fatalf("join record = %v", join)
 	}
@@ -1220,7 +1220,7 @@ func TestInvalidCompletionRecordIsAnExplicitStageFailure(t *testing.T) {
 	h.prepared()
 	h.provider(0, "success")
 	h.objects[manifests.ReviewResultPath("claude", "claude", h.input.Providers[1].ProviderAttemptID)] = []byte(`{"unexpected":"private text must not appear in the Check"}`)
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	// The workflow's own failure report runs before the execution ends: it
 	// shows the record but does not log it.
 	if err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN, Failed: true}); err != nil {
@@ -1237,7 +1237,7 @@ func TestInvalidCompletionRecordIsAnExplicitStageFailure(t *testing.T) {
 	}
 	// Codex's normalization, which the failed execution never recorded, is not
 	// lost evidence: only the invalid record is logged.
-	if record := oneRecord(t, logs, "review_evidence_unavailable"); record["level"] != "ERROR" || record["evidence"] != "review" ||
+	if record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_evidence_unavailable"); record["level"] != "ERROR" || record["evidence"] != "review" ||
 		record["classification"] != "invalid_manifest" || record["reviewer_id"] != h.input.Providers[1].ReviewerKey() {
 		t.Fatalf("evidence record = %v", record)
 	}
@@ -1250,7 +1250,7 @@ func TestStoppedExecutionLogsNoEvidenceLoss(t *testing.T) {
 	h.prepared()
 	h.execution.history = []types.HistoryEvent{entered(1, "CodexReview1"), entered(2, "ClaudeReview1")}
 	h.execution.description.Status = types.ExecutionStatusAborted
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	c := h.report(t)
 	if c.Conclusion != "cancelled" || !strings.Contains(c.Output.Summary, "The workflow was stopped.") || !strings.Contains(c.Output.Summary, "stopped without saving a result") {
 		t.Fatalf("check=%+v", c)
@@ -1452,7 +1452,7 @@ func TestReportCompletionCarriesObservedExecution(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
 			h.execution.description.Status = tc.executionStatus
-			logs := captureLogs(t)
+			logs := logbudgettest.Capture(t, "reviewstatus")
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
 			var result Result
 			raw, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), Event{ExecutionARN: executionARN, Failed: tc.failed})
@@ -1462,7 +1462,7 @@ func TestReportCompletionCarriesObservedExecution(t *testing.T) {
 			if err != nil || result.Status != tc.wantStatus {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
-			line := oneRecord(t, logs, "github_check_receipt")
+			line := logctxtest.OnlyRecord(t, logs.Bytes(), "github_check_receipt")
 			for field, want := range map[string]any{"level": "INFO", "run_id": runID, "status": result.Status,
 				"execution_arn": executionARN, "lambda_request_id": logbudget.RequestID} {
 				if line[field] != want {
@@ -1483,7 +1483,7 @@ func TestReportCompletionCarriesObservedExecution(t *testing.T) {
 	}
 	t.Run("rejected before execution observation", func(t *testing.T) {
 		h := newHarness(t)
-		logs := captureLogs(t)
+		logs := logbudgettest.Capture(t, "reviewstatus")
 		if _, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: "outside-configured-workflow", Failed: true}); reviewer.Classify(err) != reviewer.InvalidRequest {
 			t.Fatalf("error=%v", err)
 		}
@@ -1499,12 +1499,12 @@ func TestSupersededReportCompletionCarriesBothExecutions(t *testing.T) {
 	h.r.Recovery = func(context.Context, string) (reviewprogress.Recovery, error) {
 		return reviewprogress.Recovery{Execution: latest, Generation: 2}, nil
 	}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	result, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Failed: true})
 	if err != nil || result.Status != "superseded" || result.RunID != runID || h.requests != 0 || len(h.checks) != 0 {
 		t.Fatalf("stale report: result=%+v requests=%d checks=%+v err=%v", result, h.requests, h.checks, err)
 	}
-	line := oneRecord(t, logs, "github_check_receipt")
+	line := logctxtest.OnlyRecord(t, logs.Bytes(), "github_check_receipt")
 	if line["level"] != "INFO" || line["outcome"] != "skipped" || line["reason"] != "execution_superseded" ||
 		line["execution_arn"] != executionARN || line["latest_execution_arn"] != latest {
 		t.Fatalf("superseded receipt=%v", line)
@@ -1534,7 +1534,7 @@ func TestStatusArtifactReadFactsAreLogged(t *testing.T) {
 				}
 				return read(ctx, name)
 			}
-			logs := captureDebugLogs(t)
+			logs := logctxtest.Capture(t, "report")
 			if _, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN}); (err != nil) != (tc.readErr != nil || tc.body != nil && len(tc.body) == 0) {
 				t.Fatalf("unexpected report error: %v", err)
 			}
@@ -1569,7 +1569,7 @@ func TestStatusArtifactReadFactsAreLogged(t *testing.T) {
 				t.Fatalf("read facts=%+v", events)
 			}
 			if tc.readErr != nil && tc.body != nil {
-				line := oneRecord(t, logs, "review_report_artifact")
+				line := logctxtest.OnlyRecord(t, logs.Bytes(), "review_report_artifact")
 				if line["level"] != "WARN" || line["key"] != key || line["present"] != true || line["read_failed"] != true {
 					t.Fatalf("lost exceptional read details: %v", line)
 				}
@@ -1588,12 +1588,12 @@ func TestInvalidConsolidationRecordIsAnExplicitStageFailure(t *testing.T) {
 	h.prepared()
 	h.objects[manifests.ConsolidateResultPath(normID)] = []byte(`{"unexpected":"private text must not appear in the Check"}`)
 	h.execution.description.Status = types.ExecutionStatusFailed
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	c := h.report(t)
 	if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "- **Consolidate:** the saved result is damaged") || strings.Contains(c.Output.Summary, "private text") {
 		t.Fatalf("check=%+v", c)
 	}
-	if record := oneRecord(t, logs, "review_evidence_unavailable"); record["level"] != "ERROR" || record["evidence"] != "normalization" || record["classification"] != "invalid_manifest" {
+	if record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_evidence_unavailable"); record["level"] != "ERROR" || record["evidence"] != "normalization" || record["classification"] != "invalid_manifest" {
 		t.Fatalf("evidence record = %v", record)
 	}
 }

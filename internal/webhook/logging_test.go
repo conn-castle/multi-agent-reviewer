@@ -1,7 +1,6 @@
 package webhook
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -21,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestEveryWebhookExitRecordsOneCorrelatedDecision(t *testing.T) {
@@ -72,10 +72,10 @@ func TestEveryWebhookExitRecordsOneCorrelatedDecision(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var logs bytes.Buffer
+			logs := logctxtest.Capture(t, "webhook")
 			starter := &fakeLifecycle{}
 			h := testHandler(starter)
-			h.Logger = logctx.New(&logs, "webhook")
+			h.Logger = slog.Default()
 			r := signedRequest("opened")
 			tc.mutate(&h, &r, starter)
 			r.RequestContext.RequestID = "http-request"
@@ -127,15 +127,15 @@ func TestWebhookIdentityRejectionsHaveDistinctStableCodes(t *testing.T) {
 		{"delivery", "delivery_identity_invalid", "INFO", func(_ *Handler, r *events.LambdaFunctionURLRequest) { delete(r.Headers, "x-github-delivery") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var logs bytes.Buffer
+			logs := logctxtest.Capture(t, "webhook")
 			h := testHandler(&fakeLifecycle{})
-			h.Logger = logctx.New(&logs, "webhook")
+			h.Logger = slog.Default()
 			r := signedRequest("opened")
 			tc.mutate(&h, &r)
 			if _, err := h.Handle(context.Background(), r); err != nil {
 				t.Fatal(err)
 			}
-			decision := lastRecord(t, &logs, "webhook_decision")
+			decision := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision")
 			if decision["code"] != tc.code || decision["decision"] != "rejected" || decision["level"] != tc.level {
 				t.Fatalf("decision = %v", decision)
 			}
@@ -144,19 +144,15 @@ func TestWebhookIdentityRejectionsHaveDistinctStableCodes(t *testing.T) {
 }
 
 func TestAcceptedWebhookLogsSelectedPhasesAndDecision(t *testing.T) {
-	var logs bytes.Buffer
+	logs := logbudgettest.Capture(t, "webhook")
 	h := testHandler(&fakeLifecycle{})
-	h.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	h.Logger = slog.Default()
 	out, err := h.Handle(context.Background(), signedRequest("opened"))
 	if err != nil || out.StatusCode != 202 {
 		t.Fatalf("response=%+v err=%v", out, err)
 	}
 	starts, completions := map[string]int{}, map[string]int{}
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatal(err)
-		}
+	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
 		name, _ := record["operation"].(string)
 		switch record["msg"] {
 		case "webhook_operation_started":
@@ -164,7 +160,7 @@ func TestAcceptedWebhookLogsSelectedPhasesAndDecision(t *testing.T) {
 		case "webhook_operation_completed":
 			completions[name]++
 			if record["success"] != true || record["duration_ms"] == nil {
-				t.Fatalf("invalid completion: %s", line)
+				t.Fatalf("invalid completion: %v", record)
 			}
 		}
 	}
@@ -174,17 +170,18 @@ func TestAcceptedWebhookLogsSelectedPhasesAndDecision(t *testing.T) {
 		}
 	}
 	if len(completions) != 0 || len(starts) != 1 || !strings.Contains(logs.String(), `"msg":"webhook_decision"`) {
-		t.Fatalf("unexpected healthy webhook log: %s", &logs)
+		t.Fatalf("unexpected healthy webhook log: %s", logs)
 	}
 }
 
 func TestWebhookLogsOperationBeforeDependencyReturns(t *testing.T) {
-	var logs bytes.Buffer
+	logs := logctxtest.Capture(t, "webhook")
 	h := testHandler(&fakeLifecycle{})
-	h.Logger = logctx.New(&logs, "webhook")
+	h.Logger = slog.Default()
 	h.Secret = func(context.Context) ([]byte, error) {
 		// Observe while the dependency is running, before any terminal log exists.
-		if !strings.Contains(logs.String(), `"msg":"webhook_operation_started"`) || !strings.Contains(logs.String(), `"operation":"load_webhook_secret"`) || strings.Contains(logs.String(), `"msg":"webhook_decision"`) {
+		start := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_operation_started")
+		if start["level"] != "INFO" || start["operation"] != "load_webhook_secret" || len(logctxtest.Records(t, logs.Bytes(), "webhook_decision")) != 0 {
 			t.Fatalf("in-flight operation is not observable: %s", logs.String())
 		}
 		return nil, context.DeadlineExceeded
@@ -194,59 +191,19 @@ func TestWebhookLogsOperationBeforeDependencyReturns(t *testing.T) {
 	if err != nil || out.StatusCode != 503 {
 		t.Fatalf("response=%+v err=%v", out, err)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatal(err)
-		}
+	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
 		if record["lambda_request_id"] != "invocation-123" {
-			t.Fatalf("missing invocation correlation: %s", line)
-		}
-		if record["msg"] == "webhook_operation_completed" && (record["success"] != false || record["duration_ms"] == nil) {
-			t.Fatalf("missing operation outcome: %s", line)
-		}
-		if record["msg"] == "webhook_decision" && record["deadline_exceeded"] != true {
-			t.Fatalf("missing timeout diagnosis: %s", line)
+			t.Fatalf("missing invocation correlation: %v", record)
 		}
 	}
-}
-
-func logRecords(t *testing.T, logs *bytes.Buffer) []map[string]any {
-	t.Helper()
-	var records []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("invalid log line %q: %v", line, err)
-		}
-		records = append(records, record)
+	completed := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_operation_completed")
+	if completed["level"] != "DEBUG" || completed["success"] != false || completed["duration_ms"] == nil {
+		t.Fatalf("missing operation outcome: %v", completed)
 	}
-	return records
-}
-
-func lastRecord(t *testing.T, logs *bytes.Buffer, msg string) map[string]any {
-	t.Helper()
-	var found map[string]any
-	for _, record := range logRecords(t, logs) {
-		if record["msg"] == msg {
-			found = record
-		}
+	decision := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision")
+	if decision["deadline_exceeded"] != true || decision["level"] != "ERROR" {
+		t.Fatalf("missing timeout diagnosis: %v", decision)
 	}
-	if found == nil {
-		t.Fatalf("no %s record in %s", msg, logs.String())
-	}
-	return found
-}
-
-// productionLogs installs the production logger as the default, as
-// cmd/webhook does, so records from shared code are captured too.
-func productionLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "webhook"))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logs
 }
 
 func signedBody(body, signature string) events.LambdaFunctionURLRequest {
@@ -282,14 +239,14 @@ func TestRejectionDecisionsNameTheFailedCheck(t *testing.T) {
 		{"repository id", "repository_id_invalid", "invalid pull request", "", "INFO", 400, signedBody(event("open", 79, 0), signature(event("open", 79, 0)))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var logs bytes.Buffer
+			logs := logctxtest.Capture(t, "webhook")
 			h := testHandler(&fakeLifecycle{})
-			h.Logger = logctx.New(&logs, "webhook")
+			h.Logger = slog.Default()
 			out, err := h.Handle(context.Background(), tc.request)
 			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason {
 				t.Fatalf("response=%+v err=%v", out, err)
 			}
-			decision := lastRecord(t, &logs, "webhook_decision")
+			decision := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision")
 			if decision["level"] != tc.level || decision["decision"] != "rejected" || decision["reason"] != tc.reason || decision["code"] != tc.code {
 				t.Fatalf("decision = %v", decision)
 			}
@@ -334,7 +291,7 @@ func TestPreviouslyUnexecutedDeliveryExits(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := productionLogs(t)
+			logs := logctxtest.Capture(t, "webhook")
 			starter := &fakeLifecycle{}
 			h := testHandler(starter)
 			resumes := 0
@@ -345,7 +302,7 @@ func TestPreviouslyUnexecutedDeliveryExits(t *testing.T) {
 			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason || starter.writes != 0 || resumes != 0 {
 				t.Fatalf("response=%+v err=%v intent_writes=%d resumes=%d", out, err, starter.writes, resumes)
 			}
-			decision := lastRecord(t, logs, "webhook_decision")
+			decision := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision")
 			if decision["decision"] != tc.decision || decision["reason"] != tc.reason || decision[tc.key] != tc.value {
 				t.Fatalf("decision = %v", decision)
 			}
@@ -356,27 +313,21 @@ func TestPreviouslyUnexecutedDeliveryExits(t *testing.T) {
 	}
 }
 
-type webhookServiceError struct{ requestID string }
-
-func (e webhookServiceError) Error() string            { return "service failure" }
-func (e webhookServiceError) ServiceRequestID() string { return e.requestID }
-func (e webhookServiceError) HTTPStatusCode() int      { return 429 }
-
 func TestDecisionServiceIdentityIsScreened(t *testing.T) {
 	for _, id := range []string{"request-1", "unsafe request\n"} {
 		t.Run(id, func(t *testing.T) {
-			logs := productionLogs(t)
+			logs := logctxtest.Capture(t, "webhook")
 			starter := &fakeLifecycle{}
 			h := testHandler(starter)
 			h.Secret = func(context.Context) ([]byte, error) {
-				return nil, fmt.Errorf("secret loading: %w", webhookServiceError{requestID: id})
+				return nil, fmt.Errorf("secret loading: %w", testevidence.APIError{Status: 429, RequestID: id})
 			}
 			out, err := h.Handle(context.Background(), signedRequest("opened"))
 			reason := "webhook authentication unavailable; redeliver from GitHub after resolving configuration"
 			if err != nil || out.StatusCode != 503 || out.Body != reason || starter.writes != 0 {
 				t.Fatalf("response=%+v err=%v intent_writes=%d", out, err, starter.writes)
 			}
-			decision := lastRecord(t, logs, "webhook_decision")
+			decision := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision")
 			if decision["decision"] != "failed" || decision["reason"] != reason || decision["service_http_status"] != float64(429) || decision["response_status"] != float64(out.StatusCode) {
 				t.Fatalf("decision = %v", decision)
 			}
@@ -403,7 +354,7 @@ func TestDecisionLogsOnlyValidEventSHAs(t *testing.T) {
 		{"both invalid", "short", strings.Repeat("z", 40), false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := productionLogs(t)
+			logs := logctxtest.Capture(t, "webhook")
 			starter := &fakeLifecycle{}
 			h := testHandler(starter)
 			body := fmt.Sprintf(`{"action":"edited","number":79,"installation":{"id":123},"repository":{"id":42,"full_name":"acme/widget"},"pull_request":{"state":"open","head":{"sha":%q},"base":{"sha":%q}}}`, tc.head, tc.base)
@@ -411,7 +362,7 @@ func TestDecisionLogsOnlyValidEventSHAs(t *testing.T) {
 			if err != nil || out.StatusCode != 200 || out.Body != "action ignored" || starter.writes != 0 {
 				t.Fatalf("response=%+v err=%v intent_writes=%d", out, err, starter.writes)
 			}
-			decision := lastRecord(t, logs, "webhook_decision")
+			decision := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision")
 			if decision["decision"] != "ignored" || decision["reason"] != "action ignored" {
 				t.Fatalf("decision = %v", decision)
 			}
@@ -444,7 +395,7 @@ func TestReviewDeliveryLogBudget(t *testing.T) {
 		if err != nil || out.StatusCode != status || starter.writes != starts {
 			t.Fatalf("%s: response=%+v err=%v starts=%d", unit, out, err, starter.writes)
 		}
-		if got := lastRecord(t, logs, "webhook_decision"); got["decision"] != decision {
+		if got := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision"); got["decision"] != decision {
 			t.Fatalf("%s: decision = %v", unit, got)
 		}
 		logbudgettest.Check(t, unit, logs.Bytes())
@@ -460,7 +411,7 @@ func TestFailedIntentWriteLogsCorrelatedRejection(t *testing.T) {
 		{"unscreened code", "bad code\n<x>", "unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := productionLogs(t)
+			logs := logctxtest.Capture(t, "webhook")
 			const message = "private service text"
 			db := &fakeLifecycle{writeErr: &smithy.GenericAPIError{Code: tc.code, Message: message}}
 			h := testHandler(db)
@@ -472,7 +423,7 @@ func TestFailedIntentWriteLogsCorrelatedRejection(t *testing.T) {
 			if err != nil || out.StatusCode != 503 {
 				t.Fatalf("response=%+v err=%v", out, err)
 			}
-			decision := lastRecord(t, logs, "webhook_decision")
+			decision := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision")
 			if decision["decision"] != "failed" || decision["operation"] != "save_waiting_request" ||
 				decision["delivery_id"] != "delivery-1" || decision["error_code"] != tc.want ||
 				strings.Contains(logs.String(), message) || tc.want == "unavailable" &&

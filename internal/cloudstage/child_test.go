@@ -182,44 +182,26 @@ func TestPrepareNativeRuntimeHandsOffNestedAdapterDirectories(t *testing.T) {
 	}
 }
 
-func TestStageReviewerConfigRejectsInaccessibleSharedAuth(t *testing.T) {
-	root := t.TempDir()
-	parent := filepath.Join(root, "open")
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	mount := filepath.Join(parent, "auth")
-	if err := os.MkdirAll(mount, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	prev := durableAuthMount
-	durableAuthMount = mount
-	t.Cleanup(func() { durableAuthMount = prev })
-	_, err := StageReviewerConfig(reviewer.Codex)
-	if err == nil {
-		t.Fatal("inaccessible shared auth was accepted")
-	}
-}
-
-func TestStageReviewerConfigRejectsNonRootOwner(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can own the required parent")
-	}
-	root := t.TempDir()
-	parent := filepath.Join(root, "mar")
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	mount := filepath.Join(parent, "auth")
-	if err := os.MkdirAll(mount, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	prev := durableAuthMount
-	durableAuthMount = mount
-	t.Cleanup(func() { durableAuthMount = prev })
-	_, err := StageReviewerConfig(reviewer.Codex)
-	if err == nil {
-		t.Fatal("non-root durable parent was accepted")
+func TestStageReviewerConfigRejectsUnsafeSharedAuth(t *testing.T) {
+	for _, tc := range []struct{ name, parent string }{
+		{"inaccessible shared auth", "open"},
+		{"non-root owner", "mar"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.parent == "mar" && os.Geteuid() == 0 {
+				t.Skip("root can own the required parent")
+			}
+			mount := filepath.Join(t.TempDir(), tc.parent, "auth")
+			if err := os.MkdirAll(mount, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			prev := durableAuthMount
+			durableAuthMount = mount
+			t.Cleanup(func() { durableAuthMount = prev })
+			if _, err := StageReviewerConfig(reviewer.Codex); err == nil {
+				t.Fatalf("accepted %s", tc.name)
+			}
+		})
 	}
 }
 

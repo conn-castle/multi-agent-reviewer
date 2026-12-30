@@ -21,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -158,7 +159,7 @@ func TestHostedReviewCommitsVerifiedNativeOutput(t *testing.T) {
 	if size == 0 || size != m.NativeOutput.SizeBytes || sum != m.NativeOutput.SHA256 {
 		t.Fatalf("native output %d/%s does not match its manifest identity", size, sum)
 	}
-	for _, record := range decodeLogRecords(t, logs.Bytes()) {
+	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
 		if record["msg"] == "review_completion" || record["msg"] == "stage_timing" {
 			t.Fatalf("healthy review summary: %v", record)
 		}
@@ -182,7 +183,7 @@ func (mutatingRunner) Run(ctx context.Context, spec reviewer.ProcessSpec) (revie
 
 func TestHostedReviewRejectsCheckoutMutation(t *testing.T) {
 	store, raw, host := hostedReviewRun(t, mutatingRunner{})
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	out, err := Review(context.Background(), raw, host)
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.InvalidOutput) || out.Phase != "checkout" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
@@ -192,7 +193,7 @@ func TestHostedReviewRejectsCheckoutMutation(t *testing.T) {
 	if m.Outcome != "failed" || m.CheckoutIntegrity == "clean" || m.NativeOutput != nil || len(result.NativeOutput) != 0 {
 		t.Fatalf("manifest=%+v", m)
 	}
-	record := onlyRecord(t, records(), "review_completion")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "review_completion")
 	if record["level"] != "WARN" || record["classification"] != "invalid_output" || record["phase"] != "checkout" {
 		t.Fatalf("review_completion=%v", record)
 	}

@@ -3,7 +3,6 @@ package artifacts
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -16,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
@@ -222,7 +222,7 @@ func TestUploadEndingWithCallerBudgetKeepsServiceDiagnosis(t *testing.T) {
 // resolved by the exact-key probe, so normal recovery never reads the absent
 // object and never logs its 403 as an ERROR service_failure.
 func TestAmbiguousUploadProbesBeforeReadingAbsentObject(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: "conditioned-transient"}
 	body := []byte("abcdef")
 	size, sum := HashBytes(body)
@@ -233,11 +233,7 @@ func TestAmbiguousUploadProbesBeforeReadingAbsentObject(t *testing.T) {
 	if c.putsAttempted != 2 || c.gets != 0 || !bytes.Equal(c.objects[key], body) {
 		t.Fatalf("puts=%d gets=%d", c.putsAttempted, c.gets)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(logs()), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("log line is not JSON: %q", line)
-		}
+	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
 		if record["msg"] == "service_failure" && record["aws_operation"] == "GetObject" {
 			t.Fatalf("recovery read the absent object: %v", record)
 		}
@@ -250,7 +246,7 @@ func TestAmbiguousUploadProbesBeforeReadingAbsentObject(t *testing.T) {
 // A retried storage failure names its object: operation_failed and
 // operation_recovered carry the key as a field, and each record holds it once.
 func TestRetriedStorageFailureNamesTheObjectKey(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: "conditioned-transient"}
 	body := []byte("abcdef")
 	size, sum := HashBytes(body)
@@ -259,11 +255,9 @@ func TestRetriedStorageFailureNamesTheObjectKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen := map[string]bool{}
-	for _, line := range strings.Split(strings.TrimSpace(logs()), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("log line is not JSON: %q", line)
-		}
+	lines := strings.Split(logs.String(), "\n")
+	for i, record := range logctxtest.Lines(t, logs.Bytes()) {
+		line := lines[i]
 		msg, _ := record["msg"].(string)
 		if msg != "operation_failed" && msg != "operation_recovered" && msg != "service_failure" {
 			continue
@@ -274,23 +268,16 @@ func TestRetriedStorageFailureNamesTheObjectKey(t *testing.T) {
 		}
 	}
 	if !seen["operation_failed"] || !seen["operation_recovered"] || !seen["service_failure"] {
-		t.Fatalf("records = %v, logs:\n%s", seen, logs())
+		t.Fatalf("records = %v, logs:\n%s", seen, logs.String())
 	}
 }
 
 // serviceFailureLevels returns the level and expected_failure flag of each
 // service_failure record, in order.
-func serviceFailureLevels(t *testing.T, logs string) []string {
+func serviceFailureLevels(t *testing.T, logs []byte) []string {
 	t.Helper()
 	var got []string
-	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("log line is not JSON: %q", line)
-		}
-		if record["msg"] != "service_failure" {
-			continue
-		}
+	for _, record := range logctxtest.Records(t, logs, "service_failure") {
 		level, _ := record["level"].(string)
 		if expected, _ := record["expected_failure"].(bool); expected {
 			level += " expected"
@@ -325,7 +312,7 @@ func TestRetriedAttemptsLogServiceFailuresAtTheirRetryLevel(t *testing.T) {
 			want: []string{"WARN expected"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "artifacts")
 			c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: tc.mode}
 			body := []byte("abcdef")
 			size, sum := HashBytes(body)
@@ -334,26 +321,26 @@ func TestRetriedAttemptsLogServiceFailuresAtTheirRetryLevel(t *testing.T) {
 				ctx = tc.hint(ctx)
 			}
 			_ = PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/publish/0-0/result.json", bytes.NewReader(body), size, sum, "text/plain")
-			if got := serviceFailureLevels(t, logs()); strings.Join(got, ",") != strings.Join(tc.want, ",") {
-				t.Fatalf("service_failure levels = %v, want %v\n%s", got, tc.want, logs())
+			if got := serviceFailureLevels(t, logs.Bytes()); strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("service_failure levels = %v, want %v\n%s", got, tc.want, logs.String())
 			}
 		})
 	}
 }
 
 func TestRecoveredReadsLogInterruptedAttemptsAtDebug(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	key := "runs/abcdefghijklmnop/prepare/result.json.gz"
 	body := []byte(`{"hello":"world"}`)
 	c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{key: body}}, mode: "broken-download"}
 	if _, _, err := (&S3{Client: c}).GetExact(context.Background(), "mar-test", key, io.Discard, 1024); err != nil {
 		t.Fatal(err)
 	}
-	if got := serviceFailureLevels(t, logs()); len(got) != 1 || got[0] != "DEBUG expected" {
-		t.Fatalf("GetExact service_failure levels = %v\n%s", got, logs())
+	if got := serviceFailureLevels(t, logs.Bytes()); len(got) != 1 || got[0] != "DEBUG expected" {
+		t.Fatalf("GetExact service_failure levels = %v\n%s", got, logs.String())
 	}
 
-	logs = captureLogs(t)
+	logs = logctxtest.Capture(t, "artifacts")
 	c = &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{key: body}}, mode: "broken-always"}
 	size, sum := HashBytes(body)
 	file, err := os.Create(filepath.Join(t.TempDir(), "output"))
@@ -364,7 +351,7 @@ func TestRecoveredReadsLogInterruptedAttemptsAtDebug(t *testing.T) {
 	if err := ReadVerified(context.Background(), &S3{Client: c}, "mar-test", key, file, size, sum); err == nil {
 		t.Fatal("interrupted download reported success")
 	}
-	if got := serviceFailureLevels(t, logs()); strings.Join(got, ",") != "DEBUG expected,DEBUG expected,ERROR" {
-		t.Fatalf("ReadVerified service_failure levels = %v\n%s", got, logs())
+	if got := serviceFailureLevels(t, logs.Bytes()); strings.Join(got, ",") != "DEBUG expected,DEBUG expected,ERROR" {
+		t.Fatalf("ReadVerified service_failure levels = %v\n%s", got, logs.String())
 	}
 }

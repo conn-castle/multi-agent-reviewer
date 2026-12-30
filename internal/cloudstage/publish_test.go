@@ -10,13 +10,11 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
-	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +24,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
@@ -141,29 +140,19 @@ func TestRequestFromExactKeysRequiresCommittedConsolidationWhenAProviderSucceede
 	}
 }
 
-type publicationReadFailure struct {
-	*memStore
-	key string
-	err error
-}
-
-func (s publicationReadFailure) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if key == s.key {
-		return 0, "", s.err
-	}
-	return s.memStore.GetExact(ctx, bucket, key, dest, max)
-}
 func TestPublicationArtifactFailureRetainsServiceCauseAndIdentity(t *testing.T) {
 	store, req := consolidationPublish(t)
 	for _, path := range []string{req.ProviderAttempts[0].Attempt.Path, req.ConsolidationAttempt.Path} {
 		t.Run(path, func(t *testing.T) {
 			key := "runs/" + req.RunID + "/" + path
 			cause := artifacts.ServiceFailure(context.Background(), "S3", "GetObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"})
-			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-			defer slog.SetDefault(prior)
-			_, err := RequestFromExactKeys(telemetry.Local(context.Background(), "finalize", req.RunID), publicationReadFailure{store, key, cause}, PublishRequest{RunID: req.RunID, Bucket: req.Bucket, ConsolidationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}})
+			store.OnGetExact = func(_ context.Context, k string) error {
+				if k == key {
+					return cause
+				}
+				return nil
+			}
+			_, err := RequestFromExactKeys(telemetry.Local(context.Background(), "finalize", req.RunID), store, PublishRequest{RunID: req.RunID, Bucket: req.Bucket, ConsolidationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}})
 			if !errors.Is(err, cause) {
 				t.Fatalf("lost service cause: %v", err)
 			}
@@ -375,17 +364,14 @@ func publishTestWorkContext(t *testing.T, raw []byte, run string) context.Contex
 func TestPublishDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 	store := failedProviderPublish(t)
 	t.Setenv(postgres.DatabaseURLEnv, "postgres://mar:PRIVATE_PASSWORD@"+rejectingPostgres(t)+"/mar?sslmode=disable")
-	var logs bytes.Buffer
-	prior := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "finalize").With(logctx.TaskARN, logbudget.TaskARN))
-	defer slog.SetDefault(prior)
+	logs := logbudgettest.Capture(t, "finalize", logctx.TaskARN, logbudget.TaskARN)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 
 	out, err := Publish(publishTestWorkContext(t, raw, "abcdefghijklmnop"), raw, Host{Store: store})
 	if out.Phase != "database_connect_resume" {
 		t.Fatalf("phase=%q", out.Phase)
 	}
-	stageFailure := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "stage_failure")
+	stageFailure := logctxtest.OnlyRecord(t, logs.Bytes(), "stage_failure")
 	if stageFailure["level"] != "ERROR" || stageFailure["stage"] != nil || stageFailure["run_id"] != "abcdefghijklmnop" || stageFailure["phase"] != "database_connect_resume" || stageFailure["message"] != out.Message {
 		t.Fatalf("stage_failure=%v", stageFailure)
 	}
@@ -396,27 +382,12 @@ func TestPublishDatabaseFailureIsCorrelatedAndClassified(t *testing.T) {
 	if out.Status != StatusStageFailed || out.Message != "database connection failed (authentication_failed, SQLSTATE 28P01) after 1 attempt" {
 		t.Fatalf("outcome=%+v", out)
 	}
-	var attempt struct {
-		Level     string `json:"level"`
-		RunID     string `json:"run_id"`
-		Component string `json:"component"`
-		Attempt   int    `json:"attempt"`
-		Retry     bool   `json:"retry"`
-		ElapsedMS *int64 `json:"elapsed_ms"`
-		Reason    string `json:"reason"`
-		SQLState  string `json:"sqlstate"`
-	}
-	found := false
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var item struct {
-			Msg string `json:"msg"`
-		}
-		if json.Unmarshal(line, &item) == nil && item.Msg == "database_connect_attempt_failed" {
-			found = json.Unmarshal(line, &attempt) == nil
-		}
-	}
-	if !found || attempt.Level != "WARN" || attempt.RunID != "abcdefghijklmnop" || attempt.Component != "finalize" || attempt.Attempt != 1 || attempt.Retry || attempt.ElapsedMS == nil || attempt.Reason != "authentication_failed" || attempt.SQLState != "28P01" {
-		t.Fatalf("attempt record=%+v found=%v logs=%s", attempt, found, logs.String())
+	attempt := logctxtest.OnlyRecord(t, logs.Bytes(), "database_connect_attempt_failed")
+	elapsed, ok := attempt["elapsed_ms"].(float64)
+	if !ok || elapsed != float64(int64(elapsed)) || attempt["level"] != "WARN" || attempt["run_id"] != "abcdefghijklmnop" ||
+		attempt["component"] != "finalize" || attempt["attempt"] != float64(1) || attempt["retry"] != false ||
+		attempt["reason"] != "authentication_failed" || attempt["sqlstate"] != "28P01" {
+		t.Fatalf("attempt record=%v", attempt)
 	}
 	if strings.Contains(logs.String(), "PRIVATE_") {
 		t.Fatal("server text or credentials leaked into logs")
@@ -451,43 +422,6 @@ func TestPublicationOutcomeReportsAcceptedReviewAsPublished(t *testing.T) {
 	}
 }
 
-// probingStore has the exact-key listing probe that artifacts.S3 provides,
-// answering from the in-memory objects or failing with probeErr. reads counts
-// GetExact calls per key.
-type probingStore struct {
-	mu sync.Mutex
-	*memStore
-	probeErr        error
-	prepareProbeErr error
-	failFirstRead   string
-	reads           map[string]int
-}
-
-func (s *probingStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	if strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) && s.prepareProbeErr != nil {
-		return false, s.prepareProbeErr
-	}
-	if s.probeErr != nil && !strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
-		return false, s.probeErr
-	}
-	_, ok := s.Lookup(key)
-	return ok, nil
-}
-
-func (s *probingStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	s.mu.Lock()
-	if s.reads == nil {
-		s.reads = map[string]int{}
-	}
-	s.reads[key]++
-	fail := key == s.failFirstRead && s.reads[key] == 1
-	s.mu.Unlock()
-	if fail {
-		return 0, "", errors.New("read interrupted")
-	}
-	return s.memStore.GetExact(ctx, bucket, key, dest, max)
-}
-
 func publishRequestFor(normID string) PublishRequest {
 	return PublishRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", ConsolidationAttemptID: normID,
 		Providers: []ProviderWork{{Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001"}}}
@@ -513,15 +447,23 @@ func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mem, _ := consolidationPublish(t)
 			delete(mem.Objects, tc.remove)
-			probing := &probingStore{memStore: mem, probeErr: tc.probeErr}
-			var store artifacts.Store = probing
+			var store artifacts.Store = mem
+			mem.OnExists = func(_ context.Context, key string) error {
+				if strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
+					return nil
+				}
+				return tc.probeErr
+			}
+			mem.OnGetExact = func(_ context.Context, key string) error {
+				if !tc.noProbe && key == tc.remove {
+					t.Error("absent manifest was read after the probe")
+				}
+				return nil
+			}
 			if tc.noProbe {
 				store = &mem.Store
 			}
-			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "cloudstage"))
-			defer slog.SetDefault(prior)
+			logs := logctxtest.Capture(t, "cloudstage")
 			req, err := RequestFromExactKeys(context.Background(), store, publishRequestFor("aggregatenorm000"))
 			if tc.message == "" {
 				if err != nil || req.ConsolidationAttempt == nil || len(req.ProviderAttempts) != 1 {
@@ -544,13 +486,8 @@ func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 			if out.Message != tc.message || out.Phase != "resolve_finalization_artifacts" {
 				t.Fatalf("outcome=%+v", out)
 			}
-			if !tc.noProbe && probing.reads[tc.remove] != 0 {
-				t.Fatal("absent manifest was read after the probe")
-			}
-			for _, record := range decodeLogRecords(t, logs.Bytes()) {
-				if record["msg"] == "service_failure" {
-					t.Fatalf("absent manifest logged a service failure: %v", record)
-				}
+			if failures := logctxtest.Records(t, logs.Bytes(), "service_failure"); len(failures) != 0 {
+				t.Fatalf("absent manifest logged a service failure: %v", failures)
 			}
 		})
 	}
@@ -613,7 +550,7 @@ func TestPublishPreRunFailuresNamePhase(t *testing.T) {
 			store: func(t *testing.T) artifacts.Store {
 				mem, _ := consolidationPublish(t)
 				delete(mem.Objects, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz")
-				return &probingStore{memStore: mem}
+				return mem
 			}},
 		{name: "database secret missing", raw: valid, phase: "database_credentials", message: "database secret is not configured",
 			store: func(t *testing.T) artifacts.Store { mem := failedProviderPublish(t); return mem }},
@@ -631,10 +568,7 @@ func TestPublishPreRunFailuresNamePhase(t *testing.T) {
 			if tc.store != nil {
 				host.Store = tc.store(t)
 			}
-			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "cloudstage"))
-			defer slog.SetDefault(prior)
+			logs := logctxtest.Capture(t, "cloudstage")
 			out, err := Publish(context.Background(), []byte(tc.raw), host)
 			if err == nil || out.Status != StatusStageFailed || out.Phase != tc.phase || out.DiagnosticsIncomplete != tc.diagnosticsIncomplete {
 				t.Fatalf("outcome=%+v err=%v", out, err)
@@ -651,7 +585,7 @@ func TestPublishPreRunFailuresNamePhase(t *testing.T) {
 			if out.Message == "this step failed; check the MAR logs for details" || out.Message == "" {
 				t.Fatalf("unauthored message=%q err=%v", out.Message, err)
 			}
-			record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "stage_failure")
+			record := logctxtest.OnlyRecord(t, logs.Bytes(), "stage_failure")
 			if record["level"] != "ERROR" || record["stage"] != nil || record["run_id"] != "abcdefghijklmnop" || record["phase"] != tc.phase || record["message"] != out.Message {
 				t.Fatalf("stage_failure=%v", record)
 			}
@@ -688,10 +622,7 @@ func requireDatabase(t *testing.T) {
 func TestPublishRecordsHistoryForAllFailedRun(t *testing.T) {
 	requireDatabase(t)
 	store, runID := uniqueFailedProviderRun(t)
-	var logs bytes.Buffer
-	prior := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "cloudstage"))
-	defer slog.SetDefault(prior)
+	logs := logctxtest.Capture(t, "cloudstage")
 	raw := []byte(`{"run_id":"` + runID + `","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	observed := &publishResultStore{memStore: store}
 	out, err := Publish(context.Background(), raw, Host{Store: observed})
@@ -708,7 +639,7 @@ func TestPublishRecordsHistoryForAllFailedRun(t *testing.T) {
 		t.Fatalf("skipped result=%+v", result.TaskFacts)
 	}
 	requireResultMatchesHistory(t, result)
-	records := decodeLogRecords(t, logs.Bytes())
+	records := logctxtest.Lines(t, logs.Bytes())
 	for _, record := range records {
 		if record["msg"] == "stage_failure" || record["msg"] == "finalization_completed" {
 			t.Fatalf("successful Publish logged %v", record)
@@ -833,10 +764,7 @@ esac
 			if err := os.WriteFile(filepath.Join(gh, "gh"), []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "finalize").With(logctx.TaskARN, logbudget.TaskARN))
-			t.Cleanup(func() { slog.SetDefault(prior) })
+			logs := logbudgettest.Capture(t, "finalize", logctx.TaskARN, logbudget.TaskARN)
 			now := time.Date(2026, 11, 22, 12, 0, 0, 123456789, time.UTC)
 			finalizedAt := now.Truncate(time.Microsecond)
 			host := Host{Store: store, Mint: mintedToken, Now: func() time.Time { return now }}
@@ -853,7 +781,7 @@ esac
 			}
 			first := slices.Clone(mem.Objects[key])
 			if loseResult {
-				lost := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "publish_result_storage_failed")
+				lost := logctxtest.OnlyRecord(t, logs.Bytes(), "publish_result_storage_failed")
 				if lost["key"] != key || lost["run_id"] != runID || lost["outcome"] != "published" || lost["fixture"] != false ||
 					lost["github_review_id"] != float64(reviewID) || lost["history_run_id"] != runID {
 					t.Fatalf("result loss record=%v", lost)
@@ -944,8 +872,8 @@ esac
 		result.FinalizedAt != nil || result.GitHubReviewURL != "" || result.PublisherLogin != "" {
 		t.Fatalf("result facts=%+v", result.TaskFacts)
 	}
-	lines := decodeLogRecords(t, logs.Bytes())
-	failure := onlyRecord(t, lines, "stage_failure")
+	lines := logctxtest.Lines(t, logs.Bytes())
+	failure := logctxtest.OnlyRecord(t, logs.Bytes(), "stage_failure")
 	if failure["execution_arn"] == nil || failure["task_arn"] != logbudget.TaskARN || failure["generation"] != float64(0) {
 		t.Fatalf("expected deployed correlation on the failure record: %v", failure)
 	}
@@ -988,24 +916,18 @@ esac
 	}
 }
 
-type panickingPublishInputStore struct{ *publishResultStore }
-
-func (panickingPublishInputStore) GetVerified(context.Context, string, string, io.Writer, int64, string) error {
-	panic("synthetic hydration panic")
-}
-
 func TestPublishCompletesInputPhaseOnPanic(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	store := &publishResultStore{memStore: &memStore{}}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket",
 		"normalization_attempt_id":"aggregatenorm000","stored_input":{"size_bytes":100,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`)
-	records := captureStageLogs(t)
+	records := logbudgettest.Capture(t, "cloudstage")
 	defer func() {
 		if got := recover(); got != "synthetic hydration panic" {
 			t.Fatalf("panic=%v", got)
 		}
 		var phases []any
-		for _, record := range records() {
+		for _, record := range logctxtest.Lines(t, records.Bytes()) {
 			if record["msg"] == logctx.PublishPhaseMessage && record["operation"] == "load_publish_input" {
 				phases = append(phases, record["phase"], record["outcome"])
 			}
@@ -1014,7 +936,8 @@ func TestPublishCompletesInputPhaseOnPanic(t *testing.T) {
 			t.Fatalf("input phase logs=%v artifact writes=%v", phases, store.writes)
 		}
 	}()
-	_, _ = Publish(t.Context(), raw, Host{Store: panickingPublishInputStore{store}})
+	store.OnGetVerified = func(context.Context, string) error { panic("synthetic hydration panic") }
+	_, _ = Publish(t.Context(), raw, Host{Store: store})
 }
 
 func TestPublishCompletesPublisherReadinessOnPanic(t *testing.T) {
@@ -1031,13 +954,13 @@ func TestPublishCompletesPublisherReadinessOnPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &publishResultStore{memStore: mem}
-	records := captureStageLogs(t)
+	records := logbudgettest.Capture(t, "cloudstage")
 	defer func() {
 		if got := recover(); got != "synthetic token minting panic" {
 			t.Fatalf("panic=%v", got)
 		}
 		var phases []any
-		for _, record := range records() {
+		for _, record := range logctxtest.Lines(t, records.Bytes()) {
 			if record["msg"] == logctx.PublishPhaseMessage && record["operation"] == "prepare_publisher" {
 				phases = append(phases, record["phase"], record["outcome"])
 			}
@@ -1138,14 +1061,14 @@ func publishedFixtureRun(t *testing.T) (*memStore, string, []byte) {
 func TestPublishRecordsPublishedFixtureReview(t *testing.T) {
 	requireDatabase(t)
 	store, runID, raw := publishedFixtureRun(t)
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	observed := &publishResultStore{memStore: store}
 	host := Host{Store: observed}
 	out, err := Publish(context.Background(), raw, host)
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) || out.Publication != "skipped_fixture" || out.History != "recorded" || out.DiagnosticsIncomplete {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	for _, record := range records() {
+	for _, record := range logctxtest.Lines(t, records.Bytes()) {
 		if record["msg"] == "stage_failure" || record["msg"] == "finalization_completed" {
 			t.Fatalf("successful Publish logged %v", record)
 		}
@@ -1162,7 +1085,7 @@ func TestPublishRecordsPublishedFixtureReview(t *testing.T) {
 	if err != nil || out.Status != StatusRecorded || !out.DiagnosticsIncomplete {
 		t.Fatalf("fixture result storage failure: outcome=%+v err=%v", out, err)
 	}
-	lost := onlyRecord(t, records(), "publish_result_storage_failed")
+	lost := logctxtest.OnlyRecord(t, records.Bytes(), "publish_result_storage_failed")
 	if lost["fixture"] != true || lost["github_review_id"] != nil || lost["fixture_review_id"] != fmt.Sprint(result.GitHubReviewID) {
 		t.Fatalf("fixture result loss record=%v", lost)
 	}
@@ -1174,7 +1097,7 @@ func TestPublishRecordsPublishedFixtureReview(t *testing.T) {
 func TestPublishRefusedByLifecycleRecordsNothing(t *testing.T) {
 	requireDatabase(t)
 	store, runID, raw := publishedFixtureRun(t)
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	checks := 0
 	refuse := func(context.Context) error { checks++; return maintenance.ErrPaused }
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -1183,7 +1106,7 @@ func TestPublishRefusedByLifecycleRecordsNothing(t *testing.T) {
 	if !errors.Is(err, maintenance.ErrPaused) || checks != 1 || out.Status != StatusStageFailed || out.Phase != "lifecycle" || out.History == "recorded" || out.Publication == "published" {
 		t.Fatalf("outcome=%+v err=%v checks=%d", out, err, checks)
 	}
-	failure := onlyRecord(t, records(), "stage_failure")
+	failure := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 	if failure["level"] != "ERROR" || failure["run_id"] != runID || failure["phase"] != "lifecycle" || failure["message"] != out.Message {
 		t.Fatalf("stage_failure=%v", failure)
 	}
@@ -1202,7 +1125,7 @@ func TestPublishRefusedByLifecycleRecordsNothing(t *testing.T) {
 func TestPublishRetiredBeforeHistoryCommitRecordsNothing(t *testing.T) {
 	requireDatabase(t)
 	store, runID, raw := publishedFixtureRun(t)
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	checks := 0
 	retireAtCommit := func(context.Context) error {
 		checks++
@@ -1217,7 +1140,7 @@ func TestPublishRetiredBeforeHistoryCommitRecordsNothing(t *testing.T) {
 	if !errors.Is(err, maintenance.ErrPaused) || checks != 2 || out.Status != StatusStageFailed || out.Phase != "lifecycle" || out.Publication != "skipped_fixture" || out.History != "not_recorded" {
 		t.Fatalf("outcome=%+v err=%v checks=%d", out, err, checks)
 	}
-	if failure := onlyRecord(t, records(), "stage_failure"); failure["phase"] != "lifecycle" || failure["run_id"] != runID {
+	if failure := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure"); failure["phase"] != "lifecycle" || failure["run_id"] != runID {
 		t.Fatalf("stage_failure=%v", failure)
 	}
 	db, err := postgres.OpenWithResume(ctx, postgres.URLFromEnv(), nil)

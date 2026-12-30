@@ -334,7 +334,7 @@ func TestCheckReadStopsAtTheCallersDeadline(t *testing.T) {
 }
 
 func TestCheckReceiptsUseAcceptedGitHubFacts(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	reached := make(chan struct{})
 	finish := make(chan struct{})
 	released := false
@@ -449,7 +449,7 @@ func TestCheckReceiptScreensStatusAndRequiresSuccessfulWrite(t *testing.T) {
 		{"failed_write", http.StatusBadGateway},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "reviewstatus")
 			head := strings.Repeat("b", 40)
 			var patches atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -499,7 +499,7 @@ func TestCheckReceiptScreensStatusAndRequiresSuccessfulWrite(t *testing.T) {
 // GitHub acknowledges a supersession with its headers. Supersession must not
 // wait for a response body it does not use.
 func TestSupersessionDoesNotWaitForResponseBody(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	head := strings.Repeat("c", 40)
 	prior := CheckIdentity{ID: 53, Head: head, RunID: runID, Status: "completed", Conclusion: "failure"}
 	prior.App.ID = 17
@@ -540,7 +540,7 @@ func TestSupersessionDoesNotWaitForResponseBody(t *testing.T) {
 
 // A Check MAR rejects for its identity was not a successful write.
 func TestRejectedCheckResponseHasNoReceipt(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	head := strings.Repeat("d", 40)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {

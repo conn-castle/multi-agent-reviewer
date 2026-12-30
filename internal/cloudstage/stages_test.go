@@ -1,10 +1,8 @@
 package cloudstage
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -15,17 +13,18 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestLocalCeilingLogDoesNotClaimOriginalHour(t *testing.T) {
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), ErrLocalExecutionCeiling)
 	defer cancel()
 	logEndedDeadline(ctx, slog.LevelError)
-	record := onlyRecord(t, records(), "stage_deadline_ended_work")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_deadline_ended_work")
 	if record["deadline"] != "local_execution_ceiling" || record["level"] != "ERROR" {
 		t.Fatalf("local safety cap mislabeled: %v", record)
 	}
@@ -114,7 +113,7 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	called := false
 	store := newMemStore()
 	raw := storeAdmission(t, store.Objects, nil)
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	out, err := Prepare(context.Background(), raw, Host{Store: store, Mint: func(ctx context.Context, owner, repo string, publication bool) (string, error) {
 		called = true
 		deadline, ok := ctx.Deadline()
@@ -131,7 +130,7 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	if !called || !errors.Is(err, want) || out.Status != "prepare_failed" || out.Stage != "prepare" || out.Phase != "acquire_github_credentials" || out.Message != "this step failed; check the MAR logs for details" {
 		t.Fatalf("outcome=%+v err=%v called=%v", out, err, called)
 	}
-	if record := onlyRecord(t, records(), "stage_failure"); record["phase"] != "acquire_github_credentials" || record["message"] != "this step failed; check the MAR logs for details" {
+	if record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure"); record["phase"] != "acquire_github_credentials" || record["message"] != "this step failed; check the MAR logs for details" {
 		t.Fatalf("failure detail=%v", record)
 	}
 	if len(store.Objects) != 1 {
@@ -150,10 +149,7 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 		{name: "missing execution input", phase: "load_execution_input", storedInput: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var logs bytes.Buffer
-			previous := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-			t.Cleanup(func() { slog.SetDefault(previous) })
+			logs := captureRawStageLogs(t)
 			t.Setenv("GH_TOKEN", "")
 			t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 			if tc.badMetadata {
@@ -174,8 +170,7 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 			if tc.badMetadata && (!out.DiagnosticsIncomplete || out.Message != "task timing metadata endpoint is invalid") {
 				t.Fatalf("timing initialization failure is not specific: %+v", out)
 			}
-			lines := decodeLogRecords(t, logs.Bytes())
-			record := onlyRecord(t, lines, "stage_failure")
+			record := logctxtest.OnlyRecord(t, logs.Bytes(), "stage_failure")
 			if record["level"] != "ERROR" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != tc.phase || record["message"] == "" {
 				t.Fatalf("uncorrelated stage failure: %v", record)
 			}
@@ -184,33 +179,6 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 			}
 		})
 	}
-}
-
-type failStore struct {
-	memStore
-	err error
-}
-
-type exactFailureStore struct {
-	*memStore
-	err error
-}
-
-func (s *exactFailureStore) GetExact(context.Context, string, string, io.Writer, int64) (int64, string, error) {
-	return 0, "", s.err
-}
-func (s *exactFailureStore) ExactObjectExists(ctx context.Context, bucket, key string) (bool, error) {
-	if strings.Contains(key, "/review/") {
-		if artifacts.IsNotFound(s.err) {
-			return false, nil
-		}
-		return false, s.err
-	}
-	return s.memStore.ExactObjectExists(ctx, bucket, key)
-}
-
-func (s *failStore) PutImmutable(context.Context, string, string, io.Reader, int64, string, string) error {
-	return s.err
 }
 
 func TestCreatePrepareWorkDirIsOwnerOnlyAndPreservesCause(t *testing.T) {
@@ -274,7 +242,7 @@ func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 	body := fixtureReviewResult(t, manifest)
 	put(store, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", body)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
 	if err != nil || out.Status != StatusNoop {
 		t.Fatalf("outcome=%+v err=%v objects=%d", out, err, len(store.Objects))
@@ -282,7 +250,7 @@ func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 	// Each reviewer's own failure is a Warning because its siblings can still
 	// group. When none succeeded the review failed as a whole: this is the one
 	// Error that says so. The skip decision itself is the Info work_skipped.
-	if record := onlyRecord(t, records(), "consolidate_completion"); record["level"] != "ERROR" || record["outcome"] != "skipped" || record["committed"] != false || record["run_id"] != "abcdefghijklmnop" {
+	if record := logctxtest.OnlyRecord(t, records.Bytes(), "consolidate_completion"); record["level"] != "ERROR" || record["outcome"] != "skipped" || record["committed"] != false || record["run_id"] != "abcdefghijklmnop" {
 		t.Fatalf("normalization_completion=%v", record)
 	}
 	for key := range store.Objects {
@@ -294,10 +262,7 @@ func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 
 func TestConsolidateMissingCompletionFailsWithoutWriting(t *testing.T) {
 	useTaskWorkRoot(t)
-	var logs bytes.Buffer
-	prior := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	defer slog.SetDefault(prior)
+	logs := captureRawStageLogs(t)
 	store := newMemStore()
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
@@ -305,9 +270,9 @@ func TestConsolidateMissingCompletionFailsWithoutWriting(t *testing.T) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	if !strings.Contains(logs.String(), `"operation":"hydrate_consolidate_input"`) || strings.Contains(logs.String(), `"msg":"stage_timing"`) {
-		t.Fatalf("wrong Consolidate phases: %s", &logs)
+		t.Fatalf("wrong Consolidate phases: %s", logs)
 	}
-	record := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "consolidate_completion")
+	record := logctxtest.OnlyRecord(t, logs.Bytes(), "consolidate_completion")
 	if record["level"] != "ERROR" || record["committed"] != false || record["normalization_attempt_id"] != "aggregatenorm000" || record["classification"] == "" {
 		t.Fatalf("uncommitted normalization_completion=%v", record)
 	}
@@ -320,20 +285,29 @@ func TestConsolidatePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testi
 	useTaskWorkRoot(t)
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	for _, tc := range []struct {
-		name  string
-		store artifacts.Store
-		want  string
+		name, want string
+		api        testevidence.APIError
 	}{
-		{name: "missing", store: &exactFailureStore{memStore: newMemStore(), err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", testevidence.APIError{Code: "NoSuchKey", Status: 404, RequestID: "request-456"})}, want: "a reviewer's saved result is missing"},
-		{name: "denied", store: &exactFailureStore{memStore: newMemStore(), err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
-		{name: "corrupt", store: func() artifacts.Store {
-			s := newMemStore()
-			put(s, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", []byte("not-json"))
-			return s
-		}(), want: "MAR could not verify the reviewers' saved results"},
+		{"missing", "a reviewer's saved result is missing", testevidence.APIError{Code: "NoSuchKey", Status: 404, RequestID: "request-456"}},
+		{"denied", "code=AccessDenied http_status=403 request_id=request-456", testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"}},
+		{"corrupt", "MAR could not verify the reviewers' saved results", testevidence.APIError{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := Consolidate(context.Background(), raw, Host{Store: tc.store, Schemas: repoSchemas})
+			store := newMemStore()
+			const key = "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
+			if tc.name == "corrupt" {
+				put(store, key, []byte("not-json"))
+			} else {
+				cause := artifacts.ServiceFailure(t.Context(), "S3", "GetObject", key, tc.api)
+				store.OnGetExact = func(context.Context, string) error { return cause }
+				store.OnExists = func(_ context.Context, k string) error {
+					if k == key && !artifacts.IsNotFound(cause) {
+						return cause
+					}
+					return nil
+				}
+			}
+			out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
 			if err == nil || out.Status != "normalize_failed" || !strings.Contains(out.Message, tc.want) {
 				t.Fatalf("outcome=%+v err=%v want=%q", out, err, tc.want)
 			}

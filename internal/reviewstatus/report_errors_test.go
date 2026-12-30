@@ -64,7 +64,7 @@ func TestReportingFailuresAreClassifiedAndAuthored(t *testing.T) {
 			admitted(t, h)
 			h.provider(0, "success")
 			h.r.Progress = reviewprogress.DynamoStore{API: tc.table, Table: "progress"}
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "reviewstatus")
 			_, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
 			assertClassified(t, err, tc.class, "checkpoint", tc.message)
 			if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") || strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") {
@@ -80,7 +80,7 @@ func TestReportingFailuresAreClassifiedAndAuthored(t *testing.T) {
 		provider.Input.RunManifestSHA256 = strings.Repeat("f", 64)
 		h.putReview(provider, nativeBody("codex"), nil)
 		h.execution.description.Status = types.ExecutionStatusFailed
-		logs := captureLogs(t)
+		logs := logctxtest.Capture(t, "reviewstatus")
 		_, err := h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN})
 		assertClassified(t, err, reviewer.InvalidOutput, "report", "reviewer codex result does not match this run: the reviewer did not review the code saved for this run")
 		// The returned failure is review_status_update_failed's; it is not logged twice.
@@ -118,12 +118,12 @@ func TestReportingServiceFailuresCarryCorrelation(t *testing.T) {
 		h := newHarness(t)
 		h.prepared()
 		h.provider(0, "success")
-		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{normalizationKey("codex"): true}}
-		logs := captureLogs(t)
+		h.conditionListing(true)
+		logs := logctxtest.Capture(t, "reviewstatus")
 		if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), Event{ExecutionARN: executionARN}); err == nil {
 			t.Fatal("denied listing succeeded")
 		}
-		record := oneRecord(t, logs, "service_failure")
+		record := logctxtest.OnlyRecord(t, logs.Bytes(), "service_failure")
 		for key, want := range map[string]any{"run_id": runID, "execution_arn": executionARN, "lambda_request_id": "report-request-1", "aws_operation": "ListObjectsV2"} {
 			if record[key] != want {
 				t.Fatalf("service_failure %s = %v, want %v: %v", key, record[key], want, record)
@@ -134,12 +134,12 @@ func TestReportingServiceFailuresCarryCorrelation(t *testing.T) {
 		h := newHarness(t)
 		h.prepared()
 		h.provider(0, "success")
-		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{normalizationKey("codex"): true}}
-		logs := captureLogs(t)
+		h.conditionListing(true)
+		logs := logctxtest.Capture(t, "reviewstatus")
 		if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.ReportResult), branchEvent("codex", "codexattempt0001", nil)); err == nil {
 			t.Fatal("denied listing succeeded")
 		}
-		record := oneRecord(t, logs, "service_failure")
+		record := logctxtest.OnlyRecord(t, logs.Bytes(), "service_failure")
 		for key, want := range map[string]any{"run_id": runID, "execution_arn": executionARN, "lambda_request_id": "report-request-1", "reviewer_id": "codex",
 			"provider": "codex", "provider_attempt_id": "codexattempt0001", "normalization_attempt_id": normID} {
 			if record[key] != want {

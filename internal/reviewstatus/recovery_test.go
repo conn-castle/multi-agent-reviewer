@@ -317,7 +317,7 @@ func TestOrdinarySuccessDoesNotRequestRecoveryEligibility(t *testing.T) {
 }
 
 func TestRecoveryUsesDistinctCheckAndPreservesFailureHistory(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	const previousARN = "arn:aws:states:us-east-1:123456789012:execution:ReviewMachine49B6703C-j2EExb6HMc0p:github-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	h := newHarness(t)
 	h.prepared()

@@ -1,6 +1,7 @@
 package cloudstage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -48,7 +50,7 @@ func exitHandoff(t *testing.T, provider string) *authhandoff.Handoff {
 
 // assertNativeExit checks the returned classified error, the native_exited
 // progress record, and the ERROR task_finished record built from it.
-func assertNativeExit(t *testing.T, records func() []map[string]any, provider string, err error, exitCode int, signal, message string) {
+func assertNativeExit(t *testing.T, records *bytes.Buffer, provider string, err error, exitCode int, signal, message string) {
 	t.Helper()
 	var classified *reviewer.Error
 	if !errors.As(err, &classified) || classified.Classification != reviewer.AuthenticationRequired || classified.Phase != "auth" || classified.Message != message {
@@ -61,7 +63,7 @@ func assertNativeExit(t *testing.T, records func() []map[string]any, provider st
 	} else if classified.ExitCode == nil || *classified.ExitCode != exitCode || classified.Signal != "" {
 		t.Fatalf("exit_code=%v signal=%q", classified.ExitCode, classified.Signal)
 	}
-	exited := authEvent(records(), "native_exited")
+	exited := authEvent(logctxtest.Lines(t, records.Bytes()), "native_exited")
 	if exited == nil || exited["level"] != "DEBUG" || exited["provider"] != provider {
 		t.Fatalf("native_exited=%v", exited)
 	}
@@ -72,7 +74,7 @@ func assertNativeExit(t *testing.T, records func() []map[string]any, provider st
 		t.Fatalf("native_exited=%v", exited)
 	}
 	out, _ := finishAuthTask(context.Background(), AuthRequest{Provider: provider, AttemptID: "exitattempt00001"}, time.Now(), Outcome{}, err)
-	finished := authEvent(records(), "task_finished")
+	finished := authEvent(logctxtest.Lines(t, records.Bytes()), "task_finished")
 	if finished == nil || finished["level"] != "ERROR" || finished["classification"] != "authentication_required" || finished["message"] != message {
 		t.Fatalf("task_finished=%v", finished)
 	}
@@ -85,11 +87,10 @@ func assertNativeExit(t *testing.T, records func() []map[string]any, provider st
 }
 
 func TestDeviceLoginExitKeepsExitCodeOrSignal(t *testing.T) {
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	for _, provider := range []string{reviewer.Codex, reviewer.Grok} {
 		for _, tc := range nativeExitCases {
 			t.Run(provider+" "+tc.name, func(t *testing.T) {
-				records := captureAuthLogs(t)
+				records := logctxtest.Capture(t, "cloudstage")
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				err := runDeviceAuth(ctx, provider, writeLoginScript(t, tc.script), nil, []string{"PATH=/usr/bin:/bin"}, t.TempDir(), nil, exitHandoff(t, provider))
@@ -100,10 +101,9 @@ func TestDeviceLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 }
 
 func TestAntigravityLoginExitKeepsExitCodeOrSignal(t *testing.T) {
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	for _, tc := range nativeExitCases {
 		t.Run(tc.name, func(t *testing.T) {
-			records := captureAuthLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			root := t.TempDir()
@@ -114,10 +114,9 @@ func TestAntigravityLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 }
 
 func TestClaudeLoginExitKeepsExitCodeOrSignal(t *testing.T) {
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	for _, tc := range nativeExitCases {
 		t.Run(tc.name, func(t *testing.T) {
-			records := captureAuthLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			root := t.TempDir()
@@ -133,8 +132,7 @@ func TestClaudeLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 // A sign-in that exits cleanly before any code was submitted is its own
 // failure, distinct from a crash or a rejected code.
 func TestClaudeLoginCleanExitBeforeSubmissionIsNamed(t *testing.T) {
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	records := captureAuthLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	root := t.TempDir()
@@ -146,7 +144,7 @@ func TestClaudeLoginCleanExitBeforeSubmissionIsNamed(t *testing.T) {
 	if !errors.As(err, &classified) || classified.Classification != reviewer.AuthenticationRequired || classified.Message != "Claude sign-in ended before a code was submitted; reconnect to retry" || classified.ExitCode != nil {
 		t.Fatalf("err=%#v", err)
 	}
-	if exited := authEvent(records(), "native_exited"); exited == nil || exited["exit_code"] != float64(0) {
+	if exited := authEvent(logctxtest.Lines(t, records.Bytes()), "native_exited"); exited == nil || exited["exit_code"] != float64(0) {
 		t.Fatalf("native_exited=%v", exited)
 	}
 }

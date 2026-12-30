@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"reflect"
@@ -18,8 +17,6 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
-	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
@@ -31,17 +28,15 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
-type admissionStore struct {
-	memStore
-	conflict error
-}
-
-func (s *admissionStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
-	err := s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
-	if errors.Is(err, artifacts.ErrAlreadyExists) && s.conflict != nil {
-		return s.conflict
+func conflictingAdmissionStore() *memStore {
+	store := newMemStore()
+	store.OnPut = func(_ context.Context, key string) error {
+		if _, exists := store.Lookup(key); exists {
+			return artifacts.ErrConditionalConflict
+		}
+		return nil
 	}
-	return err
+	return store
 }
 
 type admissionProgress struct {
@@ -65,12 +60,9 @@ func admissionRequest() PrepareRequest {
 }
 
 func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logs := logctxtest.Capture(t, "cloudstage")
 	ctx := context.Background()
-	store := &admissionStore{conflict: artifacts.ErrConditionalConflict}
+	store := conflictingAdmissionStore()
 	progress := &admissionProgress{}
 	head := strings.Repeat("a", 40)
 	host := Host{Store: store, Progress: progress, Mint: func(context.Context, string, string, bool) (string, error) { return "synthetic", nil }, ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
@@ -124,10 +116,7 @@ func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
 }
 
 func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logs := logctxtest.Capture(t, "cloudstage")
 	for _, tc := range []struct {
 		reason string
 		err    error
@@ -138,7 +127,7 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 			raw, _ := json.Marshal(req)
 			checkpoint := &reviewprogress.Checkpoint{Ordinal: 3, Head: strings.Repeat("c", 40), Base: strings.Repeat("b", 40)}
 			p := &admissionProgress{err: tc.err, saved: reviewprogress.Admission{Rejection: tc.reason, RunID: req.RunID, Automatic: true, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Checkpoint: checkpoint}}
-			s := &admissionStore{conflict: artifacts.ErrConditionalConflict}
+			s := conflictingAdmissionStore()
 			h := Host{Store: s, Progress: p, Mint: func(context.Context, string, string, bool) (string, error) { return "synthetic", nil }, ResolveIdentity: func(context.Context, string, string, int) (prepare.PullIdentity, error) {
 				return prepare.PullIdentity{RepositoryID: 42, Head: p.saved.Head, Base: p.saved.Base}, nil
 			}}
@@ -167,14 +156,11 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 }
 
 func TestAdmissionFailureLogsSafeDiagnosis(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logs := logctxtest.Capture(t, "cloudstage")
 	req := admissionRequest()
 	raw, _ := json.Marshal(req)
 	want := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "SENSITIVE_RAW_SDK_MESSAGE"}
-	_, err := Admit(context.Background(), raw, Host{Store: &admissionStore{}, Mint: func(context.Context, string, string, bool) (string, error) { return "", want }})
+	_, err := Admit(context.Background(), raw, Host{Store: newMemStore(), Mint: func(context.Context, string, string, bool) (string, error) { return "", want }})
 	if !errors.Is(err, want) {
 		t.Fatal(err)
 	}
@@ -188,7 +174,7 @@ func TestAdmissionFailureLogsSafeDiagnosis(t *testing.T) {
 }
 
 func TestInvalidAdmissionInputCannotBecomeLogCorrelation(t *testing.T) {
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	req := admissionRequest()
 	req.RunID = "PRIVATE_INVALID_RUN_ID"
 	req.Repository = "PRIVATE_INVALID_REPOSITORY"
@@ -196,12 +182,12 @@ func TestInvalidAdmissionInputCannotBecomeLogCorrelation(t *testing.T) {
 	if _, err := Admit(context.Background(), raw, Host{}); err == nil {
 		t.Fatal("invalid request accepted")
 	}
-	for _, record := range records() {
+	for _, record := range logctxtest.Lines(t, records.Bytes()) {
 		if strings.Contains(fmt.Sprint(record), "PRIVATE_INVALID_") {
 			t.Fatalf("unvalidated request copied into logs: %v", record)
 		}
 	}
-	decision := onlyRecord(t, records(), "admission_decision")
+	decision := logctxtest.OnlyRecord(t, records.Bytes(), "admission_decision")
 	if decision["reason"] != "decode_input_failed" || decision["run_id"] != nil || decision["repository"] != "" {
 		t.Fatalf("invalid identity not rejected: %v", decision)
 	}
@@ -210,12 +196,9 @@ func TestInvalidAdmissionInputCannotBecomeLogCorrelation(t *testing.T) {
 func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "accepted", true: "timeout"}[fail], func(t *testing.T) {
-			var logs bytes.Buffer
-			previous := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "admission"))
-			t.Cleanup(func() { slog.SetDefault(previous) })
+			logs := logbudgettest.Capture(t, "admission")
 			raw, _ := json.Marshal(admissionRequest())
-			host := Host{Store: &admissionStore{}, Progress: &admissionProgress{}, Mint: func(context.Context, string, string, bool) (string, error) {
+			host := Host{Store: newMemStore(), Progress: &admissionProgress{}, Mint: func(context.Context, string, string, bool) (string, error) {
 				if !strings.Contains(logs.String(), `"operation":"mint_github_token"`) || strings.Contains(logs.String(), `"msg":"admission_decision"`) {
 					t.Fatalf("blocked dependency not visible: %s", logs.String())
 				}
@@ -244,7 +227,7 @@ func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 				t.Fatal("leaked token")
 			}
 			var starts, decisions int
-			for _, line := range decodeLogRecords(t, logs.Bytes()) {
+			for _, line := range logctxtest.Lines(t, logs.Bytes()) {
 				switch line["msg"] {
 				case "stage_timing", "admission_received":
 					t.Fatalf("redundant admission record: %v", line)
@@ -261,31 +244,35 @@ func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 				}
 			}
 			if starts != 1 || fail && decisions != 1 || !fail && decisions != 0 {
-				t.Fatalf("starts=%d decisions=%d: %s", starts, decisions, &logs)
+				t.Fatalf("starts=%d decisions=%d: %s", starts, decisions, logs)
 			}
 		})
 	}
 }
 
-// A GitHub failure carries an authored detail of its own; the decision still
-// writes each key once (decodeLogRecords rejects a repeated key).
-func TestAdmissionGitHubFailureWritesEachKeyOnce(t *testing.T) {
-	// The standard JSON handler writes every key it is given; the production
-	// handler would hide a repeated key by keeping the first value.
+// Keep duplicate keys visible to logctxtest. The production handler filters them.
+func captureRawStageLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	records := func() []map[string]any { return decodeLogRecords(t, logs.Bytes()) }
+	return &logs
+}
+
+// A GitHub failure carries an authored detail of its own; the decision still
+// writes each key once (logctxtest.Lines rejects a repeated key).
+func TestAdmissionGitHubFailureWritesEachKeyOnce(t *testing.T) {
+	logs := captureRawStageLogs(t)
 	raw, _ := json.Marshal(admissionRequest())
-	host := admissionHost(&admissionStore{}, &admissionProgress{})
+	host := admissionHost(newMemStore(), &admissionProgress{})
 	host.ResolveIdentity = func(context.Context, string, string, int) (prepare.PullIdentity, error) {
 		return prepare.PullIdentity{}, githubcli.HTTPFailure("GET", "repos/acme/widget/pulls/7", 502, nil, []byte(`{"message":"Server Error"}`), nil)
 	}
 	if _, err := Admit(context.Background(), raw, host); err == nil {
 		t.Fatal("GitHub failure admitted the review")
 	}
-	record := onlyRecord(t, records(), "admission_decision")
+	record := logctxtest.OnlyRecord(t, logs.Bytes(), "admission_decision")
 	if record["operation"] != "resolve_pull_request" || record["detail"] == nil || record["detail"] == "" || record["github_failure"] == nil {
 		t.Fatalf("admission failure record = %v", record)
 	}
@@ -295,32 +282,11 @@ func TestAdmissionFailureDoesNotInventHandoff(t *testing.T) {
 	want := errors.New("GitHub unavailable")
 	req := admissionRequest()
 	raw, _ := json.Marshal(req)
-	s := &admissionStore{}
+	s := newMemStore()
 	_, err := Admit(context.Background(), raw, Host{Store: s, Mint: func(context.Context, string, string, bool) (string, error) { return "", want }})
 	if !errors.Is(err, want) || len(s.Objects) != 0 {
 		t.Fatal(err, s.Objects)
 	}
-}
-
-// integrityStore reads like the production S3 store: a retained object with
-// different bytes is a MAR-authored ErrIntegrity failure, and an absent object
-// is a not-found service failure, never an integrity failure.
-type integrityStore struct {
-	admissionStore
-}
-
-func (s *integrityStore) GetVerified(ctx context.Context, _, key string, dest io.Writer, size int64, sum string) error {
-	data, ok := s.Lookup(key)
-	if !ok {
-		return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, testevidence.APIError{Code: "NoSuchKey", Status: 404, RequestID: "request-456"})
-	}
-	if _, err := dest.Write(data); err != nil {
-		return err
-	}
-	if gotSize, gotSum := artifacts.HashBytes(data); gotSize != size || gotSum != sum {
-		return failure.Wrap("S3 object "+key+" failed checksum or size verification", artifacts.ErrIntegrity)
-	}
-	return nil
 }
 
 func admissionHost(store artifacts.Store, progress reviewprogress.Store) Host {
@@ -331,9 +297,9 @@ func admissionHost(store artifacts.Store, progress reviewprogress.Store) Host {
 
 // assertAdmissionFailure checks the one admission_decision record names the
 // failed operation and the MAR-authored detail at ERROR.
-func assertAdmissionFailure(t *testing.T, records []map[string]any, operation, detail string) map[string]any {
+func assertAdmissionFailure(t *testing.T, records *bytes.Buffer, operation, detail string) map[string]any {
 	t.Helper()
-	record := onlyRecord(t, records, "admission_decision")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "admission_decision")
 	for key, want := range map[string]any{"level": "ERROR", "decision": "failed", "operation": operation, "detail": detail, "run_id": "abcdefghijklmnop"} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
@@ -346,7 +312,7 @@ func assertAdmissionFailure(t *testing.T, records []map[string]any, operation, d
 }
 
 func TestAdmissionRejectsSettingsForAnotherRepository(t *testing.T) {
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	settings, err := reviewsettings.Empty().Resolve(7)
 	if err != nil {
 		t.Fatal(err)
@@ -355,27 +321,27 @@ func TestAdmissionRejectsSettingsForAnotherRepository(t *testing.T) {
 	req.Settings = &settings
 	raw, _ := json.Marshal(req)
 	progress := &admissionProgress{}
-	if _, err := Admit(context.Background(), raw, admissionHost(&admissionStore{}, progress)); err == nil || err.Error() != "admission repository differs from settings" {
+	if _, err := Admit(context.Background(), raw, admissionHost(newMemStore(), progress)); err == nil || err.Error() != "admission repository differs from settings" {
 		t.Fatalf("err=%v", err)
 	}
 	if progress.calls != 0 {
 		t.Fatal("settings for another repository were admitted")
 	}
-	assertAdmissionFailure(t, records(), "validate_settings", "admission repository differs from settings")
+	assertAdmissionFailure(t, records, "validate_settings", "admission repository differs from settings")
 }
 
 func TestAdmissionRejectsInconsistentStoredDecision(t *testing.T) {
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	req := admissionRequest()
 	raw, _ := json.Marshal(req)
 	// An accepted decision must carry an ordinal; a stored one without it is
 	// inconsistent and must not become a handoff.
 	progress := &admissionProgress{saved: reviewprogress.Admission{RunID: req.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
-	store := &admissionStore{}
+	store := newMemStore()
 	if _, err := Admit(context.Background(), raw, admissionHost(store, progress)); err == nil {
 		t.Fatal("inconsistent stored decision was accepted")
 	}
-	assertAdmissionFailure(t, records(), "validate_handoff", "stored admission decision is inconsistent")
+	assertAdmissionFailure(t, records, "validate_handoff", "stored admission decision is inconsistent")
 	if _, ok := store.Objects[artifacts.RunPrefix(req.RunID)+"/"+AdmissionPath]; ok {
 		t.Fatal("inconsistent decision wrote a handoff")
 	}
@@ -391,17 +357,19 @@ func TestAdmissionExistingHandoffDistinguishesConflictingAndUnreadableRecords(t 
 		{name: "unreadable decision", detail: "existing admission handoff could not be verified"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			raw, err := json.Marshal(admissionRequest())
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := &failStore{memStore: memStore{Store: artifactstest.Store{Objects: tc.objects}}, err: artifacts.ErrConditionalConflict}
+			store := newMemStore()
+			store.Objects = tc.objects
+			store.OnPut = func(context.Context, string) error { return artifacts.ErrConditionalConflict }
 			if _, err := Admit(t.Context(), raw, admissionHost(store, &admissionProgress{})); err == nil {
 				t.Fatal("unverified handoff accepted")
 			}
-			assertAdmissionFailure(t, records(), "verify_existing_handoff", tc.detail)
-			for _, record := range records() {
+			assertAdmissionFailure(t, records, "verify_existing_handoff", tc.detail)
+			for _, record := range logctxtest.Lines(t, records.Bytes()) {
 				if record["msg"] == "service_failure" {
 					t.Fatalf("unexpected duplicate diagnostic: %v", record)
 				}
@@ -422,7 +390,7 @@ func TestAdmissionWriteLogsSafeDiagnosis(t *testing.T) {
 		{name: "unavailable service fields"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			raw, err := json.Marshal(admissionRequest())
 			if err != nil {
 				t.Fatal(err)
@@ -435,11 +403,13 @@ func TestAdmissionWriteLogsSafeDiagnosis(t *testing.T) {
 			if tc.serviceLog {
 				writeErr = artifacts.ServiceFailure(t.Context(), "S3", "PutObject", key, cause)
 			}
-			if _, err := Admit(t.Context(), raw, admissionHost(&failStore{err: writeErr}, &admissionProgress{})); !errors.Is(err, cause) {
+			store := newMemStore()
+			store.OnPut = func(context.Context, string) error { return writeErr }
+			if _, err := Admit(t.Context(), raw, admissionHost(store, &admissionProgress{})); !errors.Is(err, cause) {
 				t.Fatalf("lost write error: %v", err)
 			}
-			rows := records()
-			record := onlyRecord(t, rows, "admission_decision")
+			rows := logctxtest.Lines(t, records.Bytes())
+			record := logctxtest.OnlyRecord(t, records.Bytes(), "admission_decision")
 			if record["level"] != "ERROR" || record["run_id"] != "abcdefghijklmnop" || record["operation"] != "write_handoff" {
 				t.Fatalf("admission decision: %v", record)
 			}
@@ -451,7 +421,7 @@ func TestAdmissionWriteLogsSafeDiagnosis(t *testing.T) {
 				t.Fatalf("missing service diagnosis: %v", record)
 			}
 			if tc.serviceLog {
-				onlyRecord(t, rows, "service_failure")
+				logctxtest.OnlyRecord(t, records.Bytes(), "service_failure")
 			}
 			if strings.Contains(fmt.Sprint(rows), "PRIVATE_ADMISSION_ERROR") || strings.Contains(fmt.Sprint(rows), "PRIVATE_SDK_TEXT") {
 				t.Fatalf("raw error leaked: %v", rows)
@@ -463,11 +433,11 @@ func TestAdmissionWriteLogsSafeDiagnosis(t *testing.T) {
 // A stalled dependency ends at admission's own deadline, before the Lambda
 // deadline, so the decision record still names the operation.
 func TestAdmissionStallEndsBeforeLambdaDeadline(t *testing.T) {
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	raw, _ := json.Marshal(admissionRequest())
 	parent, cancel := context.WithTimeout(context.Background(), admissionDeadlineReserve+500*time.Millisecond)
 	defer cancel()
-	host := admissionHost(&admissionStore{}, &admissionProgress{})
+	host := admissionHost(newMemStore(), &admissionProgress{})
 	host.ResolveIdentity = func(ctx context.Context, _, _ string, _ int) (prepare.PullIdentity, error) {
 		<-ctx.Done()
 		return prepare.PullIdentity{}, ctx.Err()
@@ -479,7 +449,7 @@ func TestAdmissionStallEndsBeforeLambdaDeadline(t *testing.T) {
 	if err.Error() != "admission did not finish before its deadline" {
 		t.Fatalf("deadline failure is not named: %v", err)
 	}
-	record := assertAdmissionFailure(t, records(), "resolve_pull_request", "admission did not finish before its deadline")
+	record := assertAdmissionFailure(t, records, "resolve_pull_request", "admission did not finish before its deadline")
 	if record["deadline_exceeded"] != true || record["deadline"] != "stage_deadline" {
 		t.Fatalf("deadline not named: %v", record)
 	}
@@ -488,7 +458,7 @@ func TestAdmissionStallEndsBeforeLambdaDeadline(t *testing.T) {
 func TestAdmissionLogBudget(t *testing.T) {
 	logs := logbudgettest.Capture(t, "admission")
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
-	store := &admissionStore{}
+	store := newMemStore()
 	progress := &admissionProgress{}
 	req := admissionRequest()
 	req.Automatic = true
@@ -558,7 +528,7 @@ func TestDecodeAdmissionV2RejectsInvalidCheckpointAndDecision(t *testing.T) {
 
 func TestAdmissionHandoffPersistsAndValidatesPullAuthor(t *testing.T) {
 	ctx := context.Background()
-	store := &admissionStore{}
+	store := newMemStore()
 	progress := &admissionProgress{}
 	wantAuthor := prepare.PullAuthor{ID: 49699333, Login: "dependabot[bot]", Type: "Bot"}
 	host := Host{

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -93,15 +94,15 @@ func TestStagesInsideReserveRecordOneNativeDeadlineOutcome(t *testing.T) {
 		}},
 	} {
 		t.Run(kind.name, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			out := kind.run(t)
 			if got := (Outcome{Status: out.Status, Classification: out.Classification, Phase: out.Phase, Message: out.Message}); got != want {
 				t.Fatalf("outcome = %+v, want %+v", out, want)
 			}
-			all := records()
+			all := logctxtest.Lines(t, records.Bytes())
 			// Review records the stop reason; normalization and consolidation record
 			// the phase, which only the cutoff produces.
-			completion := onlyRecord(t, all, kind.completion)
+			completion := logctxtest.OnlyRecord(t, records.Bytes(), kind.completion)
 			if completion["phase"] != "native_work" || kind.name == "Review" && completion["reason"] != "deadline_reserve" {
 				t.Fatalf("completion record = %v, want phase native_work and, for review, reason deadline_reserve", completion)
 			}
@@ -157,7 +158,7 @@ func hostedReviews(t *testing.T) func(bound func(context.Context) context.Contex
 			})
 			return cfg, err
 		}
-		records := captureStageLogs(t)
+		records := logctxtest.Capture(t, "cloudstage")
 		synctest.Test(t, func(t *testing.T) {
 			out, err := Review(bound(context.Background()), raw, run)
 			if err != nil {
@@ -166,8 +167,8 @@ func hostedReviews(t *testing.T) func(bound func(context.Context) context.Contex
 			r.Outcome = out
 		})
 		r.Manifest, _ = json.Marshal(storedReviewResult(t, store, "abcdefghijklmnop", reviewer.Codex, "codexattempt0001").Manifest)
-		all := records()
-		r.Completion = onlyRecord(t, all, "review_completion")
+		all := logctxtest.Lines(t, records.Bytes())
+		r.Completion = logctxtest.OnlyRecord(t, records.Bytes(), "review_completion")
 		r.Ended = endedWork(all)
 		return r
 	}

@@ -1,7 +1,6 @@
 package reviewstatus
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,26 +24,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
-
-// oneRecord decodes the production handler's JSON log lines and returns the
-// single record with msg.
-func oneRecord(t *testing.T, logs *bytes.Buffer, msg string) map[string]any {
-	t.Helper()
-	var found []map[string]any
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var record map[string]any
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatalf("log line is not JSON: %s", line)
-		}
-		if record["msg"] == msg {
-			found = append(found, record)
-		}
-	}
-	if len(found) != 1 {
-		t.Fatalf("want one %s record, got %d: %s", msg, len(found), logs)
-	}
-	return found[0]
-}
 
 func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 	branch := func(i int, reconciliation, normalization string) string {
@@ -109,7 +88,7 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 				store.Objects[committedNormalizeKey] = body
 			}
 			storedObjects := len(store.Objects)
-			logs := captureDebugLogs(t)
+			logs := logctxtest.Capture(t, "report")
 			var event Event
 			if err := json.Unmarshal([]byte(`{"execution_arn":"`+executionARN+`","join":{"decision":"`+tc.decision+`","results":`+tc.results+`}}`), &event); err != nil {
 				t.Fatal(err)
@@ -121,8 +100,8 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 			if len(store.Objects) != storedObjects || strings.Contains(logs.String(), "PRIVATE_PAYLOAD") {
 				t.Fatalf("status writes=%v or unsafe logs", store.Objects)
 			}
-			record := oneRecord(t, logs, "review_join")
-			raw, err := json.Marshal(oneRecord(t, logs, "review_join_instances")["instances"])
+			record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join")
+			raw, err := json.Marshal(logctxtest.OnlyRecord(t, logs.Bytes(), "review_join_instances")["instances"])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -171,7 +150,7 @@ func TestFixtureJoinReportsVerdictWithoutGitHubReporting(t *testing.T) {
 	}
 	raw, _ := json.Marshal(h.input)
 	h.execution.description.Input = aws.String(string(raw))
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	event := Event{ExecutionARN: executionARN, FixtureJoin: true, Join: &JoinObservation{Decision: "blocked", Results: []json.RawMessage{
 		json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"recorded","extraction":"recorded"}`),
 		json.RawMessage(`{"reviewer_id":"claude","provider":"claude","provider_attempt_id":"claudeattempt001","reconciliation":"unreconciled","extraction":"skipped_native_failure","unreconciled_error":"ReconciliationFailed.invalid_request"}`),
@@ -180,7 +159,7 @@ func TestFixtureJoinReportsVerdictWithoutGitHubReporting(t *testing.T) {
 	if err != nil || result.Status != "recorded" || h.requests != 0 || len(h.checks) != 0 {
 		t.Fatalf("fixture join result=%+v err=%v GitHub requests=%d", result, err, h.requests)
 	}
-	if record := oneRecord(t, logs, "review_join"); record["level"] != "ERROR" {
+	if record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join"); record["level"] != "ERROR" {
 		t.Fatalf("fixture join record=%v", record)
 	}
 	if len(h.store.Objects) != 0 {
@@ -217,12 +196,12 @@ func TestJoinDecisionLoggedWhenReportingStopsBeforeRetention(t *testing.T) {
 			h.r.Evidence = store
 			event := Event{ExecutionARN: executionARN, Join: &JoinObservation{Decision: "passed", Results: []json.RawMessage{json.RawMessage(`true`), json.RawMessage(`true`)}}}
 			tc.mutate(h, &event)
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "reviewstatus")
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "join-request"})
 			if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), event); err == nil {
 				t.Fatal("reporting unexpectedly succeeded")
 			}
-			record := oneRecord(t, logs, "review_join_unretained")
+			record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join_unretained")
 			if record["level"] != map[bool]string{true: "INFO", false: "ERROR"}[tc.reason == "outside_workflow"] || record["reason"] != tc.reason || record["decision"] != "passed" || record["received_count"] != float64(2) ||
 				record["execution_arn"] != event.ExecutionARN || record["lambda_request_id"] != "join-request" {
 				t.Fatalf("unretained join record is incomplete: %v", record)
@@ -282,12 +261,12 @@ func TestFourReviewerJoinLogBudget(t *testing.T) {
 			if err := json.Unmarshal([]byte(`{"execution_arn":"`+executionARN+`","join":{"decision":"`+decision+`","results":`+string(branches)+`}}`), &event); err != nil {
 				t.Fatal(err)
 			}
-			logs := captureLogs(t)
+			logs := logbudgettest.Capture(t, "reviewstatus")
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
 			if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), event); err != nil {
 				t.Fatal(err)
 			}
-			rec := oneRecord(t, logs, "review_join")
+			rec := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join")
 			if rec["decision"] != decision || rec["expected_count"] != float64(len(results)) || len(h.checks) != 1 {
 				t.Fatalf("join did not retain its decision or update a Check: %v", rec)
 			}
@@ -306,14 +285,14 @@ func TestJoinRetainsInvalidReviewAndValidSibling(t *testing.T) {
 		json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"recorded","extraction":"recorded"}`),
 		json.RawMessage(`{"reviewer_id":"claude","provider":"claude","provider_attempt_id":"claudeattempt001","reconciliation":"recorded","extraction":"recorded"}`),
 	}}
-	logs := captureDebugLogs(t)
+	logs := logctxtest.Capture(t, "report")
 	if err := h.r.logJoin(t.Context(), executionARN, h.input, observation); err != nil {
 		t.Fatal(err)
 	}
-	if record := oneRecord(t, logs, "review_join"); record["decision"] != "passed" || record["level"] != "WARN" {
+	if record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join"); record["decision"] != "passed" || record["level"] != "WARN" {
 		t.Fatalf("decision changed: %v", record)
 	}
-	raw, err := json.Marshal(oneRecord(t, logs, "review_join_instances")["instances"])
+	raw, err := json.Marshal(logctxtest.OnlyRecord(t, logs.Bytes(), "review_join_instances")["instances"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +317,7 @@ func TestJoinEvidenceFailureRemainsVisible(t *testing.T) {
 				return stage.LoadedProviderAttempt{}, cause
 			}
 			h.r.Evidence = nil
-			logs := captureDebugLogs(t)
+			logs := logctxtest.Capture(t, "report")
 			observation := &JoinObservation{Decision: decision, Results: []json.RawMessage{
 				json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"recorded","extraction":"recorded"}`),
 				json.RawMessage(`{"reviewer_id":"claude","provider":"claude","provider_attempt_id":"claudeattempt001","reconciliation":"recorded","extraction":"recorded"}`),
@@ -347,9 +326,9 @@ func TestJoinEvidenceFailureRemainsVisible(t *testing.T) {
 			if reviewer.Classify(err) != reviewer.ArtifactTransfer || !errors.Is(err, cause) || strings.Contains(logs.String(), "backend secret payload") {
 				t.Fatalf("missing or unsafe read failure: %v %s", err, logs.String())
 			}
-			record := oneRecord(t, logs, "review_join")
-			failed := oneRecord(t, logs, "review_join_unretained")
-			instances := oneRecord(t, logs, "review_join_instances")["instances"].([]any)
+			record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join")
+			failed := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join_unretained")
+			instances := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join_instances")["instances"].([]any)
 			wantLevel := map[string]string{"passed": "INFO", "blocked": "ERROR"}[decision]
 			if record["level"] != wantLevel || record["decision"] != decision || failed["reason"] != "review_result_unverified" ||
 				len(instances) != 2 || strings.Index(logs.String(), `"msg":"review_join"`) > strings.Index(logs.String(), `"msg":"review_join_unretained"`) {
@@ -383,11 +362,11 @@ func TestJoinReportsInvalidNormalizeManifestWithoutRetry(t *testing.T) {
 		json.RawMessage(`{"reviewer_id":"codex","provider":"codex","provider_attempt_id":"codexattempt0001","reconciliation":"recorded","extraction":"recorded"}`),
 		json.RawMessage(`{"reviewer_id":"claude","provider":"claude","provider_attempt_id":"claudeattempt001","reconciliation":"recorded","extraction":"recorded"}`),
 	}}
-	logs := captureDebugLogs(t)
+	logs := logctxtest.Capture(t, "report")
 	if err := h.r.logJoin(t.Context(), executionARN, h.input, observation); err != nil {
 		t.Fatalf("invalid stored prefix forced a retry: %v", err)
 	}
-	instances := oneRecord(t, logs, "review_join_instances")["instances"].([]any)
+	instances := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join_instances")["instances"].([]any)
 	bad, good := instances[0].(map[string]any), instances[1].(map[string]any)
 	if bad["invalid_reason"] != "invalid_normalize_result" || bad["extraction"] != "invalid" || good["extraction"] != "recorded" {
 		t.Fatalf("unexpected join instances: %+v", instances)

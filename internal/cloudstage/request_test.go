@@ -13,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -223,11 +224,11 @@ func TestStageFailureKeepsPublishStageCauseDetail(t *testing.T) {
 			want: []string{"GitHub review rejected", "http_status=422", "request_id=trace-123"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			runErr := tc.err
 			out := Outcome{Status: StatusStageFailed, Classification: StatusStageFailed}
 			describeStage(context.Background(), "finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
-			record := onlyRecord(t, records(), "stage_failure")
+			record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 			for _, want := range tc.want {
 				if !strings.Contains(out.Message, want) || !strings.Contains(fmt.Sprint(record["message"]), want) {
 					t.Fatalf("missing %q: outcome=%+v record=%v", want, out, record)
