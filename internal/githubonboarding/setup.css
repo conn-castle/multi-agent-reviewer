@@ -1,110 +1,8 @@
-.overline {
-  font: 600 12px/1.5 var(--sans);
-  color: var(--coral);
-  text-transform: uppercase;
-  letter-spacing: 0.09em;
-  margin: 0 0 10px;
-}
-.intro {
-  color: var(--muted);
-  font-size: 18px;
-  margin: 0 0 24px;
-}
-.panel {
-  padding: 28px 32px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: #fffefa;
-}
-.milestones {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 22px;
-  list-style: none;
-  padding: 0 0 26px;
-  margin: 0;
-  border-bottom: 1px solid var(--line);
-}
-.milestones li {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  color: var(--muted);
-  font-size: 16px;
-  line-height: 1.35;
-}
-.milestones li.active {
-  color: var(--ink);
-  font-weight: 600;
-}
-.milestones small {
-  display: block;
-  font-size: 12px;
-  color: var(--muted);
-  font-weight: 400;
-  margin-top: 4px;
-}
-.step-number {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 34px;
-  height: 34px;
-  border: 1px solid var(--line);
-  border-radius: 50%;
-  background: var(--paper);
-  font-size: 15px;
-}
-.milestones li.active .step-number {
-  border-color: var(--coral);
-  background: var(--coral);
-  color: #fff;
-}
-.milestones li.done .step-number {
-  border-color: #cbd5be;
-  background: #edf1e6;
-  color: var(--green);
-}
-.current {
-  padding-top: 28px;
-}
-.step-label {
-  font-size: 13px;
-  color: var(--coral);
-  font-weight: 600;
-  margin: 0 0 9px;
-}
-.current h2 {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font: 400 clamp(26px, 3vw, 33px)/1.2 var(--serif);
-  letter-spacing: -0.3px;
-  margin: 0 0 14px;
-}
-.description {
-  font-size: 18px;
-  line-height: 1.6;
-  color: var(--muted);
-  max-width: 760px;
-  margin: 0 0 22px;
-}
-.guidance {
-  margin: 0;
-  border-block: 1px solid var(--line);
-}
 .guidance > div {
-  display: grid;
-  grid-template-columns: 150px minmax(0, 1fr);
-  gap: 20px;
   padding: 16px 0;
-}
-.guidance > div + div {
-  border-top: 1px solid var(--line);
 }
 .guidance dt {
   font-size: 14px;
-  color: var(--muted);
   font-weight: 600;
   padding-top: 2px;
 }
@@ -113,49 +11,16 @@
   gap: 12px;
   align-items: flex-start;
   font-size: 17px;
-  line-height: 1.55;
-  margin: 0;
 }
 .guidance svg {
   flex: none;
   margin-top: 2px;
   color: var(--coral);
 }
-.spinner {
-  width: 19px;
-  height: 19px;
-  flex: none;
-  border: 2px solid #dfd4c1;
-  border-top-color: var(--coral);
-  border-radius: 50%;
-  animation: spin 1s linear infinite;
-}
-.check {
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  flex: none;
-  color: var(--green);
-  font: 600 24px var(--sans);
-}
 .wait {
   margin: 25px 0 0;
   font-size: 14px;
   color: var(--muted);
-}
-.actions {
-  display: flex;
-  gap: 16px;
-  align-items: center;
-  flex-wrap: wrap;
-  margin: 24px 0 0;
-}
-.actions p {
-  font-size: 14px;
-  color: var(--muted);
-  margin: 0;
-  max-width: 380px;
 }
 .text-button {
   border: 0;
@@ -170,15 +35,10 @@
 .text-button:hover {
   background: none;
 }
-.quiet-note,
 .muted,
 .field-help {
   font-size: 14px;
   color: var(--muted);
-}
-.quiet-note {
-  max-width: 760px;
-  margin: 16px 0 0;
 }
 .owner {
   margin-top: 28px;
@@ -409,20 +269,6 @@ fieldset {
 .status-footer .check-error {
   color: var(--coral);
 }
-details {
-  border-top: 1px solid var(--line);
-  padding-top: 20px;
-  margin-top: 26px;
-  font-size: 14px;
-  color: var(--muted);
-}
-summary {
-  cursor: pointer;
-  color: var(--ink);
-}
-details p {
-  margin: 14px 0 0;
-}
 pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -441,66 +287,25 @@ pre {
   clip-path: inset(50%);
   white-space: nowrap;
 }
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .spinner {
-    animation: none;
-  }
-}
 @media (max-width: 700px) {
   /* Status lines wrap here; reserve both lines so checks never shift. */
   .status-footer p {
     min-block-size: 2lh;
   }
-  .panel {
-    padding: 22px;
-  }
-  .milestones {
-    gap: 10px;
-  }
-  .milestones li {
-    align-items: flex-start;
-    flex-direction: column;
-    font-size: 14px;
-    gap: 8px;
-  }
-  .step-number {
-    width: 29px;
-    height: 29px;
-  }
-  .guidance > div {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 7px;
-  }
   .guidance dd {
     font-size: 16px;
-  }
-  .description {
-    font-size: 17px;
   }
   .owner-fields {
     grid-template-columns: 1fr;
     gap: 0;
   }
-  .actions,
   .form-actions {
     align-items: stretch;
     flex-direction: column;
   }
-  .actions .button,
   .actions button:not(.text-button),
   .form-actions button {
     width: 100%;
-  }
-  .current h2 {
-    align-items: flex-start;
-  }
-  .spinner {
-    margin-top: 6px;
   }
 }
 

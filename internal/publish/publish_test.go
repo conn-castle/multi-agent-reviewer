@@ -11,7 +11,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
-	"io"
 	"os"
 	"slices"
 	"strings"
@@ -266,13 +265,10 @@ func TestPublishPersistsReviewerKeysForRepeatedInstances(t *testing.T) {
 }
 
 func TestGetBytesRejectsOversizedIdentitiesBeforeDownload(t *testing.T) {
-	store := &countingStore{memStore: memStore{Objects: map[string][]byte{}}}
+	store := &memStore{OnGetVerified: func(context.Context, string) error { t.Fatal("oversized object downloaded"); return nil }}
 	outIdent := manifests.ObjectIdentity{Path: "normalized-output", SizeBytes: findings.OutputLimitBytes + 1, SHA256: strings.Repeat("b", 64)}
 	if _, err := getBytes(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", outIdent, findings.OutputLimitBytes); err == nil {
 		t.Fatal("oversized normalized output identity was accepted")
-	}
-	if store.gets != 0 {
-		t.Fatalf("GetVerified called %d times", store.gets)
 	}
 }
 
@@ -375,37 +371,61 @@ func TestExistingPublicationStillRecordsAttempts(t *testing.T) {
 	}
 }
 
-func TestVerifyFailureDoesNotWrite(t *testing.T) {
-	fx := newFixture(t)
-	fx.store.Objects[fx.key(artifacts.PrepareResultPath)] = []byte("{")
-	db := NewMemoryDB()
-	pub := &FakePublisher{Login: "publisher"}
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub, AuthenticatePublisher: fx.unexpectedAuthentication}); err == nil {
-		t.Fatal("invalid run manifest was accepted")
-	}
-	if pub.Creates != 0 || len(db.Runs) != 0 {
-		t.Fatalf("writes occurred creates=%d runs=%d", pub.Creates, len(db.Runs))
+func TestVerifyRejectsInvalidInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		mutate     func(*fixture)
+	}{
+		{"invalid run manifest", "run manifest could not be verified", func(fx *fixture) {
+			fx.store.Objects[fx.key(artifacts.PrepareResultPath)] = []byte("{")
+		}},
+		{"failed provider with consolidation", "failed provider attempts cannot", func(fx *fixture) {
+			fx.provider.Outcome = "failed"
+			fx.provider.Classification = string(reviewer.NativeFailed)
+			fx.provider.NativeOutput = nil
+			fx.putReview(fx.provider, fx.native)
+		}},
+		{"missing provider manifest", "provider completion manifest could not be verified", func(fx *fixture) {
+			fx.failProviderRead(testevidence.APIError{Code: "NoSuchKey", Status: 404})
+		}},
+		{"credential", "contained a credential", func(fx *fixture) {
+			secret := []byte(`{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"COMMENT","inline_comments":[]}` + "\n")
+			fx.replaceConsolidated(secret)
+		}},
+		{"invalid linkage", "native output identity is invalid", func(fx *fixture) {
+			fx.norm.Input.Providers[0].NativeOutput.SHA256 = strings.Repeat("e", 64)
+			fx.putConsolidation()
+		}},
+		{"failed consolidation with mismatched input", "native output identity is invalid", func(fx *fixture) {
+			fx.norm.Outcome = "failed"
+			fx.norm.Classification = string(reviewer.InvalidOutput)
+			fx.norm.ConsolidatedOutput = nil
+			fx.norm.Input.Providers[0].NativeOutput.SHA256 = strings.Repeat("e", 64)
+			fx.putConsolidation()
+		}},
+		{"noncanonical bytes", "canonical revalidation", func(fx *fixture) {
+			compact, err := json.Marshal(findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment, InlineComments: []findings.InlineComment{}})
+			if err != nil {
+				fx.t.Fatal(err)
+			}
+			fx.replaceConsolidated(append(compact, '\n'))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			tc.mutate(fx)
+			requireRejected(t, fx, tc.want)
+		})
 	}
 }
 
-func TestImpossibleStageCombinationIsRejected(t *testing.T) {
-	fx := newFixture(t)
-	fx.provider.Outcome = "failed"
-	fx.provider.Classification = string(reviewer.NativeFailed)
-	fx.provider.NativeOutput = nil
-	fx.putReview(fx.provider, fx.native)
-	req := fx.request(true)
-	if _, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
-		t.Fatal("failed provider with normalization was accepted")
-	}
-}
-
-func TestMissingProviderManifestFailsPublishStage(t *testing.T) {
-	fx := newFixture(t)
-	req := fx.request(true)
-	delete(fx.store.Objects, fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)))
-	if _, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil || !strings.Contains(err.Error(), "provider completion manifest could not be verified") {
-		t.Fatalf("err=%v", err)
+func (fx *fixture) failProviderRead(err error) {
+	path := fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID))
+	fx.store.OnGetExact = func(_ context.Context, key string) error {
+		if key == path {
+			return err
+		}
+		return nil
 	}
 }
 
@@ -419,8 +439,9 @@ func TestProviderManifestStorageDiagnosisAndCorruptionRemainDistinct(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)
-			store := &providerReadFailureStore{memStore: fx.store, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)), testevidence.APIError{Code: tc.code, Status: tc.status, RequestID: "request-789"})}
-			_, err := Run(context.Background(), fx.request(true), Deps{Store: store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}})
+			key := fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID))
+			fx.failProviderRead(artifacts.ServiceFailure(t.Context(), "S3", "GetObject", key, testevidence.APIError{Code: tc.code, Status: tc.status, RequestID: "request-789"}))
+			_, _, _, err := runFixture(fx)
 			if err == nil || !strings.Contains(err.Error(), "code="+tc.code) || !strings.Contains(err.Error(), "request_id=request-789") {
 				t.Fatalf("diagnosis was erased: %v", err)
 			}
@@ -516,79 +537,29 @@ func TestPublishRejectsExistingPublicationOnDifferentCommit(t *testing.T) {
 	}
 }
 
-func TestVerifyRejectsCredentialBearingCanonicalOutput(t *testing.T) {
-	fx := newFixture(t)
-	secret := []byte(`{"overall_markdown":"token sk-ant-api03-` + strings.Repeat("A", 24) + `","event":"COMMENT","inline_comments":[]}` + "\n")
-	fx.replaceConsolidated(secret)
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
-		t.Fatal("credential-bearing canonical output was accepted")
-	}
-}
-
-func TestVerifyRejectsInvalidCrossManifestLinkage(t *testing.T) {
-	fx := newFixture(t)
-	fx.norm.Input.Providers[0].NativeOutput.SHA256 = strings.Repeat("e", 64)
-	fx.putConsolidation()
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
-		t.Fatal("invalid native output linkage was accepted")
-	}
-}
-
-func TestVerifyRejectsFailedConsolidationWithMismatchedOptionalInput(t *testing.T) {
-	fx := newFixture(t)
-	fx.norm.Outcome = "failed"
-	fx.norm.Classification = string(reviewer.InvalidOutput)
-	fx.norm.ConsolidatedOutput = nil
-	fx.norm.Input.Providers[0].NativeOutput.SHA256 = strings.Repeat("e", 64)
-	fx.putConsolidation()
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
-		t.Fatal("failed normalization with mismatched input was accepted")
-	}
-}
-
-func TestVerifyRejectsCanonicalByteMismatch(t *testing.T) {
-	fx := newFixture(t)
-	compact, err := json.Marshal(findings.Review{OverallMarkdown: "Looks good.", Event: findings.EventComment, InlineComments: []findings.InlineComment{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.replaceConsolidated(append(compact, '\n'))
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil {
-		t.Fatal("non-canonical stored bytes were accepted")
-	}
-}
-
 func TestPublishPreservesInlineLocations(t *testing.T) {
-	fx := newFixture(t)
-	fx.replaceConsolidated(reviewBytes(t, "Mixed findings.", findings.InlineComment{Body: "On the hunk.", Path: "README", Line: 1, Side: findings.SideRight}))
-	pub := &FakePublisher{Login: "publisher"}
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub}); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		summary, body string
+		line          int
+	}{
+		{"Mixed findings.", "On the hunk.", 1}, {"Looks good.", "bad", 99},
+	} {
+		t.Run(tc.summary, func(t *testing.T) {
+			fx := newFixture(t)
+			fx.replaceConsolidated(reviewBytes(t, tc.summary, findings.InlineComment{Body: tc.body, Path: "README", Line: tc.line, Side: findings.SideRight}))
+			_, pub, _, err := runFixture(fx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pub.Creates != 1 || len(pub.LastCreate.Comments) != 1 {
+				t.Fatalf("published=%+v", pub.LastCreate)
+			}
+			got := pub.LastCreate.Comments[0]
+			if got.Path != "README" || got.Line != tc.line || got.Side != "RIGHT" || got.Body != tc.body {
+				t.Fatalf("inline changed: %+v", got)
+			}
+		})
 	}
-	if pub.Creates != 1 || len(pub.LastCreate.Comments) != 1 {
-		t.Fatalf("published=%+v", pub.LastCreate)
-	}
-	got := pub.LastCreate.Comments[0]
-	if got.Path != "README" || got.Line != 1 || got.Side != "RIGHT" || got.Body != "On the hunk." {
-		t.Fatalf("inline changed: %+v", got)
-	}
-}
-
-func TestPublishPreservesOffDiffInlineLocation(t *testing.T) {
-	fx := newFixture(t)
-	fx.replaceConsolidated(reviewBytes(t, "Looks good.", findings.InlineComment{Body: "bad", Path: "README", Line: 99, Side: findings.SideRight}))
-	pub := &FakePublisher{Login: "publisher"}
-	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: pub}); err != nil {
-		t.Fatal(err)
-	}
-	if pub.Creates != 1 || len(pub.LastCreate.Comments) != 1 {
-		t.Fatalf("missing published comment: %+v", pub.LastCreate)
-	}
-	got := pub.LastCreate.Comments[0]
-	if got.Path != "README" || got.Line != 99 || got.Side != "RIGHT" || got.Body != "bad" {
-		t.Fatalf("location changed: %+v", got)
-	}
-
 }
 
 func TestPublishReportsPublisherRejectionWithoutSubstitute(t *testing.T) {
@@ -950,29 +921,7 @@ func (fx *fixture) replaceConsolidated(body []byte) {
 	fx.putConsolidation()
 }
 
-type countingStore struct {
-	memStore
-	gets int
-}
-
-func (c *countingStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha256hex string) error {
-	c.gets++
-	return c.memStore.GetVerified(ctx, bucket, key, dest, size, sha256hex)
-}
-
 type memStore = artifactstest.Store
-
-type providerReadFailureStore struct {
-	*memStore
-	err error
-}
-
-func (s *providerReadFailureStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if strings.Contains(key, "/review/") && strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
-		return 0, "", s.err
-	}
-	return s.memStore.GetExact(ctx, bucket, key, dest, max)
-}
 
 func sumOf(body []byte) string {
 	sum := sha256.Sum256(body)

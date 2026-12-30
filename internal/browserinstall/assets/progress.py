@@ -179,7 +179,7 @@ if (token) {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MAR installation progress</title><link rel="icon" href="{JOURNEY_LOGO}" type="image/svg+xml">
 <style nonce="{nonce}">{JOURNEY_CSS}{extra_css}</style></head>
-<body data-csrf="{html.escape(csrf, quote=True)}">
+<body class="aws-wizard" data-csrf="{html.escape(csrf, quote=True)}">
 <header><span class="brand"><img src="{JOURNEY_LOGO}" alt="" width="58" height="58"><span class="wordmark"><span>multi-agent</span><span>reviewer</span></span></span>
 <span class="site-context"><span class="site-label">Your AWS account</span><a href="{VENDOR}/account#installations" target="_blank" rel="noopener noreferrer">Your installations ↗</a></span></header>
 <main><p class="overline">Your AWS installation</p><h1>Installation progress</h1>

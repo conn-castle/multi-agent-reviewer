@@ -594,13 +594,13 @@ export default function InstallationIntro({
                     [
                       "noncommercial",
                       "Non-commercial use",
-                      "Only for non-commercial projects.",
+                      "Personal, hobby, charity, school, public research, or government use (PolyForm Noncommercial 1.0.0).",
                       "Free",
                     ],
                     [
                       "commercial",
                       "Commercial use",
-                      "For work, including a mix of work and personal projects.",
+                      "Commercial use outside PolyForm Noncommercial 1.0.0, including mixed commercial and non-commercial repos.",
                       "$5 / GitHub account / month",
                     ],
                   ] as const
@@ -632,8 +632,16 @@ export default function InstallationIntro({
                       onChange={(event) => setDeclared(event.target.checked)}
                     />
                     <span>
-                      This installation will only be used for non-commercial
-                      projects.
+                      This installation will only be used for purposes permitted
+                      by the{" "}
+                      <a
+                        href="https://github.com/conn-castle/multi-agent-reviewer/blob/main/LICENSE"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        PolyForm Noncommercial License 1.0.0
+                      </a>
+                      .
                     </span>
                   </label>
                 )}

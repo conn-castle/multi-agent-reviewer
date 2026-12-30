@@ -261,7 +261,7 @@ export default function InstallationWizard({
         Follow your installation here. We’ll let you know when there’s something
         to do.
       </p>
-      <dl className="install-wizard-context" aria-label="Installation details">
+      <dl className="journey-context" aria-label="Installation details">
         <div>
           <dt>AWS account</dt>
           <dd>{context.accountId}</dd>

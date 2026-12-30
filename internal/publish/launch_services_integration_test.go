@@ -5,12 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -19,19 +16,18 @@ import (
 	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 type qualificationECR struct{}
@@ -122,30 +118,6 @@ func qualificationComment(body string) string {
 	return "### Connected finding\n\n" + body
 }
 
-type partialPublisher struct {
-	mu      sync.Mutex
-	creates int
-	body    string
-}
-
-func (*partialPublisher) Identity(context.Context) (string, error) { return "qualification-bot", nil }
-func (*partialPublisher) FindMarker(context.Context, string, string, int, string) (*postgres.Publication, error) {
-	return nil, nil
-}
-func (p *partialPublisher) Create(ctx context.Context, _, _ string, _ int, review ReviewRequest, authorize func(context.Context) error) (*postgres.Publication, error) {
-	if authorize != nil {
-		if err := authorize(ctx); err != nil {
-			return nil, err
-		}
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.creates++
-	p.body = review.Body
-	id := time.Now().UnixNano()
-	return &postgres.Publication{ReviewID: id, URL: "https://example.test/review/" + fmt.Sprint(id), Commit: review.CommitID, Login: "qualification-bot"}, nil
-}
-
 // This connected test starts with a truly absent provider manifest. The
 // trusted reconciler writes it through the real S3 SDK/service boundary, then
 // publication verifies all four manifests and publishes the three successful
@@ -159,35 +131,10 @@ func TestLocalServicesRepeatedReviewerInstancesRetainAllOutcomesAndCoverage(t *t
 }
 
 func qualifyReviewerInstances(t *testing.T, duplicates int) {
-	if os.Getenv("MAR_SERVICE_QUALIFICATION") != "1" {
-		t.Skip("explicit local service qualification required")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	endpoint, dsn := os.Getenv("MAR_QUALIFICATION_S3_ENDPOINT"), postgres.URLFromEnv()
-	for name, raw := range map[string]string{"S3": endpoint, "PostgreSQL": dsn} {
-		u, err := url.Parse(raw)
-		if err != nil || u.Hostname() != "127.0.0.1" {
-			t.Fatalf("%s qualification endpoint must use 127.0.0.1", name)
-		}
-	}
-	client := s3.New(s3.Options{Region: "us-east-1", BaseEndpoint: aws.String(endpoint), UsePathStyle: true, Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-		return aws.Credentials{AccessKeyID: "test", SecretAccessKey: "test"}, nil
-	})})
-	store := &artifacts.S3{Client: client}
-	runID, _ := artifacts.NewID()
-	bucket := "mar-qualification-" + runID
-	if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
-		t.Fatal(err)
-	}
-	openCtx, cancelOpen := context.WithTimeout(ctx, 5*time.Second)
-	db, err := postgres.OpenWithResume(openCtx, dsn, nil)
-	cancelOpen()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	dynamo := dynamodb.New(dynamodb.Options{Region: "us-east-1", BaseEndpoint: aws.String(endpoint), Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+	q := localServices(t)
+	ctx, db, bucket, runID := q.ctx, q.db, q.bucket, q.runID
+	store := &artifacts.S3{Client: q.client}
+	dynamo := dynamodb.New(dynamodb.Options{Region: "us-east-1", BaseEndpoint: aws.String(q.endpoint), Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 		return aws.Credentials{AccessKeyID: "test", SecretAccessKey: "test"}, nil
 	})})
 	table := "review-progress-" + runID
@@ -322,7 +269,7 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 				t.Fatalf("Review result was not committed: %v", result.Err)
 			}
 			prefix := artifacts.RunPrefix(runID) + "/" + manifests.ReviewPrefix(provider, reviewerID, ids[reviewerID]) + "/"
-			keys, err := testevidence.ListKeys(ctx, client, bucket, prefix)
+			keys, err := testevidence.ListKeys(ctx, q.client, bucket, prefix)
 			if err != nil || len(keys) != 1 || keys[0] != prefix+manifests.ReviewResultFile {
 				t.Fatalf("local S3 Review objects: %q %v", keys, err)
 			}
@@ -389,27 +336,28 @@ func qualifyReviewerInstances(t *testing.T, duplicates int) {
 	if err != nil || identity != *req.ConsolidationAttempt || manifestOnly.Manifest.Outcome != "success" || manifestOnly.CallLog != nil {
 		t.Fatalf("streamed result manifest: identity=%+v error=%v", identity, err)
 	}
-	pub := &partialPublisher{}
+	pub := &FakePublisher{Login: "qualification-bot", NextID: time.Now().UnixNano()}
 	first, err := Run(ctx, req, Deps{Store: store, DB: db, Publisher: pub})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pub.FindErr = fmt.Errorf("expected PostgreSQL to supply the existing publication")
 	second, err := Run(ctx, req, Deps{Store: store, DB: db, Publisher: pub})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !first.Created || !second.Reused || pub.creates != 1 || first.FidelityWarnings != 1 || second.FidelityWarnings != 1 {
-		t.Fatalf("publication first=%+v second=%+v creates=%d", first, second, pub.creates)
+	if !first.Created || !second.Reused || pub.Creates != 1 || first.FidelityWarnings != 1 || second.FidelityWarnings != 1 {
+		t.Fatalf("publication first=%+v second=%+v creates=%d", first, second, pub.Creates)
 	}
 	unavailable := "Antigravity · gemini-4-hydrogen-low unavailable: could not finish because of a MAR setup problem — ask the operator to check the details and logs for this run."
 	if len(providers) > 4 {
 		unavailable = "Antigravity · gemini-4-hydrogen-low · low reasoning unavailable: could not finish because of a MAR setup problem — ask the operator to check the details and logs for this run."
 	}
-	if !strings.Contains(pub.body, unavailable) {
-		t.Fatalf("failed provider is not visible: %s", pub.body)
+	if !strings.Contains(pub.LastCreate.Body, unavailable) {
+		t.Fatalf("failed provider is not visible: %s", pub.LastCreate.Body)
 	}
-	if !strings.Contains(pub.body, qualificationComment("Surviving connected finding.")) {
-		t.Fatalf("real normalization rewrote or dropped the flagged surviving finding: %s", pub.body)
+	if !strings.Contains(pub.LastCreate.Body, qualificationComment("Surviving connected finding.")) {
+		t.Fatalf("real normalization rewrote or dropped the flagged surviving finding: %s", pub.LastCreate.Body)
 	}
 }
 

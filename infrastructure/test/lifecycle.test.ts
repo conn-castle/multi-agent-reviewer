@@ -5,23 +5,21 @@ import platformLogging from "../lib/platform-logging.json";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
-import { actions, literal, permits, policiesFor } from "./iam";
-import { shippedApp, synthRelease } from "./synth";
+import {
+  actions,
+  literal,
+  permits,
+  policiesFor,
+  expectPermitsOnly,
+  deploymentPolicies,
+  resourceId,
+} from "./iam";
+import { release, shippedApp, synthRelease } from "./synth";
 
-let releaseTemplates: ReturnType<typeof synthRelease>;
-beforeAll(() => {
-  releaseTemplates = synthRelease();
-});
-const release = () => releaseTemplates;
 const template = () => release().lifecycle;
-function deploymentStatements(resources = template().Resources) {
-  const role = Object.keys(resources).find(
-    (id) =>
-      id.startsWith("DeploymentRole") &&
-      resources[id].Type === "AWS::IAM::Role",
-  )!;
-  return policiesFor(resources, role);
-}
+const deploymentStatements = () => deploymentPolicies(template().Resources);
+const functionPolicies = (resources: any, id: string) =>
+  policiesFor(resources, resources[id].Properties.Role["Fn::GetAtt"][0]);
 
 test("no release template contains null, which CloudFormation refuses", () => {
   const nulls = (value: any, path: string): string[] =>
@@ -90,9 +88,7 @@ test("release catalog defaults stay in CloudFormation and every deployed consume
 test.each([false, true])(
   "every application and lifecycle consumer uses its stack's log level (canary: %s)",
   (canary) => {
-    const { assets, application, lifecycle } = canary
-      ? synthRelease({ resumeCanaryRepository: "acme/canary" })
-      : release();
+    const { assets, application, lifecycle } = release(canary);
     expect(assets.Parameters.LogLevel).toBeUndefined();
     const level = { Ref: "LogLevel" };
     const bootstrap = projectBootstrap(application);
@@ -144,9 +140,7 @@ test.each([false, true])(
 test.each([false, true])(
   "bootstrap retains both endpoint log configurations (canary: %s)",
   (canary) => {
-    const { application } = canary
-      ? synthRelease({ resumeCanaryRepository: "acme/canary" })
-      : release();
+    const { application } = release(canary);
     const bootstrap = projectBootstrap(application);
     const template = Template.fromJSON(bootstrap);
     template.resourceCountIs("AWS::Lambda::Function", 2);
@@ -497,25 +491,7 @@ test("ended review work and stopped update executions are reported to the Failur
   );
 });
 
-const resolveLegacyKey = (v: any, enabled: boolean): any => {
-  if (Array.isArray(v)) return v.map((item) => resolveLegacyKey(item, enabled));
-  if (v && typeof v === "object") {
-    if (
-      Array.isArray(v["Fn::If"]) &&
-      v["Fn::If"][0] === "HasLegacyRecoveryKey"
-    ) {
-      return resolveLegacyKey(
-        enabled ? v["Fn::If"][1] : v["Fn::If"][2],
-        enabled,
-      );
-    }
-    return Object.fromEntries(
-      Object.entries(v).map(([k, val]) => [k, resolveLegacyKey(val, enabled)]),
-    );
-  }
-  return v;
-};
-
+const noLegacyKey = { "__cond:HasLegacyRecoveryKey": "false" };
 // Bucket provider read permissions also cover metadata whose properties
 // are unchanged or absent in the template.
 const bucketReads = [
@@ -590,104 +566,74 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
     ...secure,
     "aws:PrincipalArn": `arn:aws:iam::${owner}:role/MultiAgentReviewerInstallation`,
   };
-  for (const action of [...writes, ...bucketReads, "s3:PutBucketVersioning"]) {
-    expect(
-      permits([...statements, ...policy], action, bucket, assetContext, refs),
-    ).toBe(true);
-    expect(
-      permits(
-        statements,
-        action,
-        "arn:aws:s3:::marassets-artifacts82dd59a1-retained0001",
-      ),
-    ).toBe(false);
-  }
-  for (const action of ["s3:CreateBucket", "s3:DeleteBucket", ...writes]) {
-    expect(permits(deployment, action, bucket)).toBe(false);
-  }
+  const bucketActions = [...writes, ...bucketReads, "s3:PutBucketVersioning"];
+  expectPermitsOnly([...statements, ...policy], bucketActions, {
+    allow: [[bucket, assetContext]],
+    refs,
+  });
+  expectPermitsOnly(statements, bucketActions, {
+    deny: ["arn:aws:s3:::marassets-artifacts82dd59a1-retained0001"],
+  });
+  expectPermitsOnly(
+    deployment,
+    ["s3:CreateBucket", "s3:DeleteBucket", ...writes],
+    { deny: [bucket] },
+  );
   // ArtifactsPolicy is an application resource, so the application deployment
   // role updates it. The Assets service role cannot rewrite the bucket policy.
-  expect(permits(statements, "s3:CreateBucket", bucket)).toBe(false);
-  expect(permits(statements, "s3:PutBucketPolicy", bucket)).toBe(false);
-  for (const action of ["s3:GetBucketPolicy", "s3:PutBucketPolicy"]) {
-    expect(
-      permits(
-        [...deployment, ...policy],
-        action,
-        bucket,
-        { ...secure, "aws:ResourceAccount": owner },
-        refs,
-      ),
-    ).toBe(true);
-  }
+  expectPermitsOnly(statements, ["s3:CreateBucket", "s3:PutBucketPolicy"], {
+    deny: [bucket],
+  });
+  expectPermitsOnly(
+    [...deployment, ...policy],
+    ["s3:GetBucketPolicy", "s3:PutBucketPolicy"],
+    { allow: [[bucket, { ...secure, "aws:ResourceAccount": owner }]], refs },
+  );
   // The starter grants s3:* to the installer. Check how the actual bucket
   // resource policy combines with that grant once the policy is installed.
   const installerGrant = { Effect: "Allow", Action: "s3:*", Resource: "*" };
-  for (const action of ["s3:CreateBucket", ...writes, "s3:PutBucketPolicy"]) {
-    expect(
-      permits(
-        [installerGrant, ...policy],
-        action,
-        bucket,
-        installerContext,
-        refs,
-      ),
-    ).toBe(true);
-  }
+  const installed = [installerGrant, ...policy];
+  expectPermitsOnly(
+    installed,
+    ["s3:CreateBucket", ...writes, "s3:PutBucketPolicy"],
+    { allow: [[bucket, installerContext]], refs },
+  );
   const templateObject = `${bucket}/releases/fixture/application.json`;
-  expect(
-    permits(
-      [installerGrant, ...policy],
-      "s3:PutObject",
-      templateObject,
-      installerContext,
-      refs,
-    ),
-  ).toBe(true);
+  expectPermitsOnly(installed, ["s3:PutObject"], {
+    allow: [[templateObject, installerContext]],
+    refs,
+  });
   const adminContext = {
     ...secure,
     "aws:PrincipalArn": `arn:aws:iam::${owner}:role/CustomerAdmin`,
   };
-  for (const action of ["s3:DeleteObject", "s3:DeleteObjectVersion"]) {
-    expect(
-      permits(
-        [installerGrant, ...policy],
-        action,
-        `${bucket}/runs/fixture/result.json`,
-        adminContext,
-        refs,
-      ),
-    ).toBe(true);
-    for (const marRole of [
-      physicalRole,
-      `arn:aws:iam::${owner}:role/MultiAgentReviewer-ReviewTask-abcd`,
-      `arn:aws:iam::${owner}:role/MultiAgentReviewerLifecycle-ReplayRole-abcd`,
-      `arn:aws:iam::${owner}:role/MultiAgentReviewerLifecyc-PhaseWorkerRole-abcd`,
-    ]) {
-      expect(
-        permits(
-          [{ Effect: "Allow", Action: "s3:*", Resource: "*" }, ...policy],
-          action,
-          `${bucket}/runs/fixture/result.json`,
-          { ...secure, "aws:PrincipalArn": marRole },
-          refs,
-        ),
-      ).toBe(false);
-    }
-  }
-  const workerRole =
-    template().Resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0];
-  const worker = policiesFor(template().Resources, workerRole);
-  expect(
-    permits(worker, "iam:PassRole", physicalRole, {
-      "iam:PassedToService": "cloudformation.amazonaws.com",
-    }),
-  ).toBe(true);
-  expect(
-    permits(worker, "iam:PassRole", physicalRole, {
-      "iam:PassedToService": "lambda.amazonaws.com",
-    }),
-  ).toBe(false);
+  const object = bucket + "/runs/fixture/result.json";
+  const marRoles = [
+    physicalRole,
+    `arn:aws:iam::${owner}:role/MultiAgentReviewer-ReviewTask-abcd`,
+    `arn:aws:iam::${owner}:role/MultiAgentReviewerLifecycle-ReplayRole-abcd`,
+    `arn:aws:iam::${owner}:role/MultiAgentReviewerLifecyc-PhaseWorkerRole-abcd`,
+  ];
+  expectPermitsOnly(installed, ["s3:DeleteObject", "s3:DeleteObjectVersion"], {
+    allow: [[object, adminContext]],
+    deny: marRoles.map(
+      (role) => [object, { ...secure, "aws:PrincipalArn": role }] as const,
+    ),
+    refs,
+  });
+  expectPermitsOnly(
+    functionPolicies(template().Resources, "PhaseWorker"),
+    ["iam:PassRole"],
+    {
+      allow: [
+        [
+          physicalRole,
+          { "iam:PassedToService": "cloudformation.amazonaws.com" },
+        ],
+      ],
+      deny: [[physicalRole, { "iam:PassedToService": "lambda.amazonaws.com" }]],
+    },
+  );
 
   const appResource = (service: string, resource: string) =>
     `arn:aws:${service}:us-east-1:${owner}:${resource}`;
@@ -700,34 +646,40 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
     "rule/MultiAgentReviewer-ReviewRetention-a1b2",
   );
   const renewalRole = `arn:aws:iam::${owner}:role/MultiAgentReviewer-ReviewRetentionRole-a1b2`;
-  for (const action of [
-    "CreateFunction",
-    "UpdateFunctionCode",
-    "UpdateFunctionConfiguration",
-    "PutFunctionConcurrency",
-    "AddPermission",
-    "RemovePermission",
-    "DeleteFunction",
-  ]) {
-    expect(permits(deployment, `lambda:${action}`, renewalLambda)).toBe(true);
-  }
-  for (const action of [
-    "PutRule",
-    "PutTargets",
-    "RemoveTargets",
-    "DeleteRule",
-  ]) {
-    expect(permits(deployment, `events:${action}`, renewalRule)).toBe(true);
-  }
-  for (const action of [
-    "CreateRole",
-    "PutRolePolicy",
-    "DeleteRolePolicy",
-    "PassRole",
-    "DeleteRole",
-  ]) {
-    expect(permits(deployment, `iam:${action}`, renewalRole)).toBe(true);
-  }
+  expectPermitsOnly(
+    deployment,
+    [
+      "lambda:CreateFunction",
+      "lambda:UpdateFunctionCode",
+      "lambda:UpdateFunctionConfiguration",
+      "lambda:PutFunctionConcurrency",
+      "lambda:AddPermission",
+      "lambda:RemovePermission",
+      "lambda:DeleteFunction",
+    ],
+    { allow: [renewalLambda] },
+  );
+  expectPermitsOnly(
+    deployment,
+    [
+      "events:PutRule",
+      "events:PutTargets",
+      "events:RemoveTargets",
+      "events:DeleteRule",
+    ],
+    { allow: [renewalRule] },
+  );
+  expectPermitsOnly(
+    deployment,
+    [
+      "iam:CreateRole",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:PassRole",
+      "iam:DeleteRole",
+    ],
+    { allow: [renewalRole] },
+  );
 });
 
 test("backups run with the configured backup role into the retained update vault", () => {
@@ -735,9 +687,7 @@ test("backups run with the configured backup role into the retained update vault
   const worker = resources.PhaseWorker.Properties;
   const env = worker.Environment.Variables;
   const resourceID = (prefix: string, type: string) =>
-    Object.keys(resources).find(
-      (id) => id.startsWith(prefix) && resources[id].Type === type,
-    )!;
+    resourceId(resources, type, prefix);
   const backupRole = resourceID("AWSBackupRole", "AWS::IAM::Role");
   const key = resourceID("RecoveryKey", "AWS::KMS::Key");
   const vault = "PreUpdateVault08CD257C";
@@ -861,63 +811,47 @@ test("guarded deployment covers application and lifecycle IAM namespaces", () =>
   expect(applicationRole.Type).toBe("AWS::IAM::Role");
   expect(applicationRole.Properties.RoleName).toBeUndefined();
   // Independent role lifecycle requirements, including native read/tag contracts.
-  for (const action of [
-    "iam:ListRoleTags",
-    "iam:TagRole",
-    "iam:GetRole",
-    "iam:CreateRole",
-    "iam:DeleteRole",
-    "iam:UpdateAssumeRolePolicy",
-    "iam:PutRolePolicy",
-    "iam:DeleteRolePolicy",
-    "iam:GetRolePolicy",
-    "iam:ListRolePolicies",
-    "iam:ListAttachedRolePolicies",
-    "iam:AttachRolePolicy",
-    "iam:DetachRolePolicy",
-    "iam:UntagRole",
-    "iam:PassRole",
-  ]) {
-    expect(permits(deployment, action, arn)).toBe(false);
-    // Preserve the existing application namespace contract.
-    expect(
-      permits(
-        deployment,
-        action,
+  const rolePrefix = "arn:aws:iam::111122223333:role/";
+  // CloudFormation shortens the stack prefix of its longest role names.
+  expectPermitsOnly(
+    deployment,
+    [
+      "iam:ListRoleTags",
+      "iam:TagRole",
+      "iam:GetRole",
+      "iam:CreateRole",
+      "iam:DeleteRole",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:GetRolePolicy",
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies",
+      "iam:AttachRolePolicy",
+      "iam:DetachRolePolicy",
+      "iam:UntagRole",
+      "iam:PassRole",
+    ],
+    {
+      allow: [
         "arn:aws:iam::111122223333:role/MultiAgentReviewer-AntigravityAuthTaskExecutionRole-yUTC8wyFwi11",
-      ),
-    ).toBe(true);
-    for (const other of [
-      arn.replace("111122223333", "444455556666"),
-      "arn:aws:iam::111122223333:role/OtherApplication-generated",
-      "arn:aws:iam::111122223333:role/MarAssets-OtherResource-generated",
-      "arn:aws:iam::111122223333:role/MarAssetsUnrelated-generated",
-    ])
-      expect(permits(deployment, action, other)).toBe(false);
-    // Updates change the lifecycle stack itself, last. CloudFormation
-    // shortens the stack prefix of its longest role names (observed names).
-    for (const lifecycleRole of [
-      "MultiAgentReviewerLifecycle-PhaseWorkerRole-generated",
-      "MultiAgentReviewerLifecyc-PhaseWorkerRole8D1F0A2B-LF2Eh6PoJ8TP",
-      "MultiAgentReviewerLifecyc-BackupServiceRole3CD57978-2sIyyrCd2lnG",
-      "MultiAgentReviewerLifecycle-ReplayRoleD94AFF0C-geaw4UOSxNE6",
-    ])
-      expect({
-        lifecycleRole,
-        allowed: permits(
-          deployment,
-          action,
-          `arn:aws:iam::111122223333:role/${lifecycleRole}`,
-        ),
-      }).toEqual({ lifecycleRole, allowed: true });
-    expect(
-      permits(
-        deployment,
-        action,
+        ...[
+          "MultiAgentReviewerLifecycle-PhaseWorkerRole-generated",
+          "MultiAgentReviewerLifecyc-PhaseWorkerRole8D1F0A2B-LF2Eh6PoJ8TP",
+          "MultiAgentReviewerLifecyc-BackupServiceRole3CD57978-2sIyyrCd2lnG",
+          "MultiAgentReviewerLifecycle-ReplayRoleD94AFF0C-geaw4UOSxNE6",
+        ].map((name) => rolePrefix + name),
+      ],
+      deny: [
+        arn,
+        arn.replace("111122223333", "444455556666"),
+        "arn:aws:iam::111122223333:role/OtherApplication-generated",
+        "arn:aws:iam::111122223333:role/MarAssets-OtherResource-generated",
+        "arn:aws:iam::111122223333:role/MarAssetsUnrelated-generated",
         "arn:aws:iam::111122223333:role/MultiAgentReviewerLifecycOther-Role",
-      ),
-    ).toBe(false);
-  }
+      ],
+    },
+  );
 });
 
 // Independent AWS provider read/tag contracts, checked against real release
@@ -1018,40 +952,25 @@ test.each([
         }),
       }),
     );
-    for (const action of required) {
-      expect({
-        type,
-        action,
-        allowed: permits(deployment, action, arn),
-      }).toEqual({ type, action, allowed: true });
-      expect(permits(deployment, action, unrelated)).toBe(false);
-      if (type !== "AWS::S3::Bucket") {
-        expect(
-          permits(
-            deployment,
-            action,
-            arn.replace("111122223333", "444455556666"),
-          ),
-        ).toBe(false);
-        if (type !== "AWS::IAM::Role")
-          expect(
-            permits(deployment, action, arn.replace("us-east-1", "us-west-2")),
-          ).toBe(false);
-      }
+    const deny = [unrelated];
+    if (type !== "AWS::S3::Bucket") {
+      deny.push(arn.replace("111122223333", "444455556666"));
+      if (type !== "AWS::IAM::Role")
+        deny.push(arn.replace("us-east-1", "us-west-2"));
     }
-    for (const action of forbidden)
-      expect(permits(deployment, action, arn)).toBe(false);
-    if (type === "AWS::S3::Bucket") {
-      for (const action of [
-        "s3:GetObject",
-        "s3:GetObjectVersion",
-        "s3:PutObject",
-        "s3:DeleteObject",
-      ])
-        expect(
-          permits(deployment, action, `${arn}/history/retained.json`),
-        ).toBe(false);
-    }
+    expectPermitsOnly(deployment, required, { allow: [arn], deny });
+    expectPermitsOnly(deployment, forbidden, { deny: [arn] });
+    if (type === "AWS::S3::Bucket")
+      expectPermitsOnly(
+        deployment,
+        [
+          "s3:GetObject",
+          "s3:GetObjectVersion",
+          "s3:PutObject",
+          "s3:DeleteObject",
+        ],
+        { deny: [arn + "/history/retained.json"] },
+      );
   },
 );
 
@@ -1060,46 +979,37 @@ test("application deployment can manage the imported bucket policy and read only
   const bucket = "arn:aws:s3:::marassets-artifacts82dd59a1-4ukiglzx4ptw";
   const sameAccount = { "aws:ResourceAccount": "111122223333" };
   const otherAccount = { "aws:ResourceAccount": "444455556666" };
-  for (const action of [
-    "s3:GetBucketPolicy",
-    "s3:PutBucketPolicy",
-    "s3:DeleteBucketPolicy",
-  ]) {
-    expect(permits(deployment, action, bucket, sameAccount)).toBe(true);
-    expect(permits(deployment, action, bucket)).toBe(false);
-    expect(permits(deployment, action, bucket, otherAccount)).toBe(false);
-  }
-  for (const action of [
-    "s3:PutBucketNotification",
-    "s3:PutBucketTagging",
-    "s3:PutBucketVersioning",
-  ])
-    expect(permits(deployment, action, bucket)).toBe(false);
+  expectPermitsOnly(
+    deployment,
+    ["s3:GetBucketPolicy", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy"],
+    { allow: [[bucket, sameAccount]], deny: [bucket, [bucket, otherAccount]] },
+  );
+  expectPermitsOnly(
+    deployment,
+    [
+      "s3:PutBucketNotification",
+      "s3:PutBucketTagging",
+      "s3:PutBucketVersioning",
+    ],
+    { deny: [bucket] },
+  );
   const repository =
     "arn:aws:ecr:us-east-1:111122223333:repository/marassets-images2d38c313-hhbc6nnijfp4";
-  for (const action of ["s3:GetObject", "s3:GetObjectVersion"])
-    for (const [key, allowed] of [
-      [`lambda-code/${"a".repeat(64)}/webhook.zip`, true],
-      ["runs/run/result.json", false],
-    ] as const)
-      expect(
-        permits(
-          deployment,
-          action,
-          `${bucket}/${key}`,
-          {},
-          {
-            ArtifactsBucket: bucket.slice("arn:aws:s3:::".length),
-          },
-        ),
-      ).toBe(allowed);
-  for (const action of [
-    "ecr:SetRepositoryPolicy",
-    "ecr:PutImage",
-    "ecr:PutImageTagMutability",
-    "ecr:TagResource",
-  ])
-    expect(permits(deployment, action, repository)).toBe(false);
+  expectPermitsOnly(deployment, ["s3:GetObject", "s3:GetObjectVersion"], {
+    allow: [bucket + "/lambda-code/" + "a".repeat(64) + "/webhook.zip"],
+    deny: [bucket + "/runs/run/result.json"],
+    refs: { ArtifactsBucket: bucket.slice("arn:aws:s3:::".length) },
+  });
+  expectPermitsOnly(
+    deployment,
+    [
+      "ecr:SetRepositoryPolicy",
+      "ecr:PutImage",
+      "ecr:PutImageTagMutability",
+      "ecr:TagResource",
+    ],
+    { deny: [repository] },
+  );
 });
 
 // Current changed application resources and independent provider contracts.
@@ -1189,82 +1099,35 @@ test.each([
     const stack =
       "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewer/native-stack-id";
     const owned = { "aws:cloudformation:stack-id": stack };
-    for (const action of required) {
-      expect({
-        type,
-        action,
-        allowed: permits(deployment, action, arn, owned),
-      }).toEqual({ type, action, allowed: true });
-      expect(
-        permits(
-          deployment,
-          action,
-          arn.replace("111122223333", "444455556666"),
-          owned,
-        ),
-      ).toBe(false);
-      expect(
-        permits(
-          deployment,
-          action,
-          arn.replace("us-east-1", "us-west-2"),
-          owned,
-        ),
-      ).toBe(false);
-      expect(permits(deployment, action, "*")).toBe(false);
-    }
-    for (const action of restricted) {
-      expect(permits(deployment, action, arn)).toBe(false);
-      for (const foreignStack of [
-        stack.replace("MultiAgentReviewer/", "OtherApplication/"),
-        stack.replace("MultiAgentReviewer/", "MultiAgentReviewerUnrelated/"),
-        stack.replace("111122223333", "444455556666"),
-        stack.replace("us-east-1", "us-west-2"),
-      ])
-        expect(
-          permits(deployment, action, arn, {
-            "aws:cloudformation:stack-id": foreignStack,
-          }),
-        ).toBe(false);
-    }
-    for (const action of forbidden)
-      expect(permits(deployment, action, arn, owned)).toBe(false);
+    expectPermitsOnly(deployment, required, {
+      allow: [[arn, owned]],
+      deny: [
+        [arn.replace("111122223333", "444455556666"), owned],
+        [arn.replace("us-east-1", "us-west-2"), owned],
+        "*",
+      ],
+    });
+    const foreignStacks = [
+      stack.replace("MultiAgentReviewer/", "OtherApplication/"),
+      stack.replace("MultiAgentReviewer/", "MultiAgentReviewerUnrelated/"),
+      stack.replace("111122223333", "444455556666"),
+      stack.replace("us-east-1", "us-west-2"),
+    ].map((id) => ({ "aws:cloudformation:stack-id": id }));
+    expectPermitsOnly(deployment, restricted, {
+      deny: [arn, ...foreignStacks.map((tags) => [arn, tags] as const)],
+    });
+    expectPermitsOnly(deployment, forbidden, { deny: [[arn, owned]] });
     if (type === "AWS::EC2::SecurityGroup") {
-      expect(
-        permits(
-          deployment,
-          "ec2:DeleteTags",
-          "arn:aws:ec2:us-east-1:111122223333:vpc/vpc-06387dafad063def3",
-          owned,
-        ),
-      ).toBe(true);
-      expect(
-        permits(
-          deployment,
-          "ec2:DeleteTags",
-          "arn:aws:ec2:us-east-1:111122223333:vpc/vpc-06387dafad063def3",
-        ),
-      ).toBe(false);
-      expect(
-        permits(
-          deployment,
-          "ec2:DeleteTags",
-          "arn:aws:ec2:us-east-1:111122223333:vpc/vpc-06387dafad063def3",
-          {
-            "aws:cloudformation:stack-id": stack.replace(
-              "MultiAgentReviewer/",
-              "OtherApplication/",
-            ),
-          },
-        ),
-      ).toBe(false);
-      expect(
-        permits(
-          deployment,
-          "ec2:DeleteTags",
+      const vpc =
+        "arn:aws:ec2:us-east-1:111122223333:vpc/vpc-06387dafad063def3";
+      expectPermitsOnly(deployment, ["ec2:DeleteTags"], {
+        allow: [[vpc, owned]],
+        deny: [
+          vpc,
+          [vpc, foreignStacks[0]],
           "arn:aws:ec2:us-east-1:111122223333:subnet/subnet-0123456789abcdef0",
-        ),
-      ).toBe(false);
+        ],
+      });
     }
   },
 );
@@ -1272,17 +1135,12 @@ test.each([
 test("guarded deployment permits global deregistration and preserves scoped permanent deletion", () => {
   const deployment = deploymentStatements();
   expect(permits(deployment, "ecs:DeregisterTaskDefinition", "*")).toBe(true);
-  expect(permits(deployment, "ecs:DeleteTaskDefinitions", "*")).toBe(false);
   const task =
     "arn:aws:ecs:us-east-1:111122223333:task-definition/multi-agent-reviewer-worker:1";
-  expect(permits(deployment, "ecs:DeleteTaskDefinitions", task)).toBe(true);
-  expect(
-    permits(
-      deployment,
-      "ecs:DeleteTaskDefinitions",
-      task.replace("multi-agent-reviewer-", "other-application-"),
-    ),
-  ).toBe(false);
+  expectPermitsOnly(deployment, ["ecs:DeleteTaskDefinitions"], {
+    allow: [task],
+    deny: ["*", task.replace("multi-agent-reviewer-", "other-application-")],
+  });
 });
 
 test("unscopable deployment reads use explicit read-only exceptions", () => {
@@ -1296,37 +1154,35 @@ test("unscopable deployment reads use explicit read-only exceptions", () => {
   const deployment = deploymentStatements();
   // Current AWS SAR has no resource types for these three API actions.
   // DescribeSecurityGroups was already a global read; do not broaden it again.
-  for (const action of [
-    "logs:DescribeIndexPolicies",
-    "logs:DescribeResourcePolicies",
-    "ecs:DescribeTaskDefinition",
-    "ec2:DescribeSecurityGroups",
-  ])
-    expect({ action, allowed: permits(deployment, action, "*") }).toEqual({
-      action,
-      allowed: true,
-    });
-  for (const action of [
-    "ec2:DeleteTags",
-    "iam:ListRoleTags",
-    "elasticfilesystem:TagResource",
-    "elasticfilesystem:DeleteTags",
-    "elasticfilesystem:DeleteFileSystem",
-    "kms:DescribeKey",
-    "kms:Decrypt",
-  ])
-    expect(permits(deployment, action, "*")).toBe(false);
+  expectPermitsOnly(
+    deployment,
+    [
+      "logs:DescribeIndexPolicies",
+      "logs:DescribeResourcePolicies",
+      "ecs:DescribeTaskDefinition",
+      "ec2:DescribeSecurityGroups",
+    ],
+    { allow: ["*"] },
+  );
+  expectPermitsOnly(
+    deployment,
+    [
+      "ec2:DeleteTags",
+      "iam:ListRoleTags",
+      "elasticfilesystem:TagResource",
+      "elasticfilesystem:DeleteTags",
+      "elasticfilesystem:DeleteFileSystem",
+      "kms:DescribeKey",
+      "kms:Decrypt",
+    ],
+    { deny: ["*"] },
+  );
 });
 
 test("every actual application machine is covered by native observers, receipt events and guarded deployment", () => {
   const { application, lifecycle } = release();
   const resources = lifecycle.Resources;
-  const deploymentRole = Object.keys(resources).find(
-    (id) =>
-      id.startsWith("DeploymentRole") &&
-      resources[id].Type === "AWS::IAM::Role",
-  )!;
-  const deployment = policiesFor(resources, deploymentRole);
+  const deployment = deploymentStatements();
   const rule = Object.entries(resources).find(
     ([id, r]: any) =>
       id.startsWith("NativeExecutionReceipts") &&
@@ -1360,10 +1216,7 @@ test("every actual application machine is covered by native observers, receipt e
     expect(permits(deployment, "states:UpdateStateMachine", machine)).toBe(
       true,
     );
-    const worker = policiesFor(
-      resources,
-      resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
-    );
+    const worker = functionPolicies(resources, "PhaseWorker");
     expect(permits(worker, "states:StartExecution", machine)).toBe(false);
   }
   expect(
@@ -1391,28 +1244,28 @@ test("every actual application machine is covered by native observers, receipt e
         physicalArns.unshift(
           "arn:aws:secretsmanager:us-east-1:111122223333:secret:MultiAgentReviewerHistorySe-abc123DEF456-abcdef",
         );
-      for (const action of [
-        "secretsmanager:GetResourcePolicy",
-        "secretsmanager:PutResourcePolicy",
-        "secretsmanager:DeleteResourcePolicy",
-      ])
-        for (const physicalArn of physicalArns) {
-          expect(permits(deployment, action, physicalArn, tags)).toBe(true);
-          expect(permits(deployment, action, physicalArn)).toBe(false);
-          expect(
-            permits(deployment, action, physicalArn, {
-              ...tags,
-              "aws:cloudformation:logical-id": "UnrelatedSecret",
-            }),
-          ).toBe(false);
-          expect(
-            permits(deployment, action, physicalArn, {
-              ...tags,
-              "aws:cloudformation:stack-id":
-                "arn:aws:cloudformation:us-east-1:111122223333:stack/OtherApp/native-stack-id",
-            }),
-          ).toBe(false);
-        }
+      const unrelated = {
+        ...tags,
+        "aws:cloudformation:logical-id": "UnrelatedSecret",
+      };
+      const otherStack = {
+        ...tags,
+        "aws:cloudformation:stack-id":
+          "arn:aws:cloudformation:us-east-1:111122223333:stack/OtherApp/native-stack-id",
+      };
+      for (const physical of physicalArns)
+        expectPermitsOnly(
+          deployment,
+          [
+            "secretsmanager:GetResourcePolicy",
+            "secretsmanager:PutResourcePolicy",
+            "secretsmanager:DeleteResourcePolicy",
+          ],
+          {
+            allow: [[physical, tags]],
+            deny: [physical, [physical, unrelated], [physical, otherStack]],
+          },
+        );
       expect(
         permits(deployment, "secretsmanager:GetSecretValue", arn, tags),
       ).toBe(false);
@@ -1924,87 +1777,36 @@ test("the workflow can run the image preparation job and call only the step func
   ).toBe(false);
 });
 
+const cfn = "arn:aws:cloudformation:us-east-1:111122223333:";
+const updateStacks = [
+  "MarAssets",
+  "MultiAgentReviewer",
+  "MultiAgentReviewerLifecycle",
+].map((name) => cfn + "stack/" + name + "/id");
+const otherStack = cfn + "stack/Other/id";
+
 test("the update page can tell whether its update execution exists", () => {
   const resources = template().Resources;
-  const page = policiesFor(
-    resources,
-    resources.ControlHTTP.Properties.Role["Fn::GetAtt"][0],
-  );
+  const page = functionPolicies(resources, "ControlHTTP");
   const execution =
     "arn:aws:states:us-east-1:111122223333:execution:MultiAgentReviewerLifecycle:run";
-  expect(permits(page, "states:DescribeExecution", execution)).toBe(true);
-  // Failure handling on the page and in the failure function reads the stacks.
-  for (const fn of ["ControlHTTP", "Failure", "PhaseWorker"])
-    for (const stack of [
-      "MarAssets",
-      "MultiAgentReviewer",
-      "MultiAgentReviewerLifecycle",
-    ])
-      expect(
-        permits(
-          policiesFor(
-            resources,
-            resources[fn].Properties.Role["Fn::GetAtt"][0],
-          ),
-          "cloudformation:DescribeStacks",
-          `arn:aws:cloudformation:us-east-1:111122223333:stack/${stack}/id`,
-        ),
-      ).toBe(true);
-  // A failed update deletes its change sets wherever it is recorded.
+  expectPermitsOnly(page, ["states:DescribeExecution"], {
+    allow: [execution],
+    deny: [execution.replace("MultiAgentReviewerLifecycle", "Other")],
+  });
+  const changeSet = cfn + "changeSet/mar-0123456789abcdef-1/id";
   for (const fn of ["ControlHTTP", "Failure"]) {
-    const role = policiesFor(
-      resources,
-      resources[fn].Properties.Role["Fn::GetAtt"][0],
+    const role = functionPolicies(resources, fn);
+    expectPermitsOnly(role, ["cloudformation:DescribeStacks"], {
+      allow: updateStacks,
+    });
+    // Both failure handlers wait for this attempt's change sets and clean them up.
+    expectPermitsOnly(
+      role,
+      ["cloudformation:DeleteChangeSet", "cloudformation:DescribeChangeSet"],
+      { allow: [...updateStacks, changeSet], deny: [otherStack] },
     );
-    for (const target of [
-      "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewer/id",
-      "arn:aws:cloudformation:us-east-1:111122223333:changeSet/mar-0123456789abcdef-1/id",
-    ])
-      expect(permits(role, "cloudformation:DeleteChangeSet", target)).toBe(
-        true,
-      );
-    expect(
-      permits(
-        role,
-        "cloudformation:DeleteChangeSet",
-        "arn:aws:cloudformation:us-east-1:111122223333:stack/Other/id",
-      ),
-    ).toBe(false);
   }
-  // When an update's execution ends, the Failure function and the update
-  // page wait for that attempt's change sets to be created before finishing
-  // the update and deleting them; only the update's stacks.
-  const failureRole = policiesFor(
-    resources,
-    resources.Failure.Properties.Role["Fn::GetAtt"][0],
-  );
-  for (const [name, role] of [
-    ["Failure", failureRole],
-    ["ControlHTTP", page],
-  ] as const)
-    for (const [target, allowed] of [
-      [
-        "arn:aws:cloudformation:us-east-1:111122223333:stack/MarAssets/id",
-        true,
-      ],
-      [
-        "arn:aws:cloudformation:us-east-1:111122223333:changeSet/mar-0123456789abcdef-1/id",
-        true,
-      ],
-      ["arn:aws:cloudformation:us-east-1:111122223333:stack/Other/id", false],
-    ] as const)
-      expect({
-        name,
-        target,
-        allowed: permits(role, "cloudformation:DescribeChangeSet", target),
-      }).toEqual({ name, target, allowed });
-  expect(
-    permits(
-      page,
-      "states:DescribeExecution",
-      execution.replace("MultiAgentReviewerLifecycle", "Other"),
-    ),
-  ).toBe(false);
 });
 
 test("image preparation runs the release worker only after checking its SHA-256", () => {
@@ -2181,52 +1983,26 @@ test("controller version description hash changes when config, env overrides, or
 
   // PhaseWorkerRole has ecs:RunTask, iam:PassRole for LifecycleSQL, s3:GetObject on initialization/*,
   // and lambda:InvokeFunction on Replay:active; ReplayRole can self-requeue.
-  const workerStatements = policiesFor(
-    base,
-    base.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
-  );
-  expect(
-    permits(
-      workerStatements,
-      "ecs:RunTask",
-      "arn:aws:ecs:us-east-1:111122223333:task-definition/multi-agent-reviewer-lifecycle-sql:1",
-      {
-        "ecs:cluster":
-          "arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-c",
-      },
-    ),
-  ).toBe(true);
-  expect(
-    permits(
-      workerStatements,
-      "ecs:RunTask",
-      "arn:aws:ecs:us-east-1:111122223333:task-definition/multi-agent-reviewer-review:1",
-      {
-        "ecs:cluster":
-          "arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-c",
-      },
-    ),
-  ).toBe(false);
-  expect(
-    permits(
-      workerStatements,
-      "iam:PassRole",
-      "arn:aws:iam::111122223333:role/MultiAgentReviewer-LifecycleSQLTaskRole1234-abc",
-      { "iam:PassedToService": "ecs-tasks.amazonaws.com" },
-    ),
-  ).toBe(true);
-  expect(
-    permits(
-      workerStatements,
-      "iam:PassRole",
-      "arn:aws:iam::111122223333:role/MultiAgentReviewer-LifecycleSQLExecutionRole1234-abc",
-      { "iam:PassedToService": "ecs-tasks.amazonaws.com" },
-    ),
-  ).toBe(true);
-  const cacheBucketId = Object.keys(base).find(
-    (id) =>
-      id.startsWith("RecoveryCache") && base[id].Type === "AWS::S3::Bucket",
-  )!;
+  const workerStatements = functionPolicies(base, "PhaseWorker");
+  const task =
+    "arn:aws:ecs:us-east-1:111122223333:task-definition/multi-agent-reviewer-";
+  const cluster = {
+    "ecs:cluster":
+      "arn:aws:ecs:us-east-1:111122223333:cluster/MultiAgentReviewer-c",
+  };
+  expectPermitsOnly(workerStatements, ["ecs:RunTask"], {
+    allow: [[task + "lifecycle-sql:1", cluster]],
+    deny: [[task + "review:1", cluster]],
+  });
+  const sql = "arn:aws:iam::111122223333:role/MultiAgentReviewer-LifecycleSQL";
+  const ecs = { "iam:PassedToService": "ecs-tasks.amazonaws.com" };
+  expectPermitsOnly(workerStatements, ["iam:PassRole"], {
+    allow: [
+      [sql + "TaskRole1234-abc", ecs],
+      [sql + "ExecutionRole1234-abc", ecs],
+    ],
+  });
+  const cacheBucketId = resourceId(base, "AWS::S3::Bucket", "RecoveryCache");
   expect(
     permits(
       workerStatements,
@@ -2234,10 +2010,7 @@ test("controller version description hash changes when config, env overrides, or
       `reference:${cacheBucketId}:Arn/initialization/migration-1.json`,
     ),
   ).toBe(true);
-  const replayStatements = policiesFor(
-    base,
-    base.Replay.Properties.Role["Fn::GetAtt"][0],
-  );
+  const replayStatements = functionPolicies(base, "Replay");
   expect(
     permits(
       replayStatements,
@@ -2308,30 +2081,19 @@ test("controller version description hash changes when config, env overrides, or
 
 test("an update changes every stack, including the lifecycle stack itself", () => {
   const resources = template().Resources;
-  const worker = policiesFor(
-    resources,
-    resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
-  );
-  for (const stack of [
-    "MarAssets",
-    "MultiAgentReviewer",
-    "MultiAgentReviewerLifecycle",
-  ]) {
-    const arn = `arn:aws:cloudformation:us-east-1:111122223333:stack/${stack}/id`;
-    for (const action of [
+  const worker = functionPolicies(resources, "PhaseWorker");
+  expectPermitsOnly(
+    worker,
+    [
       "cloudformation:DescribeStacks",
       "cloudformation:CreateChangeSet",
       "cloudformation:ExecuteChangeSet",
-    ])
-      expect(permits(worker, action, arn)).toBe(true);
-  }
-  expect(
-    permits(
-      worker,
-      "cloudformation:CreateChangeSet",
-      "arn:aws:cloudformation:us-east-1:111122223333:stack/Other/id",
-    ),
-  ).toBe(false);
+    ],
+    { allow: updateStacks },
+  );
+  expectPermitsOnly(worker, ["cloudformation:CreateChangeSet"], {
+    deny: [otherStack],
+  });
   const deployment = deploymentStatements();
   for (const [action, arn] of [
     [
@@ -2384,10 +2146,7 @@ test("an update changes every stack, including the lifecycle stack itself", () =
 test("the pause and check steps count reviews with the read-only history login", () => {
   const { application } = release();
   const resources = template().Resources;
-  const worker = policiesFor(
-    resources,
-    resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
-  );
+  const worker = functionPolicies(resources, "PhaseWorker");
   expect(
     permits(
       worker,
@@ -2434,55 +2193,31 @@ test("the pause and check steps count reviews with the read-only history login",
 test("the update worker can read the templates it uploads for CloudFormation", () => {
   // CreateChangeSet fetches its versioned TemplateURL as the caller.
   const resources = template().Resources;
-  const worker = policiesFor(
-    resources,
-    resources.PhaseWorker.Properties.Role["Fn::GetAtt"][0],
-  );
-  const cache = Object.keys(resources).find(
-    (id) =>
-      id.startsWith("RecoveryCache") &&
-      resources[id].Type === "AWS::S3::Bucket",
-  )!;
+  const worker = functionPolicies(resources, "PhaseWorker");
+  const cache = resourceId(resources, "AWS::S3::Bucket", "RecoveryCache");
   const uploaded = `reference:${cache}:Arn/operations/0a1b2c3d/templates/assets.json`;
-  for (const action of ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion"])
-    expect({ action, allowed: permits(worker, action, uploaded) }).toEqual({
-      action,
-      allowed: true,
-    });
+  expectPermitsOnly(
+    worker,
+    ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion"],
+    { allow: [uploaded] },
+  );
   const sseDefault =
     resources[cache].Properties.BucketEncryption
       .ServerSideEncryptionConfiguration[0].ServerSideEncryptionByDefault;
   expect(sseDefault).toEqual({ SSEAlgorithm: "AES256" });
-  const key = Object.keys(resources).find(
-    (id) =>
-      id.startsWith("RecoveryKey") && resources[id].Type === "AWS::KMS::Key",
-  )!;
-  expect(
-    permits(
-      resolveLegacyKey(worker, true),
-      "kms:Decrypt",
-      `reference:${key}:Arn`,
-    ),
-  ).toBe(true);
-  expect(
-    permits(
-      resolveLegacyKey(worker, false),
-      "kms:Decrypt",
-      `reference:${key}:Arn`,
-    ),
-  ).toBe(false);
-  expect(
-    permits(
-      worker,
-      "s3:GetObject",
-      `reference:${cache}:Arn/operations/0a1b2c3d/other.json`,
-    ),
-  ).toBe(false);
-  for (const action of ["s3:ListBucket", "s3:ListBucketVersions"])
-    expect({
-      action,
-      allowed: permits(worker, action, `reference:${cache}:Arn`),
-    }).toEqual({ action, allowed: false });
+  const key = resourceId(resources, "AWS::KMS::Key", "RecoveryKey");
+  const keyArn = "reference:" + key + ":Arn";
+  expectPermitsOnly(worker, ["kms:Decrypt"], { allow: [keyArn] });
+  expectPermitsOnly(worker, ["kms:Decrypt"], {
+    deny: [keyArn],
+    refs: noLegacyKey,
+  });
+  expectPermitsOnly(worker, ["s3:GetObject"], {
+    deny: [`reference:${cache}:Arn/operations/0a1b2c3d/other.json`],
+  });
+  expectPermitsOnly(worker, ["s3:ListBucket", "s3:ListBucketVersions"], {
+    deny: ["reference:" + cache + ":Arn"],
+  });
 });
 
 test("the deployment role can create the application's credentials backup vault", () => {
@@ -2491,52 +2226,42 @@ test("the deployment role can create the application's credentials backup vault"
   // can also write are left out: this vault sets none of them.
   const deployment = deploymentStatements();
   const vaults = "arn:aws:backup:us-east-1:111122223333:backup-vault:";
-  for (const action of [
-    "backup:CreateBackupVault",
-    "backup:DescribeBackupVault",
-    "backup:GetBackupVaultAccessPolicy",
-    "backup:GetBackupVaultNotifications",
-    "backup:TagResource",
-    "backup:ListTags",
-  ]) {
-    expect({
-      action,
-      allowed: permits(
-        deployment,
-        action,
-        `${vaults}mar-auth-0a1b2c3d-1111-2222-3333-444455556666`,
-      ),
-    }).toEqual({ action, allowed: true });
-    expect(permits(deployment, action, `${vaults}other`)).toBe(false);
-  }
-  for (const action of ["backup-storage:Mount", "backup-storage:MountCapsule"])
-    expect({ action, allowed: permits(deployment, action, "*") }).toEqual({
-      action,
-      allowed: true,
-    });
+  expectPermitsOnly(
+    deployment,
+    [
+      "backup:CreateBackupVault",
+      "backup:DescribeBackupVault",
+      "backup:GetBackupVaultAccessPolicy",
+      "backup:GetBackupVaultNotifications",
+      "backup:TagResource",
+      "backup:ListTags",
+    ],
+    {
+      allow: [`${vaults}mar-auth-0a1b2c3d-1111-2222-3333-444455556666`],
+      deny: [vaults + "other"],
+    },
+  );
+  expectPermitsOnly(
+    deployment,
+    ["backup-storage:Mount", "backup-storage:MountCapsule"],
+    { allow: ["*"] },
+  );
   const key =
     "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555";
   expect(permits(deployment, "kms:DescribeKey", key)).toBe(true);
-  for (const action of [
-    "kms:CreateGrant",
-    "kms:GenerateDataKey",
-    "kms:Decrypt",
-    "kms:RetireGrant",
-  ]) {
-    const via = (service?: string) =>
-      permits(
-        deployment,
-        action,
-        key,
-        service ? { "kms:ViaService": service } : {},
-      );
-    expect({ action, allowed: via("backup.us-east-1.amazonaws.com") }).toEqual({
-      action,
-      allowed: true,
-    });
-    expect(via("s3.us-east-1.amazonaws.com")).toBe(false);
-    expect(via()).toBe(false);
-  }
+  expectPermitsOnly(
+    deployment,
+    [
+      "kms:CreateGrant",
+      "kms:GenerateDataKey",
+      "kms:Decrypt",
+      "kms:RetireGrant",
+    ],
+    {
+      allow: [[key, { "kms:ViaService": "backup.us-east-1.amazonaws.com" }]],
+      deny: [key, [key, { "kms:ViaService": "s3.us-east-1.amazonaws.com" }]],
+    },
+  );
 });
 
 const generatedBucket = "marassets-artifacts82dd59a1-7o4rcrfjwqk0";
@@ -2599,25 +2324,24 @@ test("the deployment role can read every setting CloudFormation reads when it up
   // The read permissions CloudFormation publishes for AWS::DynamoDB::Table.
   const deployment = deploymentStatements();
   const tables = "arn:aws:dynamodb:us-east-1:111122223333:table/";
-  for (const action of [
-    "dynamodb:DescribeTable",
-    "dynamodb:DescribeContinuousBackups",
-    "dynamodb:DescribeTimeToLive",
-    "dynamodb:DescribeContributorInsights",
-    "dynamodb:DescribeKinesisStreamingDestination",
-    "dynamodb:GetResourcePolicy",
-    "dynamodb:ListTagsOfResource",
-  ]) {
-    expect({
-      action,
-      allowed: permits(
-        deployment,
-        action,
+  expectPermitsOnly(
+    deployment,
+    [
+      "dynamodb:DescribeTable",
+      "dynamodb:DescribeContinuousBackups",
+      "dynamodb:DescribeTimeToLive",
+      "dynamodb:DescribeContributorInsights",
+      "dynamodb:DescribeKinesisStreamingDestination",
+      "dynamodb:GetResourcePolicy",
+      "dynamodb:ListTagsOfResource",
+    ],
+    {
+      allow: [
         `${tables}MultiAgentReviewer-ManagementAuth4C693EE5-H8FQ91XKZDDU`,
-      ),
-    }).toEqual({ action, allowed: true });
-    expect(permits(deployment, action, `${tables}Other`)).toBe(false);
-  }
+      ],
+      deny: [tables + "Other"],
+    },
+  );
 });
 
 test("the deployment role reaches resources under the names CloudFormation gives them", () => {
@@ -2724,56 +2448,47 @@ test("the deployment role reaches resources under the names CloudFormation gives
     },
   ];
   for (const { arn, actions: required, unrelated } of cases)
-    for (const action of required) {
-      expect({ action, allowed: permits(deployment, action, arn) }).toEqual({
-        action,
-        allowed: true,
-      });
-      expect({
-        action,
-        unrelated,
-        allowed: permits(deployment, action, unrelated),
-      }).toEqual({ action, unrelated, allowed: false });
-    }
-  for (const action of ["backup:DeleteBackupVault", "backup:CreateBackupVault"])
-    expect(permits(deployment, action, cases[0].arn)).toBe(false);
+    expectPermitsOnly(deployment, required, {
+      allow: [arn],
+      deny: [unrelated],
+    });
+  expectPermitsOnly(
+    deployment,
+    ["backup:DeleteBackupVault", "backup:CreateBackupVault"],
+    { deny: [cases[0].arn] },
+  );
   const subnets = cases.find(({ arn }) => arn.includes(":subgrp:"))!.arn;
-  for (const action of [
-    "rds:DeleteDBSubnetGroup",
-    "rds:ModifyDBSubnetGroup",
-    "rds:ModifyDBCluster",
-    "rds:ModifyDBInstance",
-  ])
-    expect(permits(deployment, action, subnets)).toBe(false);
+  expectPermitsOnly(
+    deployment,
+    [
+      "rds:DeleteDBSubnetGroup",
+      "rds:ModifyDBSubnetGroup",
+      "rds:ModifyDBCluster",
+      "rds:ModifyDBInstance",
+    ],
+    { deny: [subnets] },
+  );
 
   // The installation key is read in place, never changed.
   const key = `reference:${only("AWS::KMS::Key")}:Arn`;
-  for (const action of [
+  const reads = [
     "kms:GetKeyPolicy",
     "kms:GetKeyRotationStatus",
     "kms:ListResourceTags",
-  ]) {
-    expect({
-      action,
-      allowed: permits(resolveLegacyKey(deployment, true), action, key),
-    }).toEqual({
-      action,
-      allowed: true,
-    });
-    expect(permits(resolveLegacyKey(deployment, false), action, key)).toBe(
-      false,
-    );
-  }
-  for (const action of [
-    "kms:PutKeyPolicy",
-    "kms:TagResource",
-    "kms:UntagResource",
-    "kms:DisableKey",
-    "kms:ScheduleKeyDeletion",
-  ])
-    expect(permits(resolveLegacyKey(deployment, true), action, key)).toBe(
-      false,
-    );
+  ];
+  expectPermitsOnly(deployment, reads, { allow: [key] });
+  expectPermitsOnly(deployment, reads, { deny: [key], refs: noLegacyKey });
+  expectPermitsOnly(
+    deployment,
+    [
+      "kms:PutKeyPolicy",
+      "kms:TagResource",
+      "kms:UntagResource",
+      "kms:DisableKey",
+      "kms:ScheduleKeyDeletion",
+    ],
+    { deny: [key] },
+  );
 
   // Stack-tag updates reach the rest of the application network and its
   // event source mappings, and only resources tagged with the application.
@@ -2787,6 +2502,12 @@ test("the deployment role reaches resources under the names CloudFormation gives
       "OtherApplication/",
     ),
   };
+  function expectOwned(arn: string, actions: string[]) {
+    expectPermitsOnly(deployment, actions, {
+      allow: [[arn, owned]],
+      deny: [arn, [arn, foreign]],
+    });
+  }
   for (const part of [
     "subnet/subnet-02231dde277d1b8ae",
     "route-table/rtb-0068b740ab0907ddb",
@@ -2794,15 +2515,7 @@ test("the deployment role reaches resources under the names CloudFormation gives
     "vpc-endpoint/vpce-0d387f302308d5ded",
   ]) {
     const arn = `arn:aws:ec2:${region}:${part}`;
-    for (const action of ["ec2:CreateTags", "ec2:DeleteTags"]) {
-      expect({
-        part,
-        action,
-        allowed: permits(deployment, action, arn, owned),
-      }).toEqual({ part, action, allowed: true });
-      expect(permits(deployment, action, arn)).toBe(false);
-      expect(permits(deployment, action, arn, foreign)).toBe(false);
-    }
+    expectOwned(arn, ["ec2:CreateTags", "ec2:DeleteTags"]);
   }
   expect(
     permits(
@@ -2813,30 +2526,16 @@ test("the deployment role reaches resources under the names CloudFormation gives
     ),
   ).toBe(false);
   const group = `arn:aws:ec2:${region}:security-group/sg-04177bddb9b82ac35`;
-  for (const action of [
+  expectOwned(group, [
     "ec2:UpdateSecurityGroupRuleDescriptionsIngress",
     "ec2:UpdateSecurityGroupRuleDescriptionsEgress",
-  ]) {
-    expect({
-      action,
-      allowed: permits(deployment, action, group, owned),
-    }).toEqual({ action, allowed: true });
-    expect(permits(deployment, action, group)).toBe(false);
-    expect(permits(deployment, action, group, foreign)).toBe(false);
-  }
+  ]);
   const mapping = `arn:aws:lambda:${region}:event-source-mapping:5089ebd8-9b1d-401d-8d45-e32eb708c976`;
-  for (const action of [
+  expectOwned(mapping, [
     "lambda:ListTags",
     "lambda:TagResource",
     "lambda:UntagResource",
-  ]) {
-    expect({
-      action,
-      allowed: permits(deployment, action, mapping, owned),
-    }).toEqual({ action, allowed: true });
-    expect(permits(deployment, action, mapping)).toBe(false);
-    expect(permits(deployment, action, mapping, foreign)).toBe(false);
-  }
+  ]);
   // A new mapping is tagged as it is created, before it carries any tag.
   const requested = "aws:RequestTag/aws:cloudformation:stack-id";
   expect(
@@ -2881,10 +2580,7 @@ test("settings have point-in-time recovery and saved CLI credentials are backed 
   ) as any[];
   expect(selections).toHaveLength(1);
   const [selection] = selections;
-  const fs = Object.keys(resources).find(
-    (id) =>
-      id.startsWith("AuthFs") && resources[id].Type === "AWS::EFS::FileSystem",
-  )!;
+  const fs = resourceId(resources, "AWS::EFS::FileSystem", "AuthFs");
   expect(
     JSON.stringify(selection.Properties.BackupSelection.Resources),
   ).toContain(fs);

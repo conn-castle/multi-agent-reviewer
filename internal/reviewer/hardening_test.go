@@ -262,59 +262,78 @@ func TestCancelledUploadDrainStillReturnsTerminalCapture(t *testing.T) {
 	}
 }
 
-func TestPrivateKeySplitAcrossJSONPathsIsWithheld(t *testing.T) {
-	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
-	w := c.stream("stdout")
-	for _, event := range []map[string]string{
-		{"a": "-----BEGIN PRIVATE KEY-----\n"},
-		{"b": "the"},
-		{"c": "QUJDREVGR0hJSktMTU5PUA=="},
-		{"d": "-----END PRIVATE KEY-----"},
-		{"e": "safe next event"},
-	} {
-		body, _ := json.Marshal(event)
-		w.Write(append(body, '\n'))
-	}
-	if err := c.finish(ProcessResult{}, nil); err != nil {
-		t.Fatal(err)
-	}
+func evidenceText(t *testing.T, dir string, index EvidenceIndex) string {
+	t.Helper()
 	var output strings.Builder
-	for _, chunk := range c.index.Chunks {
+	for _, chunk := range index.Chunks {
 		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		output.Write(body)
 	}
-	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || !strings.Contains(output.String(), `"the"`) || !strings.Contains(output.String(), "safe next event") {
-		t.Fatalf("split-path secret leaked or unrelated event lost: %s", output.String())
-	}
+	return output.String()
 }
 
-func TestPrivateKeySplitAcrossJSONEventsIsWithheld(t *testing.T) {
-	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
-	w := c.stream("stdout")
-	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\n", "", "\n", "QUJDREVGR0hJSktMTU5PUA==\n", "-----END PRIVATE KEY-----", "safe next event"} {
-		body, _ := json.Marshal(map[string]string{"text": value})
-		for _, b := range append(body, '\n') {
-			w.Write([]byte{b})
+func TestJSONPEMScreening(t *testing.T) {
+	const (
+		begin        = "-----BEGIN PRIVATE KEY-----"
+		end          = "-----END PRIVATE KEY-----"
+		safe         = "safe next event"
+		encrypted    = "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+		encryptedEnd = "-----END ENCRYPTED PRIVATE KEY-----"
+	)
+	type event map[string]string
+	texts := func(values ...string) []event {
+		var events []event
+		for _, v := range values {
+			events = append(events, event{"text": v})
 		}
+		return events
 	}
-	if err := c.finish(ProcessResult{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	var output strings.Builder
-	for _, chunk := range c.index.Chunks {
-		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		output.Write(body)
-	}
-	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || !strings.Contains(output.String(), "safe next event") {
-		t.Fatal("split secret leaked or unrelated event lost")
+	for _, tc := range []struct {
+		name       string
+		events     []event
+		bytewise   bool
+		keep, hide string
+	}{
+		{"different paths", []event{{"a": begin + "\n"}, {"b": "the"}, {"c": splitKeyPayload}, {"d": end}, {"e": safe}}, false, `"the"`, ""},
+		{"byte writes", texts(begin+"\n", "", "\n", splitKeyPayload+"\n", end, safe), true, "", ""},
+		{"encrypted", texts(encrypted + splitKeyPayload + "\n" + encryptedEnd), false, "[REDACTED PRIVATE KEY]", ""},
+		{"split encrypted", texts(encrypted, splitKeyPayload+"\n", encryptedEnd, safe), false, "", "BEGIN ENCRYPTED"},
+		{"ordinary words", texts(begin+"\n", "the", safe), false, `"the"`, "BEGIN PRIVATE KEY"},
+		{"short deltas", texts(begin+"\nAB", "CDEF", splitKeyPayload, end, safe), false, "", "CDEF"},
+		{"unterminated after prose", texts("note "+begin, splitKeyPayload, safe), false, "", ""},
+		{"after prose", texts("note: "+begin+"\n"+splitKeyPayload+"\n"+end, safe), false, "", ""},
+		{"source literal", []event{{"text": "source literal " + begin}, {"type": "result", "text": safe}}, false, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var ref EvidenceReference
+			c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output", Provider: Codex, Result: &ref})
+			w := c.stream("stdout")
+			for _, event := range tc.events {
+				body, _ := json.Marshal(event)
+				line := append(body, '\n')
+				if tc.bytewise {
+					for _, b := range line {
+						w.Write([]byte{b})
+					}
+				} else {
+					w.Write(line)
+				}
+			}
+			if err := c.finish(ProcessResult{}, nil); err != nil || !ref.Complete {
+				t.Fatalf("capture incomplete: %+v, %v", ref, err)
+			}
+			got := evidenceText(t, dir, c.index)
+			if strings.Contains(got, strings.TrimSuffix(splitKeyPayload, "==")) || tc.hide != "" && strings.Contains(got, tc.hide) {
+				t.Fatalf("private key leaked: %s", got)
+			}
+			if !strings.Contains(got, tc.keep) || len(tc.events) > 1 && !strings.Contains(got, safe) {
+				t.Fatalf("missing expected text: %s", got)
+			}
+		})
 	}
 }
 
@@ -342,72 +361,6 @@ func TestJSONCredentialKeysRedactNonStringValues(t *testing.T) {
 		if !SafeDiagnostic(safe) {
 			t.Fatalf("rejected sanitized record: %s", safe)
 		}
-	}
-}
-
-func TestEncryptedPrivateKeyJSONIsWithheld(t *testing.T) {
-	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
-	w := c.stream("stdout")
-	complete, _ := json.Marshal(map[string]string{"text": "-----BEGIN ENCRYPTED PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA==\n-----END ENCRYPTED PRIVATE KEY-----"})
-	w.Write(append(complete, '\n'))
-	if err := c.finish(ProcessResult{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(filepath.Join(dir, filepath.Base(c.index.Chunks[0].Key)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(body), "QUJDREVGR0hJSktMTU5PUA") || !strings.Contains(string(body), "[REDACTED PRIVATE KEY]") {
-		t.Fatalf("encrypted key retained: %s", body)
-	}
-}
-
-func TestEncryptedPrivateKeySplitAcrossJSONEventsIsWithheld(t *testing.T) {
-	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
-	w := c.stream("stdout")
-	for _, value := range []string{"-----BEGIN ENCRYPTED PRIVATE KEY-----\n", "QUJDREVGR0hJSktMTU5PUA==\n", "-----END ENCRYPTED PRIVATE KEY-----", "safe next event"} {
-		body, _ := json.Marshal(map[string]string{"text": value})
-		w.Write(append(body, '\n'))
-	}
-	if err := c.finish(ProcessResult{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	var output strings.Builder
-	for _, chunk := range c.index.Chunks {
-		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		output.Write(body)
-	}
-	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || strings.Contains(output.String(), "BEGIN ENCRYPTED") || !strings.Contains(output.String(), "safe next event") {
-		t.Fatal("split encrypted key leaked or unrelated event lost")
-	}
-}
-
-func TestJSONPEMContinuationDoesNotRedactOrdinaryWords(t *testing.T) {
-	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
-	w := c.stream("stdout")
-	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\n", "the", "safe next event"} {
-		body, _ := json.Marshal(map[string]string{"text": value})
-		w.Write(append(body, '\n'))
-	}
-	if err := c.finish(ProcessResult{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	var output strings.Builder
-	for _, chunk := range c.index.Chunks {
-		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		output.Write(body)
-	}
-	if strings.Contains(output.String(), "BEGIN PRIVATE KEY") || !strings.Contains(output.String(), `"the"`) || !strings.Contains(output.String(), "safe next event") {
-		t.Fatalf("over-redacted ordinary text: %s", output.String())
 	}
 }
 
@@ -462,100 +415,5 @@ func TestLateEvidenceWriteAfterFinishDoesNotPanic(t *testing.T) {
 	}
 	if _, err := w.Write([]byte("late after close\n")); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestShortJSONPEMDeltasAreWithheld(t *testing.T) {
-	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
-	w := c.stream("stdout")
-	for _, value := range []string{"-----BEGIN PRIVATE KEY-----\nAB", "CDEF", "QUJDREVGR0hJSktMTU5PUA==", "-----END PRIVATE KEY-----", "safe next event"} {
-		body, _ := json.Marshal(map[string]string{"text": value})
-		w.Write(append(body, '\n'))
-	}
-	if err := c.finish(ProcessResult{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	var output strings.Builder
-	for _, chunk := range c.index.Chunks {
-		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		output.Write(body)
-	}
-	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || strings.Contains(output.String(), "CDEF") || !strings.Contains(output.String(), "safe next event") {
-		t.Fatalf("short PEM deltas leaked: %s", output.String())
-	}
-}
-
-func TestJSONPEMProsePrefixedUnterminatedMarkerWithholdsSuccessor(t *testing.T) {
-	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
-	w := c.stream("stdout")
-	first, _ := json.Marshal(map[string]string{"text": "note -----BEGIN PRIVATE KEY-----"})
-	w.Write(append(first, '\n'))
-	w.Write([]byte(`{"text":"QUJDREVGR0hJSktMTU5PUA=="}` + "\n"))
-	w.Write([]byte(`{"text":"safe next event"}` + "\n"))
-	if err := c.finish(ProcessResult{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	var output strings.Builder
-	for _, chunk := range c.index.Chunks {
-		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		output.Write(body)
-	}
-	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || !strings.Contains(output.String(), "safe next event") {
-		t.Fatalf("prose-prefixed unterminated PEM leaked: %s", output.String())
-	}
-}
-
-func TestJSONPEMWithProseBeforeMarkerStillWithholdsPayload(t *testing.T) {
-	dir := t.TempDir()
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output"})
-	w := c.stream("stdout")
-	first, _ := json.Marshal(map[string]string{"text": "note: -----BEGIN PRIVATE KEY-----\nQUJDREVGR0hJSktMTU5PUA==\n-----END PRIVATE KEY-----"})
-	w.Write(append(first, '\n'))
-	w.Write([]byte("{\"text\":\"safe next event\"}\n"))
-	if err := c.finish(ProcessResult{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	var output strings.Builder
-	for _, chunk := range c.index.Chunks {
-		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		output.Write(body)
-	}
-	if strings.Contains(output.String(), "QUJDREVGR0hJSktMTU5PUA") || !strings.Contains(output.String(), "safe next event") {
-		t.Fatalf("prose-prefixed PEM leaked: %s", output.String())
-	}
-}
-
-func TestJSONPEMLiteralDoesNotConsumeNextEvent(t *testing.T) {
-	dir := t.TempDir()
-	var ref EvidenceReference
-	c := startEvidence(context.Background(), &EvidenceConfig{Directory: dir, Prefix: "output", Provider: Codex, Result: &ref})
-	w := c.stream("stdout")
-	first, _ := json.Marshal(map[string]string{"text": "source literal -----BEGIN PRIVATE KEY-----"})
-	w.Write(append(first, '\n'))
-	w.Write([]byte("{\"type\":\"result\",\"text\":\"safe next event\"}\n"))
-	if err := c.finish(ProcessResult{}, nil); err != nil || !ref.Complete {
-		t.Fatalf("JSON source consumed unrelated events: %v", err)
-	}
-	var output strings.Builder
-	for _, chunk := range c.index.Chunks {
-		body, err := os.ReadFile(filepath.Join(dir, filepath.Base(chunk.Key)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		output.Write(body)
-	}
-	if !strings.Contains(output.String(), "safe next event") {
-		t.Fatalf("JSON source consumed unrelated events: %s", output.String())
 	}
 }
