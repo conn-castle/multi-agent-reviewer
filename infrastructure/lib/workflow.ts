@@ -979,6 +979,32 @@ function stateMachine(
   });
 }
 
+// CustomState does not take queryLanguage, so Catch Output is omitted unless set.
+class JsonataState extends sfn.CustomState {
+  protected readonly queryLanguage = sfn.QueryLanguage.JSONATA;
+}
+
+function invokeLambda(
+  scope: Construct,
+  id: string,
+  fn: lambda.IFunction,
+  payload: string | Record<string, unknown>,
+  output: string,
+  timeoutSeconds: string,
+): sfn.CustomState {
+  return new JsonataState(scope, id, {
+    stateJson: {
+      Type: "Task",
+      QueryLanguage: "JSONata",
+      Resource: "arn:aws:states:::lambda:invoke",
+      Arguments: { FunctionName: fn.functionArn, Payload: payload },
+      Output: output,
+      TimeoutSeconds: timeoutSeconds,
+      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
+    },
+  });
+}
+
 function reviewDefinition(
   scope: Construct,
   id: string,
@@ -988,10 +1014,7 @@ function reviewDefinition(
     maxConcurrency: WORKFLOW_RUNTIME.provider_concurrency,
     queryLanguage: sfn.QueryLanguage.JSONATA,
     items: sfn.ProvideItems.jsonata("{% $states.input.providers %}"),
-    jsonataItemSelector: itemSelector(
-      injectsOutcomes(opts),
-      opts.canaryRepository !== undefined,
-    ),
+    jsonataItemSelector: itemSelector(injectsOutcomes(opts)),
     outputs:
       '{% $merge([$states.input, {"provider_results": $states.result}]) %}',
   });
@@ -1086,23 +1109,14 @@ function reviewDefinition(
     ),
   );
   map.next(reconciliationGate);
-  const admit = new sfn.CustomState(scope, `${id}Admission`, {
-    stateJson: {
-      Type: "Task",
-      QueryLanguage: "JSONata",
-      Resource: "arn:aws:states:::lambda:invoke",
-      Arguments: {
-        FunctionName: opts.admission.functionArn,
-        Payload: `{% $merge([$states.input, {"stage_started_at": $${id}AdmissionStartedAt, "execution_deadline": $fromMillis($toMillis($states.context.Execution.StartTime) + ${WORKFLOW_RUNTIME.timeout_seconds * 1000})}]) %}`,
-      },
-      Output:
-        '{% $merge([$states.input, {"admission_result": $states.result.Payload, "admission": $states.result.Payload.handoff}]) %}',
-      TimeoutSeconds: lambdaRemaining(`${id}Admission`, 60),
-      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
-    },
-  });
-  (admit as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
-    sfn.QueryLanguage.JSONATA;
+  const admit = invokeLambda(
+    scope,
+    `${id}Admission`,
+    opts.admission,
+    `{% $merge([$states.input, {"stage_started_at": $${id}AdmissionStartedAt, "execution_deadline": $fromMillis($toMillis($states.context.Execution.StartTime) + ${WORKFLOW_RUNTIME.timeout_seconds * 1000})}]) %}`,
+    '{% $merge([$states.input, {"admission_result": $states.result.Payload, "admission": $states.result.Payload.handoff}]) %}',
+    lambdaRemaining(`${id}Admission`, 60),
+  );
   const admissionDecision = new sfn.Choice(scope, `${id}AdmissionDecision`, {
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
@@ -1185,24 +1199,14 @@ function reviewDefinition(
     queryLanguage: sfn.QueryLanguage.JSONATA,
   });
   if (opts.canaryRepository === undefined) {
-    const preAgentLicense = new sfn.CustomState(scope, `${id}PreAgentLicense`, {
-      stateJson: {
-        Type: "Task",
-        QueryLanguage: "JSONata",
-        Resource: "arn:aws:states:::lambda:invoke",
-        Arguments: {
-          FunctionName: opts.admission.functionArn,
-          Payload: `{% $merge([$sift($states.input, function($v, $k) {$k != "admission_result" and $k != "license_decision"}), {"mode": "pre_agent", "stage_started_at": $${id}PreAgentLicenseStartedAt, "execution_deadline": $fromMillis($toMillis($states.context.Execution.StartTime) + ${WORKFLOW_RUNTIME.timeout_seconds * 1000})}]) %}`,
-        },
-        Output:
-          '{% $merge([$states.input, {"license_decision": $states.result.Payload.decision}]) %}',
-        TimeoutSeconds: lambdaRemaining(`${id}PreAgentLicense`, 60),
-        Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
-      },
-    });
-    (
-      preAgentLicense as unknown as { queryLanguage: sfn.QueryLanguage }
-    ).queryLanguage = sfn.QueryLanguage.JSONATA;
+    const preAgentLicense = invokeLambda(
+      scope,
+      `${id}PreAgentLicense`,
+      opts.admission,
+      `{% $merge([$sift($states.input, function($v, $k) {$k != "admission_result" and $k != "license_decision"}), {"mode": "pre_agent", "stage_started_at": $${id}PreAgentLicenseStartedAt, "execution_deadline": $fromMillis($toMillis($states.context.Execution.StartTime) + ${WORKFLOW_RUNTIME.timeout_seconds * 1000})}]) %}`,
+      '{% $merge([$states.input, {"license_decision": $states.result.Payload.decision}]) %}',
+      lambdaRemaining(`${id}PreAgentLicense`, 60),
+    );
     preAgentLicense.addCatch(reportPreparationFailure, caughtAdmission);
     const preAgentLicenseChoice = new sfn.Choice(
       scope,
@@ -1286,16 +1290,14 @@ function reviewDefinition(
   );
 }
 
-function itemSelector(fixture: boolean, canary = false): string {
+function itemSelector(fixture: boolean): string {
   // A resume canary injects failures into its original attempt only; every
   // recovery generation then succeeds.
   const injected =
     '$exists($states.context.Map.Item.Value.product_outcome) ? $states.context.Map.Item.Value.product_outcome : "success"';
   const productOutcome = !fixture
     ? '""'
-    : canary
-      ? `($exists($states.input.recovery.generation) and $states.input.recovery.generation > 0) ? "success" : (${injected})`
-      : injected;
+    : `($exists($states.input.recovery.generation) and $states.input.recovery.generation > 0) ? "success" : (${injected})`;
   return `{% {
     "run_id": $states.input.run_id,
     "bucket": $states.input.bucket,
@@ -1492,31 +1494,22 @@ function reportNormalization(
   fn: lambda.IFunction,
   next: sfn.IChainable,
 ): sfn.Chain {
-  const report = new sfn.CustomState(scope, id, {
-    stateJson: {
-      Type: "Task",
-      QueryLanguage: "JSONata",
-      Resource: "arn:aws:states:::lambda:invoke",
-      Arguments: {
-        FunctionName: fn.functionArn,
-        Payload: {
-          stage_started_at: lambdaStartedAt(id),
-          execution_deadline: executionDeadline(),
-          execution_arn: "{% $states.context.Execution.Id %}",
-          // Host-owned task failure fields match the reporting API.
-          extraction:
-            '{% {"reviewer_id": $states.input.reviewer_id, "provider": $states.input.provider, "provider_attempt_id": $states.input.provider_attempt_id, "task_failure": $exists($states.input.extraction_failure) ? {"error": $states.input.extraction_failure.Error, "cause": $exists($states.input.extraction_failure.Cause) ? $states.input.extraction_failure.Cause : ""} : null} %}',
-        },
-      },
-      // Accept the status only for this branch's identity and native outcome.
-      Output:
-        '{% $merge([$states.input, {"extraction_status": $states.result.Payload.branch.reviewer_id = $states.input.reviewer_id and $states.result.Payload.branch.provider = $states.input.provider and $states.result.Payload.branch.provider_attempt_id = $states.input.provider_attempt_id and $states.result.Payload.branch.reconciliation = "recorded" ? $states.result.Payload.branch.extraction : "failed"}]) %}',
-      TimeoutSeconds: lambdaRemaining(id, 90, 10),
-      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
+  const report = invokeLambda(
+    scope,
+    id,
+    fn,
+    {
+      stage_started_at: lambdaStartedAt(id),
+      execution_deadline: executionDeadline(),
+      execution_arn: "{% $states.context.Execution.Id %}",
+      // Host-owned task failure fields match the reporting API.
+      extraction:
+        '{% {"reviewer_id": $states.input.reviewer_id, "provider": $states.input.provider, "provider_attempt_id": $states.input.provider_attempt_id, "task_failure": $exists($states.input.extraction_failure) ? {"error": $states.input.extraction_failure.Error, "cause": $exists($states.input.extraction_failure.Cause) ? $states.input.extraction_failure.Cause : ""} : null} %}',
     },
-  });
-  (report as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
-    sfn.QueryLanguage.JSONATA;
+    // Accept the status only for this branch's identity and native outcome.
+    '{% $merge([$states.input, {"extraction_status": $states.result.Payload.branch.reviewer_id = $states.input.reviewer_id and $states.result.Payload.branch.provider = $states.input.provider and $states.result.Payload.branch.provider_attempt_id = $states.input.provider_attempt_id and $states.result.Payload.branch.reconciliation = "recorded" ? $states.result.Payload.branch.extraction : "failed"}]) %}',
+    lambdaRemaining(id, 90, 10),
+  );
   report.addCatch(next, {
     outputs:
       '{% $merge([$states.input, {"extraction_report_error": $states.errorOutput.Error}]) %}',
@@ -1729,31 +1722,22 @@ function stageRetryProbe(
               : { fixture: injectsOutcomes(opts), skip_github: false }),
           },
         };
-  const probe = new sfn.CustomState(scope, id, {
-    stateJson: {
-      Type: "Task",
-      QueryLanguage: "JSONata",
-      Resource: "arn:aws:states:::lambda:invoke",
-      Arguments: {
-        FunctionName: opts.normalizationStatus.functionArn,
-        Payload: {
-          stage_started_at: lambdaStartedAt(id),
-          execution_deadline: executionDeadline(),
-          execution_arn: "{% $states.context.Execution.Id %}",
-          ...payload,
-        },
-      },
-      Output:
-        stage === "Finalize"
-          ? `{% $merge([$sift($states.input, function($v, $k) {$k != "${prefix}_failure"}), {"${prefix}_retry": $states.result.Payload.${prefix}_retry = true}]) %}`
-          : `{% $merge([$states.input, {"${prefix}_retry": $states.result.Payload.${prefix}_retry = true}]) %}`,
-      TimeoutSeconds: lambdaRemaining(id, 90, 10),
-      // Share the least-privileged serialized host probe and invocation budget.
-      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
+  const probe = invokeLambda(
+    scope,
+    id,
+    // Share the least-privileged serialized host probe and invocation budget.
+    opts.normalizationStatus,
+    {
+      stage_started_at: lambdaStartedAt(id),
+      execution_deadline: executionDeadline(),
+      execution_arn: "{% $states.context.Execution.Id %}",
+      ...payload,
     },
-  });
-  (probe as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
-    sfn.QueryLanguage.JSONATA;
+    stage === "Finalize"
+      ? `{% $merge([$sift($states.input, function($v, $k) {$k != "${prefix}_failure"}), {"${prefix}_retry": $states.result.Payload.${prefix}_retry = true}]) %}`
+      : `{% $merge([$states.input, {"${prefix}_retry": $states.result.Payload.${prefix}_retry = true}]) %}`,
+    lambdaRemaining(id, 90, 10),
+  );
   return captureStart(scope, id, probe);
 }
 
@@ -1841,44 +1825,35 @@ function reconcileLaunch(
   attempt: number,
   unreconciledNext: sfn.IChainable,
 ): sfn.Chain {
-  const reconcile = new sfn.CustomState(scope, id, {
-    stateJson: {
-      Type: "Task",
-      QueryLanguage: "JSONata",
-      Resource: "arn:aws:states:::lambda:invoke",
-      Arguments: {
-        FunctionName: opts.reconciliation.functionArn,
-        Payload: {
-          run_id: "{% $states.input.run_id %}",
-          bucket: "{% $states.input.bucket %}",
-          provider: "{% $states.input.provider %}",
-          reviewer_id: "{% $states.input.reviewer_id %}",
-          provider_attempt_id: "{% $states.input.provider_attempt_id %}",
-          stage_started_at: lambdaStartedAt(id),
-          execution_deadline: executionDeadline(),
-          execution_arn: "{% $states.context.Execution.Id %}",
-          error: "{% $states.input.launch_failure.Error %}",
-          cause:
-            "{% $exists($states.input.launch_failure.Cause) ? $states.input.launch_failure.Cause : '' %}",
-          expected_cluster: opts.cluster.clusterArn,
-          expected_task_definition: task.definition.taskDefinitionArn,
-          expected_execution_role: task.definition.executionRole!.roleArn,
-          expected_image: task.expectedImage,
-          image_repository: opts.imageRepository,
-          image_repository_uri: opts.imageRepositoryURI,
-          image_digest: task.imageDigest,
-          launch_attempt: attempt,
-          fixture: false,
-        },
-      },
-      Output:
-        '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation": $states.result.Payload}]) %}',
-      TimeoutSeconds: lambdaRemaining(id, 30),
-      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
+  const reconcile = invokeLambda(
+    scope,
+    id,
+    opts.reconciliation,
+    {
+      run_id: "{% $states.input.run_id %}",
+      bucket: "{% $states.input.bucket %}",
+      provider: "{% $states.input.provider %}",
+      reviewer_id: "{% $states.input.reviewer_id %}",
+      provider_attempt_id: "{% $states.input.provider_attempt_id %}",
+      stage_started_at: lambdaStartedAt(id),
+      execution_deadline: executionDeadline(),
+      execution_arn: "{% $states.context.Execution.Id %}",
+      error: "{% $states.input.launch_failure.Error %}",
+      cause:
+        "{% $exists($states.input.launch_failure.Cause) ? $states.input.launch_failure.Cause : '' %}",
+      expected_cluster: opts.cluster.clusterArn,
+      expected_task_definition: task.definition.taskDefinitionArn,
+      expected_execution_role: task.definition.executionRole!.roleArn,
+      expected_image: task.expectedImage,
+      image_repository: opts.imageRepository,
+      image_repository_uri: opts.imageRepositoryURI,
+      image_digest: task.imageDigest,
+      launch_attempt: attempt,
+      fixture: false,
     },
-  });
-  (reconcile as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
-    sfn.QueryLanguage.JSONATA;
+    '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation": $states.result.Payload}]) %}',
+    lambdaRemaining(id, 30),
+  );
   reconcile.addCatch(unreconciledNext, {
     outputs:
       '{% $merge([$sift($states.input, function($v, $k) {$k != "launch_failure"}), {"reconciliation_failure": $states.errorOutput, "reconciliation": {"status": "unreconciled", "failure": $states.errorOutput}}]) %}',
@@ -1902,7 +1877,7 @@ function reportThen(
     : retainResult
       ? '{% $merge([$states.input, {"review_result": $states.result}]) %}'
       : "{% $states.input %}";
-  const report = new sfn.CustomState(scope, id, {
+  const report = new JsonataState(scope, id, {
     stateJson: {
       Type: "Task",
       QueryLanguage: "JSONata",
@@ -1944,8 +1919,6 @@ function reportThen(
       // callback failure. Lambda pre-start capacity retries are independent.
     },
   });
-  (report as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
-    sfn.QueryLanguage.JSONATA;
   // The queue worker logs reporting errors. Failed invocations are also retained in
   // execution history, but cannot change the underlying review's outcome.
   report.addCatch(next, { outputs: "{% $states.input %}" });
@@ -1957,25 +1930,14 @@ function stageDeadline(startId: string, seconds: number): string {
   return `$toMillis($${startId}StartedAt) + ${seconds * 1000}`;
 }
 
-export function ecsTask(
-  scope: Construct,
-  id: string,
+export function fargateRunTask(
   cluster: ecs.Cluster,
   vpc: ec2.Vpc,
   task: StageTask,
   sg: ec2.ISecurityGroup,
-  timeoutSeconds: number,
-  request: string = "{% $string($states.input) %}",
-  retryTransient = true,
-  reviewExecution = true,
-  // Names a start captured by captureStart, which every launch of the stage
-  // shares: timeoutSeconds then runs from it, not from this launch.
-  startId?: string,
-): sfn.CustomState {
-  task.timeoutSeconds = timeoutSeconds;
-  const state: Record<string, unknown> = {
-    Type: "Task",
-    QueryLanguage: "JSONata",
+  environment: Record<string, string>,
+) {
+  return {
     Resource: "arn:aws:states:::ecs:runTask.sync",
     Arguments: {
       Cluster: cluster.clusterArn,
@@ -1994,55 +1956,53 @@ export function ecsTask(
         ContainerOverrides: [
           {
             Name: "host",
-            Environment: [
-              {
-                Name: "MAR_CLOUD_REQUEST",
-                Value: request,
-              },
-              {
-                Name: "MAR_LIFECYCLE_PARENT",
-                Value: "{% $states.context.Execution.Id %}",
-              },
-              ...(reviewExecution
-                ? [
-                    {
-                      Name: "MAR_EXECUTION_DEADLINE",
-                      Value: executionDeadline(),
-                    },
-                  ]
-                : []),
-              ...(startId
-                ? [
-                    {
-                      // The task ends its own work before Step Functions does.
-                      Name: "MAR_PREPARATION_DEADLINE",
-                      Value: `{% $fromMillis(${stageDeadline(startId, timeoutSeconds - 5)}) %}`,
-                    },
-                  ]
-                : []),
-              ...(task.completionBroker
-                ? [
-                    {
-                      Name: "MAR_ECS_COMPLETION_TOKEN",
-                      Value: "{% $states.context.Task.Token %}",
-                    },
-                    {
-                      Name: "MAR_ECS_COMPLETION_BROKER",
-                      Value: task.completionBroker,
-                    },
-                    // Captured at the original stage entry; neither .sync retries
-                    // nor redrive grant another hour. PR1 also transports its cap.
-                    {
-                      Name: "MAR_ECS_COMPLETION_DEADLINE",
-                      Value: `{% $fromMillis($min([$toMillis($states.context.State.EnteredTime) + ${timeoutSeconds * 1000}, $toMillis($states.context.Execution.StartTime) + 3600000])) %}`,
-                    },
-                  ]
-                : []),
-            ],
+            Environment: Object.entries(environment).map(([Name, Value]) => ({
+              Name,
+              Value,
+            })),
           },
         ],
       },
     },
+  };
+}
+
+export function ecsTask(
+  scope: Construct,
+  id: string,
+  cluster: ecs.Cluster,
+  vpc: ec2.Vpc,
+  task: StageTask,
+  sg: ec2.ISecurityGroup,
+  timeoutSeconds: number,
+  request: string = "{% $string($states.input) %}",
+  retryTransient = true,
+  reviewExecution = true,
+  // Names a start captured by captureStart, which every launch of the stage
+  // shares: timeoutSeconds then runs from it, not from this launch.
+  startId?: string,
+): sfn.CustomState {
+  task.timeoutSeconds = timeoutSeconds;
+  const environment: Record<string, string> = {
+    MAR_CLOUD_REQUEST: request,
+    MAR_LIFECYCLE_PARENT: "{% $states.context.Execution.Id %}",
+  };
+  if (reviewExecution) environment.MAR_EXECUTION_DEADLINE = executionDeadline();
+  if (startId) {
+    // The task ends its own work before Step Functions does.
+    environment.MAR_PREPARATION_DEADLINE = `{% $fromMillis(${stageDeadline(startId, timeoutSeconds - 5)}) %}`;
+  }
+  if (task.completionBroker) {
+    environment.MAR_ECS_COMPLETION_TOKEN = "{% $states.context.Task.Token %}";
+    environment.MAR_ECS_COMPLETION_BROKER = task.completionBroker;
+    // Captured at the original stage entry; neither .sync retries
+    // nor redrive grant another hour. PR1 also transports its cap.
+    environment.MAR_ECS_COMPLETION_DEADLINE = `{% $fromMillis($min([$toMillis($states.context.State.EnteredTime) + ${timeoutSeconds * 1000}, $toMillis($states.context.Execution.StartTime) + 3600000])) %}`;
+  }
+  const state: Record<string, unknown> = {
+    Type: "Task",
+    QueryLanguage: "JSONata",
+    ...fargateRunTask(cluster, vpc, task, sg, environment),
     TimeoutSeconds: startId
       ? // A redrive can enter the stage late in the original hour. Rounding that
         // bound up keeps a timeout at or after the hour, which reports need.
@@ -2064,11 +2024,7 @@ export function ecsTask(
     },
   ];
   if (retryTransient) state.Retry = retries;
-  const custom = new sfn.CustomState(scope, id, { stateJson: state });
-  // CustomState does not take queryLanguage, so Catch Output is omitted unless set.
-  (custom as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
-    sfn.QueryLanguage.JSONATA;
-  return custom;
+  return new JsonataState(scope, id, { stateJson: state });
 }
 
 function prepareRequest(): string {
