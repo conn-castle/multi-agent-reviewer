@@ -208,7 +208,7 @@ export default config;
   }, /Local:\s+(http:\/\/127\.0\.0\.1:\d+)/);
 }
 
-export function goFixture(start, name, pkg, test, env, ready, { timeout = '20m', bounded = false } = {}) {
+function goFixture(start, name, pkg, test, env, ready, { timeout = '20m', bounded = false } = {}) {
   const args = [
     'test', '-tags=browserfixture', './internal/' + pkg, '-run', '^' + test + '$',
     '-count=1', '-timeout=' + timeout, '-v',

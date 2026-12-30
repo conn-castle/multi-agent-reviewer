@@ -10,6 +10,7 @@ import * as rds from "aws-cdk-lib/aws-rds";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as ssm from "aws-cdk-lib/aws-ssm";
+import { BUCKET_ACTIONS, VAULT_ACCESS_ACTIONS } from "./iam";
 import { reviewBackupVaultName } from "./review-backup";
 import type { ProviderAccessPoints } from "./tasks";
 
@@ -57,27 +58,7 @@ export function createStorage(
       new iam.PolicyStatement({ actions, resources: [resource] }),
     );
   allowAssetUpdate(
-    [
-      "s3:GetBucket*",
-      "s3:GetAccelerateConfiguration",
-      "s3:GetLifecycleConfiguration",
-      "s3:GetAnalyticsConfiguration",
-      "s3:GetEncryptionConfiguration",
-      "s3:GetInventoryConfiguration",
-      "s3:GetMetricsConfiguration",
-      "s3:GetReplicationConfiguration",
-      "s3:GetIntelligentTieringConfiguration",
-      "s3:ListTagsForResource",
-      "s3:ListBucket",
-      "s3:PutBucketTagging",
-      "s3:TagResource",
-      "s3:UntagResource",
-      "s3:PutBucketVersioning",
-      "s3:PutEncryptionConfiguration",
-      "s3:PutBucketNotification",
-      "s3:PutBucketObjectLockConfiguration",
-      "s3:PutLifecycleConfiguration",
-    ],
+    [...BUCKET_ACTIONS, "s3:PutBucketObjectLockConfiguration"],
     bucket.bucketArn,
   );
   allowAssetUpdate(
@@ -98,14 +79,7 @@ export function createStorage(
     assetArn("ecr", `repository/${props.imageRepositoryName}`),
   );
   allowAssetUpdate(
-    [
-      "backup:DescribeBackupVault",
-      "backup:GetBackupVaultAccessPolicy",
-      "backup:GetBackupVaultNotifications",
-      "backup:ListTags",
-      "backup:TagResource",
-      "backup:UntagResource",
-    ],
+    VAULT_ACCESS_ACTIONS,
     assetArn(
       "backup",
       `backup-vault:${reviewBackupVaultName(props.artifactBucketName)}`,

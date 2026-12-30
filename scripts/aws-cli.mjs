@@ -114,17 +114,50 @@ export function createNotFoundHandlers(extraCodes = []) {
   return { isNotFound, ignoreSyncNotFound };
 }
 
-export function listStackResources(call, stackName) {
-  const resources = [];
-  let nextToken;
+const nextToken = ["--next-token", (page) => page.NextToken];
+const lowerCaseToken = ["--next-token", (page) => page.nextToken];
+const rdsMarker = ["--marker", (page) => page.Marker];
+const iamMarker = ["--marker", (page) => page.IsTruncated && page.Marker];
+const kmsMarker = ["--marker", (page) => page.Truncated && page.NextMarker];
+const pagination = {
+  "backup list-backup-vaults": nextToken,
+  "backup list-recovery-points-by-backup-vault": nextToken,
+  "backup list-tags": nextToken,
+  "cloudformation list-stack-resources": nextToken,
+  "codebuild list-builds-for-project": lowerCaseToken,
+  "dynamodb list-tables": ["--exclusive-start-table-name", (page) => page.LastEvaluatedTableName],
+  "ecs list-tasks": lowerCaseToken,
+  "iam list-attached-role-policies": iamMarker,
+  "iam list-role-policies": iamMarker,
+  "kms list-keys": kmsMarker,
+  "kms list-resource-tags": kmsMarker,
+  "rds describe-db-cluster-snapshots": rdsMarker,
+  "rds describe-db-clusters": rdsMarker,
+  "rds describe-db-instances": rdsMarker,
+  "ssm get-parameters-by-path": nextToken,
+  "stepfunctions list-executions": lowerCaseToken,
+};
+
+export function* awsPages(call, args) {
+  const command = `${args[0]} ${args[1]}`;
+  const config = pagination[command];
+  if (!config) throw new Error(`Pagination is not configured for aws ${command}`);
+  const [flag, next] = config;
+  let token;
   do {
-    const args = ["cloudformation", "list-stack-resources", "--stack-name", stackName];
-    if (nextToken) args.push("--next-token", nextToken);
-    const out = call(args);
-    resources.push(...(out?.StackResourceSummaries ?? []));
-    nextToken = out?.NextToken;
-  } while (nextToken);
-  return resources;
+    const page = call(token ? [...args, flag, token] : [...args]);
+    yield page;
+    token = page && next(page);
+  } while (token);
+}
+
+export function* awsItems(call, args, field) {
+  for (const page of awsPages(call, args)) yield* page?.[field] ?? [];
+}
+
+export function listStackResources(call, stackName) {
+  const args = ["cloudformation", "list-stack-resources", "--stack-name", stackName];
+  return [...awsItems(call, args, "StackResourceSummaries")];
 }
 
 export async function waitUntil(checkFn, description, { sleep, signal, maxAttempts = 60, intervalMs = 5000 }) {
