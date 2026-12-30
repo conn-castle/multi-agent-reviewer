@@ -31,13 +31,14 @@ import {
   type ProviderKey,
   type Keys,
   type Link,
+  type Installation,
 } from "../lib/licensing.ts";
 import {
   handleInstallationAccount,
   handleConnect,
   safely,
 } from "../lib/license-http.ts";
-import { AccountError } from "../lib/account.ts";
+import { AccountError, type AccountRecord } from "../lib/account.ts";
 import { licensing } from "../lib/licensing-aws.ts";
 import { billingLicenseForAccount } from "../lib/stripe-aws.ts";
 
@@ -1618,6 +1619,76 @@ test(
           }
         },
       );
+
+      function installationChanges(
+        owner: AccountRecord,
+        id: string,
+        fields: Omit<
+          Installation,
+          "account" | "owner" | "id" | "use" | "createdAt" | "release"
+        > & {
+          release?: { installer_interface: number; release_id: string };
+        },
+      ) {
+        const key = `installation/${id}`;
+        return [
+          change(key, {
+            id,
+            account: owner.id,
+            owner: owner.owner,
+            use: "commercial",
+            createdAt: new Date(now).toISOString(),
+            ...fields,
+          }),
+          change(`account/${owner.id}`, { installation: id }, null, key),
+        ];
+      }
+
+      async function installationItem(owner: AccountRecord, id: string) {
+        const item = (await service.installations(owner)).find(
+          (i) => i.id === id,
+        );
+        assert.ok(item, `Missing installation ${id}`);
+        return item;
+      }
+
+      async function removeExpiredSetup(
+        owner: AccountRecord,
+        id: string,
+        linkId: string,
+        expiryJobKey: string,
+      ) {
+        now += 901_000;
+        const item = await installationItem(owner, id);
+        await service.removeSetup(owner, id, item.revision);
+
+        assert.equal(
+          await store.get("license-maintenance", expiryJobKey),
+          null,
+        );
+        const expectedDueAt = now + 120_000;
+        const revokeLinkKey = `${String(expectedDueAt).padStart(15, "0")}/revoke-link/${linkId}`;
+        assert.ok(await store.get("license-maintenance", revokeLinkKey));
+        return revokeLinkKey;
+      }
+
+      async function assertNoLinkJobs(linkId: string) {
+        assert.deepEqual(
+          (
+            await store.list<{
+              link?: string;
+              revokeLink?: { link: string };
+            }>("license-maintenance")
+          ).filter(
+            (job) =>
+              job.data.revokeLink?.link === linkId ||
+              job.data.link === linkId ||
+              job.sk.includes(linkId),
+          ),
+          [],
+        );
+      }
+
       await t.test(
         "disconnected installation with active vs expired or TTL-deleted pending link enforces reconnect lock until expiry then cleans up cleanly",
         async () => {
@@ -1633,22 +1704,11 @@ test(
 
           // 1. Disconnected record with an active reconnect link stays blocked (status: "pending").
           await store.save([
-            change(`installation/${activeId}`, {
-              id: activeId,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, activeId, {
               label: "Reconnect active",
               status: "disconnected",
-              use: "commercial",
               pending: activeLinkId,
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: activeId },
-              null,
-              `installation/${activeId}`,
-            ),
             change(`link/${activeLinkId}`, {
               id: activeLinkId,
               installation: activeId,
@@ -1660,9 +1720,7 @@ test(
               owner: owner.owner,
             }),
           ]);
-          const activeItem = (await service.installations(owner)).find(
-            (i) => i.id === activeId,
-          )!;
+          const activeItem = await installationItem(owner, activeId);
           assert.equal(activeItem.status, "pending");
           assert.equal(activeItem.cleanup_available, false);
           await assert.rejects(
@@ -1715,9 +1773,7 @@ test(
               await store.get(`installation/${activeId}`),
             ),
           ]);
-          const staleItem = (await service.installations(owner)).find(
-            (i) => i.id === activeId,
-          )!;
+          const staleItem = await installationItem(owner, activeId);
           assert.equal(staleItem.status, "disconnected");
           assert.equal(staleItem.cleanup_available, false);
           await service.removeSetup(owner, activeId, staleItem.revision);
@@ -1743,26 +1799,13 @@ test(
 
           // 3. Disconnected record whose pending link already expired from DynamoDB TTL also removes cleanly.
           await store.save([
-            change(`installation/${ttlDeletedId}`, {
-              id: ttlDeletedId,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, ttlDeletedId, {
               label: "TTL deleted pending",
               status: "disconnected",
-              use: "commercial",
               pending: crypto.randomUUID(),
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: ttlDeletedId },
-              null,
-              `installation/${ttlDeletedId}`,
-            ),
           ]);
-          const ttlItem = (await service.installations(owner)).find(
-            (i) => i.id === ttlDeletedId,
-          )!;
+          const ttlItem = await installationItem(owner, ttlDeletedId);
           assert.equal(ttlItem.status, "disconnected");
           await service.removeSetup(owner, ttlDeletedId, ttlItem.revision);
           const removedTtl = await store.get<any>(
@@ -1785,29 +1828,16 @@ test(
 
           // 1. Legacy v4 tombstone retry succeeds idempotently; disconnect returns 404.
           await store.save([
-            change(`installation/${legacyV4Id}`, {
-              id: legacyV4Id,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, legacyV4Id, {
               label: "Legacy v4",
               status: "disconnected",
-              use: "commercial",
               release: {
                 installer_interface: 4,
                 release_id: "b".repeat(64),
               },
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: legacyV4Id },
-              null,
-              `installation/${legacyV4Id}`,
-            ),
           ]);
-          const v4Item = (await service.installations(owner)).find(
-            (i) => i.id === legacyV4Id,
-          )!;
+          const v4Item = await installationItem(owner, legacyV4Id);
           await service.removeSetup(owner, legacyV4Id, v4Item.revision);
           await service.removeSetup(owner, legacyV4Id, v4Item.revision);
           await assert.rejects(
@@ -1821,30 +1851,20 @@ test(
           // 2. Legacy disconnected record with selection & no release removes cleanly without aws-account/<id>,
           //    and retries idempotently once removed.
           await store.save([
-            change(`installation/${legacyNoReleaseId}`, {
-              id: legacyNoReleaseId,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, legacyNoReleaseId, {
               label: "Legacy no release",
               status: "disconnected",
-              use: "commercial",
               selection: {
                 administrator: { id: 88, login: "legacy-admin" },
                 awsAccountId: "111222333444",
                 region: "us-east-1",
               },
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: legacyNoReleaseId },
-              null,
-              `installation/${legacyNoReleaseId}`,
-            ),
           ]);
-          const noReleaseItem = (await service.installations(owner)).find(
-            (i) => i.id === legacyNoReleaseId,
-          )!;
+          const noReleaseItem = await installationItem(
+            owner,
+            legacyNoReleaseId,
+          );
           await service.removeSetup(
             owner,
             legacyNoReleaseId,
@@ -1864,33 +1884,18 @@ test(
           // 3. Legacy disconnected record sharing awsAccountId with a newer v5 installation removes cleanly
           //    without clobbering the newer v5 installation's aws-account/<id> lock.
           await store.save([
-            change(`installation/${legacySharedAwsId}`, {
-              id: legacySharedAwsId,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, legacySharedAwsId, {
               label: "Legacy shared AWS",
               status: "disconnected",
-              use: "commercial",
               selection: {
                 administrator: { id: 89, login: "legacy-admin" },
                 awsAccountId: sharedAwsAccount,
                 region: "us-east-1",
               },
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: legacySharedAwsId },
-              null,
-              `installation/${legacySharedAwsId}`,
-            ),
-            change(`installation/${newerV5Id}`, {
-              id: newerV5Id,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, newerV5Id, {
               label: `AWS account ${sharedAwsAccount}`,
               status: "connected",
-              use: "commercial",
               release: {
                 installer_interface: 5,
                 release_id: "c".repeat(64),
@@ -1900,14 +1905,7 @@ test(
                 awsAccountId: sharedAwsAccount,
                 region: "us-east-1",
               },
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: newerV5Id },
-              null,
-              `installation/${newerV5Id}`,
-            ),
             change(
               `account/${owner.id}`,
               { installation: newerV5Id },
@@ -1915,9 +1913,10 @@ test(
               `aws-account/${sharedAwsAccount}`,
             ),
           ]);
-          const sharedLegacyItem = (await service.installations(owner)).find(
-            (i) => i.id === legacySharedAwsId,
-          )!;
+          const sharedLegacyItem = await installationItem(
+            owner,
+            legacySharedAwsId,
+          );
           await service.removeSetup(
             owner,
             legacySharedAwsId,
@@ -1958,9 +1957,7 @@ test(
             (await call("/api/license", "GET", undefined, key)).status,
             200,
           );
-          const connectedItem = (await service.installations(owner)).find(
-            (i) => i.id === id,
-          )!;
+          const connectedItem = await installationItem(owner, id);
           assert.equal(connectedItem.status, "connected");
           assert.equal(
             (await store.get<any>(`installation/${id}`))!.data.keyHash,
@@ -1993,9 +1990,7 @@ test(
           );
           assert.equal(issued.get(keyId)!.revoked, true);
 
-          const disconnectedItem = (await service.installations(owner)).find(
-            (i) => i.id === id,
-          )!;
+          const disconnectedItem = await installationItem(owner, id);
           assert.equal(disconnectedItem.status, "disconnected");
           await service.removeSetup(owner, id, disconnectedItem.revision);
 
@@ -2032,24 +2027,13 @@ test(
           );
 
           await store.save([
-            change(`installation/${id}`, {
-              id,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, id, {
               label: "Retired key setup",
               status: "disconnected",
-              use: "commercial",
               keyId: activeRetiredKeyId,
               keyHash: activeRetiredHash,
               pending: linkId,
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: id },
-              null,
-              `installation/${id}`,
-            ),
             change(`license-key/${activeRetiredHash}`, {
               installation: id,
               account: owner.id,
@@ -2087,9 +2071,7 @@ test(
             `license-key/${pendingRetiredHash}`,
           ))!;
 
-          const item = (await service.installations(owner)).find(
-            (i) => i.id === id,
-          )!;
+          const item = await installationItem(owner, id);
           assert.equal(item.status, "disconnected");
           await service.removeSetup(owner, id, item.revision);
 
@@ -2128,21 +2110,10 @@ test(
           const id = crypto.randomUUID();
 
           await store.save([
-            change(`installation/${id}`, {
-              id,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, id, {
               label: "Issuing orphan key",
               status: "disconnected",
-              use: "commercial",
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: id },
-              null,
-              `installation/${id}`,
-            ),
           ]);
 
           const attempt = await create(id);
@@ -2162,19 +2133,12 @@ test(
             ),
           ]);
 
-          now += 901_000;
-          const item = (await service.installations(owner)).find(
-            (i) => i.id === id,
-          )!;
-          await service.removeSetup(owner, id, item.revision);
-
-          assert.equal(
-            await store.get("license-maintenance", expiryJobKey),
-            null,
+          const revokeLinkKey = await removeExpiredSetup(
+            owner,
+            id,
+            attempt.link_id,
+            expiryJobKey,
           );
-          const expectedDueAt = now + 120_000;
-          const revokeLinkKey = `${String(expectedDueAt).padStart(15, "0")}/revoke-link/${attempt.link_id}`;
-          assert.ok(await store.get("license-maintenance", revokeLinkKey));
 
           const updatedLink = (await store.get(`link/${attempt.link_id}`))!;
           await store.save([change(updatedLink.pk, null, updatedLink)]);
@@ -2207,20 +2171,7 @@ test(
             await store.get("license-maintenance", revokeLinkKey),
             null,
           );
-          assert.deepEqual(
-            (
-              await store.list<{
-                link?: string;
-                revokeLink?: { link: string };
-              }>("license-maintenance")
-            ).filter(
-              (job) =>
-                job.data.revokeLink?.link === attempt.link_id ||
-                job.data.link === attempt.link_id ||
-                job.sk.includes(attempt.link_id),
-            ),
-            [],
-          );
+          await assertNoLinkJobs(attempt.link_id);
         },
       );
       await t.test(
@@ -2252,36 +2203,12 @@ test(
             null,
           );
 
-          now += 901_000;
-          const item = (await service.installations(owner)).find(
-            (i) => i.id === id,
-          )!;
-          await service.removeSetup(owner, id, item.revision);
-
-          assert.equal(
-            await store.get("license-maintenance", expiryJobKey),
-            null,
-          );
-          const revokeLinkKey = `${String(now + 120_000).padStart(15, "0")}/revoke-link/${attempt.link_id}`;
-          assert.ok(await store.get("license-maintenance", revokeLinkKey));
+          await removeExpiredSetup(owner, id, attempt.link_id, expiryJobKey);
 
           now += 120_000;
           await service.cleanup();
           assert.equal(issued.get(linkRecord.data.keyId!)!.revoked, true);
-          assert.deepEqual(
-            (
-              await store.list<{
-                link?: string;
-                revokeLink?: { link: string };
-              }>("license-maintenance")
-            ).filter(
-              (job) =>
-                job.data.revokeLink?.link === attempt.link_id ||
-                job.data.link === attempt.link_id ||
-                job.sk.includes(attempt.link_id),
-            ),
-            [],
-          );
+          await assertNoLinkJobs(attempt.link_id);
         },
       );
       await t.test(
@@ -2293,22 +2220,11 @@ test(
           const linkId = crypto.randomUUID();
 
           await store.save([
-            change(`installation/${id}`, {
-              id,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, id, {
               label: "Delivered pending",
               status: "pending",
-              use: "commercial",
               pending: linkId,
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: id },
-              null,
-              `installation/${id}`,
-            ),
             change(`link/${linkId}`, {
               id: linkId,
               installation: id,
@@ -2321,9 +2237,7 @@ test(
             }),
           ]);
 
-          const item = (await service.installations(owner)).find(
-            (i) => i.id === id,
-          )!;
+          const item = await installationItem(owner, id);
           assert.equal(item.status, "connection_incomplete");
 
           const replacement = await create(id);
@@ -2342,21 +2256,10 @@ test(
           const id = crypto.randomUUID();
 
           await store.save([
-            change(`installation/${id}`, {
-              id,
-              account: owner.id,
-              owner: owner.owner,
+            ...installationChanges(owner, id, {
               label: "Revision check",
               status: "connected",
-              use: "commercial",
-              createdAt: new Date(now).toISOString(),
             }),
-            change(
-              `account/${owner.id}`,
-              { installation: id },
-              null,
-              `installation/${id}`,
-            ),
           ]);
           const initial = (await store.get<any>(`installation/${id}`))!;
           await store.save([
@@ -2367,9 +2270,7 @@ test(
             ),
           ]);
 
-          const item = (await service.installations(owner)).find(
-            (i) => i.id === id,
-          )!;
+          const item = await installationItem(owner, id);
           const revision = item.revision;
           assert.equal(revision, 1);
 

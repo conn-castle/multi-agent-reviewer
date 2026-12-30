@@ -40,7 +40,7 @@ import {
   type StripeGateway,
 } from "./stripe-types.ts";
 
-export type StripeBillingDependencies = {
+type StripeBillingDependencies = {
   store: StripeBillingStore;
   stripe: StripeGateway;
   priceId: string;
@@ -358,6 +358,109 @@ export class StripeBillingService {
     return { sub, storedBilling };
   }
 
+  private async lockedWorkspace(account: AccountRecord, revision: number) {
+    const workspace = await this.store.getWorkspaceByAccountId(account.id);
+    if (
+      workspace.account.owner !== account.owner ||
+      workspace.account.revision !== revision
+    )
+      accountConflict();
+    return workspace;
+  }
+
+  private async requireSubscription(accountId: string, message: string) {
+    const storedBilling = await this.store.getBilling(accountId);
+    const subscriptionId = storedBilling?.data.stripeSubscriptionId;
+    if (!storedBilling || !subscriptionId)
+      throw new AccountError(409, "billing_not_started", message);
+    return { storedBilling, subscriptionId };
+  }
+
+  private canChangeRenewal(billing: AccountBillingRecord) {
+    return ["active", "trialing", "past_due"].includes(
+      billing.subscriptionStatus,
+    );
+  }
+
+  private activePendingSeat(seats: Stored<PendingSeatRecord>[]) {
+    return seats.find(
+      ({ data }) =>
+        data.status === "pending" || data.status === "requires_action",
+    )?.data;
+  }
+
+  private pendingPayment(
+    message = "Finish confirming your pending seat invoice before adding another seat.",
+  ): never {
+    throw new AccountError(409, "payment_action_required", message);
+  }
+
+  private async releaseSchedule(
+    sub: Stripe.Subscription,
+    idempotencyKey: string,
+  ) {
+    const id = scheduleIdOf(sub.schedule);
+    if (id)
+      await this.stripe.subscriptionSchedules.release(id, undefined, {
+        idempotencyKey,
+      });
+  }
+
+  private async scheduleReduction(
+    sub: Stripe.Subscription,
+    current: number,
+    next: number,
+    key: string,
+  ) {
+    const id =
+      scheduleIdOf(sub.schedule) ??
+      (
+        await this.stripe.subscriptionSchedules.create(
+          { from_subscription: sub.id },
+          { idempotencyKey: `${key}_create` },
+        )
+      ).id;
+    await this.updateSeatSchedule(
+      id,
+      subscriptionItemOf(sub),
+      current,
+      next,
+      `${key}_update`,
+    );
+    return id;
+  }
+
+  private commitSeatChange(change: {
+    lease: BillingLease;
+    account: AccountRecord;
+    beforeBilling: Stored<AccountBillingRecord>;
+    billing: AccountBillingRecord;
+    mode: "add" | "remove";
+    githubAccount: GitHubAccount;
+    targetQuantity: number;
+    operationId: string;
+  }) {
+    const { operationId, targetQuantity, ...assignment } = change;
+    const { account, githubAccount, mode, billing } = assignment;
+    const { stripeScheduleId, updatedAt } = billing;
+    return this.store.commitSeatAssignmentTx({
+      ...assignment,
+      operation: {
+        operationId,
+        accountId: account.id,
+        kind: mode === "add" ? "seat_add" : "seat_remove",
+        accountRevision: account.revision,
+        targetGitHubAccount: githubAccount,
+        targetQuantity,
+        stripeIdempotencyKey: operationId,
+        ...(stripeScheduleId ? { stripeScheduleId } : {}),
+        status: "succeeded",
+        createdAtMs: updatedAt,
+        updatedAtMs: updatedAt,
+      },
+    });
+  }
+
   private updateSeatSchedule(
     scheduleId: string,
     item: Stripe.SubscriptionItem,
@@ -405,13 +508,7 @@ export class StripeBillingService {
   ): Promise<{ url: string; session_id: string; operation_id: string }> {
     return this.store.withBillingLock(account.id, async (lease) => {
       const nowMs = this.now();
-      const workspace = await this.store.getWorkspaceByAccountId(account.id);
-      if (
-        workspace.account.owner !== account.owner ||
-        workspace.account.revision !== expectedRevision
-      ) {
-        accountConflict();
-      }
+      const workspace = await this.lockedWorkspace(account, expectedRevision);
       if (workspace.github.length < 1) {
         throw new AccountError(
           400,
@@ -660,27 +757,17 @@ export class StripeBillingService {
   ): Promise<QuoteResult> {
     const login = normalizeLogin(input.login);
     return this.store.withBillingLock(account.id, async (lease) => {
-      const workspace = await this.store.getWorkspaceByAccountId(account.id);
-      if (
-        workspace.account.owner !== account.owner ||
-        workspace.account.revision !== input.revision
-      ) {
-        accountConflict();
-      }
-
-      const previousBilling = await this.store.getBilling(account.id);
-      if (!previousBilling?.data.stripeSubscriptionId) {
-        throw new AccountError(
-          409,
-          "billing_not_started",
+      await this.lockedWorkspace(account, input.revision);
+      const { storedBilling: previousBilling, subscriptionId } =
+        await this.requireSubscription(
+          account.id,
           "Subscribe before adding paid GitHub seats.",
         );
-      }
 
       const { sub, storedBilling } = await this.retrieveAndReconcileInsideLock(
         lease,
         account.id,
-        previousBilling.data.stripeSubscriptionId,
+        subscriptionId,
         previousBilling,
       );
 
@@ -728,17 +815,11 @@ export class StripeBillingService {
       }
 
       const pendingSeats = await this.store.listPendingSeats(account.id);
-      const activePendingSeat = pendingSeats.find(
-        (item) =>
-          item.data.status === "pending" ||
-          item.data.status === "requires_action",
-      );
+      const activePendingSeat = this.activePendingSeat(pendingSeats);
       if (sub.pending_update || activePendingSeat) {
         const pendingInvoice = expandedInvoice(sub.latest_invoice);
-        throw new AccountError(
-          409,
-          "payment_action_required",
-          activePendingSeat?.data.hostedInvoiceUrl ||
+        this.pendingPayment(
+          activePendingSeat?.hostedInvoiceUrl ||
             pendingInvoice?.hosted_invoice_url
             ? "Finish confirming your pending seat invoice before starting another addition."
             : "A seat addition payment is still pending confirmation.",
@@ -848,41 +929,28 @@ export class StripeBillingService {
 
     return this.store.withBillingLock(account.id, async (lease) => {
       const nowMs = this.now();
-      let workspace = await this.store.getWorkspaceByAccountId(account.id);
-      if (
-        workspace.account.owner !== account.owner ||
-        workspace.account.revision !== input.revision
-      ) {
-        accountConflict();
-      }
-      if (workspace.github.some((item) => item.id === input.id)) {
-        throw new AccountError(
-          409,
-          "already_selected",
-          "This GitHub account is already selected.",
-        );
-      }
+      let workspace = await this.lockedWorkspace(account, input.revision);
+      const ensureUnselected = () => {
+        if (workspace.github.some((item) => item.id === input.id)) {
+          throw new AccountError(
+            409,
+            "already_selected",
+            "This GitHub account is already selected.",
+          );
+        }
+      };
+      ensureUnselected();
 
-      let storedBilling = await this.store.getBilling(account.id);
-      if (!storedBilling?.data.stripeSubscriptionId) {
-        throw new AccountError(
-          409,
-          "billing_not_started",
-          "Subscribe before adding GitHub seats.",
-        );
-      }
-
-      let subscriptionId = storedBilling.data.stripeSubscriptionId;
+      let { storedBilling, subscriptionId } = await this.requireSubscription(
+        account.id,
+        "Subscribe before adding GitHub seats.",
+      );
       let pendingSeats = await this.store.listPendingSeats(account.id);
       if (pendingSeats.length > 0) {
-        const hadMatchingPending = Boolean(
-          input.quote_id &&
-          pendingSeats.some(
-            (item) =>
-              item.data.githubAccount.id === input.id &&
-              item.data.quoteId === input.quote_id,
-          ),
-        );
+        const matchesQuote = ({ data }: Stored<PendingSeatRecord>) =>
+          data.githubAccount.id === input.id && data.quoteId === input.quote_id;
+        const hadMatchingPending =
+          input.quote_id && pendingSeats.some(matchesQuote);
         ({ storedBilling } = await this.retrieveAndReconcileInsideLock(
           lease,
           account.id,
@@ -901,11 +969,7 @@ export class StripeBillingService {
               summary: await this.getBillingSummary(account),
             };
           }
-          const stillPending = pendingSeats.find(
-            (item) =>
-              item.data.githubAccount.id === input.id &&
-              item.data.quoteId === input.quote_id,
-          );
+          const stillPending = pendingSeats.find(matchesQuote);
           if (stillPending) {
             return {
               status: "requires_action",
@@ -922,30 +986,12 @@ export class StripeBillingService {
           );
         }
 
-        if (
-          pendingSeats.some(
-            (item) =>
-              item.data.status === "pending" ||
-              item.data.status === "requires_action",
-          )
-        ) {
-          throw new AccountError(
-            409,
-            "payment_action_required",
-            "Finish confirming your pending seat invoice before adding another seat.",
-          );
-        }
+        if (this.activePendingSeat(pendingSeats)) this.pendingPayment();
 
         if (workspace.account.revision !== input.revision) {
           accountConflict();
         }
-        if (workspace.github.some((item) => item.id === input.id)) {
-          throw new AccountError(
-            409,
-            "already_selected",
-            "This GitHub account is already selected.",
-          );
-        }
+        ensureUnselected();
       }
 
       const currentBilling = storedBilling.data;
@@ -980,8 +1026,7 @@ export class StripeBillingService {
 
         const newCount = workspace.github.length + 1;
         const operationId = randomUUID();
-        let nextScheduleId = currentBilling.stripeScheduleId;
-        let nextScheduledQuantity = currentBilling.scheduledQuantity;
+        const billing = { ...currentBilling, updatedAt: nowMs };
 
         if (
           currentBilling.subscriptionStatus === "active" ||
@@ -990,25 +1035,13 @@ export class StripeBillingService {
           const sub = await this.stripe.subscriptions.retrieve(subscriptionId, {
             expand: ["schedule"],
           });
-          if (sub.pending_update) {
-            throw new AccountError(
-              409,
-              "payment_action_required",
-              "Finish confirming your pending seat invoice before adding another seat.",
-            );
-          }
+          if (sub.pending_update) this.pendingPayment();
           const schedId = scheduleIdOf(sub.schedule);
           if (schedId) {
             if (newCount >= currentBilling.paidCapacity) {
-              await this.stripe.subscriptionSchedules.release(
-                schedId,
-                undefined,
-                {
-                  idempotencyKey: `${operationId}_release`,
-                },
-              );
-              nextScheduleId = null;
-              nextScheduledQuantity = null;
+              await this.releaseSchedule(sub, `${operationId}_release`);
+              billing.stripeScheduleId = null;
+              billing.scheduledQuantity = null;
             } else if (!sub.cancel_at_period_end) {
               const subItem = subscriptionItemOf(sub);
               await this.updateSeatSchedule(
@@ -1018,42 +1051,24 @@ export class StripeBillingService {
                 newCount,
                 `${operationId}_sched`,
               );
-              nextScheduleId = schedId;
-              nextScheduledQuantity = newCount;
+              billing.stripeScheduleId = schedId;
+              billing.scheduledQuantity = newCount;
             }
           } else if (currentBilling.scheduledQuantity !== null) {
-            nextScheduledQuantity =
+            billing.scheduledQuantity =
               newCount < currentBilling.paidCapacity ? newCount : null;
           }
         }
 
-        const nextBilling: AccountBillingRecord = {
-          ...currentBilling,
-          stripeScheduleId: nextScheduleId,
-          scheduledQuantity: nextScheduledQuantity,
-          updatedAt: nowMs,
-        };
-        const op: BillingOperation = {
-          operationId,
-          accountId: account.id,
-          kind: "seat_add",
-          accountRevision: workspace.account.revision,
-          targetGitHubAccount: profile,
-          targetQuantity: newCount,
-          stripeIdempotencyKey: operationId,
-          ...(nextScheduleId ? { stripeScheduleId: nextScheduleId } : {}),
-          status: "succeeded",
-          createdAtMs: nowMs,
-          updatedAtMs: nowMs,
-        };
-        await this.store.commitSeatAssignmentTx({
+        await this.commitSeatChange({
           lease,
           account: workspace.account,
-          githubAccount: profile,
-          mode: "add",
-          billing: nextBilling,
           beforeBilling: storedBilling,
-          operation: op,
+          billing,
+          mode: "add",
+          githubAccount: profile,
+          targetQuantity: newCount,
+          operationId,
         });
         return {
           status: "succeeded",
@@ -1161,13 +1176,10 @@ export class StripeBillingService {
           "The billing cycle changed before payment completed. Review a fresh quote.",
         );
       }
-      if (sub.pending_update) {
-        throw new AccountError(
-          409,
-          "payment_action_required",
+      if (sub.pending_update)
+        this.pendingPayment(
           "Complete the pending seat payment before starting another upgrade.",
         );
-      }
 
       const operationId = randomUUID();
       const idempotencyKey = randomUUID();
@@ -1214,14 +1226,7 @@ export class StripeBillingService {
 
       let updated: Stripe.Subscription;
       try {
-        const activeScheduleId = scheduleIdOf(sub.schedule);
-        if (activeScheduleId) {
-          await this.stripe.subscriptionSchedules.release(
-            activeScheduleId,
-            undefined,
-            { idempotencyKey: `${idempotencyKey}_rel` },
-          );
-        }
+        await this.releaseSchedule(sub, `${idempotencyKey}_rel`);
 
         updated = await this.stripe.subscriptions.update(
           sub.id,
@@ -1399,31 +1404,26 @@ export class StripeBillingService {
 
     return this.store.withBillingLock(account.id, async (lease) => {
       const nowMs = this.now();
-      let workspace = await this.store.getWorkspaceByAccountId(account.id);
-      if (
-        workspace.account.owner !== account.owner ||
-        workspace.account.revision !== input.revision
-      ) {
-        accountConflict();
-      }
-      if (!workspace.github.some((item) => item.id === input.id)) {
-        throw new AccountError(
-          404,
-          "github_not_selected",
-          "This GitHub account is not currently selected.",
-        );
-      }
+      let workspace = await this.lockedWorkspace(account, input.revision);
+      const selectedSeat = () => {
+        const target = workspace.github.find((item) => item.id === input.id);
+        if (!target) {
+          throw new AccountError(
+            404,
+            "github_not_selected",
+            "This GitHub account is not currently selected.",
+          );
+        }
 
-      const previousBilling = await this.store.getBilling(account.id);
-      if (!previousBilling?.data.stripeSubscriptionId) {
-        throw new AccountError(
-          409,
-          "billing_not_started",
+        return target;
+      };
+      selectedSeat();
+
+      const { storedBilling: previousBilling, subscriptionId } =
+        await this.requireSubscription(
+          account.id,
           "No paid subscription exists for this account.",
         );
-      }
-
-      const subscriptionId = previousBilling.data.stripeSubscriptionId;
       const { sub, storedBilling } = await this.retrieveAndReconcileInsideLock(
         lease,
         account.id,
@@ -1433,110 +1433,53 @@ export class StripeBillingService {
 
       workspace = await this.store.getWorkspaceByAccountId(account.id);
       const pendingSeats = await this.store.listPendingSeats(account.id);
-      if (
-        sub.pending_update ||
-        pendingSeats.some(
-          (item) =>
-            item.data.status === "pending" ||
-            item.data.status === "requires_action",
-        )
-      ) {
-        throw new AccountError(
-          409,
-          "payment_action_required",
+      if (sub.pending_update || this.activePendingSeat(pendingSeats))
+        this.pendingPayment(
           "Finish or resolve your pending seat payment before removing a seat.",
         );
-      }
 
-      const target = workspace.github.find((item) => item.id === input.id);
-      if (!target) {
-        throw new AccountError(
-          404,
-          "github_not_selected",
-          "This GitHub account is not currently selected.",
-        );
-      }
+      const target = selectedSeat();
 
       const currentBilling = storedBilling.data;
       const nextQuantity = workspace.github.length - 1;
       const operationId = randomUUID();
 
-      let nextScheduleId = currentBilling.stripeScheduleId;
-      let nextScheduledQuantity: number | null =
-        nextQuantity < currentBilling.paidCapacity ? nextQuantity : null;
-
-      if (
-        currentBilling.subscriptionStatus === "active" ||
-        currentBilling.subscriptionStatus === "trialing" ||
-        currentBilling.subscriptionStatus === "past_due"
-      ) {
+      const billing = {
+        ...currentBilling,
+        updatedAt: nowMs,
+        scheduledQuantity:
+          nextQuantity < currentBilling.paidCapacity ? nextQuantity : null,
+      };
+      if (this.canChangeRenewal(currentBilling)) {
         const subItem = subscriptionItemOf(sub);
         const currentQty = Math.min(
           subItem.quantity ?? currentBilling.paidCapacity,
           currentBilling.paidCapacity,
         );
-        const existingScheduleId = scheduleIdOf(sub.schedule);
-
+        billing.scheduledQuantity =
+          nextQuantity < currentQty ? nextQuantity : null;
         if (nextQuantity >= currentQty || sub.cancel_at_period_end) {
-          if (existingScheduleId) {
-            await this.stripe.subscriptionSchedules.release(
-              existingScheduleId,
-              undefined,
-              { idempotencyKey: `${operationId}_rel` },
-            );
-          }
-          nextScheduleId = null;
-          nextScheduledQuantity =
-            nextQuantity < currentQty ? nextQuantity : null;
+          await this.releaseSchedule(sub, `${operationId}_rel`);
+          billing.stripeScheduleId = null;
         } else {
-          const scheduleId =
-            existingScheduleId ??
-            (
-              await this.stripe.subscriptionSchedules.create(
-                { from_subscription: sub.id },
-                { idempotencyKey: `${operationId}_create` },
-              )
-            ).id;
-          await this.updateSeatSchedule(
-            scheduleId,
-            subItem,
+          billing.stripeScheduleId = await this.scheduleReduction(
+            sub,
             currentQty,
             nextQuantity,
-            `${operationId}_update`,
+            operationId,
           );
-          nextScheduleId = scheduleId;
-          nextScheduledQuantity = nextQuantity;
         }
       }
 
-      const nextBilling: AccountBillingRecord = {
-        ...currentBilling,
-        stripeScheduleId: nextScheduleId,
-        scheduledQuantity: nextScheduledQuantity,
-        updatedAt: nowMs,
-      };
-      const op: BillingOperation = {
-        operationId,
-        accountId: account.id,
-        kind: "seat_remove",
-        accountRevision: workspace.account.revision,
-        targetGitHubAccount: target,
-        targetQuantity: nextQuantity,
-        stripeIdempotencyKey: operationId,
-        ...(nextScheduleId ? { stripeScheduleId: nextScheduleId } : {}),
-        status: "succeeded",
-        createdAtMs: nowMs,
-        updatedAtMs: nowMs,
-      };
-
-      await this.store.commitSeatAssignmentTx({
+      await this.commitSeatChange({
         lease,
         account: workspace.account,
-        githubAccount: target,
-        mode: "remove",
-        billing: nextBilling,
         beforeBilling: storedBilling,
-        operation: op,
+        billing,
+        mode: "remove",
+        githubAccount: target,
+        targetQuantity: nextQuantity,
+        operationId,
       });
 
       return this.getBillingSummary(account);
@@ -1578,26 +1521,12 @@ export class StripeBillingService {
   ): Promise<BillingSummary> {
     return this.store.withBillingLock(account.id, async (lease) => {
       const nowMs = this.now();
-      const workspace = await this.store.getWorkspaceByAccountId(account.id);
-      if (
-        workspace.account.owner !== account.owner ||
-        workspace.account.revision !== expectedRevision
-      ) {
-        accountConflict();
-      }
-      const storedBilling = await this.store.getBilling(account.id);
-      if (!storedBilling?.data.stripeSubscriptionId) {
-        throw new AccountError(
-          409,
-          "billing_not_started",
-          "No subscription exists for this account.",
-        );
-      }
-      if (
-        !["active", "trialing", "past_due"].includes(
-          storedBilling.data.subscriptionStatus,
-        )
-      ) {
+      const workspace = await this.lockedWorkspace(account, expectedRevision);
+      const { storedBilling, subscriptionId } = await this.requireSubscription(
+        account.id,
+        "No subscription exists for this account.",
+      );
+      if (!this.canChangeRenewal(storedBilling.data)) {
         throw new AccountError(
           409,
           "subscription_inactive",
@@ -1621,15 +1550,9 @@ export class StripeBillingService {
         lease,
       );
 
-      let sub = await this.retrieveSubscription(
-        storedBilling.data.stripeSubscriptionId,
-      );
-      const schedId = scheduleIdOf(sub.schedule);
-      if (cancelAtPeriodEnd && schedId) {
-        await this.stripe.subscriptionSchedules.release(schedId, undefined, {
-          idempotencyKey: `${operationId}_rel`,
-        });
-      }
+      let sub = await this.retrieveSubscription(subscriptionId);
+      if (cancelAtPeriodEnd)
+        await this.releaseSchedule(sub, `${operationId}_rel`);
 
       sub = await this.stripe.subscriptions.update(
         sub.id,
@@ -1644,16 +1567,11 @@ export class StripeBillingService {
         const subItem = subscriptionItemOf(sub);
         const currentQty = subItem.quantity ?? 0;
         if (workspace.github.length < currentQty) {
-          const created = await this.stripe.subscriptionSchedules.create(
-            { from_subscription: sub.id },
-            { idempotencyKey: `${operationId}_sc_create` },
-          );
-          await this.updateSeatSchedule(
-            created.id,
-            subItem,
+          await this.scheduleReduction(
+            sub,
             currentQty,
             workspace.github.length,
-            `${operationId}_sc_update`,
+            `${operationId}_sc`,
           );
           sub = await this.retrieveSubscription(sub.id);
         }

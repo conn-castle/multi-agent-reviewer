@@ -3,6 +3,8 @@ import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import {
   awsCLI as runAwsCLI,
+  awsItems,
+  awsPages,
   createNotFoundHandlers,
   defaultSleep,
   getCallerIdentity,
@@ -124,16 +126,10 @@ function byType(resources, resourceType) {
 
 function listSsmParameters(call, path) {
   const names = [];
-  let nextToken;
-  do {
-    const args = ["ssm", "get-parameters-by-path", "--path", path, "--recursive"];
-    if (nextToken) args.push("--next-token", nextToken);
-    const out = call(args);
-    for (const param of out?.Parameters ?? []) {
-      if (param.Name) names.push(param.Name);
-    }
-    nextToken = out?.NextToken;
-  } while (nextToken);
+  const args = ["ssm", "get-parameters-by-path", "--path", path, "--recursive"];
+  for (const param of awsItems(call, args, "Parameters")) {
+    if (param.Name) names.push(param.Name);
+  }
   return names.sort();
 }
 
@@ -194,48 +190,30 @@ async function waitStackDeleted(call, stackName, initialStatus = "", deps) {
   );
 }
 
+function optionalCall(call, ...patterns) {
+  return (args) => ignoreSyncNotFound(() => call(args), ...patterns);
+}
+
 function stopStateMachineExecutions(call, arn) {
   if (!arn) return 0;
   let stopped = 0;
-  let nextToken;
-  do {
-    const args = [
-      "stepfunctions",
-      "list-executions",
-      "--state-machine-arn",
-      arn,
-      "--status-filter",
-      "RUNNING",
-    ];
-    if (nextToken) args.push("--next-token", nextToken);
-    const out = ignoreSyncNotFound(() => call(args));
-    if (!out) break;
-    for (const exec of out.executions ?? []) {
-      if (exec.executionArn) {
-        ignoreSyncNotFound(() =>
-          call(["stepfunctions", "stop-execution", "--execution-arn", exec.executionArn]),
-        );
-        stopped++;
-      }
+  const args = ["stepfunctions", "list-executions", "--state-machine-arn", arn, "--status-filter", "RUNNING"];
+  for (const exec of awsItems(optionalCall(call), args, "executions")) {
+    if (exec.executionArn) {
+      ignoreSyncNotFound(() =>
+        call(["stepfunctions", "stop-execution", "--execution-arn", exec.executionArn]),
+      );
+      stopped++;
     }
-    nextToken = out.nextToken;
-  } while (nextToken);
+  }
   return stopped;
 }
 
 function stopCodeBuildBuilds(call, projectName) {
   if (!projectName) return 0;
   let stopped = 0;
-  let nextToken;
-  const ids = [];
-  do {
-    const args = ["codebuild", "list-builds-for-project", "--project-name", projectName];
-    if (nextToken) args.push("--next-token", nextToken);
-    const out = ignoreSyncNotFound(() => call(args));
-    if (!out) break;
-    ids.push(...(out.ids ?? []));
-    nextToken = out.nextToken;
-  } while (nextToken);
+  const args = ["codebuild", "list-builds-for-project", "--project-name", projectName];
+  const ids = [...awsItems(optionalCall(call), args, "ids")];
   for (let i = 0; i < ids.length; i += 100) {
     const batch = ids.slice(i, i + 100);
     if (!batch.length) continue;
@@ -255,20 +233,13 @@ function stopCodeBuildBuilds(call, projectName) {
 function stopEcsTasks(call, cluster) {
   if (!cluster) return 0;
   let stopped = 0;
-  let nextToken;
-  do {
-    const args = ["ecs", "list-tasks", "--cluster", cluster, "--desired-status", "RUNNING"];
-    if (nextToken) args.push("--next-token", nextToken);
-    const out = ignoreSyncNotFound(() => call(args), /ClusterNotFoundException/);
-    if (!out) break;
-    for (const task of out.taskArns ?? []) {
-      ignoreSyncNotFound(() =>
-        call(["ecs", "stop-task", "--cluster", cluster, "--task", task, "--reason", "MAR uninstall"]),
-      );
-      stopped++;
-    }
-    nextToken = out.nextToken;
-  } while (nextToken);
+  const args = ["ecs", "list-tasks", "--cluster", cluster, "--desired-status", "RUNNING"];
+  for (const task of awsItems(optionalCall(call, /ClusterNotFoundException/), args, "taskArns")) {
+    ignoreSyncNotFound(() =>
+      call(["ecs", "stop-task", "--cluster", cluster, "--task", task, "--reason", "MAR uninstall"]),
+    );
+    stopped++;
+  }
   return stopped;
 }
 
@@ -276,32 +247,20 @@ function deleteRole(call, roleName) {
   if (!roleName) return;
   const role = ignoreSyncNotFound(() => call(["iam", "get-role", "--role-name", roleName]));
   if (!role) return;
-  let marker;
-  do {
-    const args = ["iam", "list-role-policies", "--role-name", roleName];
-    if (marker) args.push("--marker", marker);
-    const out = call(args);
-    for (const policyName of out?.PolicyNames ?? []) {
+  const inline = ["iam", "list-role-policies", "--role-name", roleName];
+  for (const policyName of awsItems(call, inline, "PolicyNames")) {
+    ignoreSyncNotFound(() =>
+      call(["iam", "delete-role-policy", "--role-name", roleName, "--policy-name", policyName]),
+    );
+  }
+  const attached = ["iam", "list-attached-role-policies", "--role-name", roleName];
+  for (const policy of awsItems(call, attached, "AttachedPolicies")) {
+    if (policy.PolicyArn) {
       ignoreSyncNotFound(() =>
-        call(["iam", "delete-role-policy", "--role-name", roleName, "--policy-name", policyName]),
+        call(["iam", "detach-role-policy", "--role-name", roleName, "--policy-arn", policy.PolicyArn]),
       );
     }
-    marker = out?.IsTruncated ? out.Marker : undefined;
-  } while (marker);
-  marker = undefined;
-  do {
-    const args = ["iam", "list-attached-role-policies", "--role-name", roleName];
-    if (marker) args.push("--marker", marker);
-    const out = call(args);
-    for (const policy of out?.AttachedPolicies ?? []) {
-      if (policy.PolicyArn) {
-        ignoreSyncNotFound(() =>
-          call(["iam", "detach-role-policy", "--role-name", roleName, "--policy-arn", policy.PolicyArn]),
-        );
-      }
-    }
-    marker = out?.IsTruncated ? out.Marker : undefined;
-  } while (marker);
+  }
   ignoreSyncNotFound(() => call(["iam", "delete-role", "--role-name", roleName]));
 }
 
@@ -365,27 +324,21 @@ async function deleteBackupVault(call, vaultName, waitOpts) {
     /not found/i,
   );
   if (!vault) return;
-  let nextToken;
-  do {
-    const args = ["backup", "list-recovery-points-by-backup-vault", "--backup-vault-name", vaultName];
-    if (nextToken) args.push("--next-token", nextToken);
-    const out = call(args);
-    for (const point of out?.RecoveryPoints ?? []) {
-      if (point.RecoveryPointArn) {
-        ignoreSyncNotFound(() =>
-          call([
-            "backup",
-            "delete-recovery-point",
-            "--backup-vault-name",
-            vaultName,
-            "--recovery-point-arn",
-            point.RecoveryPointArn,
-          ]),
-        );
-      }
+  const args = ["backup", "list-recovery-points-by-backup-vault", "--backup-vault-name", vaultName];
+  for (const point of awsItems(call, args, "RecoveryPoints")) {
+    if (point.RecoveryPointArn) {
+      ignoreSyncNotFound(() =>
+        call([
+          "backup",
+          "delete-recovery-point",
+          "--backup-vault-name",
+          vaultName,
+          "--recovery-point-arn",
+          point.RecoveryPointArn,
+        ]),
+      );
     }
-    nextToken = out?.NextToken;
-  } while (nextToken);
+  }
   // DeleteRecoveryPoint can return before the vault is empty. Retry only
   // that conflict, without deleting any additional recovery points.
   await waitUntilAbsent(() => {
@@ -884,120 +837,67 @@ function isBackupNotFoundError(error) {
 function listAllBackupTags(call, resourceArn) {
   const tags = {};
   if (!resourceArn) return { tags, accessDenied: false, notFound: false };
-  let nextToken;
-  do {
-    const args = ["backup", "list-tags", "--resource-arn", resourceArn];
-    if (nextToken) args.push("--next-token", nextToken);
-    let out;
-    try {
-      out = ignoreSyncNotFound(() => call(args));
-    } catch (error) {
-      if (isBackupNotFoundError(error)) {
-        return { tags: null, accessDenied: false, notFound: true };
-      }
-      if (isAwsAccessDenied(error)) {
-        return { tags: null, accessDenied: true, notFound: false };
-      }
-      throw error;
+  const args = ["backup", "list-tags", "--resource-arn", resourceArn];
+  try {
+    for (const out of awsPages(optionalCall(call), args)) {
+      if (!out) return { tags: null, accessDenied: false, notFound: true };
+      Object.assign(tags, out.Tags ?? {});
     }
-    if (!out) return { tags: null, accessDenied: false, notFound: true };
-    Object.assign(tags, out.Tags ?? {});
-    nextToken = out.NextToken;
-  } while (nextToken);
+  } catch (error) {
+    if (isBackupNotFoundError(error)) {
+      return { tags: null, accessDenied: false, notFound: true };
+    }
+    if (isAwsAccessDenied(error)) {
+      return { tags: null, accessDenied: true, notFound: false };
+    }
+    throw error;
+  }
   return { tags, accessDenied: false, notFound: false };
 }
 
 function listAllKmsResourceTags(call, keyRef) {
   const tags = [];
-  let marker;
-  do {
-    const args = ["kms", "list-resource-tags", "--key-id", keyRef];
-    if (marker) args.push("--marker", marker);
-    let out;
-    try {
-      out = ignoreSyncNotFound(() => call(args));
-    } catch (error) {
-      if (isKmsInvalidKeyState(error)) {
-        return { tags: null, accessDenied: false, notFoundOrInvalid: true };
-      }
-      if (isAwsAccessDenied(error)) {
-        return { tags: null, accessDenied: true, notFoundOrInvalid: false };
-      }
-      throw error;
+  const args = ["kms", "list-resource-tags", "--key-id", keyRef];
+  try {
+    for (const out of awsPages(optionalCall(call), args)) {
+      if (!out) return { tags: null, accessDenied: false, notFoundOrInvalid: true };
+      tags.push(...(out.Tags ?? []));
     }
-    if (!out) return { tags: null, accessDenied: false, notFoundOrInvalid: true };
-    for (const tag of out.Tags ?? []) {
-      tags.push(tag);
+  } catch (error) {
+    if (isKmsInvalidKeyState(error)) {
+      return { tags: null, accessDenied: false, notFoundOrInvalid: true };
     }
-    marker = out.Truncated ? out.NextMarker : undefined;
-  } while (marker);
-  return { tags, accessDenied: false, notFoundOrInvalid: false };
-}
-
-function isLifecycleOwnedKeyTags(tags, lifecycleStackId) {
-  if (!Array.isArray(tags)) return false;
-  if (
-    lifecycleStackId &&
-    tags.some((t) => t?.TagKey === "aws:cloudformation:stack-id" && t?.TagValue === lifecycleStackId)
-  ) {
-    return true;
+    if (isAwsAccessDenied(error)) {
+      return { tags: null, accessDenied: true, notFoundOrInvalid: false };
+    }
+    throw error;
   }
-  const matchesStackName = tags.some(
-    (t) => t?.TagKey === "aws:cloudformation:stack-name" && t?.TagValue === STACKS.lifecycle,
-  );
-  const matchesLogicalId = tags.some(
-    (t) => t?.TagKey === "aws:cloudformation:logical-id" && /^RecoveryKey/.test(t?.TagValue ?? ""),
-  );
-  return matchesStackName && matchesLogicalId;
+  return { tags, accessDenied: false, notFoundOrInvalid: false };
 }
 
 function isBackupVaultNameForCurrentStack(name, stackUuid) {
   return Boolean(stackUuid) && (name === `mar-preupdate-${stackUuid}` || name === `mar-preupd-${stackUuid}`);
 }
 
-function hasConflictingKeyTags(tags, lifecycleStackId) {
-  if (!Array.isArray(tags)) return false;
-  const stackNameTag = tags.find((t) => t?.TagKey === "aws:cloudformation:stack-name")?.TagValue;
-  for (const tag of tags) {
-    const key = tag?.TagKey;
-    const value = tag?.TagValue;
-    if (!key) continue;
+function lifecycleOwnership(entries, lifecycleStackId, logicalIdPattern) {
+  const stackName = entries.find(([key]) => key === "aws:cloudformation:stack-name")?.[1];
+  let matchesId = false;
+  let matchesName = false;
+  let matchesLogicalId = false;
+  let conflicting = false;
+  for (const [key, value] of entries) {
     if (key === "aws:cloudformation:stack-id") {
-      if (lifecycleStackId && value !== lifecycleStackId) return true;
-      if (!lifecycleStackId && stackNameTag !== STACKS.lifecycle) return true;
+      if (lifecycleStackId && value === lifecycleStackId) matchesId = true;
+      else if (lifecycleStackId || stackName !== STACKS.lifecycle) conflicting = true;
     } else if (key === "aws:cloudformation:stack-name") {
-      if (value !== STACKS.lifecycle) return true;
+      if (value === STACKS.lifecycle) matchesName = true;
+      else conflicting = true;
     } else if (key === "aws:cloudformation:logical-id") {
-      if (!/^RecoveryKey/.test(String(value ?? ""))) return true;
+      if (logicalIdPattern.test(value ?? "")) matchesLogicalId = true;
+      else conflicting = true;
     }
   }
-  return false;
-}
-
-function isLifecycleOwnedVaultTags(tags, lifecycleStackId) {
-  if (!tags || typeof tags !== "object") return false;
-  if (lifecycleStackId && tags["aws:cloudformation:stack-id"] === lifecycleStackId) {
-    return true;
-  }
-  return (
-    tags["aws:cloudformation:stack-name"] === STACKS.lifecycle &&
-    /^PreUpdateVault/.test(tags["aws:cloudformation:logical-id"] ?? "")
-  );
-}
-
-function hasConflictingVaultTags(tags, lifecycleStackId) {
-  if (!tags || typeof tags !== "object") return false;
-  for (const [key, value] of Object.entries(tags)) {
-    if (key === "aws:cloudformation:stack-id") {
-      if (lifecycleStackId && value !== lifecycleStackId) return true;
-      if (!lifecycleStackId && tags["aws:cloudformation:stack-name"] !== STACKS.lifecycle) return true;
-    } else if (key === "aws:cloudformation:stack-name") {
-      if (value !== STACKS.lifecycle) return true;
-    } else if (key === "aws:cloudformation:logical-id") {
-      if (!/^PreUpdateVault/.test(String(value ?? ""))) return true;
-    }
-  }
-  return false;
+  return { owned: matchesId || (matchesName && matchesLogicalId), conflicting };
 }
 
 function discoverLifecycleOrphans(call, lifecycleSnapshot) {
@@ -1022,20 +922,12 @@ function discoverLifecycleOrphans(call, lifecycleSnapshot) {
 
   const listedVaults = [];
   const listedVaultNames = new Set();
-  let vaultToken;
-  do {
-    const args = ["backup", "list-backup-vaults"];
-    if (vaultToken) args.push("--next-token", vaultToken);
-    const out = ignoreSyncNotFound(() => call(args));
-    if (!out) break;
-    for (const v of out.BackupVaultList ?? []) {
-      const name = v?.BackupVaultName;
-      if (!name) continue;
-      listedVaultNames.add(name);
-      listedVaults.push(v);
-    }
-    vaultToken = out.NextToken;
-  } while (vaultToken);
+  for (const v of awsItems(optionalCall(call), ["backup", "list-backup-vaults"], "BackupVaultList")) {
+    const name = v?.BackupVaultName;
+    if (!name) continue;
+    listedVaultNames.add(name);
+    listedVaults.push(v);
+  }
 
   for (const candidateName of candidateStackVaults) {
     if (vaultSet.has(candidateName)) continue;
@@ -1081,20 +973,15 @@ function discoverLifecycleOrphans(call, lifecycleSnapshot) {
       }
       continue;
     }
-    if (isLifecycleOwnedVaultTags(tagResult.tags, lifecycleStackId)) {
+    const { owned, conflicting } = lifecycleOwnership(
+      Object.entries(tagResult.tags), lifecycleStackId, /^PreUpdateVault/,
+    );
+    if (owned || (isCurrentStackCandidate && !conflicting)) {
       vaultSet.add(name);
       recordVaultKey(v.EncryptionKeyArn, name);
       continue;
     }
-    if (isCurrentStackCandidate && !hasConflictingVaultTags(tagResult.tags, lifecycleStackId)) {
-      vaultSet.add(name);
-      recordVaultKey(v.EncryptionKeyArn, name);
-      continue;
-    }
-    if (
-      MAR_PREUPDATE_UUID_VAULT_RE.test(name) &&
-      !hasConflictingVaultTags(tagResult.tags, lifecycleStackId)
-    ) {
+    if (MAR_PREUPDATE_UUID_VAULT_RE.test(name) && !conflicting) {
       unverifiedOrphans.push(
         `Backup vault ${name} (${v.BackupVaultArn}): missing CloudFormation ownership tags; skipped deletion`,
       );
@@ -1180,11 +1067,13 @@ function discoverLifecycleOrphans(call, lifecycleSnapshot) {
       }
       return;
     }
-    if (isLifecycleOwnedKeyTags(tagResult.tags, lifecycleStackId)) {
+    const entries = tagResult.tags.map((tag) => [tag?.TagKey, tag?.TagValue]);
+    const { owned, conflicting } = lifecycleOwnership(entries, lifecycleStackId, /^RecoveryKey/);
+    if (owned) {
       extraKmsKeys.push(meta.KeyId || ref);
       return;
     }
-    if (ownedVaultName && !hasConflictingKeyTags(tagResult.tags, lifecycleStackId)) {
+    if (ownedVaultName && !conflicting) {
       unverifiedOrphans.push(
         `KMS key ${meta.KeyId || ref} (encryption key of backup vault ${ownedVaultName}): missing CloudFormation ownership tags; skipped key deletion`,
       );
@@ -1196,26 +1085,20 @@ function discoverLifecycleOrphans(call, lifecycleSnapshot) {
   }
 
   if (lifecycleStackId) {
-    let keyMarker;
-    do {
-      const args = ["kms", "list-keys"];
-      if (keyMarker) args.push("--marker", keyMarker);
-      let out;
+    const listKeys = (args) => {
       try {
-        out = ignoreSyncNotFound(() => call(args));
+        return ignoreSyncNotFound(() => call(args));
       } catch (error) {
-        if (isAwsAccessDenied(error)) break;
-        throw error;
+        if (!isAwsAccessDenied(error)) throw error;
+        return null;
       }
-      if (!out) break;
-      for (const entry of out.Keys ?? []) {
-        const keyId = entry?.KeyId;
-        const normalized = kmsKeyIdFromRef(keyId);
-        if (!keyId || seenKeyIds.has(normalized)) continue;
-        addIfLifecycleOwnedActiveKey(keyId);
-      }
-      keyMarker = out.Truncated ? out.NextMarker : undefined;
-    } while (keyMarker);
+    };
+    for (const entry of awsItems(listKeys, ["kms", "list-keys"], "Keys")) {
+      const keyId = entry?.KeyId;
+      const normalized = kmsKeyIdFromRef(keyId);
+      if (!keyId || seenKeyIds.has(normalized)) continue;
+      addIfLifecycleOwnedActiveKey(keyId);
+    }
   }
 
   return {

@@ -190,7 +190,6 @@ export async function handleInstallationDownload(
         "region",
       ]);
       const account = await deps.account(owner);
-      let selection: DownloadAuthorization["selection"];
       if (
         value.admin_id !== undefined ||
         value.region !== undefined ||
@@ -290,58 +289,51 @@ export async function handleInstallationDownload(
           "aws_account_required",
           "Enter the 12-digit destination AWS account ID.",
         );
-      if (value.aws_account_id !== undefined && deps.destination) {
-        const destination = await deps.destination(
-          account.id,
-          value.aws_account_id as string,
+      const destination = await deps.destination(
+        account.id,
+        value.aws_account_id,
+      );
+      if (destination && destination !== existing?.data.id)
+        throw new InstallationExistsError(destination);
+      if (!deps.profileReady)
+        throw new AccountError(
+          503,
+          "installer_not_ready",
+          "MAR profile authentication is not configured. No AWS resources have been created.",
         );
-        if (destination && destination !== existing?.data.id)
-          throw new InstallationExistsError(destination);
-      }
-      {
-        if (!deps.profileReady)
-          throw new AccountError(
-            503,
-            "installer_not_ready",
-            "MAR profile authentication is not configured. No AWS resources have been created.",
-          );
-        await deps.profileReady();
-      }
-      if (value.admin_id !== undefined) {
-        if (!deps.profile)
-          throw new Error(
-            "Administrator profile verification is not configured.",
-          );
-        const admin = await deps.profile(value.admin_id as number);
-        if (
-          admin.id !== value.admin_id ||
-          admin.type !== "User" ||
-          !isGitHubUsername(admin.login)
-        )
-          throw new AccountError(
-            409,
-            "administrator_changed",
-            "Look up and confirm the GitHub administrator again.",
-          );
-        selection = {
-          administrator: { id: admin.id, login: admin.login },
-          awsAccountId: value.aws_account_id as string,
-          region: value.region as string,
-        };
-        if (
-          existing?.data.selection &&
-          selection &&
-          (existing?.data.selection.administrator.id !==
-            selection.administrator.id ||
-            existing?.data.selection.region !== selection.region ||
-            existing.data.selection.awsAccountId !== selection.awsAccountId)
-        )
-          throw new AccountError(
-            409,
-            "installation_selection_changed",
-            "Keep the original administrator, AWS account and region when retrying this installation.",
-          );
-      }
+      await deps.profileReady();
+      if (!deps.profile)
+        throw new Error(
+          "Administrator profile verification is not configured.",
+        );
+      const admin = await deps.profile(value.admin_id as number);
+      if (
+        admin.id !== value.admin_id ||
+        admin.type !== "User" ||
+        !isGitHubUsername(admin.login)
+      )
+        throw new AccountError(
+          409,
+          "administrator_changed",
+          "Look up and confirm the GitHub administrator again.",
+        );
+      let selection: DownloadAuthorization["selection"] = {
+        administrator: { id: admin.id, login: admin.login },
+        awsAccountId: value.aws_account_id,
+        region: value.region as string,
+      };
+      if (
+        existing?.data.selection &&
+        (existing.data.selection.administrator.id !==
+          selection.administrator.id ||
+          existing.data.selection.region !== selection.region ||
+          existing.data.selection.awsAccountId !== selection.awsAccountId)
+      )
+        throw new AccountError(
+          409,
+          "installation_selection_changed",
+          "Keep the original administrator, AWS account and region when retrying this installation.",
+        );
       if (existing) selection = existing.data.selection;
       const token = randomBytes(32).toString("base64url");
       const installation = existing?.data.id ?? randomUUID();
