@@ -32,7 +32,7 @@ async function api(page){
 }
 async function details(page){
  await page.getByRole("radio",{name:/^Non-commercial use/}).check();
- await page.getByRole("checkbox",{name:"This installation will only be used for non-commercial projects.",exact:true}).check();
+ await page.getByRole("checkbox",{name:"This installation will only be used for purposes permitted by the PolyForm Noncommercial License 1.0.0.",exact:true}).check();
  await page.getByRole("textbox",{name:"GitHub username",exact:true}).fill("fixture");
  await page.getByRole("button",{name:"Look up account",exact:true}).click();
  await page.getByRole("checkbox",{name:"This is the GitHub account that will set up MAR.",exact:true}).check();
