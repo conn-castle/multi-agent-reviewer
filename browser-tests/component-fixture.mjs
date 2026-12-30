@@ -7,20 +7,22 @@ import { join } from 'node:path';
 
 export const website = join(import.meta.dirname, '../website');
 const { build } = createRequire(join(website, 'package.json'))('esbuild');
-export const accountStyles = ['app/globals.css', '../internal/branding/assets/wizard.css', 'app/account/account.css'];
+export const accountStyles = ['app/globals.css', 'app/account/account.css'];
 
 export async function componentFixture({ source, jsx, styles = [], plugins, frame = false }) {
   const bundle = await build({
     stdin: {
       contents: `import React from 'react'; import { createRoot } from 'react-dom/client';
+        ${styles.map(file => `import './${file}';`).join('\n')}
         ${source}
         createRoot(document.getElementById('app')).render(${jsx});`,
       resolveDir: website, loader: 'tsx',
     },
+    outfile: 'app.js', external: ['*.woff2', '*.webp'],
     bundle: true, write: false, platform: 'browser', jsx: 'automatic', plugins,
     define: { 'process.env.NODE_ENV': '"development"' },
   });
-  const css = styles.map(file => readFileSync(join(website, file), 'utf8')).join('\n');
+  const css = bundle.outputFiles.find(file => file.path.endsWith('.css'))?.text;
   const app = '<div id="app"></div>';
   const html = '<!doctype html><html lang="en">' +
     (css ? '<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/styles.css">' : '') +

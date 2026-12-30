@@ -82,6 +82,7 @@ test.beforeAll(async () => {
   server = createServer((request, response) => {
     const brandAssets = {
       "/assets/journey.css": ["journey.css", "text/css"],
+      "/assets/progress.css": ["progress.css", "text/css"],
       "/assets/wizard.css": ["wizard.css", "text/css"],
       "/assets/logo.svg": ["logo.svg", "image/svg+xml"],
       "/assets/github-app-logo.png": ["github-app-logo.png", "image/png"],
