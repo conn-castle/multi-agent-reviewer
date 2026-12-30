@@ -11,6 +11,7 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { reviewBackupVaultName } from "./review-backup";
+import type { ProviderAccessPoints } from "./tasks";
 
 interface StorageProps {
   artifactBucketName: string;
@@ -27,10 +28,7 @@ interface StorageProps {
 interface StorageResources {
   bucket: s3.IBucket;
   authFs: efs.FileSystem;
-  accessPoints: Record<
-    "codex" | "antigravity" | "grok" | "muse",
-    efs.AccessPoint
-  >;
+  accessPoints: ProviderAccessPoints;
   aurora: rds.DatabaseCluster;
   githubKey: ssm.IStringParameter;
   claudeToken: ssm.IStringParameter;
