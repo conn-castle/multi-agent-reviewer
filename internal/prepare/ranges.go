@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 )
 
 // SharedCheckpointNote explains incremental coverage wherever a range is shown.
@@ -79,7 +80,7 @@ func reviewRange(ctx context.Context, d Deps, req Request, pr resolvedPR, dir st
 	case c.Head == pr.HeadCommit:
 		r.Reason = "same head already reviewed"
 	default:
-		if !validCommit(c.Head) {
+		if !identifier.ValidCommit(c.Head) {
 			return nil, failure.New("stored checkpoint commit is invalid")
 		}
 		_, err := d.Run(ctx, "git", []string{"rev-parse", "--verify", "--quiet", c.Head + "^{commit}"}, RunOpts{Dir: dir, Env: gitEnv()})
@@ -117,7 +118,7 @@ func validateReviewRange(m Manifest) error {
 		return failure.New("run admission does not match manifest")
 	}
 	r := m.ReviewRange
-	if r == nil || !validCommit(r.BaseCommit) || r.Reason == "" {
+	if r == nil || !identifier.ValidCommit(r.BaseCommit) || r.Reason == "" {
 		return failure.New("invalid review range")
 	}
 	switch r.Scope {

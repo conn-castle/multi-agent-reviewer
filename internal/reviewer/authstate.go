@@ -324,13 +324,9 @@ func applyCredential(path string, cred *syscall.Credential) error {
 	return os.Lchown(path, int(cred.Uid), int(cred.Gid))
 }
 
-// ProjectCredentials copies only required credential files from src into dst.
+// projectCredentials copies only required credential files from src into dst.
 // A successful copy replaces the provider's supported credential set: destination
 // paths absent from the candidate are removed.
-func ProjectCredentials(provider, src, dst string, require bool) error {
-	return projectCredentials(provider, src, dst, require, nil)
-}
-
 func projectCredentials(provider, src, dst string, require bool, cred *syscall.Credential) error {
 	if err := os.MkdirAll(dst, credentialDirMode); err != nil {
 		return classified(provider, "runtime", LaunchFailed, privateFolderFailure)

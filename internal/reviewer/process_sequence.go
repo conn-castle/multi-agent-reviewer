@@ -88,14 +88,6 @@ func (s *ProcessSequence) SnapshotReader(name string, source io.Reader) error {
 	return err
 }
 
-// FollowOptionalFiles streams detached-child artifacts that may not exist if
-// launch fails. Root is the existing invocation scope; paths are relative, so
-// child-created artifact directories can be pinned lazily. The caller checks
-// required artifacts using launch evidence.
-func (s *ProcessSequence) FollowOptionalFiles(root string, paths []string) func() {
-	return s.followOptionalFiles(root, paths, false, nil)
-}
-
 // FollowDispatchCaptures follows Agent Layer's three optional provider captures.
 // Empty unlinked files can be safely recreated before the provider starts.
 func (s *ProcessSequence) FollowDispatchCaptures(root, runRelative string) func() {

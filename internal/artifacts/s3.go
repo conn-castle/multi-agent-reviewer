@@ -189,7 +189,7 @@ func (s *S3) PutObject(ctx context.Context, bucket, key string, body []byte, con
 }
 
 func (s *S3) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sha256hex string) error {
-	if !ValidBucket(bucket) || validObjectKey(key) != nil || size < 0 || !validSHA256Hex(sha256hex) {
+	if !ValidBucket(bucket) || validObjectKey(key) != nil || size < 0 || !ValidSHA256(sha256hex) {
 		return failure.New(fmt.Sprintf("S3 download of %s failed", key))
 	}
 	if s == nil || s.Client == nil {
@@ -352,7 +352,7 @@ func validatePut(bucket, key string, size int64, sha256hex, contentType string) 
 	if err := validObjectKey(key); err != nil {
 		return err
 	}
-	if size < 0 || !validSHA256Hex(sha256hex) || strings.TrimSpace(contentType) == "" {
+	if size < 0 || !ValidSHA256(sha256hex) || strings.TrimSpace(contentType) == "" {
 		return failure.New(fmt.Sprintf("S3 upload of %s failed", key))
 	}
 	return nil

@@ -13,6 +13,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/retry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
@@ -131,7 +132,7 @@ func resolveIdentityOnce(ctx context.Context, client *http.Client, apiURL, token
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&pull); err != nil {
 		return PullIdentity{}, failure.New("invalid GitHub pull request response")
 	}
-	if pull.Number != number || pull.Base.Repo.ID < 1 || !strings.EqualFold(pull.Base.Repo.FullName, owner+"/"+name) || !validCommit(pull.Head.SHA) || !validCommit(pull.Base.SHA) || pull.Head.SHA == pull.Base.SHA {
+	if pull.Number != number || pull.Base.Repo.ID < 1 || !strings.EqualFold(pull.Base.Repo.FullName, owner+"/"+name) || !identifier.ValidCommit(pull.Head.SHA) || !identifier.ValidCommit(pull.Base.SHA) || pull.Head.SHA == pull.Base.SHA {
 		return PullIdentity{}, failure.New("GitHub pull request identity or commits are invalid")
 	}
 	var author *PullAuthor

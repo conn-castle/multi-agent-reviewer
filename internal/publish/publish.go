@@ -9,6 +9,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -586,7 +587,7 @@ func requirePublication(pub *postgres.Publication, headCommit, login string) err
 	if pub.Login == "" || pub.Login != login {
 		return fail("github", "GitHub review was not created by the configured publisher")
 	}
-	if !validCommit(pub.Commit) || pub.Commit != headCommit {
+	if !identifier.ValidCommit(pub.Commit) || pub.Commit != headCommit {
 		return fail("github", "GitHub review commit does not match the reviewed head")
 	}
 	return nil

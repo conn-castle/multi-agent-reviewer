@@ -127,6 +127,7 @@ func ServiceFailure(ctx context.Context, service, operation, key string, err err
 // newServiceFailure builds the allowlisted diagnosis without logging it, for
 // outcomes the caller handles as normal control flow (a conditional conflict).
 func newServiceFailure(service, operation, key string, err error) *storageError {
+	// A failed launch and a failed save can contribute different fields.
 	code, request, transport := "unavailable", "unavailable", "service"
 	status := 0
 	var api smithy.APIError
@@ -165,38 +166,12 @@ func newServiceFailure(service, operation, key string, err error) *storageError 
 			transport = "timeout"
 		}
 	}
-	causes := CauseTypes(err)
+	causes := logctx.CauseTypes(err)
 	message := fmt.Sprintf("%s %s %s failed: code=%s http_status=%d request_id=%s transport=%s cause_types=%s", service, operation, key, code, status, request, transport, strings.Join(causes, ","))
 	return &storageError{message: message, cause: err, causes: causes, diagnostic: ServiceDiagnostic{
 		Service: service, Operation: operation, Code: code, HTTPStatus: status,
 		RequestID: request, Transport: transport,
 	}}
-}
-
-// CauseTypes names at most eight dynamic types in err's chain, depth first and
-// including joined causes, never their text, so unauthored failures stay
-// diagnosable without logging external error text.
-func CauseTypes(err error) []string {
-	var types []string
-	var walk func(error)
-	walk = func(err error) {
-		for err != nil && len(types) < 8 {
-			types = append(types, fmt.Sprintf("%T", err))
-			switch u := err.(type) {
-			case interface{ Unwrap() []error }:
-				for _, child := range u.Unwrap() {
-					walk(child)
-				}
-				return
-			case interface{ Unwrap() error }:
-				err = u.Unwrap()
-			default:
-				return
-			}
-		}
-	}
-	walk(err)
-	return types
 }
 
 // contextFailure reports a read that ended because ctx expired as a storage

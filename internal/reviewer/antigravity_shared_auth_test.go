@@ -115,7 +115,7 @@ func TestConcurrentAntigravityReviewsShareCredentialsButNotSessionState(t *testi
 			}
 			runtime := filepath.Join(t.TempDir(), "link") // A symlinked runtime directory is allowed.
 			requireAuthSuccess(t, os.Symlink(t.TempDir(), runtime))
-			_, auth, _, check, err := (Config{AuthSource: durable, Runtime: runtime}).InvocationRuntime(Antigravity)
+			_, auth, _, check, err := (Config{AuthSource: durable, Runtime: runtime}).IsolatedInvocationRuntime(Antigravity)
 			requireAuthSuccess(t, err)
 			assertLoginTestFile(t, filepath.Join(auth, written), first)
 			writeLoginTestFile(t, filepath.Join(auth, written), "next")

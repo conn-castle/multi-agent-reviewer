@@ -49,7 +49,7 @@ func describeStage(ctx context.Context, stage string, raw []byte, out *Outcome, 
 	// One cause group: the primary failure's fields, with the types of every
 	// joined failure, so no key is written twice.
 	cause := logctx.CauseOf(primary)
-	cause.ErrorTypes = artifacts.CauseTypes(*runErr)
+	cause.ErrorTypes = logctx.CauseTypes(*runErr)
 	attrs := []any{"run_id", out.RunID, "status", out.Status, "committed_status", out.CommittedStatus,
 		"reason", stageFailureReason(*out, primary), "classification", out.Classification, "provider", out.Provider, "phase", out.Phase, "message", out.Message,
 		"exit_code", exitCode, "signal", out.Signal, "diagnostics_incomplete", out.DiagnosticsIncomplete,

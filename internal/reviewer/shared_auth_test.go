@@ -190,7 +190,7 @@ func TestSignedOutCopyCannotReplaceSharedCredential(t *testing.T) {
 			shared, renewed := filepath.Join(durable, rel), fmt.Sprintf(tc.format, "new")
 			writeLoginTestFile(t, shared, fmt.Sprintf(tc.format, "old"))
 			start := func(leave string) func() error {
-				_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).InvocationRuntime(tc.provider)
+				_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(tc.provider)
 				requireAuthSuccess(t, err)
 				requireAuthSuccess(t, atomicReplaceFile(filepath.Join(auth, rel), []byte(leave), 0600, nil))
 				return check

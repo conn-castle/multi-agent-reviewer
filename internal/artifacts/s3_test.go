@@ -321,6 +321,15 @@ func TestServiceFailureNamesWrappedNetworkTransportWithoutRawText(t *testing.T) 
 	}
 }
 
+func TestServiceFailureKeepsFieldsOfJoinedFailures(t *testing.T) {
+	save := diagnosticAPIError{code: "AccessDenied", status: 403, request: "req-1"}
+	err := ServiceFailure(t.Context(), "StepFunctions", "StartExecution", "machine", errors.Join(syscall.ECONNRESET, save))
+	want := ServiceDiagnostic{Service: "StepFunctions", Operation: "StartExecution", Code: "AccessDenied", HTTPStatus: 403, RequestID: "req-1", Transport: "connection_reset"}
+	if got, _ := ServiceDetails(err); got != want {
+		t.Fatalf("diagnosis=%+v want %+v", got, want)
+	}
+}
+
 func decodeServiceFailure(t *testing.T, logs string) map[string]any {
 	t.Helper()
 	var record map[string]any
@@ -750,24 +759,6 @@ func TestServiceFailureRetainsJoinedCauseTypesWithoutText(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) || !errors.Is(err, marker) || strings.Contains(logs(), "PRIVATE_") || strings.Contains(err.Error(), "PRIVATE_") {
 		t.Fatalf("cause lost or text leaked: %v", err)
-	}
-}
-
-// CauseTypes is the shared stage/reviewer log projection: depth first through
-// wrappers and joins, dynamic types only, at most eight entries.
-func TestCauseTypesWalksDepthFirstAndStopsAtEight(t *testing.T) {
-	leaf := errors.New("PRIVATE_LEAF")
-	tree := fmt.Errorf("outer: %w", errors.Join(fmt.Errorf("left: %w", leaf), context.Canceled))
-	want := []string{"*fmt.wrapError", "*errors.joinError", "*fmt.wrapError", "*errors.errorString", "*errors.errorString"}
-	if got := CauseTypes(tree); strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("CauseTypes=%v want %v", got, want)
-	}
-	deep := error(leaf)
-	for range 12 {
-		deep = fmt.Errorf("wrap: %w", deep)
-	}
-	if got := CauseTypes(deep); len(got) != 8 || CauseTypes(nil) != nil {
-		t.Fatalf("limit not applied: %v", got)
 	}
 }
 

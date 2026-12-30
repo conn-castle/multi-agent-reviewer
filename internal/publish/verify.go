@@ -466,20 +466,6 @@ func getVerified(ctx context.Context, store artifacts.Store, bucket, runID strin
 	return nil
 }
 
-func validCommit(value string) bool {
-	if len(value) != 40 {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
 // VerifyArtifacts validates the same exact immutable inputs as publication,
 // without opening a database or creating a publisher. Trusted ECS completion
 // uses this boundary rather than a second consolidation verifier.
