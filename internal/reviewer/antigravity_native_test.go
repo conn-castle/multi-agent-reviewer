@@ -58,7 +58,8 @@ func TestAntigravityNativeOfflineDeadline(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(token), 0755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(token, []byte(`{"token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}}`), 0600); err != nil {
+			// Native print exits immediately unless the saved sign-in is unexpired.
+			if err := os.WriteFile(token, []byte(`{"auth_method":"consumer","token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}}`), 0600); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Chown(token, 65532, 65532); err != nil {
