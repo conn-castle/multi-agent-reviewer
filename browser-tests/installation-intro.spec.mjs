@@ -14,6 +14,13 @@ serveComponent({
 
 const id="c39b4041-1eb8-4811-9654-23ebd3e24a43";
 const selection={administrator:{id:123,login:"fixture"},awsAccountId:"012345678901",region:"us-east-1"};
+
+function mockInstallations(page, getInstallations) {
+  return page.route("**/api/account/installations", async (route) =>
+    route.fulfill({ json: { installations: await getInstallations() } }),
+  );
+}
+
 async function api(page){
  const state={saved:false,removed:false,starts:[],reads:0,progress:null,removeStatus:200,installerInterface:5};
  const installation=()=>({id,label:"",status:state.removed?"removed":"unlinked",use:"noncommercial",revision:0,created_at:"2026-10-21T12:00:00Z",aws_stage:state.progress?.stage??null,aws_reported:Boolean(state.progress),selection,cleanup_available:!state.removed});
@@ -417,11 +424,6 @@ function dashboardDetails(dashboard) {
   };
 }
 
-function mockInstallations(page, getInstallations) {
-  return page.route("**/api/account/installations", async (route) =>
-    route.fulfill({ json: { installations: await getInstallations() } }),
-  );
-}
 for (const direct of [false, true]) {
   test(direct ? "old installation continuation links redirect to the reported dashboard" : "unreported dashboard recovery opens the application Outputs tab", async ({ page }) => {
     await api(page);

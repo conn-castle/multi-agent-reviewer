@@ -1635,11 +1635,12 @@ function mockWorkspaceBootstrap(page, content) {
     const response = await route.fetch();
     const body = (await response.text()).replace(
       /(<script\b(?=[^>]*id="workspace-bootstrap")[^>]*>)[\s\S]*?(<\/script>)/,
-      content === undefined ? "" : `$1${content}$2`,
+      (_, open, close) => content === undefined ? "" : open + content + close,
     );
     await route.fulfill({ response, body });
   });
 }
+
 test("workspace API fallback failure keeps recovery and sign-out available", async ({
   page,
 }) => {
