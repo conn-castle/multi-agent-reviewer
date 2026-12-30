@@ -1,15 +1,14 @@
 package publish
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log/slog"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 func TestSubmittedReviewIsRecoveredByMarker(t *testing.T) {
@@ -85,10 +84,7 @@ func TestAcceptedReviewWithUnverifiableResponseIsReportedCreated(t *testing.T) {
 			db := NewMemoryDB()
 			gh := newPublicationGitHub(t)
 			gh.failKind = tc.kind
-			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-			defer slog.SetDefault(prior)
+			logs := logctxtest.Capture(t, "finalize")
 			deps := Deps{Store: fx.store, DB: db, Publisher: gh.publisher()}
 
 			result, err := Run(context.Background(), fx.request(true), deps)
@@ -102,20 +98,13 @@ func TestAcceptedReviewWithUnverifiableResponseIsReportedCreated(t *testing.T) {
 			if tc.kind == "create-invalid-json" && (!errors.As(err, &request) || request.RequestID != "post-accepted" || request.Diagnostic.Status != 200 || request.Transport != "response_validation" || request.ResponseSHA256 == "") {
 				t.Fatalf("accepted POST lost request identity: %v", err)
 			}
-			var summary struct {
-				Level    string `json:"level"`
-				Created  bool   `json:"publication_created"`
-				ReviewID int64  `json:"review_id"`
-				Phase    string `json:"phase"`
-				Failure  string `json:"failure"`
-				History  bool   `json:"history_recorded"`
-			}
-			decodeCompletion(t, &logs, &summary)
-			if summary.Level != "ERROR" || !summary.Created || summary.ReviewID != tc.reviewID || summary.Phase != "github" || summary.History || summary.Failure == "" {
+			summary := logctxtest.OnlyRecord(t, logs.Bytes(), "finalization_completed")
+			failure, _ := summary["failure"].(string)
+			if summary["level"] != "ERROR" || summary["publication_created"] != true || summary["review_id"] != float64(tc.reviewID) || summary["phase"] != "github" || summary["history_recorded"] != false || failure == "" {
 				t.Fatalf("finalization_completed=%+v", summary)
 			}
-			if tc.kind == "create-invalid-json" && !strings.Contains(summary.Failure, "request_id=post-accepted") {
-				t.Fatalf("failure omits the GitHub request ID: %q", summary.Failure)
+			if tc.kind == "create-invalid-json" && !strings.Contains(failure, "request_id=post-accepted") {
+				t.Fatalf("failure omits the GitHub request ID: %q", failure)
 			}
 			if strings.Contains(logs.String(), "PRIVATE_") {
 				t.Fatal("response body leaked into logs")

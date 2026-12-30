@@ -47,15 +47,19 @@ reviewer instances. Connecting an account does not add it to the roster.
 
 ## Licensing, billing, and data ownership
 
-- **Non-commercial use:** Free for personal, educational, open-source, or
-  non-profit projects (evaluated per installation; see [LICENSE](LICENSE) and
-  the [Terms of Service](https://multiagentreviewer.com/terms)).
-- **Commercial use:** Starts with a **14-day no-card free trial** on your first
-  qualifying commercial review (no automatic charge when the trial ends), then
-  **$5 USD per licensed GitHub PR-author account per month** with no minimum
-  seat count via Stripe Billing. Each PR-author account (human, agent, or
-  automation) is counted once across repositories and linked AWS installations;
-  read-only viewers and genuine GitHub Dependabot PRs do not require a seat.
+MAR is dual-licensed:
+
+- **Non-commercial use:** Free under the [PolyForm Noncommercial License 1.0.0](LICENSE)
+  (source-available). Connected installations declare commercial vs.
+  non-commercial use per installation in [multiagentreviewer.com](https://multiagentreviewer.com).
+- **Commercial use:** Requires a Commercial License under the
+  [Terms of Service](https://multiagentreviewer.com/terms). Starts with a
+  **14-day no-card free trial** on your first qualifying commercial review (no
+  automatic charge when the trial ends), then **$5 USD per licensed GitHub
+  PR-author account per month** with no minimum seat count via Stripe Billing.
+  Each PR-author account (human, agent, or automation) is counted once across
+  repositories and linked AWS installations; read-only viewers and genuine
+  GitHub Dependabot PRs do not require a seat.
 - **Account and installation lifecycle:** Manage seats, Stripe payment methods
   and invoices, **Disconnect**, and self-service account deletion in your
   [multiagentreviewer.com](https://multiagentreviewer.com) account. When you want

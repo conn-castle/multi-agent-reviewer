@@ -2,7 +2,7 @@ package githubonboarding
 
 import "net/http"
 
-// ServeSetupStyle exposes the canonical Journey component styles to the
+// ServeSetupStyle exposes AWS-specific setup styles to the
 // independently hosted lifecycle pages without enabling onboarding operations.
 func ServeSetupStyle(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != "GET" || r.URL.Path != "/github/setup.css" {

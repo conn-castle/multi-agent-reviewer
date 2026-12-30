@@ -19,7 +19,8 @@ func TestBrandingAvailableBeforeConfiguration(t *testing.T) {
 		return Config{}, ErrMissing
 	}}
 	for _, tc := range []struct{ path, media string }{
-		{"/assets/journey.css", "text/css; charset=utf-8"}, {"/fonts/inter-variable.ttf", "font/ttf"}, {"/fonts/STIXTwoText-Regular.otf", "font/otf"},
+		{"/assets/journey.css", "text/css; charset=utf-8"}, {"/assets/wizard.css", "text/css; charset=utf-8"},
+		{"/assets/progress.css", "text/css; charset=utf-8"}, {"/fonts/inter-variable.ttf", "font/ttf"}, {"/fonts/STIXTwoText-Regular.otf", "font/otf"},
 		{"/favicon.svg", "image/svg+xml"}, {"/favicon.ico", "image/x-icon"},
 		{"/assets/logo.svg", "image/svg+xml"},
 		{"/apple-touch-icon.png", "image/png"}, {"/assets/github-app-logo.png", "image/png"},

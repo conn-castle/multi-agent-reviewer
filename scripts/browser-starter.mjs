@@ -97,9 +97,11 @@ export function browserStarter() {
     }
     if (name !== 'progress.py') return source;
     const shared = fs.readFileSync(new URL('../internal/branding/assets/journey.css', import.meta.url), 'utf8');
+    const progress = fs.readFileSync(new URL('../internal/branding/assets/progress.css', import.meta.url), 'utf8');
+    const wizard = fs.readFileSync(new URL('../internal/branding/assets/wizard.css', import.meta.url), 'utf8');
     const setup = fs.readFileSync(new URL('../internal/githubonboarding/setup.css', import.meta.url), 'utf8');
     // This control page must work before any dashboard/font endpoint exists.
-    const css = (shared + '\n' + setup).replace(/@font-face\s*\{[^}]*\}/g, '');
+    const css = [shared, progress, wizard, setup].join('\n').replace(/@font-face\s*\{[^}]*\}/g, '');
     const logo = fs.readFileSync(new URL('../internal/branding/assets/logo.svg', import.meta.url));
     return 'JOURNEY_CSS = ' + JSON.stringify(css) + '\nJOURNEY_LOGO = ' + JSON.stringify('data:image/svg+xml;base64,' + logo.toString('base64')) + '\n' + source;
   };
