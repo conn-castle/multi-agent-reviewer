@@ -6,23 +6,8 @@ import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { actions, literal, permits, policiesFor } from "./iam";
+import { shippedApp, synthRelease } from "./synth";
 
-const synthRelease = (resumeCanaryRepository?: string) => {
-  const app = new cdk.App({
-    context: JSON.parse(readFileSync(resolve(__dirname, "../cdk.json"), "utf8"))
-      .context,
-  });
-  if (resumeCanaryRepository)
-    app.node.setContext("resumeCanaryRepository", resumeCanaryRepository);
-  const { assets, reviewer } = releaseStacks(app);
-  return {
-    assets: Template.fromStack(assets).toJSON(),
-    application: Template.fromStack(reviewer).toJSON(),
-    lifecycle: Template.fromStack(
-      app.node.findChild("MultiAgentReviewerLifecycle") as cdk.Stack,
-    ).toJSON(),
-  };
-};
 let releaseTemplates: ReturnType<typeof synthRelease>;
 beforeAll(() => {
   releaseTemplates = synthRelease();
@@ -106,7 +91,7 @@ test.each([false, true])(
   "every application and lifecycle consumer uses its stack's log level (canary: %s)",
   (canary) => {
     const { assets, application, lifecycle } = canary
-      ? synthRelease("acme/canary")
+      ? synthRelease({ resumeCanaryRepository: "acme/canary" })
       : release();
     expect(assets.Parameters.LogLevel).toBeUndefined();
     const level = { Ref: "LogLevel" };
@@ -159,7 +144,9 @@ test.each([false, true])(
 test.each([false, true])(
   "bootstrap retains both endpoint log configurations (canary: %s)",
   (canary) => {
-    const { application } = canary ? synthRelease("acme/canary") : release();
+    const { application } = canary
+      ? synthRelease({ resumeCanaryRepository: "acme/canary" })
+      : release();
     const bootstrap = projectBootstrap(application);
     const template = Template.fromJSON(bootstrap);
     template.resourceCountIs("AWS::Lambda::Function", 2);
@@ -529,6 +516,33 @@ const resolveLegacyKey = (v: any, enabled: boolean): any => {
   return v;
 };
 
+// Bucket provider read permissions also cover metadata whose properties
+// are unchanged or absent in the template.
+const bucketReadActions = [
+  "s3:GetAccelerateConfiguration",
+  "s3:GetLifecycleConfiguration",
+  "s3:GetBucketPublicAccessBlock",
+  "s3:GetAnalyticsConfiguration",
+  "s3:GetBucketCORS",
+  "s3:GetEncryptionConfiguration",
+  "s3:GetInventoryConfiguration",
+  "s3:GetBucketLogging",
+  "s3:GetMetricsConfiguration",
+  "s3:GetBucketNotification",
+  "s3:GetBucketVersioning",
+  "s3:GetReplicationConfiguration",
+  "s3:GetBucketWebsite",
+  "s3:GetBucketObjectLockConfiguration",
+  "s3:GetBucketTagging",
+  "s3:ListTagsForResource",
+  "s3:GetBucketAbac",
+  "s3:GetBucketOwnershipControls",
+  "s3:GetIntelligentTieringConfiguration",
+  "s3:GetBucketMetadataTableConfiguration",
+  "s3:GetBucketDefaultStorageClass",
+  "s3:ListBucket",
+];
+
 test("updates use an Assets role scoped to the active physical bucket", () => {
   const deployment = deploymentStatements();
   const owner = "111122223333";
@@ -537,32 +551,6 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
   const writes = [
     "s3:PutBucketObjectLockConfiguration",
     "s3:PutLifecycleConfiguration",
-  ];
-  // Bucket provider read permissions also cover metadata whose properties
-  // are unchanged or absent in the template.
-  const reads = [
-    "s3:GetAccelerateConfiguration",
-    "s3:GetLifecycleConfiguration",
-    "s3:GetBucketPublicAccessBlock",
-    "s3:GetAnalyticsConfiguration",
-    "s3:GetBucketCORS",
-    "s3:GetEncryptionConfiguration",
-    "s3:GetInventoryConfiguration",
-    "s3:GetBucketLogging",
-    "s3:GetMetricsConfiguration",
-    "s3:GetBucketNotification",
-    "s3:GetBucketVersioning",
-    "s3:GetReplicationConfiguration",
-    "s3:GetBucketWebsite",
-    "s3:GetBucketObjectLockConfiguration",
-    "s3:GetBucketTagging",
-    "s3:ListTagsForResource",
-    "s3:GetBucketAbac",
-    "s3:GetBucketOwnershipControls",
-    "s3:GetIntelligentTieringConfiguration",
-    "s3:GetBucketMetadataTableConfiguration",
-    "s3:GetBucketDefaultStorageClass",
-    "s3:ListBucket",
   ];
   const { application } = release();
   const [role] =
@@ -602,7 +590,11 @@ test("updates use an Assets role scoped to the active physical bucket", () => {
     ...secure,
     "aws:PrincipalArn": `arn:aws:iam::${owner}:role/MultiAgentReviewerInstallation`,
   };
-  for (const action of [...writes, ...reads, "s3:PutBucketVersioning"]) {
+  for (const action of [
+    ...writes,
+    ...bucketReadActions,
+    "s3:PutBucketVersioning",
+  ]) {
     expect(
       permits([...statements, ...policy], action, bucket, assetContext, refs),
     ).toBe(true);
@@ -944,28 +936,7 @@ test.each([
     arn: "arn:aws:s3:::marassets-artifacts82dd59a1-4ukiglzx4ptw",
     unrelated: "arn:aws:s3:::other-application-artifacts",
     actions: [
-      "s3:GetAccelerateConfiguration",
-      "s3:GetLifecycleConfiguration",
-      "s3:GetBucketPublicAccessBlock",
-      "s3:GetAnalyticsConfiguration",
-      "s3:GetBucketCORS",
-      "s3:GetEncryptionConfiguration",
-      "s3:GetInventoryConfiguration",
-      "s3:GetBucketLogging",
-      "s3:GetMetricsConfiguration",
-      "s3:GetBucketNotification",
-      "s3:GetBucketVersioning",
-      "s3:GetReplicationConfiguration",
-      "s3:GetBucketWebsite",
-      "s3:GetBucketObjectLockConfiguration",
-      "s3:GetBucketTagging",
-      "s3:ListTagsForResource",
-      "s3:GetBucketAbac",
-      "s3:GetBucketOwnershipControls",
-      "s3:GetIntelligentTieringConfiguration",
-      "s3:GetBucketMetadataTableConfiguration",
-      "s3:GetBucketDefaultStorageClass",
-      "s3:ListBucket",
+      ...bucketReadActions,
       "s3:PutBucketTagging",
       "s3:TagResource",
       "s3:UntagResource",
@@ -2291,11 +2262,7 @@ test("controller version description hash changes when config, env overrides, or
   const synthWithMutation = (
     mutate: (fn: cdk.aws_lambda.CfnFunction) => void,
   ) => {
-    const app = new cdk.App({
-      context: JSON.parse(
-        readFileSync(resolve(__dirname, "../cdk.json"), "utf8"),
-      ).context,
-    });
+    const app = shippedApp();
     releaseStacks(app);
     const lc = app.node.findChild("MultiAgentReviewerLifecycle") as cdk.Stack;
     const workerFn = lc.node.findChild(
@@ -3147,25 +3114,15 @@ test("functionUrlConcurrencyCap optionally caps ControlHTTP without setting Rese
     baseline.Resources.ControlHTTP.Properties.ReservedConcurrentExecutions,
   ).toBeUndefined();
 
-  const cdkContext = JSON.parse(
-    readFileSync(resolve(__dirname, "../cdk.json"), "utf8"),
-  ).context;
-  const app = new cdk.App({
-    context: { ...cdkContext, functionUrlConcurrencyCap: "10" },
+  const { lifecycle: capped } = synthRelease({
+    functionUrlConcurrencyCap: "10",
   });
-  releaseStacks(app);
-  const capped = Template.fromStack(
-    app.node.findChild("MultiAgentReviewerLifecycle") as cdk.Stack,
-  ).toJSON();
   expect(
     capped.Resources.ControlHTTP.Properties.ReservedConcurrentExecutions,
   ).toBe(10);
 
   for (const invalid of ["0", "-1", "1.5", "abc", "", true, null]) {
-    const badApp = new cdk.App({
-      context: { ...cdkContext, functionUrlConcurrencyCap: invalid },
-    });
-    expect(() => releaseStacks(badApp)).toThrow(
+    expect(() => synthRelease({ functionUrlConcurrencyCap: invalid })).toThrow(
       "functionUrlConcurrencyCap must be a positive integer",
     );
   }

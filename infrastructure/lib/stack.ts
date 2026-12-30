@@ -39,7 +39,7 @@ export const KEPT_CAPABILITIES = [
   "SYS_CHROOT",
 ] as const;
 
-export interface ReviewerStackProps extends cdk.StackProps {
+interface ReviewerStackProps extends cdk.StackProps {
   githubAppId: number;
   githubInstallationId: number;
   githubPrivateKeyParameterName: string;
@@ -184,8 +184,6 @@ export class ReviewerStack extends cdk.Stack {
       reviewTasks: tasks.reviewTasks,
       normalizationTasks: tasks.normalizationTasks,
       consolidationTasks: tasks.consolidationTasks,
-      normalizationTask: tasks.normalizationTask,
-      consolidationTask: tasks.consolidationTask,
       canaryTasks: tasks.canaryTasks,
       publishTask: tasks.publishTask,
       imageRepositoryName: props.imageRepositoryName,
@@ -269,8 +267,6 @@ export class ReviewerStack extends cdk.Stack {
       reviewTasks: tasks.reviewTasks,
       normalizationTasks: tasks.normalizationTasks,
       consolidationTasks: tasks.consolidationTasks,
-      normalizationTask: tasks.normalizationTask,
-      consolidationTask: tasks.consolidationTask,
       canaryTasks: tasks.canaryTasks,
       publishTask: tasks.publishTask,
       authTasks: tasks.authTasks,

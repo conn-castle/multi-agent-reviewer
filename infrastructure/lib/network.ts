@@ -1,7 +1,7 @@
 import * as cdk from "aws-cdk-lib";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 
-export interface NetworkResources {
+interface NetworkResources {
   vpc: ec2.Vpc;
   prepareSg: ec2.SecurityGroup;
   modelSg: ec2.SecurityGroup;

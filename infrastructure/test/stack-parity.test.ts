@@ -1,26 +1,18 @@
-import * as cdk from "aws-cdk-lib";
-import { Template } from "aws-cdk-lib/assertions";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { releaseStacks } from "../lib/release";
 import manifest from "./stack-parity-manifest.json";
+import { synthRelease } from "./synth";
 
-const productionContext = JSON.parse(
-  readFileSync(resolve(__dirname, "../cdk.json"), "utf8"),
-).context;
-
-function synth(canary: boolean) {
-  const app = new cdk.App({
-    analyticsReporting: false,
-    context: {
-      ...productionContext,
-      "aws:cdk:enable-path-metadata": false,
-      "aws:cdk:enable-asset-metadata": false,
-      ...(canary ? { resumeCanaryRepository: "owner/name" } : {}),
-    },
-  });
-  return Template.fromStack(releaseStacks(app).reviewer).toJSON();
-}
+const byLogicalId = ([a]: string[], [b]: string[]) => a.localeCompare(b);
+// The canary only adds resources; its parameters and outputs match the default.
+const expectedManifests = {
+  default: manifest.default,
+  canary: {
+    ...manifest.default,
+    resources: [
+      ...manifest.default.resources,
+      ...manifest.canaryAdditionalResources,
+    ].sort(byLogicalId),
+  },
+};
 
 test.each([
   { canary: false, mode: "default" as const },
@@ -28,11 +20,13 @@ test.each([
 ])(
   "split ReviewerStack preserves 100% logical-ID, parameter, and output parity ($mode)",
   ({ canary, mode }) => {
-    const template = synth(canary);
+    const template = synthRelease(
+      canary ? { resumeCanaryRepository: "owner/name" } : {},
+    ).application;
     const resources = Object.entries(template.Resources as Record<string, any>)
       .map(([id, resource]) => [id, resource.Type])
-      .sort(([a], [b]) => a.localeCompare(b));
-    const expected = manifest[mode];
+      .sort(byLogicalId);
+    const expected = expectedManifests[mode];
     expect(resources).toEqual(expected.resources);
     expect(Object.keys(template.Parameters ?? {}).sort()).toEqual(
       expected.parameters,

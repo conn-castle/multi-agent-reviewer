@@ -1,24 +1,5 @@
-import * as cdk from "aws-cdk-lib";
-import { Template } from "aws-cdk-lib/assertions";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { releaseStacks } from "../lib/release";
 import { literal, permits, policiesFor } from "./iam";
-
-function synthRelease() {
-  const app = new cdk.App({
-    context: JSON.parse(readFileSync(resolve(__dirname, "../cdk.json"), "utf8"))
-      .context,
-  });
-  const { assets, reviewer } = releaseStacks(app);
-  return {
-    assets: Template.fromStack(assets).toJSON(),
-    application: Template.fromStack(reviewer).toJSON(),
-    lifecycle: Template.fromStack(
-      app.node.findChild("MultiAgentReviewerLifecycle") as cdk.Stack,
-    ).toJSON(),
-  };
-}
+import { synthRelease } from "./synth";
 
 test("two-release bridge: AssetsDeploymentRole and DeploymentRole allow every R2 addition and R1 deletion without forbidden broad grants", () => {
   const { application, lifecycle } = synthRelease();
