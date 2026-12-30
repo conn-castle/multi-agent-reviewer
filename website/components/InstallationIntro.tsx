@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { readJSONResponse } from "../lib/client-response";
+import { fetchJSON, readJSONResponse } from "../lib/client-response";
 import { awsSSOConsoleURL, parseAWSSSO } from "../lib/aws-sso";
 import type { Installation as ContinuingInstallation } from "./Installations";
 import InstallationAccess from "./InstallationAccess";
@@ -26,18 +26,7 @@ class ExistingInstallation extends Error {
   }
 }
 async function request(path: string, value?: unknown) {
-  const response = await fetch(path, {
-    method: value === undefined ? "GET" : "POST",
-    credentials: "same-origin",
-    cache: "no-store",
-    signal: AbortSignal.timeout(30_000),
-    ...(value === undefined
-      ? {}
-      : {
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(value),
-        }),
-  });
+  const response = await fetchJSON(path, value);
   if (path === "/api/account/install" && response.status === 409) {
     const error = await response
       .clone()
