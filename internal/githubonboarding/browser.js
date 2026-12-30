@@ -143,11 +143,7 @@
       if (notice()) notice().textContent = "";
       button?.setAttribute("aria-disabled", "true");
       if (button && form)
-        button.textContent = lookupRequest
-          ? "Looking up…"
-          : form
-            ? "Working…"
-            : "Refreshing…";
+        button.textContent = lookupRequest ? "Looking up…" : "Working…";
     }
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort(), 15000);

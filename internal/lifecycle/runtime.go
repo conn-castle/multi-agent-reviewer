@@ -54,6 +54,16 @@ func (a *AWS) Updater() Updater {
 	}
 }
 
+// ReplayTrigger wakes the replay worker asynchronously for newly accepted intents.
+func ReplayTrigger(client *lambda.Client, function string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		_, err := client.Invoke(ctx, &lambda.InvokeInput{
+			FunctionName: aws.String(function), InvocationType: lt.InvocationTypeEvent, Payload: []byte(`{}`),
+		})
+		return err
+	}
+}
+
 func (a *AWS) kickReplay(ctx context.Context) error {
 	if a.ReplayFunction == "" || a.Lambda == nil {
 		return nil

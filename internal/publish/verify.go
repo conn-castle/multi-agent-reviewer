@@ -71,7 +71,7 @@ func verify(ctx context.Context, req Request, store artifacts.Store) (verified, 
 			return verified{}, err
 		}
 		if provider.RecordedBy == "orchestration" {
-			launchRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, manifests.ObjectIdentity(*provider.LaunchEvidence), maxManifestBytes)
+			launchRaw, err := getBytes(ctx, store, req.Bucket, req.RunID, *provider.LaunchEvidence, maxManifestBytes)
 			if err != nil {
 				return verified{}, s3OrVerify(err, "provider launch evidence could not be verified")
 			}
@@ -240,18 +240,14 @@ func linkConsolidation(req Request, run prepare.Manifest, providers []manifests.
 		}
 		return nil
 	}
-	if norm.Input.RunManifest.Path != "run-manifest.json" ||
-		norm.Input.RunManifest.SHA256 != req.RunManifest.SHA256 ||
-		norm.Input.RunManifest.SizeBytes != req.RunManifest.SizeBytes {
+	if norm.Input.RunManifest != req.RunManifest {
 		return fail("verify", "consolidation attempt is not linked to the run manifest")
 	}
 	diff, err := runArtifact(run, "diff.patch")
 	if err != nil {
 		return err
 	}
-	if norm.Input.Diff.Path != "diff.patch" ||
-		norm.Input.Diff.SHA256 != diff.SHA256 ||
-		norm.Input.Diff.SizeBytes != diff.SizeBytes {
+	if norm.Input.Diff != diff {
 		return fail("verify", "consolidation attempt diff identity is invalid")
 	}
 	if len(norm.Input.Providers) != len(providers) || len(norm.Input.Providers) != len(req.ProviderAttempts) {
@@ -263,9 +259,7 @@ func linkConsolidation(req Request, run prepare.Manifest, providers []manifests.
 		if item.Provider != provider.Provider || item.ProviderAttemptID != provider.ProviderAttemptID || item.ReviewerKey() != provider.ReviewerKey() {
 			return fail("verify", "consolidation attempt provider list does not match the run")
 		}
-		if item.AttemptManifest.Path != ref.Attempt.Path ||
-			item.AttemptManifest.SHA256 != ref.Attempt.SHA256 ||
-			item.AttemptManifest.SizeBytes != ref.Attempt.SizeBytes {
+		if item.AttemptManifest != ref.Attempt {
 			return fail("verify", "consolidation attempt is not linked to a provider attempt")
 		}
 		if provider.NativeOutput == nil {
@@ -309,7 +303,7 @@ func verifyNormalizations(ctx context.Context, store artifacts.Store, req Reques
 		if err != nil {
 			return nil, s3OrVerify(&objectFailure{path: link.Path, cause: err}, "normalization manifest could not be verified")
 		}
-		if !sameObject(link, ref) {
+		if link != ref {
 			return nil, s3OrVerify(&objectFailure{path: link.Path, cause: artifacts.ErrIntegrity}, "normalization manifest could not be verified")
 		}
 		m := commit.Manifest
@@ -322,13 +316,13 @@ func verifyNormalizations(ctx context.Context, store artifacts.Store, req Reques
 		if m.Outcome != "success" {
 			return nil, fail("verify", "consolidation attempt links an unsuccessful normalization")
 		}
-		if !sameObject(m.Input.RunManifest, req.RunManifest) {
+		if m.Input.RunManifest != req.RunManifest {
 			return nil, fail("verify", "normalization attempt is not linked to the run manifest")
 		}
-		if !sameObject(m.Input.ProviderAttempt, req.ProviderAttempts[i].Attempt) {
+		if m.Input.ProviderAttempt != req.ProviderAttempts[i].Attempt {
 			return nil, fail("verify", "normalization attempt is not linked to the provider attempt")
 		}
-		if item.NativeOutput == nil || !sameObject(m.Input.Source, manifests.ObjectIdentity(*item.NativeOutput)) {
+		if item.NativeOutput == nil || m.Input.Source != *item.NativeOutput {
 			return nil, fail("verify", "normalization attempt is not linked to the native review")
 		}
 		// Current fixture and canary runs omit account settings and use the
@@ -401,10 +395,6 @@ func ValidateWarningLinks(w manifests.FidelityWarningRecord, normalizations map[
 		return fail("verify", "fidelity warning names an unknown group representative")
 	}
 	return nil
-}
-
-func sameObject(link manifests.LinkedObject, ident manifests.ObjectIdentity) bool {
-	return link.Path == ident.Path && link.SizeBytes == ident.SizeBytes && link.SHA256 == ident.SHA256
 }
 
 func runArtifact(run prepare.Manifest, path string) (manifests.ObjectIdentity, error) {

@@ -134,11 +134,7 @@ type ConsolidationProviderInput struct {
 }
 
 // LinkedObject is one immutable S3 object identity relative to the run prefix.
-type LinkedObject struct {
-	Path      string `json:"path"`
-	SizeBytes int64  `json:"size_bytes"`
-	SHA256    string `json:"sha256"`
-}
+type LinkedObject = ObjectIdentity
 
 // VersionedObject is a retained config artifact with a stable version identifier.
 type VersionedObject struct {

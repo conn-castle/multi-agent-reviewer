@@ -168,24 +168,21 @@ func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler,
 			Catalog: lifecycle.Catalog{URL: getenv("MAR_CATALOG_URL")},
 		}
 		h.LifecycleURL = getenv("MAR_LIFECYCLE_URL")
-		h.KickReplay = func(ctx context.Context) error {
-			_, e := awslambda.NewFromConfig(rawCfg).Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(getenv("MAR_LIFECYCLE_REPLAY")), InvocationType: "Event", Payload: []byte(`{}`)})
-			return e
-		}
+		h.KickReplay = lifecycle.ReplayTrigger(awslambda.NewFromConfig(rawCfg), getenv("MAR_LIFECYCLE_REPLAY"))
 	}
 	h.Settings = reviewsettings.DynamoStore{API: store.API, Table: table}
 	if reviewMachine != "" {
 		artifactsStore := &artifacts.S3{Client: s3.NewFromConfig(cfg)}
 		githubHTTP := management.NewGitHub().HTTP
 		pulls := &management.PullClient{AppID: appID, InstallationID: installationID, HTTP: githubHTTP, PrivateKey: func(ctx context.Context) (string, error) {
-			out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(getenv("MAR_GITHUB_PRIVATE_KEY_PARAMETER")), WithDecryption: aws.Bool(true)})
+			key, _, err := hosted.LoadSecret(ctx, p, getenv("MAR_GITHUB_PRIVATE_KEY_PARAMETER"))
 			if err != nil {
 				return "", err
 			}
-			if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
+			if key == nil {
 				return "", errors.New("the GitHub App private key is missing")
 			}
-			return *out.Parameter.Value, nil
+			return *key, nil
 		}}
 		h.Reviews = &management.ReviewService{History: &postgres.History{API: rdsdata.NewFromConfig(cfg), Cluster: getenv("MAR_HISTORY_CLUSTER_ARN"), Secret: getenv("MAR_HISTORY_SECRET_ARN")}, Executions: executions, Artifacts: artifactsStore, Pulls: pulls, Bucket: getenv("MAR_REVIEW_BUCKET"), Machine: reviewMachine, Outputs: func(ctx context.Context) (hosted.Outputs, error) { return hosted.LoadOutputs(ctx, p) }, Parameters: p}
 		h.Reviews.Claims = &reviewprogress.DynamoStore{API: appDynamo, Table: table}

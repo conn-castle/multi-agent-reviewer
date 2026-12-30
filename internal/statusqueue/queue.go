@@ -34,12 +34,6 @@ const (
 	WorkBudget  = 70 * time.Second
 )
 
-// ValidGroup reports whether group is the legacy shared group or a valid
-// scoped SQS FIFO MessageGroupId for statusqueue deliveries.
-func ValidGroup(group string) bool {
-	return maintenance.ValidStatusGroup(group)
-}
-
 // MessageGroupID scopes SQS FIFO ordering per run or execution when identifiers
 // are present, falling back to Group otherwise. Every returned ID is <= 83
 // characters and uses only SQS FIFO safe characters.
