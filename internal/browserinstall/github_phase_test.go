@@ -27,6 +27,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestGitHubPhaseResumesSameReleaseBeforeAndAfterCompletion(t *testing.T) {
@@ -154,7 +155,7 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 	t.Setenv("CODEBUILD_BUILD_ID", "")
 	endpoint, _ := url.Parse(awsServer.start(t))
 	original := http.DefaultTransport
-	http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		dynamoURL, _ := url.Parse(dynamoEndpoint)
 		if r.URL.Host != endpoint.Host && (appApproval || r.URL.Host != dynamoURL.Host) {
 			return nil, fmt.Errorf("fixture refuses external request to %s", r.URL.Host)

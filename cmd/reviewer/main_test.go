@@ -23,7 +23,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/credential"
 	"github.com/conn-castle/multi-agent-reviewer/internal/ecscompletion"
-	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -39,21 +38,12 @@ func buildReviewer(t *testing.T) string {
 	return bin
 }
 
-// jsonRecords parses every stderr line and fails on any non-JSON line.
 func jsonRecords(t *testing.T, stderr []byte) []map[string]any {
 	t.Helper()
-	var records []map[string]any
-	for _, line := range bytes.Split(bytes.TrimSpace(stderr), []byte("\n")) {
-		if len(line) == 0 {
-			continue
-		}
-		var record map[string]any
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatalf("stderr line is not a JSON record: %q", line)
-		}
-		records = append(records, record)
+	if len(stderr) == 0 {
+		return nil
 	}
-	return records
+	return logctxtest.Lines(t, stderr)
 }
 
 func findRecord(t *testing.T, records []map[string]any, msg string) map[string]any {
@@ -65,16 +55,6 @@ func findRecord(t *testing.T, records []map[string]any, msg string) map[string]a
 	}
 	t.Fatalf("no %s record in %v", msg, records)
 	return nil
-}
-
-// captureLogs installs the production JSON handler into a buffer.
-func captureLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var buf bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(logctx.New(&buf, "reviewer"))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &buf
 }
 
 func TestCloudStageExecutableSeparatesJSONLogsAndOutcome(t *testing.T) {
@@ -261,7 +241,7 @@ func TestStageCompletionFailureKeepsOutcomeAndDiagnosis(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &outcome); err != nil || outcome.Status != "recorded" {
 		t.Fatalf("completion failure changed stage outcome: %v %s", err, &stdout)
 	}
-	record := findRecord(t, logctxtest.Lines(t, stderr.Bytes()), "stage_completion_failed")
+	record := logctxtest.OnlyRecord(t, stderr.Bytes(), "stage_completion_failed")
 	if record["level"] != "ERROR" || record["reason"] != "trusted_completion_unavailable" ||
 		record["detail"] != "native termination proof failed before ECS completion" || record["error_types"] == nil ||
 		record["failure"] != nil || strings.Contains(stderr.String(), "PRIVATE_COMPLETION_CAPABILITY") {
@@ -270,11 +250,11 @@ func TestStageCompletionFailureKeepsOutcomeAndDiagnosis(t *testing.T) {
 }
 
 func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewer")
 	if code := runCloudStage(nil, &taskIdentity{read: telemetry.TaskARN}); code != 2 {
 		t.Fatalf("missing command exit=%d", code)
 	}
-	if record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_command_invalid"); record["level"] != "ERROR" || record["reason"] != "missing_command" {
+	if record := logctxtest.OnlyRecord(t, logs.Bytes(), "stage_command_invalid"); record["level"] != "ERROR" || record["reason"] != "missing_command" {
 		t.Fatalf("record=%v", record)
 	}
 	logs.Reset()
@@ -282,7 +262,7 @@ func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 	if code := runCloudStage([]string{"prepare"}, &taskIdentity{read: telemetry.TaskARN}); code != 2 {
 		t.Fatalf("missing request exit=%d", code)
 	}
-	record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_request_invalid")
+	record := logctxtest.OnlyRecord(t, logs.Bytes(), "stage_request_invalid")
 	if record["level"] != "ERROR" || record["stage"] != nil || record["detail"] == "" || record["detail"] == "an unexpected error occurred; check the MAR logs for details" {
 		t.Fatalf("record=%v", record)
 	}
@@ -294,7 +274,7 @@ func TestRunCloudStageRequiresCommandAndRequest(t *testing.T) {
 	if code := runCloudStage([]string{"unknown-stage"}, &taskIdentity{read: telemetry.TaskARN}); code != 2 {
 		t.Fatalf("unknown command exit=%d", code)
 	}
-	if record := findRecord(t, jsonRecords(t, logs.Bytes()), "stage_command_invalid"); record["reason"] != "unknown_command" {
+	if record := logctxtest.OnlyRecord(t, logs.Bytes(), "stage_command_invalid"); record["reason"] != "unknown_command" {
 		t.Fatalf("record=%v", record)
 	}
 }
@@ -340,9 +320,9 @@ func TestWriteStatusUsesSuppliedPhaseForUnclassifiedErrors(t *testing.T) {
 }
 
 func TestStatusWriteFailureIsVisibleWithoutLeakingPrimaryError(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewer")
 	writeStatus(filepath.Join(t.TempDir(), "missing", "status.json"), "review", errors.New("private raw payload"))
-	record := findRecord(t, jsonRecords(t, logs.Bytes()), "reviewer_status_unwritten")
+	record := logctxtest.OnlyRecord(t, logs.Bytes(), "reviewer_status_unwritten")
 	if record["level"] != "ERROR" || record["reason"] != "write_failed" || record["phase"] != "review" || record["classification"] != "native_failed" ||
 		!strings.Contains(record["detail"].(string), "status could not be written") {
 		t.Fatalf("record=%v", record)
@@ -352,68 +332,39 @@ func TestStatusWriteFailureIsVisibleWithoutLeakingPrimaryError(t *testing.T) {
 	}
 }
 
-func TestExpiredOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
-	bin := buildReviewer(t)
-	for _, stage := range []string{"prepare", "review", "extract", "normalize", "finalize"} {
-		cmd := exec.Command(bin, "cloud-stage", stage)
-		// Even a fresh/extended caller field cannot replace the host-only bound.
-		cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"execution_deadline":"2099-01-01T00:00:00Z"}`, "MAR_EXECUTION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "MAR_ECS_COMPLETION_DEADLINE="+time.Now().Add(-time.Minute).Format(time.RFC3339Nano), "MAR_ECS_COMPLETION_TOKEN=PRIVATE_SYNTHETIC_TOKEN", "MAR_ECS_COMPLETION_BROKER=broker", "AWS_EC2_METADATA_DISABLED=true", "ECS_CONTAINER_METADATA_URI_V4=", "MAR_LOG_LEVEL=INFO")
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		if err := cmd.Run(); err == nil {
-			t.Fatalf("%s expired execution succeeded", stage)
-		}
-		var out cloudstage.Outcome
-		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || out.Classification != "timed_out" || out.Phase != "execution_deadline" || out.Status != stage+"_failed" {
-			t.Fatalf("%s outcome=%s error=%v", stage, stdout.Bytes(), err)
-		}
-		// No stage decoder, store initialization, native launch,
-		// token mint, database, or publication path ran; only boundary diagnostics.
-		for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
-			var record map[string]any
-			if json.Unmarshal(line, &record) != nil {
-				t.Fatalf("%s invalid log: %s", stage, line)
-			}
-			if record["msg"] == "work_phase" || (stage == "review" || stage == "extract" || stage == "normalize") && record["msg"] == "heartbeat" {
-				continue
-			}
-			if record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
-				t.Fatalf("%s unexpected effect/log: %s", stage, line)
-			}
-		}
-	}
-}
-
 func TestInvalidOriginalExecutionCLIHasNoStageEffects(t *testing.T) {
 	bin := buildReviewer(t)
 	for _, stage := range []string{"prepare", "review", "extract", "normalize", "finalize"} {
-		for _, value := range []string{
-			time.Now().Add(time.Hour + 10*time.Second).Format(time.RFC3339Nano),
-			"3000-01-01T00:00:00Z",
-			"invalid",
+		// A caller-supplied deadline cannot extend the host's execution bound.
+		expired := time.Now().Add(-time.Minute).Format(time.RFC3339Nano)
+		for _, tc := range []struct{ deadline, classification string }{
+			{expired, "timed_out"},
+			{time.Now().Add(time.Hour + 10*time.Second).Format(time.RFC3339Nano), "invalid_request"},
+			{"3000-01-01T00:00:00Z", "invalid_request"},
+			{"invalid", "invalid_request"},
 		} {
 			cmd := exec.Command(bin, "cloud-stage", stage)
 			cmd.Env = append(os.Environ(), `MAR_CLOUD_REQUEST={"execution_deadline":"2099-01-01T00:00:00Z"}`,
-				"MAR_EXECUTION_DEADLINE="+value, "AWS_EC2_METADATA_DISABLED=true", "ECS_CONTAINER_METADATA_URI_V4=", "MAR_LOG_LEVEL=INFO")
+				"MAR_EXECUTION_DEADLINE="+tc.deadline, "AWS_EC2_METADATA_DISABLED=true", "ECS_CONTAINER_METADATA_URI_V4=", "MAR_LOG_LEVEL=INFO")
+			if tc.deadline == expired {
+				cmd.Env = append(cmd.Env, "MAR_ECS_COMPLETION_DEADLINE="+expired, "MAR_ECS_COMPLETION_TOKEN=PRIVATE_SYNTHETIC_TOKEN", "MAR_ECS_COMPLETION_BROKER=broker")
+			}
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			if err := cmd.Run(); err == nil {
-				t.Fatalf("%s invalid deadline %s succeeded", stage, value)
+				t.Fatalf("%s invalid deadline %s succeeded", stage, tc.deadline)
 			}
 			var out cloudstage.Outcome
-			if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || out.Classification != "invalid_request" || out.Phase != "execution_deadline" || out.Status != stage+"_failed" {
-				t.Fatalf("%s deadline=%s outcome=%s error=%v", stage, value, stdout.Bytes(), err)
+			if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || out.Classification != tc.classification || out.Phase != "execution_deadline" || out.Status != stage+"_failed" {
+				t.Fatalf("%s deadline=%s outcome=%s error=%v", stage, tc.deadline, stdout.Bytes(), err)
 			}
-			for _, line := range bytes.Split(bytes.TrimSpace(stderr.Bytes()), []byte("\n")) {
-				var record map[string]any
-				if json.Unmarshal(line, &record) != nil {
-					t.Fatalf("%s invalid log: %s", stage, line)
-				}
+			// Only boundary diagnostics should run before the deadline check.
+			for _, record := range logctxtest.Lines(t, stderr.Bytes()) {
 				if record["msg"] == "work_phase" || (stage == "review" || stage == "extract" || stage == "normalize") && record["msg"] == "heartbeat" {
 					continue
 				}
 				if record["msg"] != "stage_failure" || record["phase"] != "execution_deadline" {
-					t.Fatalf("%s unexpected effect/log: %s", stage, line)
+					t.Fatalf("%s unexpected effect/log: %v", stage, record)
 				}
 			}
 		}
@@ -519,7 +470,7 @@ func TestTaskIdentityKeepsFirstSuccessfulRead(t *testing.T) {
 		{"malformed", "arn:aws:ecs:us-east-1:123456789012:task/PRIVATE_TASK", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "reviewer")
 			reads := 0
 			identity := &taskIdentity{read: func(context.Context) (string, error) {
 				reads++
@@ -618,7 +569,7 @@ func TestCloudStageStopsChildAtSignalOrOriginalDeadline(t *testing.T) {
 				outcome.ExitCode == nil || *outcome.ExitCode != 42 {
 				t.Fatalf("child did not exit from TERM or changed outcome: %v, %s", err, &stdout)
 			}
-			stop := findRecord(t, logctxtest.Lines(t, stderr.Bytes()), "stop_requested")
+			stop := logctxtest.OnlyRecord(t, stderr.Bytes(), "stop_requested")
 			if stop["component"] != "fixture" || stop["level"] != "WARN" || stop["reason"] != reason ||
 				stop["target"] != "native_process" || stop["output_saved"] != nil || stop["target_task_arn"] != nil {
 				t.Fatalf("wrong stop diagnostics: %v", stop)

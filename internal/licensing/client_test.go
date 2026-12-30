@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func fixture(t *testing.T, handle http.HandlerFunc) *Client {
@@ -139,7 +141,7 @@ func TestClientFailuresRetainSafeDiagnostics(t *testing.T) {
 		})
 	}
 	client := NewClient()
-	client.http.Transport = clientTestTransport(func(*http.Request) (*http.Response, error) {
+	client.http.Transport = testevidence.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("synthetic-private-transport: %w", context.DeadlineExceeded)
 	})
 	_, err := client.License(context.Background(), "synthetic-private-key")
@@ -151,10 +153,6 @@ func TestClientFailuresRetainSafeDiagnostics(t *testing.T) {
 		t.Fatal("transport text escaped in the error")
 	}
 }
-
-type clientTestTransport func(*http.Request) (*http.Response, error)
-
-func (f clientTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestValidLabelMatchesUTF16AndRejectsInvalidText(t *testing.T) {
 	for _, tc := range []struct {

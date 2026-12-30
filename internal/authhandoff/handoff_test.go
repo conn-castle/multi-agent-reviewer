@@ -1,20 +1,18 @@
 package authhandoff
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
-
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
@@ -73,10 +71,7 @@ func TestConnectedReceiptCarriesOnlyAccountMetadata(t *testing.T) {
 }
 
 func TestLifecycleLogsCorrelateWithoutSecrets(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	logs := logctxtest.Capture(t, "authhandoff")
 	h := testHandoff(t, &fakeSSM{})
 	ctx := context.Background()
 	if err := h.Publish(ctx, Checkpoint{Type: "oauth_url", URL: "https://example.com/approve?secret=private-url", ResponseShape: "authorization-code"}); err != nil {
@@ -88,15 +83,12 @@ func TestLifecycleLogsCorrelateWithoutSecrets(t *testing.T) {
 	if _, err := h.WaitResponse(ctx); err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	lines := logctxtest.Lines(t, logs.Bytes())
 	if len(lines) != 3 {
 		t.Fatalf("expected three lifecycle events, got %d", len(lines))
 	}
 	for i, event := range []string{"approval_ready", "response_stored", "response_received"} {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(lines[i]), &record); err != nil {
-			t.Fatal(err)
-		}
+		record := lines[i]
 		if record["event"] != event || record["provider"] != "codex" || record["attempt_id"] != "codexattempt0001" || record["time_unix_ms"].(float64) <= 0 || record["elapsed_ms"].(float64) < 0 {
 			t.Fatalf("invalid timing record: %v", record)
 		}

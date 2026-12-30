@@ -15,13 +15,13 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,8 +31,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
+	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
@@ -89,7 +92,7 @@ func (f *fakeAWS) start(t *testing.T) string {
 					return
 				case "DescribeStacks":
 					if strings.Contains(r.Form.Get("StackName"), "MarAssets") {
-						fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MarAssets</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>bucket</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, f.release)
+						fmt.Fprint(w, stackResponse("MarAssets", "CREATE_COMPLETE", map[string]string{"ReleaseID": f.release}, map[string]string{"Bucket": "bucket", "RepositoryName": "images"}))
 						return
 					}
 				}
@@ -175,12 +178,28 @@ func missingStack(w http.ResponseWriter) {
 	fmt.Fprint(w, `<ErrorResponse><Error><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
 }
 
-func applicationStack(release, phase, managementURL string) string {
-	output := "<member><OutputKey>ManagementAuthTable</OutputKey><OutputValue>auth-table</OutputValue></member>"
-	if phase != "" {
-		output += `<member><OutputKey>InstallPhase</OutputKey><OutputValue>` + phase + `</OutputValue></member>`
+func stackResponse(name, status string, params, outputs map[string]string) string {
+	var xml strings.Builder
+	fmt.Fprintf(&xml, "<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/fixture</StackId><StackStatus>%s</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters>", name, name, status)
+	for key, value := range params {
+		fmt.Fprintf(&xml, "<member><ParameterKey>%s</ParameterKey><ParameterValue>%s</ParameterValue></member>", key, value)
 	}
-	return fmt.Sprintf(`<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>GitHubAppId</ParameterKey><ParameterValue>123</ParameterValue></member><member><ParameterKey>GitHubInstallationId</ParameterKey><ParameterValue>456</ParameterValue></member></Parameters><Outputs>%s<member><OutputKey>ManagementUrl</OutputKey><OutputValue>%s</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, output, managementURL)
+	xml.WriteString("</Parameters><Outputs>")
+	for key, value := range outputs {
+		fmt.Fprintf(&xml, "<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>", key, value)
+	}
+	xml.WriteString("</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>")
+	return xml.String()
+}
+
+func applicationStack(release, phase, managementURL string) string {
+	outputs := map[string]string{"ManagementAuthTable": "auth-table", "ManagementUrl": managementURL, "WebhookUrl": "https://webhook.example/"}
+	if phase != "" {
+		outputs["InstallPhase"] = phase
+	}
+	return stackResponse("MultiAgentReviewer", "UPDATE_COMPLETE", map[string]string{
+		"ReleaseID": release, "ArtifactsBucket": "bucket", "ImageRepositoryName": "images", "GitHubAppId": "123", "GitHubInstallationId": "456",
+	}, outputs)
 }
 
 func testBundle(t *testing.T) (install.Bundle, install.LambdaArchives) {
@@ -211,6 +230,25 @@ func testBundle(t *testing.T) (install.Bundle, install.LambdaArchives) {
 
 	return bundle, archives
 }
+
+func bootstrapOptions(release, installation, checksum string) Options {
+	return Options{
+		Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation,
+		Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43),
+		ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache",
+	}
+}
+
+func savedProgress(t *testing.T, values map[string]string) githubonboarding.BrowserProgress {
+	t.Helper()
+	var progress githubonboarding.BrowserProgress
+	if err := json.Unmarshal([]byte(values[progressKey]), &progress); err != nil {
+		t.Fatal(err)
+	}
+	return progress
+}
+
+const progressKey = githubonboarding.SetupPrefix + "progress"
 
 func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T) {
 	for _, tc := range []struct {
@@ -251,7 +289,7 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 			original := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = original })
 			calls := 0
-			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
+			http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Host != "multiagentreviewer.com" {
 					if r.URL.Host == "api.github.com" {
 						t.Fatal("unauthenticated GitHub fallback")
@@ -297,12 +335,8 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 			if tc.accept && values[authorization] != renewal {
 				t.Fatalf("verification replaced the renewed grant: %s", values[authorization])
 			}
-			if !tc.accept {
-				var progress struct{ Phase string }
-				json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress)
-				if progress.Phase != "failed" {
-					t.Fatalf("failure before identity invisible: %+v", values)
-				}
+			if !tc.accept && savedProgress(t, values).Phase != "failed" {
+				t.Fatalf("failure before identity invisible: %+v", values)
 			}
 		})
 	}
@@ -333,14 +367,13 @@ func TestAWSWorkerRejectsDifferentApprovedOwnerWithoutChangingSetup(t *testing.T
 func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	release := strings.Repeat("a", 64)
 	installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
-	token := strings.Repeat("s", 43)
 	identity := `{"account":"123456789012","region":"us-east-1","admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + release + `"}`
 	cache := `{"InstallerInterface":5,"Bucket":"control-cache","Release":"` + release + `","WorkerSHA":"` + strings.Repeat("b", 64) + `","WorkerKey":"worker","ManifestKey":"release.json","ReleaseSHA":"` + strings.Repeat("c", 64) + `"}`
 	values := map[string]string{
 		"/multi-agent-reviewer/setup/identity":         identity,
 		"/multi-agent-reviewer/setup/control":          `{"installation":"` + installation + `","release":"` + release + `"}`,
 		"/multi-agent-reviewer/setup/cache":            cache,
-		"/multi-agent-reviewer/setup/progress":         `{"phase":"failed","message":"Installation stopped","release":"` + release + `"}`,
+		progressKey:                                    `{"phase":"failed","message":"Installation stopped","release":"` + release + `"}`,
 		"/multi-agent-reviewer/license/installation":   installation,
 		"/multi-agent-reviewer/github-app/private-key": "synthetic-retained-credential",
 		"/multi-agent-reviewer/setup/selection":        `{"id":9,"login":"approved-org","type":"Organization"}`,
@@ -349,7 +382,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	describeFailure, progressReadFailure := false, false
 	awsServer := fakeAWS{role: "customer-deployer", values: values,
 		getError: func(name string) string {
-			if progressReadFailure && name == "/multi-agent-reviewer/setup/progress" {
+			if progressReadFailure && name == progressKey {
 				return "AccessDeniedException"
 			}
 			return ""
@@ -371,38 +404,33 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 		},
 	}
 	awsServer.start(t)
+	approved := bootstrapOptions(release, installation, strings.Repeat("c", 64))
+	approved.Callback.RequestID = "setup-link-renewal"
 	start := time.Now()
-	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}})
+	err := Run(t.Context(), approved)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var progress struct{ Phase, Message string }
-	if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
-		t.Fatal(err)
-	}
+	progress := savedProgress(t, values)
 	if progress.Phase != "connect_github" || strings.Contains(progress.Message, "stopped") {
 		t.Fatalf("successful retry still reports failure: %+v", progress)
 	}
 	for _, phase := range []string{"connecting_github", "confirm_installation", "completing", "complete"} {
-		values["/multi-agent-reviewer/setup/progress"] = `{"phase":"` + phase + `","message":"Retained progress","release":"` + release + `"}`
-		if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
+		values[progressKey] = `{"phase":"` + phase + `","message":"Retained progress","release":"` + release + `"}`
+		if err := Run(context.Background(), approved); err != nil {
 			t.Fatal(err)
 		}
-		if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
-			t.Fatal(err)
-		}
+		progress = savedProgress(t, values)
 		if progress.Phase != phase {
 			t.Fatalf("renewal reset surviving %s progress: %+v", phase, progress)
 		}
 	}
-	values["/multi-agent-reviewer/setup/progress"] = `{"phase":"failed","message":"Installation stopped","release":"` + release + `"}`
+	values[progressKey] = `{"phase":"failed","message":"Installation stopped","release":"` + release + `"}`
 	values["/multi-agent-reviewer/setup/github-connected"] = `"` + release + `"`
-	if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}); err != nil {
+	if err := Run(context.Background(), approved); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
-		t.Fatal(err)
-	}
+	progress = savedProgress(t, values)
 	if progress.Phase != "confirm_installation" {
 		t.Fatalf("renewal lost completed GitHub setup: %+v", progress)
 	}
@@ -418,7 +446,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	}
 	var result map[string]string
 	json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/bootstrap-result/setup-link-renewal"]), &result)
-	if result["SetupURL"] != "https://customer.example/setup?token="+token {
+	if result["SetupURL"] != "https://customer.example/setup?token="+approved.SetupToken {
 		t.Fatal("renewal changed the original setup link")
 	}
 	if values["/multi-agent-reviewer/setup/identity"] != identity || values["/multi-agent-reviewer/setup/cache"] != cache || values["/multi-agent-reviewer/license/installation"] != installation || values["/multi-agent-reviewer/github-app/private-key"] != "synthetic-retained-credential" {
@@ -432,13 +460,13 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	// A hard-stopped build cannot run Go's deferred failure handler. The
 	// workflow records paused; a successful cached Resume must repair that
 	// status while retaining completed GitHub setup and the original approval.
-	values["/multi-agent-reviewer/setup/progress"] = `{"phase":"paused","message":"Build stopped; resume setup","release":"` + release + `"}`
-	if err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "resume-frozen"}}); err != nil {
+	values[progressKey] = `{"phase":"paused","message":"Build stopped; resume setup","release":"` + release + `"}`
+	resume := approved
+	resume.Callback.RequestID = "resume-frozen"
+	if err := Run(t.Context(), resume); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
-		t.Fatal(err)
-	}
+	progress = savedProgress(t, values)
 	if progress.Phase != "confirm_installation" {
 		t.Fatalf("successful Resume left stale paused status or lost completed GitHub setup: %+v", progress)
 	}
@@ -446,7 +474,6 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 		t.Fatal("public cache resume renewed expired 24-hour setup authority")
 	}
 	values["/multi-agent-reviewer/setup/attempt"] = originalAttempt
-	approved := Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}}
 	for _, old := range []string{
 		strings.Replace(cache, `"InstallerInterface":5,`, "", 1),
 		strings.Replace(cache, `"InstallerInterface":5`, `"InstallerInterface":4`, 1),
@@ -468,10 +495,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 			retained[key] = value
 		}
 	}
-	var logs bytes.Buffer
-	originalLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(originalLogger) })
+	logs := logctxtest.Capture(t, "browserinstall")
 	for _, phase := range []string{"connect_github", "connecting_github", "confirm_installation", "completing", "complete"} {
 		for _, failure := range []string{"seed_mismatch", "describe_unavailable", "progress_unavailable", "progress_invalid"} {
 			t.Run(phase+"/"+failure, func(t *testing.T) {
@@ -479,7 +503,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 				if failure == "progress_invalid" {
 					savedProgress = `{unreadable saved progress`
 				}
-				values["/multi-agent-reviewer/setup/progress"] = savedProgress
+				values[progressKey] = savedProgress
 				opts := approved
 				describeFailure = failure == "describe_unavailable"
 				progressReadFailure = failure == "progress_unavailable"
@@ -494,8 +518,8 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 				if failure == "seed_mismatch" && !strings.Contains(err.Error(), "install?installation="+installation) {
 					t.Fatalf("original identity recovery missing: %v", err)
 				}
-				if values["/multi-agent-reviewer/setup/progress"] != savedProgress {
-					t.Fatalf("failed renewal overwrote later/unknown progress: %s", values["/multi-agent-reviewer/setup/progress"])
+				if values[progressKey] != savedProgress {
+					t.Fatalf("failed renewal overwrote later/unknown progress: %s", values[progressKey])
 				}
 				reason := "later_progress_preserved"
 				if failure == "progress_unavailable" || failure == "progress_invalid" {
@@ -514,7 +538,7 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 					if err := Run(context.Background(), approved); err != nil {
 						t.Fatal(err)
 					}
-					if values["/multi-agent-reviewer/setup/progress"] != savedProgress {
+					if values[progressKey] != savedProgress {
 						t.Fatal("successful renewal after failure rolled progress back")
 					}
 				}
@@ -527,17 +551,14 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 			values["/multi-agent-reviewer/setup/identity"] = identity
 			values["/multi-agent-reviewer/license/installation"] = installation
 			if phase != "missing" {
-				values["/multi-agent-reviewer/setup/progress"] = `{"phase":"` + phase + `","release":"` + release + `"}`
+				values[progressKey] = `{"phase":"` + phase + `","release":"` + release + `"}`
 			}
 			opts := approved
 			opts.Token = "invalid"
 			if err := Run(context.Background(), opts); err == nil {
 				t.Fatal("initial bootstrap failure reported success")
 			}
-			var progress struct{ Phase, Message string }
-			if err := json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress); err != nil {
-				t.Fatal(err)
-			}
+			progress := savedProgress(t, values)
 			if progress.Phase != "failed" || !strings.Contains(progress.Message, "Installation stopped") {
 				t.Fatalf("true bootstrap failure hidden: %+v", progress)
 			}
@@ -547,10 +568,6 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 		})
 	}
 }
-
-type releaseTransport func(*http.Request) (*http.Response, error)
-
-func (f releaseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T) {
 	directory := t.TempDir()
@@ -642,15 +659,11 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 					case "MultiAgentReviewer":
 						outputs["ManagementUrl"], outputs["WebhookUrl"], outputs["InstallPhase"] = "https://dashboard.example", "https://webhook.example", "bootstrap"
 					}
-					fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/id</StackId><StackStatus>CREATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member>`, name, name, params["ReleaseID"])
+					parameters := map[string]string{"ReleaseID": params["ReleaseID"]}
 					if name == "MultiAgentReviewerLifecycle" {
-						fmt.Fprint(w, "<member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>https://multiagentreviewer.com/api/releases</ParameterValue></member>")
+						parameters["CatalogURL"] = "https://multiagentreviewer.com/api/releases"
 					}
-					fmt.Fprint(w, "</Parameters><Outputs>")
-					for key, value := range outputs {
-						fmt.Fprintf(w, "<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>", key, value)
-					}
-					fmt.Fprint(w, "</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>")
+					fmt.Fprint(w, stackResponse(name, "CREATE_COMPLETE", parameters, outputs))
 					return
 				}
 				missingStack(w)
@@ -665,7 +678,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 	t.Setenv("AWS_ENDPOINT_URL_ECR_PUBLIC", endpoint)
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
-	http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host == "multiagentreviewer.com" {
 			downloads++
 			raw, _ := json.Marshal(downloadGrant{URL: "https://release.s3.amazonaws.com/release.json", SHA256: checksum, Bytes: int64(len(body))})
@@ -676,7 +689,9 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		}
 		return original.RoundTrip(r)
 	})
-	err := Run(context.Background(), Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	bootstrap := bootstrapOptions(release, installation, checksum)
+	bootstrap.LambdaArchives = archives
+	err := Run(t.Context(), bootstrap)
 	if uploads != 2 {
 		t.Fatalf("worker and manifest not cached before endpoint deployment: uploads=%d", uploads)
 	}
@@ -688,7 +703,7 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 		t.Fatalf("first bootstrap did not reach the expected checkpoint failure: %v", err)
 	}
 	attempted = false
-	err = Run(context.Background(), Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	err = Run(t.Context(), bootstrap)
 	if cachedGets != 1 || downloads != 1 || uploads != 2 {
 		t.Fatalf("pre-app cache resume redownloaded or replaced material: cachegets=%d downloads=%d uploads=%d", cachedGets, downloads, uploads)
 	}
@@ -704,11 +719,11 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 	}
 	allowAttempt = true
 	t.Setenv("MAR_INSTALL_EXECUTION", "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:bootstrap-request-id")
-	err = Run(context.Background(), Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache"})
+	err = Run(t.Context(), bootstrap)
 	if err == nil || !strings.Contains(err.Error(), "10 available") {
 		t.Fatalf("fixture did not reach quota rejection: %v", err)
 	}
-	authored := values["/multi-agent-reviewer/setup/progress"]
+	authored := values[progressKey]
 	if !strings.Contains(authored, "10 available unreserved Lambda concurrency slots") {
 		t.Fatal("worker lost quota guidance")
 	}
@@ -780,7 +795,8 @@ finally:
 		}
 		deploy = true
 		values["/multi-agent-reviewer/setup/control"] = `{"installation":"` + installation + `","release":"` + release + `"}`
-		opts := Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: strings.Repeat("s", 43), ReleaseSHA: checksum, WorkerSHA: bundle.NativeWorkerSHA, CacheBucket: "control-cache", Callback: Callback{RequestID: "request-id"}, LogLevel: "WARN"}
+		opts := bootstrap
+		opts.WorkerSHA, opts.Callback.RequestID, opts.LogLevel = bundle.NativeWorkerSHA, "request-id", "WARN"
 		if err := Run(context.Background(), opts); err != nil {
 			t.Fatalf("bootstrap: %v", err)
 		}
@@ -802,7 +818,7 @@ func TestDownloadAuthorizationFailuresClassifyHTTPStatus(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			token := strings.Repeat("d", 43)
 			calls := 0
-			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
+			http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
 				if r.URL.String() != vendorOrigin+"/api/installation-downloads/release" || r.Header.Get("Authorization") != "Bearer "+token {
 					t.Fatal("unexpected authorization request")
@@ -873,10 +889,7 @@ func TestCleanupInstallerRoleUsesSignedDeleteRolePolicyAndHandlesErrors(t *testi
 				t.Setenv("AWS_ENDPOINT_URL_IAM", " ")
 				t.Setenv("AWS_ENDPOINT_URL", iamServer.URL+"/iam/")
 			}
-			var logs bytes.Buffer
-			origLogger := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-			t.Cleanup(func() { slog.SetDefault(origLogger) })
+			logs := logctxtest.Capture(t, "browserinstall")
 
 			cfg, err := awsbody.LoadConfig(context.Background(), config.WithRegion("us-west-2"), config.WithHTTPClient(iamServer.Client()),
 				config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("synthetic", "synthetic", "")))
@@ -978,21 +991,11 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 					Schema:           "verified-schema",
 				},
 			})
-			dynamoItems := map[string]map[string]map[string]any{
-				"MultiAgentReviewerLifecycle": {
-					"control": {
-						"pk":   map[string]any{"S": "control"},
-						"sk":   map[string]any{"S": "control"},
-						"data": map[string]any{"S": string(stateBytes)},
-					},
-				},
-				"auth-table": {
-					"licensing|state": {
-						"pk":   map[string]any{"S": "licensing"},
-						"sk":   map[string]any{"S": "state"},
-						"data": map[string]any{"S": fmt.Sprintf(`{"license":{"Installation":%q,"Connection":"connected","AccountID":"00000000-0000-4000-8000-000000000001","KeyAttempt":"attempt-1","Use":"commercial","Status":"trial_not_started"}}`, installation)},
-					},
-				},
+			type item map[string]map[string]any
+			type key struct{ table, pk, sk string }
+			items := map[key]item{
+				{"MultiAgentReviewerLifecycle", "lifecycle", "control"}: {"pk": {"S": "lifecycle"}, "sk": {"S": "control"}, "data": {"S": string(stateBytes)}},
+				{"auth-table", "licensing", "state"}:                    {"pk": {"S": "licensing"}, "sk": {"S": "state"}, "data": {"S": fmt.Sprintf(`{"license":{"Installation":%q,"Connection":"connected","AccountID":"00000000-0000-4000-8000-000000000001","KeyAttempt":"attempt-1","Use":"commercial","Status":"trial_not_started"}}`, installation)}},
 			}
 			writeDynamo := func(w http.ResponseWriter, payload any) {
 				b, _ := json.Marshal(payload)
@@ -1005,13 +1008,15 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 			failCompleteWrite := tc.progressFail
 			awsServer := fakeAWS{role: "MultiAgentReviewerInstallation", values: values, release: release, manifest: rawBundle, allowBulkReads: true,
 				putError: func(name, value string) string {
-					if name == "/multi-agent-reviewer/setup/progress" {
-						var p struct{ Phase string }
-						_ = json.Unmarshal([]byte(value), &p)
+					if name == progressKey {
+						var p githubonboarding.BrowserProgress
+						if err := json.Unmarshal([]byte(value), &p); err != nil {
+							t.Error(err)
+							return "ValidationException"
+						}
 						events = append(events, "progress:"+p.Phase)
 						if p.Phase == "complete" && failCompleteWrite {
 							failCompleteWrite = false
-
 							return "AccessDeniedException"
 						}
 					}
@@ -1020,65 +1025,46 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 				other: func(w http.ResponseWriter, r *http.Request) {
 					target := r.Header.Get("X-Amz-Target")
 					if strings.HasPrefix(target, "DynamoDB_") {
+						var req struct {
+							TableName string
+							Key, Item item
+						}
+						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+							t.Error(err)
+							w.WriteHeader(400)
+							return
+						}
+						attrs := req.Key
+						if req.Item != nil {
+							attrs = req.Item
+						}
+						pk, _ := attrs["pk"]["S"].(string)
+						sk, _ := attrs["sk"]["S"].(string)
+						k := key{req.TableName, pk, sk}
+						result := map[string]item{}
 						switch {
 						case strings.HasSuffix(target, ".GetItem"):
-							var req struct {
-								TableName string
-								Key       map[string]map[string]string
+							if old := items[k]; old != nil {
+								result["Item"] = old
 							}
-							_ = json.NewDecoder(r.Body).Decode(&req)
-							table := dynamoItems[req.TableName]
-							key := req.Key["pk"]["S"] + "|" + req.Key["sk"]["S"]
-							if req.TableName == "MultiAgentReviewerLifecycle" && req.Key["sk"]["S"] == "control" {
-								key = "control"
-							}
-							if item, ok := table[key]; ok {
-								writeDynamo(w, map[string]any{"Item": item})
-								return
-							}
-							writeDynamo(w, map[string]any{})
 						case strings.HasSuffix(target, ".PutItem"):
-							var req struct {
-								TableName string
-								Item      map[string]map[string]any
-							}
-							_ = json.NewDecoder(r.Body).Decode(&req)
-							if dynamoItems[req.TableName] == nil {
-								dynamoItems[req.TableName] = map[string]map[string]any{}
-							}
-							pk, _ := req.Item["pk"]["S"].(string)
-							sk, _ := req.Item["sk"]["S"].(string)
-							stored := make(map[string]any, len(req.Item))
-							for k, v := range req.Item {
-								stored[k] = v
-							}
-							dynamoItems[req.TableName][pk+"|"+sk] = stored
-							writeDynamo(w, map[string]any{})
+							items[k] = req.Item
 						case strings.HasSuffix(target, ".DeleteItem"):
-							var req struct {
-								TableName string
-								Key       map[string]map[string]string
+							if old := items[k]; old != nil {
+								result["Attributes"] = old
+								delete(items, k)
 							}
-							_ = json.NewDecoder(r.Body).Decode(&req)
-							if table := dynamoItems[req.TableName]; table != nil {
-								key := req.Key["pk"]["S"] + "|" + req.Key["sk"]["S"]
-								if old, ok := table[key]; ok {
-									delete(table, key)
-									writeDynamo(w, map[string]any{"Attributes": old})
-									return
-								}
-							}
-							writeDynamo(w, map[string]any{})
-						default:
-							writeDynamo(w, map[string]any{})
 						}
+						writeDynamo(w, result)
 						return
 					}
 					switch r.Form.Get("Action") {
 					case "DescribeStacks":
 						name := r.Form.Get("StackName")
 						if name == "MultiAgentReviewerLifecycle" || strings.Contains(name, "/MultiAgentReviewerLifecycle/") {
-							fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewerLifecycle</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewerLifecycle/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>ControllerDigest</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>https://multiagentreviewer.com/api/releases</ParameterValue></member></Parameters><Outputs><member><OutputKey>ReleaseID</OutputKey><OutputValue>%s</OutputValue></member><member><OutputKey>LifecycleTable</OutputKey><OutputValue>MultiAgentReviewerLifecycle</OutputValue></member><member><OutputKey>LifecycleCache</OutputKey><OutputValue>cache</OutputValue></member><member><OutputKey>LifecycleKey</OutputKey><OutputValue>key</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, strings.Repeat("c", 64), release)
+							fmt.Fprint(w, stackResponse("MultiAgentReviewerLifecycle", "CREATE_COMPLETE",
+								map[string]string{"ReleaseID": release, "ImageRepositoryName": "images", "ControllerDigest": strings.Repeat("c", 64), "CatalogURL": "https://multiagentreviewer.com/api/releases"},
+								map[string]string{"ReleaseID": release, "LifecycleTable": "MultiAgentReviewerLifecycle", "LifecycleCache": "cache", "LifecycleKey": "key"}))
 							return
 						}
 						fmt.Fprint(w, applicationStack(release, "complete", "https://dashboard123.lambda-url.us-east-1.on.aws/"))
@@ -1094,7 +1080,7 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 			t.Setenv("AWS_ENDPOINT_URL_IAM", awsServer.start(t))
 			original := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = original })
-			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
+			http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Host == "multiagentreviewer.com" {
 					hdr := http.Header{"Cache-Control": {"no-store"}}
 					if strings.HasSuffix(r.URL.Path, "/api/license") {
@@ -1128,20 +1114,11 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 			}
 			awsServer.mu.Lock()
 			defer awsServer.mu.Unlock()
-			var progress struct{ Phase string }
-			_ = json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress)
+			progress := savedProgress(t, values)
 			if progress.Phase != tc.wantPhase {
 				t.Fatalf("saved phase = %q, want %q", progress.Phase, tc.wantPhase)
 			}
-			deleteIdx, completeIdx := -1, -1
-			for i, ev := range events {
-				if ev == "progress:complete" {
-					completeIdx = i
-				}
-				if ev == "DeleteRolePolicy" {
-					deleteIdx = i
-				}
-			}
+			deleteIdx, completeIdx := slices.Index(events, "DeleteRolePolicy"), slices.Index(events, "progress:complete")
 			if (deleteIdx != -1) != tc.wantDeleteCall {
 				t.Fatalf("DeleteRolePolicy called = %v, want %v (events=%v)", deleteIdx != -1, tc.wantDeleteCall, events)
 			}

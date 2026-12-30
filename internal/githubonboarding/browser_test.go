@@ -1,11 +1,9 @@
 package githubonboarding
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,16 +16,20 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
+func seedBrowserSetup(t *testing.T, p *memoryParameters, overwrite bool, values map[string]any) {
+	t.Helper()
+	for key, value := range values {
+		if err := WriteSetup(t.Context(), p, key, value, overwrite); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestBrowserSetupRequiresAWSAttemptAndFreezesSelectedOwner(t *testing.T) {
 	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
 	token := strings.Repeat("s", 43)
 	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
-	ctx := context.Background()
-	for k, v := range map[string]any{"identity": BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}, "progress": BrowserProgress{Phase: "connect_github", Message: "Connect GitHub"}} {
-		if err := WriteSetup(ctx, p, k, v, false); err != nil {
-			t.Fatal(err)
-		}
-	}
+	seedBrowserSetup(t, p, false, map[string]any{"identity": BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}, "progress": BrowserProgress{Phase: "connect_github", Message: "Connect GitHub"}})
 	lookups, starts := 0, 0
 	stubOrganizationProfile(t, p, strings.Repeat("a", 64), now, func(string) { lookups++ })
 	h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Start: func(context.Context) error { starts++; return nil }}
@@ -92,7 +94,7 @@ func TestBrowserSetupRequiresAWSAttemptAndFreezesSelectedOwner(t *testing.T) {
 		t.Fatal("selected owner changed")
 	}
 	var saved Owner
-	if err := ReadSetup(ctx, p, "selection", &saved); err != nil || saved.ID != 42 {
+	if err := ReadSetup(t.Context(), p, "selection", &saved); err != nil || saved.ID != 42 {
 		t.Fatalf("selected owner lost: %+v %v", saved, err)
 	}
 	now = now.Add(time.Hour)
@@ -148,11 +150,7 @@ func TestBrowserSetupRecoveryStates(t *testing.T) {
 				values["progress"] = BrowserProgress{Phase: tc.phase, Release: release, Message: message}
 			}
 
-			for key, value := range values {
-				if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
-					t.Fatal(err)
-				}
-			}
+			seedBrowserSetup(t, p, false, values)
 			starts := 0
 			h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{State: tc.status}, nil }, Start: func(context.Context) error { starts++; return nil }}
 			r := httptest.NewRequest(tc.method, "https://customer.example"+tc.path, nil)
@@ -216,17 +214,13 @@ func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &memoryParameters{values: map[string]string{}}
-			for key, value := range map[string]any{
+			seedBrowserSetup(t, p, true, map[string]any{
 				"identity":   BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: admin, Release: strings.Repeat("a", 64)},
 				"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
 				"selection":  tc.owner,
 				"progress":   BrowserProgress{Phase: "connecting_github", Message: "Preparing GitHub setup"},
 				"onboarding": state,
-			} {
-				if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
-					t.Fatal(err)
-				}
-			}
+			})
 			raw, _ := json.Marshal(Request{State: state, Owner: tc.owner.Login, OwnerType: tc.owner.Type, OwnerID: tc.owner.ID, Admin: admin.Login, AdminID: admin.ID, AppName: "MAR test", LifecycleURL: "https://lifecycle.example", ManagementURL: "https://customer.example", WebhookURL: "https://webhook.example", ExpiresAt: tc.expires})
 			p.values[path(state, "request")] = string(raw)
 			p.values[path(state, "complete")] = "mar-test"
@@ -244,11 +238,7 @@ func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
 			toStatus := func(w *httptest.ResponseRecorder) bool {
 				return w.Code == http.StatusSeeOther && w.Header().Get("Location") == "/setup"
 			}
-			var logs bytes.Buffer
-			old := slog.Default()
-			t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-			logctx.Start(&logs, "githubonboarding")
-			defer slog.SetDefault(old)
+			logs := logctxtest.Capture(t, "githubonboarding")
 			// Saving credentials isn't finished: the status page reports it.
 			if w := icon("GET", true); !toStatus(w) {
 				t.Fatalf("Icon page offered before AWS verified the saved App: %d", w.Code)
@@ -321,11 +311,7 @@ func TestBrowserSetupClaimUsesOneExpirationSnapshot(t *testing.T) {
 	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
 	token := strings.Repeat("s", 43)
 	p := &memoryParameters{values: map[string]string{}}
-	for key, value := range map[string]any{"progress": BrowserProgress{Phase: "connect_github"}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Second).Unix()}} {
-		if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
-			t.Fatal(err)
-		}
-	}
+	seedBrowserSetup(t, p, false, map[string]any{"progress": BrowserProgress{Phase: "connect_github"}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Second).Unix()}})
 	calls := 0
 	h := BrowserSetup{Parameters: p, Now: func() time.Time { calls++; return now.Add(time.Duration(calls-1) * 2 * time.Second) }}
 	w := httptest.NewRecorder()
@@ -340,24 +326,16 @@ func TestBrowserSetupClaimUsesOneExpirationSnapshot(t *testing.T) {
 }
 
 func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
-	var logs bytes.Buffer
-	old := slog.Default()
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	logctx.Start(&logs, "githubonboarding")
-	defer slog.SetDefault(old)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	now := time.Now()
 	token := strings.Repeat("s", 43)
 	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
-	for key, value := range map[string]any{
+	seedBrowserSetup(t, p, true, map[string]any{
 		"identity":  BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
 		"attempt":   BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
 		"selection": Owner{ID: 42, Login: "example-org", Type: "Organization"},
 		"progress":  BrowserProgress{Phase: "connecting_github", Message: "Preparing GitHub setup"},
-	} {
-		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	starts := 0
 	workflowStatus, running := "RUNNING", ""
 	h := BrowserSetup{Parameters: p, Now: func() time.Time { return now }, Status: func(context.Context) (BuildStatus, error) {
@@ -563,7 +541,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 		}
 	}
 	if loggedReference != requestID || !strings.Contains(connected, loggedReference) || strings.Contains(logs.String(), token) {
-		t.Fatalf("Support reference and log do not correlate, or setup logs exposed private authorization: %s", &logs)
+		t.Fatalf("Support reference and log do not correlate, or setup logs exposed private authorization: %s", logs)
 	}
 
 	if !strings.Contains(connected, `href="/">Continue →`) || strings.Contains(connected, "Create GitHub App") {
@@ -574,11 +552,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 	// here, by any browser, before it reports completing.
 	release := strings.Repeat("a", 64)
 	const github, finish = "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:github-1", "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-1"
-	for key, value := range map[string]any{"complete": release, "progress": BrowserProgress{Phase: "confirm_installation", Execution: github, Release: release}} {
-		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
-			t.Fatal(err)
-		}
-	}
+	seedBrowserSetup(t, p, true, map[string]any{"complete": release, "progress": BrowserProgress{Phase: "confirm_installation", Execution: github, Release: release}})
 	// The GitHub run that reported the connection is still finishing: not
 	// yet the final work.
 	workflowStatus, running = "RUNNING", github
@@ -618,17 +592,13 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 	raw, _ := json.Marshal(req)
 	attempt := func(t *testing.T, after string) *memoryParameters {
 		base := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
-		for key, value := range map[string]any{
+		seedBrowserSetup(t, base, true, map[string]any{
 			"identity":   BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
 			"attempt":    BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
 			"selection":  Owner{ID: 42, Login: "example-org", Type: "Organization"},
 			"progress":   BrowserProgress{Phase: "connecting_github", Message: "Connecting GitHub"},
 			"onboarding": state,
-		} {
-			if err := WriteSetup(context.Background(), base, key, value, true); err != nil {
-				t.Fatal(err)
-			}
-		}
+		})
 		for name, value := range map[string]string{"request": string(raw), "result": `{"slug":"mar-test"}`, "complete": "mar-test", "ready": "mar-test", "conversion": "claim"} {
 			base.values[path(state, name)] = value
 		}
@@ -742,15 +712,11 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 func TestFinishedRunIsShownFromItsFinalReport(t *testing.T) {
 	token := strings.Repeat("s", 43)
 	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
-	for key, value := range map[string]any{
+	seedBrowserSetup(t, p, true, map[string]any{
 		"identity": BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
 		"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
 		"progress": BrowserProgress{Phase: "installing", Message: "Creating your MAR dashboard."},
-	} {
-		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	p.after = SetupPrefix + "progress"
 	p.then = func() {
 		if err := WriteSetup(context.Background(), p, "progress", BrowserProgress{Phase: "connect_github", Message: "AWS endpoints are ready."}, true); err != nil {
@@ -771,15 +737,11 @@ func TestFinishedRunIsShownFromItsFinalReport(t *testing.T) {
 func TestBrowserSetupOwnerChoiceUsesFixedAdministrator(t *testing.T) {
 	token := strings.Repeat("s", 43)
 	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
-	for key, value := range map[string]any{
+	seedBrowserSetup(t, p, true, map[string]any{
 		"identity": BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: strings.Repeat("a", 64)},
 		"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
 		"progress": BrowserProgress{Phase: "connect_github"},
-	} {
-		if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	var looked []string
 	stubOrganizationProfile(t, p, strings.Repeat("a", 64), time.Now(), func(login string) { looked = append(looked, "/users/"+login) })
 	h := BrowserSetup{Parameters: p}
@@ -813,18 +775,14 @@ func TestBrowserSetupFailedFinishRecoversFinalStep(t *testing.T) {
 	token, release := strings.Repeat("s", 43), strings.Repeat("a", 64)
 	for _, final := range []bool{false, true} {
 		p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
-		for key, value := range map[string]any{
+		seedBrowserSetup(t, p, true, map[string]any{
 			"identity":         BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
 			"attempt":          BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(time.Hour).Unix()},
 			"selection":        Owner{ID: 42, Login: "example-org", Type: "Organization"},
 			"github-connected": release,
 			"complete":         release,
 			"progress":         BrowserProgress{Phase: "failed", Execution: "arn:aws:states:us-east-1:123456789012:execution:MultiAgentReviewerInstaller:complete-1", Release: release, Message: "Installation stopped."},
-		} {
-			if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
-				t.Fatal(err)
-			}
-		}
+		})
 		h := BrowserSetup{Parameters: p, Final: final, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{State: "FAILED"}, nil }}
 		r := httptest.NewRequest("GET", "https://customer.example/setup", nil)
 		r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
@@ -872,14 +830,10 @@ func TestBrowserSetupCompletionStripsSetupToken(t *testing.T) {
 	token, release := strings.Repeat("s", 43), strings.Repeat("a", 64)
 	for name, expires := range map[string]time.Duration{"valid": time.Hour, "expired": -time.Hour} {
 		p := &memoryParameters{values: map[string]string{}}
-		for key, value := range map[string]any{
+		seedBrowserSetup(t, p, true, map[string]any{
 			"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: time.Now().Add(expires).Unix()},
 			"progress": BrowserProgress{Phase: "complete", Release: release},
-		} {
-			if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
-				t.Fatal(err)
-			}
-		}
+		})
 		h := BrowserSetup{Parameters: p, Final: true, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{State: "SUCCEEDED"}, nil }}
 		for _, query := range []string{token, "malformed"} {
 			w := httptest.NewRecorder()
@@ -983,11 +937,7 @@ func TestBrowserSetupStepsFollowReportedWork(t *testing.T) {
 			if tc.finish {
 				values["complete"] = release
 			}
-			for key, value := range values {
-				if err := WriteSetup(context.Background(), p, key, value, true); err != nil {
-					t.Fatal(err)
-				}
-			}
+			seedBrowserSetup(t, p, true, values)
 			h := BrowserSetup{Parameters: p, Final: tc.final, Status: func(context.Context) (BuildStatus, error) {
 				return BuildStatus{State: tc.status, Running: tc.running}, nil
 			}}
@@ -1067,15 +1017,11 @@ func TestFailedSetupKeepsConsoleLinksInItsAccountAndRegion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("AWS_REGION", tc.region)
 			p := &memoryParameters{values: map[string]string{}}
-			for key, value := range map[string]any{
+			seedBrowserSetup(t, p, false, map[string]any{
 				"progress": BrowserProgress{Phase: "failed", Reason: "github_connection_failed", Message: "private raw failure must not appear", Execution: tc.execution},
 				"identity": BrowserIdentity{Account: "123456789012", Region: "us-east-1", Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}},
 				"attempt":  BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()},
-			} {
-				if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
-					t.Fatal(err)
-				}
-			}
+			})
 			h := BrowserSetup{Parameters: p, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{State: "FAILED"}, nil }}
 			r := httptest.NewRequest("GET", "https://customer.example/setup", nil)
 			r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
@@ -1099,18 +1045,13 @@ func TestFailedSetupKeepsConsoleLinksInItsAccountAndRegion(t *testing.T) {
 }
 
 func TestPreflightFailureShowsSafeCodeBuildReasonAndFinalRecoveryStripsExpiredToken(t *testing.T) {
-	ctx := context.Background()
 	release := strings.Repeat("a", 64)
 	p := &memoryParameters{values: map[string]string{}}
-	for key, value := range map[string]any{
+	seedBrowserSetup(t, p, false, map[string]any{
 		"progress": BrowserProgress{Phase: "paused", Release: release, Reason: "build_capacity_exceeded", Message: "private upstream cause must not appear"},
 		"complete": release,
 		"attempt":  BrowserAttempt{Expires: time.Now().Add(-time.Hour).Unix()},
-	} {
-		if err := WriteSetup(ctx, p, key, value, false); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	h := BrowserSetup{Parameters: p, Final: true, Status: func(context.Context) (BuildStatus, error) { return BuildStatus{State: "FAILED"}, nil }}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "https://customer.example/setup?token=expired", nil))

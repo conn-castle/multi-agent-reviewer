@@ -41,14 +41,36 @@ func nativeReentryClient(t *testing.T, lost, running bool, respond ...http.Handl
 type reviewExecution struct {
 	mu         sync.Mutex
 	input, arn string
-	missing    atomic.Bool
 	onStart    func(string)
+	lookupMode string
+	describes  atomic.Int32
+	lookupARN  string
 }
 
-func (e *reviewExecution) frozenInput() []byte {
+func configureReviewExecution(t *testing.T, f *fixture) (*reviewExecution, *lifecycle.AWS, *atomic.Int32) {
+	t.Helper()
+	execution := &reviewExecution{}
+	client, native, starts := nativeReentryClient(t, false, false, execution.respond)
+	f.h.Lifecycle, f.h.Reviews.Executions = native, client
+	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+	return execution, native, starts
+}
+
+func (e *reviewExecution) request(t *testing.T) cloudstage.PrepareRequest {
+	t.Helper()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return []byte(e.input)
+	req, err := cloudstage.DecodeExecutionInput([]byte(e.input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req
+}
+
+func (e *reviewExecution) setLookupMode(mode string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lookupMode = mode
 }
 
 func (e *reviewExecution) respond(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +81,7 @@ func (e *reviewExecution) respond(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 	switch target := r.Header.Get("X-Amz-Target"); {
 	case strings.HasSuffix(target, "StartExecution"):
 		e.input = in["input"]
@@ -68,12 +91,31 @@ func (e *reviewExecution) respond(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": e.arn, "startDate": 1})
 	case strings.HasSuffix(target, "DescribeExecution"):
-		if e.missing.Load() {
+		e.describes.Add(1)
+		e.lookupARN = in["executionArn"]
+		if e.lookupMode == "lookup-error" {
+			w.WriteHeader(500)
+			fmt.Fprint(w, `{"__type":"ServiceUnavailableException","message":"synthetic lookup outage"}`)
+			return
+		}
+		if e.lookupMode == "missing" || e.lookupMode == "stale-epoch-missing" || e.input == "" {
 			w.WriteHeader(400)
 			fmt.Fprint(w, `{"__type":"ExecutionDoesNotExist"}`)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": e.arn, "input": e.input, "status": "RUNNING", "startDate": 1})
+		input, arn, status := e.input, e.arn, "RUNNING"
+		switch e.lookupMode {
+		case "empty-response":
+			fmt.Fprint(w, "{}")
+			return
+		case "wrong-input":
+			input += " " // Valid JSON, different exact bytes.
+		case "wrong-arn":
+			arn += "-foreign"
+		case "completed-receipt", "completed-retired":
+			status = "SUCCEEDED"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": status, "startDate": 1})
 	default:
 		http.Error(w, "unexpected call "+target, 400)
 	}
@@ -122,59 +164,7 @@ func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			f, _, _, _, form, post := liveStartFixture(t)
 			ctx := context.Background()
-			var mu sync.Mutex
-			var frozenInput, executionARN, lookupMode string
-			status := "RUNNING"
-			var describes atomic.Int32
-			client, native, starts := nativeReentryClient(t, false, false, func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				var in map[string]string
-				if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-					t.Error(err)
-					w.WriteHeader(400)
-					return
-				}
-				w.Header().Set("Content-Type", "application/x-amz-json-1.0")
-				switch {
-				case strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartExecution"):
-					frozenInput = in["input"]
-					executionARN = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-					_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": executionARN, "startDate": 1})
-				case strings.HasSuffix(r.Header.Get("X-Amz-Target"), "DescribeExecution"):
-					describes.Add(1)
-					if lookupMode == "lookup-error" {
-						w.WriteHeader(500)
-						fmt.Fprint(w, `{"__type":"ServiceUnavailableException","message":"synthetic lookup outage"}`)
-						return
-					}
-					if lookupMode == "missing" || frozenInput == "" {
-						w.WriteHeader(400)
-						fmt.Fprint(w, `{"__type":"ExecutionDoesNotExist"}`)
-						return
-					}
-					if in["executionArn"] != executionARN {
-						t.Errorf("lookup targeted wrong workflow: %s", in["executionArn"])
-					}
-					if lookupMode == "empty-response" {
-						fmt.Fprint(w, `{}`)
-						return
-					}
-					input, arn := frozenInput, executionARN
-					if lookupMode == "wrong-input" {
-						input += " "
-					} // valid JSON, different exact bytes
-					if lookupMode == "wrong-arn" {
-						arn += "-foreign"
-					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": status, "startDate": 1})
-				default:
-					t.Errorf("unexpected native operation: %s", r.Header.Get("X-Amz-Target"))
-					w.WriteHeader(400)
-				}
-			})
-			f.h.Lifecycle, f.h.Reviews.Executions = native, client
-			f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+			execution, native, starts := configureReviewExecution(t, f)
 			requestID := "72345678-1234-4234-8234-123456789abc"
 			originalID := ""
 			if strings.Contains(scenario, "missing") {
@@ -193,10 +183,7 @@ func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
 					t.Fatalf("initial guarded start: %d %s starts=%d", code, body, starts.Load())
 				}
 				originalID = review.ID
-				frozen, decode := cloudstage.DecodeExecutionInput([]byte(frozenInput))
-				if decode != nil {
-					t.Fatal(decode)
-				}
+				frozen := execution.request(t)
 				admitted := nativeProgress(native)
 				if err := admitReview(ctx, admitted, frozen); err != nil {
 					t.Fatal(err)
@@ -224,13 +211,8 @@ func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
 				s.AdmissionOpen = scenario == "stale-epoch-missing"
 				s.WritersOpen = s.AdmissionOpen
 			})
-			mu.Lock()
-			lookupMode = scenario
-			if strings.HasPrefix(scenario, "completed-") {
-				status = "SUCCEEDED"
-			}
-			mu.Unlock()
-			lookupBefore := describes.Load()
+			execution.setLookupMode(scenario)
+			lookupBefore := execution.describes.Load()
 			code, review, body := post(form(requestID))
 			wantCode, wantStarts, wantPending := 503, int32(1), 0
 			switch scenario {
@@ -245,8 +227,13 @@ func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
 			if code != wantCode || starts.Load() != wantStarts {
 				t.Fatalf("paused frozen request: %d %s starts=%d, want status=%d starts=%d", code, body, starts.Load(), wantCode, wantStarts)
 			}
-			if describes.Load() != lookupBefore+1 {
-				t.Fatalf("request did not make one native lookup: %d", describes.Load()-lookupBefore)
+			execution.mu.Lock()
+			if execution.arn != "" && execution.lookupARN != execution.arn {
+				t.Errorf("lookup targeted wrong workflow: %s", execution.lookupARN)
+			}
+			execution.mu.Unlock()
+			if execution.describes.Load() != lookupBefore+1 {
+				t.Fatalf("request did not make one native lookup: %d", execution.describes.Load()-lookupBefore)
 			}
 			pending, err := native.Store.Pending(ctx)
 			if err != nil || len(pending) != wantPending {
@@ -569,19 +556,13 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 		t.Run(fmt.Sprint("claimUnavailable=", claimFailure), func(t *testing.T) {
 			f, _, _, _, form, post := liveStartFixture(t)
 			ctx := context.Background()
-			var execution reviewExecution
-			client, native, starts := nativeReentryClient(t, false, false, execution.respond)
-			f.h.Lifecycle, f.h.Reviews.Executions = native, client
-			f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+			execution, native, starts := configureReviewExecution(t, f)
 			id := "82345678-1234-4234-8234-123456789abc"
 			code, original, body := post(form(id))
 			if code != 200 || starts.Load() != 1 {
 				t.Fatalf("initial start: %d %s", code, body)
 			}
-			frozen, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
-			if err != nil {
-				t.Fatal(err)
-			}
+			frozen := execution.request(t)
 			progress := nativeProgress(native)
 			if err := admitReview(ctx, progress, frozen); err != nil {
 				t.Fatal(err)
@@ -603,7 +584,7 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 				f.h.Reviews.Claims.API = native.Dynamo
 			}
 
-			execution.missing.Store(true)
+			execution.setLookupMode("missing")
 			code, _, body = post(form(id))
 			pending, err := native.Store.Pending(ctx)
 			want := 409
@@ -613,7 +594,7 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 			if code != want || starts.Load() != 1 || err != nil || len(pending) != 0 {
 				t.Fatalf("eventually-consistent native absence duplicated admitted review: status=%d body=%s starts=%d pending=%+v err=%v", code, body, starts.Load(), pending, err)
 			}
-			execution.missing.Store(false)
+			execution.setLookupMode("running")
 			f.h.Reviews.Claims.API = progress.API
 			code, confirmed, body := post(form(id))
 			if code != 200 || confirmed.ID != original.ID || starts.Load() != 1 {
@@ -649,19 +630,13 @@ func TestFrozenNativeConfirmationIgnoresLifecycleMetadataOutage(t *testing.T) {
 	for _, fail := range []string{"control", "delivery"} {
 		t.Run(fail, func(t *testing.T) {
 			f, _, _, _, form, post := liveStartFixture(t)
-			var execution reviewExecution
-			client, native, starts := nativeReentryClient(t, false, false, execution.respond)
-			f.h.Lifecycle, f.h.Reviews.Executions = native, client
-			f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+			execution, native, starts := configureReviewExecution(t, f)
 			id := "92345678-1234-4234-8234-123456789abc"
 			code, original, body := post(form(id))
 			if code != 200 {
 				t.Fatalf("initial start: %d %s", code, body)
 			}
-			frozen, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
-			if err != nil {
-				t.Fatal(err)
-			}
+			frozen := execution.request(t)
 			claims := nativeProgress(native)
 			if err := admitReview(context.Background(), claims, frozen); err != nil {
 				t.Fatal(err)
@@ -776,10 +751,7 @@ func TestManualAcceptanceRechecksConcurrentFrozenOwnership(t *testing.T) {
 		t.Run(checkpoint, func(t *testing.T) {
 			f, _, _, _, form, post := liveStartFixture(t)
 			ctx := context.Background()
-			var execution reviewExecution
-			client, native, starts := nativeReentryClient(t, false, false, execution.respond)
-			f.h.Lifecycle, f.h.Reviews.Executions = native, client
-			f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+			execution, native, starts := configureReviewExecution(t, f)
 			id := "b2345678-1234-4234-8234-123456789abc"
 			hook := &duringReviewRecord{Store: f.store}
 			f.h.Store = hook
@@ -791,10 +763,7 @@ func TestManualAcceptanceRechecksConcurrentFrozenOwnership(t *testing.T) {
 					if code, _, body := post(form(id)); code != 200 {
 						t.Fatalf("concurrent original start: %d %s", code, body)
 					}
-					frozen, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
-					if err != nil {
-						t.Fatal(err)
-					}
+					frozen := execution.request(t)
 					progress := nativeProgress(native)
 					if err := admitReview(ctx, progress, frozen); err != nil {
 						t.Fatal(err)
@@ -847,10 +816,7 @@ func (s *reopenBeforeIntentWrite) TransactWriteItems(ctx context.Context, in *dy
 func TestNewManualAcceptanceCannotCommitThroughReopen(t *testing.T) {
 	f, _, _, _, form, post := liveStartFixture(t)
 	ctx := context.Background()
-	var execution reviewExecution
-	client, native, starts := nativeReentryClient(t, false, false, execution.respond)
-	f.h.Lifecycle, f.h.Reviews.Executions = native, client
-	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+	_, native, starts := configureReviewExecution(t, f)
 	closed := updateGate(t, native.Store, pauseAdmission)
 	original := native.Store
 	api := &reopenBeforeIntentWrite{API: original.API, after: func() {
@@ -1042,18 +1008,12 @@ func TestManualStartRetainsEpochRacesAcrossFreezeAndNativeResponse(t *testing.T)
 func TestFrozenMissingExecutionDoesNotReadForeignAdmissionTable(t *testing.T) {
 	f, _, _, _, form, post := liveStartFixture(t)
 	ctx := context.Background()
-	var execution reviewExecution
-	client, native, starts := nativeReentryClient(t, false, false, execution.respond)
-	f.h.Lifecycle, f.h.Reviews.Executions = native, client
-	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+	execution, native, starts := configureReviewExecution(t, f)
 	id := "f2345678-1234-4234-8234-123456789abc"
 	if code, _, body := post(form(id)); code != 200 {
 		t.Fatalf("initial: %d %s", code, body)
 	}
-	original, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
-	if err != nil {
-		t.Fatal(err)
-	}
+	original := execution.request(t)
 	if err := admitReview(ctx, nativeProgress(native), original); err != nil {
 		t.Fatal(err)
 	}
@@ -1062,7 +1022,7 @@ func TestFrozenMissingExecutionDoesNotReadForeignAdmissionTable(t *testing.T) {
 		pauseAdmission(s)
 		s.Binding.AppTable = foreign.Store.Table
 	})
-	execution.missing.Store(true)
+	execution.setLookupMode("missing")
 	code, _, body := post(form(id))
 	pending, err := native.Store.Pending(ctx)
 	if code != 503 || starts.Load() != 1 || err != nil || len(pending) != 0 {
@@ -1072,10 +1032,7 @@ func TestFrozenMissingExecutionDoesNotReadForeignAdmissionTable(t *testing.T) {
 
 func TestNativeConfirmationLogsClaimLookupFailureWithoutLeakingResponse(t *testing.T) {
 	f, _, _, _, form, post := liveStartFixture(t)
-	var execution reviewExecution
-	client, native, starts := nativeReentryClient(t, false, false, execution.respond)
-	f.h.Lifecycle, f.h.Reviews.Executions = native, client
-	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+	_, _, starts := configureReviewExecution(t, f)
 	id := "12345678-1234-4234-8234-123456789abc"
 	code, first, body := post(form(id))
 	if code != 200 {
@@ -1126,18 +1083,15 @@ func (s *transientClaimRead) GetItem(ctx context.Context, in *dynamodb.GetItemIn
 func TestConfirmedOriginalUsesSubsequentlyProvenAdmission(t *testing.T) {
 	f, _, _, _, form, post := liveStartFixture(t)
 	ctx := context.Background()
-	var execution reviewExecution
-	client, native, starts := nativeReentryClient(t, false, false, execution.respond)
-	f.h.Lifecycle, f.h.Reviews.Executions = native, client
-	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
+	execution, native, starts := configureReviewExecution(t, f)
 	id := "32345678-1234-4234-8234-123456789abc"
 	code, original, body := post(form(id))
 	if code != 200 {
 		t.Fatalf("initial: %d %s", code, body)
 	}
-	frozen, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
-	if err != nil || frozen.Automatic {
-		t.Fatalf("public manual producer was not manual: %+v %v", frozen, err)
+	frozen := execution.request(t)
+	if frozen.Automatic {
+		t.Fatalf("public manual producer was not manual: %+v", frozen)
 	}
 	progress := nativeProgress(native)
 	if err := admitReview(ctx, progress, frozen); err != nil {
