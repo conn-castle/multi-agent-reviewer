@@ -108,11 +108,11 @@ func TestNewExecutionInputRejectionsAreAuthored(t *testing.T) {
 
 // Configuration rejections must retain their specific MAR-authored message.
 func TestHostedConfigurationRejectionsAreAuthored(t *testing.T) {
-	valid := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket"}`
+	valid := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","bucket":"mar-dev-bucket"}`
 	for value, want := range map[string]string{
 		"":         "hosted operational configuration could not be read",
 		`not json`: "hosted operational configuration is invalid",
-		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket","githubAppId":"x"}`: "hosted operational configuration is invalid",
+		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","bucket":"mar-dev-bucket","githubAppId":"x"}`: "hosted operational configuration is invalid",
 	} {
 		api := &fakeSSM{}
 		if value != "" {
