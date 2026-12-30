@@ -44,7 +44,7 @@ func TestWriteBrowserSetupFixture(t *testing.T) {
 	}
 	now := time.Now()
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for key, value := range map[string]any{"identity": identity, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}, "progress": BrowserProgress{Phase: "connect_github", Message: "Connect GitHub"}} {
 		if err := WriteSetup(context.Background(), p, key, value, false); err != nil {
 			t.Fatal(err)

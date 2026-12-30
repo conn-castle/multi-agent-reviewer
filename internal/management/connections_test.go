@@ -14,8 +14,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -37,12 +35,10 @@ func (s *memoryStore) Replace(_ context.Context, pk, sk string, before, after Re
 }
 
 type connectionCloud struct {
-	mu                                 sync.Mutex
-	starts                             []*sfn.StartExecutionInput
-	states                             map[string]sfntypes.ExecutionStatus
-	values                             map[string]string
-	failStart, failStatus, failCleanup bool
-	writes, deletes                    int
+	fakeParameters
+	starts                []*sfn.StartExecutionInput
+	states                map[string]sfntypes.ExecutionStatus
+	failStart, failStatus bool
 	// startExists answers StartExecution as if an earlier submit had
 	// already started the execution.
 	startExists          bool
@@ -77,35 +73,13 @@ func (c *connectionCloud) DescribeExecution(_ context.Context, in *sfn.DescribeE
 	}
 	return &sfn.DescribeExecutionOutput{Status: status, StartDate: c.startedAt, StopDate: c.stoppedAt}, nil
 }
-func (c *connectionCloud) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, ok := c.values[*in.Name]
-	if !ok {
-		return nil, &ssmtypes.ParameterNotFound{}
-	}
-	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Value: aws.String(v)}}, nil
+func newConnectionCloud() *connectionCloud {
+	return &connectionCloud{states: map[string]sfntypes.ExecutionStatus{}, fakeParameters: fakeParameters{values: map[string]string{}}}
 }
-func (c *connectionCloud) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.writes++
-	c.values[*in.Name] = *in.Value
-	return &ssm.PutParameterOutput{}, nil
-}
-func (c *connectionCloud) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.deletes++
-	if c.failCleanup {
-		return nil, errors.New("delete denied")
-	}
-	delete(c.values, *in.Name)
-	return &ssm.DeleteParameterOutput{}, nil
-}
+
 func connectionFixture(t *testing.T) (*fixture, *connectionCloud) {
 	f := newFixture(t)
-	c := &connectionCloud{states: map[string]sfntypes.ExecutionStatus{}, values: map[string]string{}}
+	c := newConnectionCloud()
 	f.h.Connections = &Connections{Store: f.store, Executions: c, Parameters: c, Machine: "arn:aws:states:us-east-1:123456789012:stateMachine:CodexConnection"}
 	f.h.Settings = &settingsMemory{doc: reviewsettings.Empty()}
 	return f, c

@@ -36,7 +36,7 @@ type fakeCloudFormation struct {
 	describeErr error
 }
 
-// connectSSM is an in-memory Parameter Store; failGet, failPut and failDelete
+// memoryParameters is an in-memory Parameter Store; failGet, failPut and failDelete
 // make GetParameter, PutParameter or DeleteParameter fail for a name with an
 // AWS API error whose text must never surface. failPutSuffix does the same
 // for every name with that suffix (attempt names contain a random state).
@@ -44,8 +44,12 @@ type fakeCloudFormation struct {
 // pageSize > 0 splits GetParametersByPath listings into pages of that many
 // parameters in name order, as SSM does with NextToken; afterList runs once
 // each listing page has been read, standing in for a concurrent writer.
-type connectSSM struct {
+type memoryParameters struct {
 	values                       map[string]string
+	after                        string
+	then                         func()
+	secure                       map[string]bool
+	failedPuts                   int
 	failGet, failPut, failDelete map[string]string
 	failPutSuffix                map[string]string
 	puts, deletes                []string
@@ -54,20 +58,29 @@ type connectSSM struct {
 	incompleteRead               string
 }
 
-func (s *connectSSM) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	if s.incompleteRead != "" && aws.ToString(in.Name) == s.incompleteRead {
+func (s *memoryParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	name := aws.ToString(in.Name)
+	// Run the competing write once, after this read has captured its result.
+	if s.then != nil && name == s.after {
+		defer s.then()
+		s.then = nil
+	}
+	if s.incompleteRead != "" && name == s.incompleteRead {
 		return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Name: in.Name}}, nil
 	}
-	if code := s.failGet[aws.ToString(in.Name)]; code != "" {
+	if code := s.failGet[name]; code != "" {
 		return nil, &smithy.GenericAPIError{Code: code, Message: "raw service text"}
 	}
-	value, ok := s.values[aws.ToString(in.Name)]
+	value, ok := s.values[name]
 	if !ok {
 		return nil, &smithy.GenericAPIError{Code: "ParameterNotFound", Message: "missing"}
 	}
+	if s.secure[name] && !aws.ToBool(in.WithDecryption) {
+		value = "opaque encrypted value"
+	}
 	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Name: in.Name, Value: aws.String(value)}}, nil
 }
-func (s *connectSSM) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+func (s *memoryParameters) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
 	out := &ssm.GetParametersOutput{}
 	for _, name := range in.Names {
 		if value, ok := s.values[name]; ok {
@@ -76,7 +89,7 @@ func (s *connectSSM) GetParameters(_ context.Context, in *ssm.GetParametersInput
 	}
 	return out, nil
 }
-func (s *connectSSM) GetParametersByPath(_ context.Context, in *ssm.GetParametersByPathInput, _ ...func(*ssm.Options)) (*ssm.GetParametersByPathOutput, error) {
+func (s *memoryParameters) GetParametersByPath(_ context.Context, in *ssm.GetParametersByPathInput, _ ...func(*ssm.Options)) (*ssm.GetParametersByPathOutput, error) {
 	if s.afterList != nil {
 		defer s.afterList()
 	}
@@ -104,9 +117,10 @@ func (s *connectSSM) GetParametersByPath(_ context.Context, in *ssm.GetParameter
 	}
 	return out, nil
 }
-func (s *connectSSM) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+func (s *memoryParameters) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
 	name := aws.ToString(in.Name)
 	if code := s.failPut[name]; code != "" {
+		s.failedPuts++
 		return nil, &smithy.GenericAPIError{Code: code, Message: "raw service text"}
 	}
 	for suffix, code := range s.failPutSuffix {
@@ -118,10 +132,13 @@ func (s *connectSSM) PutParameter(_ context.Context, in *ssm.PutParameterInput, 
 		return nil, &ssmtypes.ParameterAlreadyExists{}
 	}
 	s.values[name] = aws.ToString(in.Value)
+	if s.secure != nil {
+		s.secure[name] = in.Type == ssmtypes.ParameterTypeSecureString
+	}
 	s.puts = append(s.puts, name)
 	return &ssm.PutParameterOutput{}, nil
 }
-func (s *connectSSM) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
+func (s *memoryParameters) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
 	name := aws.ToString(in.Name)
 	if code := s.failDelete[name]; code != "" {
 		return nil, &smithy.GenericAPIError{Code: code, Message: "raw service text"}
@@ -320,7 +337,7 @@ func TestConnectResumesAndCompletesWithoutSecretHandoff(t *testing.T) {
 	if len(resultRaw) > 4096 {
 		t.Fatalf("real RSA result exceeds Standard Parameter Store: %d", len(resultRaw))
 	}
-	params := &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), path(state, "result"): string(resultRaw), path(state, "complete"): result.Slug, managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
+	params := &memoryParameters{values: map[string]string{path(state, "request"): string(reqRaw), path(state, "result"): string(resultRaw), path(state, "complete"): result.Slug, managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -377,7 +394,7 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 	result := Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(req)
 	resultRaw, _ := json.Marshal(result)
-	params := &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), path(state, "result"): string(resultRaw), path(state, "complete"): result.Slug, managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
+	params := &memoryParameters{values: map[string]string{path(state, "request"): string(reqRaw), path(state, "result"): string(resultRaw), path(state, "complete"): result.Slug, managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -404,7 +421,7 @@ func TestConnectDoesNotPersistCanonicalSecretsWhenVerificationFails(t *testing.T
 
 func TestConnectValidatesAdminBeforeCreatingAttempt(t *testing.T) {
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
-	params := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
+	params := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
 	stack := types.Stack{StackName: aws.String("MultiAgentReviewer"), StackStatus: types.StackStatusCreateComplete, Tags: []types.Tag{{Key: aws.String("mar:managed-by"), Value: aws.String("mar")}}, Outputs: []types.Output{{OutputKey: aws.String("ManagementUrl"), OutputValue: aws.String("https://management.example")}, {OutputKey: aws.String("WebhookUrl"), OutputValue: aws.String("https://webhook.example/")}}, Parameters: []types.Parameter{{ParameterKey: aws.String("ReleaseID"), ParameterValue: aws.String(strings.Repeat("a", 64))}, {ParameterKey: aws.String("GitHubAppId"), ParameterValue: aws.String("0")}, {ParameterKey: aws.String("GitHubInstallationId"), ParameterValue: aws.String("0")}}}
 	err := Connect(context.Background(), ConnectOptions{LifecycleURL: "https://lifecycle.example", Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "misspelled", BundleID: strings.Repeat("a", 64), Now: func() time.Time { return now }}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: stack}})
 	if typed := wantReason(t, err, "admin_invalid"); !strings.Contains(typed.Message, "approved numeric GitHub administrator") {
@@ -423,7 +440,7 @@ func TestConnectSuggestsReadableAppNamesWithinGitHubLimit(t *testing.T) {
 		{strings.Repeat("a", 39), "MAR " + strings.Repeat("a", 30)},
 	} {
 		t.Run(test.owner, func(t *testing.T) {
-			params := &connectSSM{values: map[string]string{}}
+			params := &memoryParameters{values: map[string]string{}}
 			stop := errors.New("test captured the GitHub setup request")
 			var offered *Request
 			err := Connect(context.Background(), ConnectOptions{
@@ -527,7 +544,7 @@ func TestConnectCredentialReadFailuresAreRetryableNotRecovery(t *testing.T) {
 			if test.appID != "0" {
 				installationID = "456"
 			}
-			params := &connectSSM{values: map[string]string{}, failGet: map[string]string{PrivateKeyParameter: test.code}}
+			params := &memoryParameters{values: map[string]string{}, failGet: map[string]string{PrivateKeyParameter: test.code}}
 			err := Connect(context.Background(), ConnectOptions{LifecycleURL: "https://lifecycle.example", Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64)}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, installationID)}})
 			typed := wantReason(t, err, test.reason)
 			if !strings.Contains(typed.Message, test.code) || !strings.Contains(typed.Message, "resume the saved browser setup") || strings.Contains(typed.Message, "recovery") || strings.Contains(typed.Message, "inconsistent") {
@@ -568,7 +585,7 @@ type connectEnv struct {
 	state        string
 	req          Request
 	result       Result
-	params       *connectSSM
+	params       *memoryParameters
 	cfn          *fakeCloudFormation
 	server       *httptest.Server
 	installed    bool
@@ -588,7 +605,7 @@ func newConnectEnv(t *testing.T, state string, expiresIn time.Duration) *connect
 	e.req = Request{State: state, Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, AppName: "MAR conn-castle " + state[:6], LifecycleURL: "https://lifecycle.example", ManagementURL: "https://management.example", WebhookURL: "https://webhook.example/", ExpiresAt: e.now.Add(expiresIn)}
 	e.result = Result{ID: 123, Slug: "mar-test", ClientID: "client-id", ClientSecret: "client-secret", WebhookSecret: "webhook-secret", PEM: keyPEM, Owner: Owner{Login: "conn-castle", ID: 1, Type: "Organization"}, Permissions: permissions(), Events: []string{"pull_request"}}
 	reqRaw, _ := json.Marshal(e.req)
-	e.params = &connectSSM{values: map[string]string{path(state, "request"): string(reqRaw), managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
+	e.params = &memoryParameters{values: map[string]string{path(state, "request"): string(reqRaw), managementconfig.OutputsParameter: `{"url":"https://management.example","webhook_url":"https://webhook.example/"}`}}
 	e.cfn = &fakeCloudFormation{stack: connectionStack("0", "0")}
 	e.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1134,7 +1151,7 @@ func TestConnectConnectionStateRefusalsNameTheExactRecovery(t *testing.T) {
 			want: []string{"GitHub credentials (" + PrivateKeyParameter + ")", "Preserve the App, stored credentials and stack"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			params := &connectSSM{values: test.values}
+			params := &memoryParameters{values: test.values}
 			err := Connect(context.Background(), ConnectOptions{LifecycleURL: "https://lifecycle.example", Owner: "conn-castle", OwnerID: 1, OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64)}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack(test.appID, test.installationID)}})
 			typed := wantReason(t, err, test.reason)
 			for _, want := range test.want {
@@ -1293,7 +1310,7 @@ func TestConnectUsesAttemptAdministratorIDWithoutResolvingHandleAgain(t *testing
 }
 
 func TestConnectRequiresNumericOwnerBeforeCreatingAttempt(t *testing.T) {
-	params := &connectSSM{values: map[string]string{}}
+	params := &memoryParameters{values: map[string]string{}}
 	err := Connect(context.Background(), ConnectOptions{LifecycleURL: "https://lifecycle.example", Owner: "conn-castle", OwnerType: "Organization", Admin: "admin-user", AdminID: 77, BundleID: strings.Repeat("a", 64)}, ConnectClients{SSM: params, CFN: &fakeCloudFormation{stack: connectionStack("0", "0")}})
 	wantReason(t, err, "owner_invalid")
 	for name := range params.values {

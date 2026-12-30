@@ -36,6 +36,175 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
+type fakeAWS struct {
+	mu       sync.Mutex
+	values   map[string]string
+	role     string
+	getError func(name string) string
+	putError func(name, value string) string
+	release  string
+	manifest []byte
+	other    http.HandlerFunc
+}
+
+func (f *fakeAWS) start(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		target := r.Header.Get("X-Amz-Target")
+		if strings.HasPrefix(target, "AmazonSSM.") {
+			f.ssm(t, w, r, strings.TrimPrefix(target, "AmazonSSM."))
+			return
+		}
+		if f.manifest != nil && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/release.json") {
+			_, _ = w.Write(f.manifest)
+			return
+		}
+		if target == "" && r.Method == http.MethodPost {
+			if err := r.ParseForm(); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			w.Header().Set("Content-Type", "text/xml")
+			if r.Form.Get("Action") == "GetCallerIdentity" {
+				fmt.Fprintf(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:role/%s</Arn><UserId>fake</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`, f.role)
+				return
+			}
+			if f.release != "" {
+				switch r.Form.Get("Action") {
+				case "GetTemplate":
+					fmt.Fprint(w, `<GetTemplateResponse><GetTemplateResult><TemplateBody>{"Resources":{"Endpoint":{"Type":"AWS::Lambda::Function"}}}</TemplateBody></GetTemplateResult></GetTemplateResponse>`)
+					return
+				case "ListStackResources":
+					fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries><member><LogicalResourceId>Endpoint</LogicalResourceId><ResourceType>AWS::Lambda::Function</ResourceType><PhysicalResourceId>retained-function</PhysicalResourceId></member></StackResourceSummaries></ListStackResourcesResult></ListStackResourcesResponse>`)
+					return
+				case "DescribeStacks":
+					if strings.Contains(r.Form.Get("StackName"), "MarAssets") {
+						fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MarAssets</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>bucket</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, f.release)
+						return
+					}
+				}
+			}
+		}
+		if f.other != nil {
+			f.other(w, r)
+			return
+		}
+		t.Errorf("unexpected AWS request %s %s %s", target, r.URL.Path, r.Form.Get("Action"))
+		w.WriteHeader(400)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_ENDPOINT_URL", server.URL)
+	t.Setenv("MAR_INSTALL_EXECUTION", "")
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+
+	return server.URL
+}
+
+func (f *fakeAWS) ssm(t *testing.T, w http.ResponseWriter, r *http.Request, operation string) {
+	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	var request struct {
+		Name, Value string
+		Names       []string
+		Overwrite   bool
+	}
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		t.Error(err)
+		w.WriteHeader(400)
+		return
+	}
+
+	fail := func(code string) { w.WriteHeader(400); fmt.Fprintf(w, `{"__type":%q}`, code) }
+	switch operation {
+	case "GetParameter":
+		if f.getError != nil {
+			if code := f.getError(request.Name); code != "" {
+				fail(code)
+				return
+			}
+		}
+		value, ok := f.values[request.Name]
+		if !ok {
+			fail("ParameterNotFound")
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Name": request.Name, "Value": value, "Type": "SecureString"}})
+	case "GetParameters":
+		params := []map[string]string{}
+		for _, name := range request.Names {
+			if value, ok := f.values[name]; ok {
+				params = append(params, map[string]string{"Name": name, "Value": value})
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"Parameters": params})
+	case "GetParametersByPath":
+		fmt.Fprint(w, `{"Parameters":[]}`)
+	case "PutParameter":
+		if f.putError != nil {
+			if code := f.putError(request.Name, request.Value); code != "" {
+				fail(code)
+				return
+			}
+		}
+		if _, exists := f.values[request.Name]; exists && !request.Overwrite {
+			fail("ParameterAlreadyExists")
+			return
+		}
+		f.values[request.Name] = request.Value
+		fmt.Fprint(w, `{"Version":1}`)
+	default:
+		t.Errorf("unexpected SSM operation: %s", operation)
+		w.WriteHeader(400)
+	}
+}
+
+func missingStack(w http.ResponseWriter) {
+	w.WriteHeader(400)
+	fmt.Fprint(w, `<ErrorResponse><Error><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
+}
+
+func applicationStack(release, phase, managementURL string) string {
+	output := "<member><OutputKey>ManagementAuthTable</OutputKey><OutputValue>auth-table</OutputValue></member>"
+	if phase != "" {
+		output += `<member><OutputKey>InstallPhase</OutputKey><OutputValue>` + phase + `</OutputValue></member>`
+	}
+	return fmt.Sprintf(`<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>GitHubAppId</ParameterKey><ParameterValue>123</ParameterValue></member><member><ParameterKey>GitHubInstallationId</ParameterKey><ParameterValue>456</ParameterValue></member></Parameters><Outputs>%s<member><OutputKey>ManagementUrl</OutputKey><OutputValue>%s</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, output, managementURL)
+}
+
+func testBundle(t *testing.T) (install.Bundle, install.LambdaArchives) {
+	t.Helper()
+	parameters := map[string]any{"LogLevel": map[string]string{"Type": "String", "Default": "INFO"}}
+	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId", "CatalogURL"} {
+		parameters[key] = map[string]string{"Type": "String"}
+	}
+	parameters["ReleaseID"] = map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}
+	images := map[string]string{}
+	for _, target := range install.Targets {
+		images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("b", 64)
+		parts := strings.Split(target, "-")
+		for i, p := range parts {
+			parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		}
+		parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
+	}
+	lambdaCode, archives := lambdaFixture(parameters)
+	template, err := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := install.Bundle{Schema: strings.Repeat("a", 64), NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, LambdaCode: lambdaCode, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template, LifecycleTemplate: template}
+	for _, p := range install.NativeTargets {
+		bundle.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
+	}
+
+	return bundle, archives
+}
+
 func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
@@ -53,56 +222,25 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 			release := strings.Repeat("a", 64)
 			installation := "c39b4041-1eb8-4811-9654-23ebd3e24a43"
 			values := map[string]string{}
-			var mu sync.Mutex
+
 			const authorization = "/multi-agent-reviewer/setup/download-authorization"
 			renewal := fmt.Sprintf(`{"token":%q,"installation_id":%q,"release_id":%q,"expires_at":%d}`, strings.Repeat("n", 43), installation, release, time.Now().Add(8*time.Hour).Unix())
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				target := r.Header.Get("X-Amz-Target")
-				if strings.HasSuffix(target, ".GetParameter") {
-					w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-					w.WriteHeader(400)
-					fmt.Fprint(w, `{"__type":"ParameterNotFound"}`)
-					return
-				}
-				if strings.HasSuffix(target, ".PutParameter") {
-					var in struct {
-						Name, Value string
-						Overwrite   bool
+			awsServer := fakeAWS{values: values, role: "customer",
+				getError: func(string) string { return "ParameterNotFound" },
+				putError: func(name, value string) string {
+					if strings.Contains(name, "/license/") && !strings.Contains(name, "/setup-link/") {
+						return "AccessDeniedException"
 					}
-					json.NewDecoder(r.Body).Decode(&in)
-					w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-					if strings.Contains(in.Name, "/license/") && !strings.Contains(in.Name, "/setup-link/") {
-						w.WriteHeader(400)
-						fmt.Fprint(w, `{"__type":"AccessDeniedException"}`)
-						return
+					return ""
+				},
+				other: func(w http.ResponseWriter, r *http.Request) {
+					if r.Form.Get("Action") != "DescribeStacks" {
+						t.Errorf("unexpected AWS action %q", r.Form.Get("Action"))
 					}
-					if _, exists := values[in.Name]; exists && !in.Overwrite {
-						w.WriteHeader(400)
-						fmt.Fprint(w, `{"__type":"ParameterAlreadyExists"}`)
-						return
-					}
-					values[in.Name] = in.Value
-					fmt.Fprint(w, `{"Version":1}`)
-					return
-				}
-				r.ParseForm()
-				w.Header().Set("Content-Type", "text/xml")
-				if r.Form.Get("Action") == "DescribeStacks" {
-					w.WriteHeader(400)
-					fmt.Fprint(w, `<ErrorResponse><Error><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
-					return
-				}
-				fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:role/customer</Arn><UserId>fake</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`)
-			}))
-			defer server.Close()
-			t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
-			t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
-			t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-			t.Setenv("AWS_ENDPOINT_URL", server.URL)
-			t.Setenv("AWS_MAX_ATTEMPTS", "1")
-			t.Setenv("MAR_INSTALL_EXECUTION", "")
+					missingStack(w)
+				},
+			}
+			awsServer.start(t)
 			original := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = original })
 			calls := 0
@@ -133,9 +271,9 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 					body = string(raw)
 					// An owner-approved renewal is published while this older
 					// token's verification is in flight.
-					mu.Lock()
+					awsServer.mu.Lock()
 					values[authorization] = renewal
-					mu.Unlock()
+					awsServer.mu.Unlock()
 				}
 				return &http.Response{StatusCode: tc.status, Header: http.Header{"Location": {"https://attacker.invalid"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
@@ -143,8 +281,8 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 			if err == nil || calls != 1 {
 				t.Fatalf("expected one bounded call and fixture stop: %v calls=%d", err, calls)
 			}
-			mu.Lock()
-			defer mu.Unlock()
+			awsServer.mu.Lock()
+			defer awsServer.mu.Unlock()
 			_, saved := values["/multi-agent-reviewer/setup/identity"]
 			if saved != tc.accept {
 				t.Fatalf("identity acceptance=%v want=%v", saved, tc.accept)
@@ -165,31 +303,17 @@ func TestAWSBootstrapResolvesAdministratorByIDBeforeSavingApproval(t *testing.T)
 
 func TestAWSWorkerRejectsDifferentApprovedOwnerWithoutChangingSetup(t *testing.T) {
 	writes := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		target := r.Header.Get("X-Amz-Target")
-		if strings.HasSuffix(target, ".GetParameter") {
-			var request map[string]string
-			json.NewDecoder(r.Body).Decode(&request)
-			if request["Name"] != "/multi-agent-reviewer/setup/identity" {
-				t.Errorf("read unrelated setup before checking ownership: %s", request["Name"])
+	const identity = "/multi-agent-reviewer/setup/identity"
+	awsServer := fakeAWS{role: "customer-deployer", values: map[string]string{identity: `{"account":"123456789012","region":"us-east-1","admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + strings.Repeat("a", 64) + `"}`},
+		getError: func(name string) string {
+			if name != identity {
+				t.Errorf("read unrelated setup before checking ownership: %s", name)
 			}
-			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-			json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]any{"Name": request["Name"], "Value": `{"account":"123456789012","region":"us-east-1","admin":{"id":77,"login":"approved-admin","type":"User"},"release":"` + strings.Repeat("a", 64) + `"}`}})
-			return
-		}
-		if strings.HasSuffix(target, ".PutParameter") {
-			writes++
-			http.Error(w, "must not write", 500)
-			return
-		}
-		w.Header().Set("Content-Type", "text/xml")
-		fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:role/customer-deployer</Arn><UserId>fake</UserId><Account>123456789012</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>fake</RequestId></ResponseMetadata></GetCallerIdentityResponse>`)
-	}))
-	defer server.Close()
-	t.Setenv("AWS_ACCESS_KEY_ID", "test-only-key")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-only-secret")
-	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-	t.Setenv("AWS_ENDPOINT_URL", server.URL)
+			return ""
+		},
+		putError: func(string, string) string { writes++; return "AccessDeniedException" },
+	}
+	awsServer.start(t)
 	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 99, ReleaseID: strings.Repeat("a", 64), Phase: "complete", CacheBucket: "control-cache"})
 	if err == nil || !strings.Contains(err.Error(), "another administrator") {
 		t.Fatalf("wrong owner was not rejected explicitly: %v", err)
@@ -216,66 +340,30 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 		"/multi-agent-reviewer/setup/complete":         `"` + release + `"`,
 	}
 	describeFailure, progressReadFailure := false, false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		target := r.Header.Get("X-Amz-Target")
-		if strings.HasSuffix(target, ".GetParameter") || strings.HasSuffix(target, ".PutParameter") {
-			var request struct {
-				Name, Value string
-				Overwrite   bool
+	awsServer := fakeAWS{role: "customer-deployer", values: values,
+		getError: func(name string) string {
+			if progressReadFailure && name == "/multi-agent-reviewer/setup/progress" {
+				return "AccessDeniedException"
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Error(err)
-				return
-			}
-			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-			if strings.HasSuffix(target, ".GetParameter") {
-				if progressReadFailure && request.Name == "/multi-agent-reviewer/setup/progress" {
-					w.WriteHeader(400)
-					fmt.Fprint(w, `{"__type":"AccessDeniedException"}`)
+			return ""
+		},
+		other: func(w http.ResponseWriter, r *http.Request) {
+			switch r.Form.Get("Action") {
+			case "DescribeStacks":
+				if describeFailure {
+					w.WriteHeader(500)
+					fmt.Fprint(w, `<ErrorResponse><Error><Type>Receiver</Type><Code>InternalFailure</Code><Message>Temporary synthetic failure</Message></Error></ErrorResponse>`)
 					return
 				}
-				value, ok := values[request.Name]
-				if !ok {
-					w.WriteHeader(400)
-					fmt.Fprint(w, `{"__type":"ParameterNotFound"}`)
-					return
-				}
-				json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]any{"Name": request.Name, "Value": value, "Type": "SecureString"}})
-				return
-			}
-			if _, ok := values[request.Name]; ok && !request.Overwrite {
+				fmt.Fprint(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-10-16T00:00:00Z</CreationTime><Outputs><member><OutputKey>ManagementUrl</OutputKey><OutputValue>https://customer.example/</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`)
+			default:
+				t.Errorf("renewal unexpectedly required %s", r.Form.Get("Action"))
 				w.WriteHeader(400)
-				fmt.Fprint(w, `{"__type":"ParameterAlreadyExists"}`)
-				return
 			}
-			values[request.Name] = request.Value
-			fmt.Fprint(w, `{"Version":1}`)
-			return
-		}
-		r.ParseForm()
-		w.Header().Set("Content-Type", "text/xml")
-		switch r.Form.Get("Action") {
-		case "GetCallerIdentity":
-			fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:role/customer-deployer</Arn><UserId>fake</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`)
-		case "DescribeStacks":
-			if describeFailure {
-				w.WriteHeader(500)
-				fmt.Fprint(w, `<ErrorResponse><Error><Type>Receiver</Type><Code>InternalFailure</Code><Message>Temporary synthetic failure</Message></Error></ErrorResponse>`)
-				return
-			}
-			fmt.Fprint(w, `<DescribeStacksResponse xmlns="http://cloudformation.amazonaws.com/doc/2010-05-15/"><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-10-16T00:00:00Z</CreationTime><Outputs><member><OutputKey>ManagementUrl</OutputKey><OutputValue>https://customer.example/</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`)
-		default:
-			t.Errorf("renewal unexpectedly required %s", r.Form.Get("Action"))
-			w.WriteHeader(400)
-		}
-	}))
-	defer server.Close()
-	t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
-	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-	t.Setenv("AWS_ENDPOINT_URL", server.URL)
-	t.Setenv("MAR_INSTALL_EXECUTION", "")
-	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+
+		},
+	}
+	awsServer.start(t)
 	start := time.Now()
 	err := Run(context.Background(), Options{Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Installation: installation, Phase: "bootstrap", Token: strings.Repeat("d", 43), SetupToken: token, ReleaseSHA: strings.Repeat("c", 64), WorkerSHA: strings.Repeat("b", 64), CacheBucket: "control-cache", Callback: Callback{RequestID: "setup-link-renewal"}})
 	if err != nil {
@@ -428,10 +516,9 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 	}
 	for _, phase := range []string{"missing", "waiting_github", "downloading", "installing", "failed"} {
 		t.Run("initial_failure/"+phase, func(t *testing.T) {
-			values = map[string]string{
-				"/multi-agent-reviewer/setup/identity":       identity,
-				"/multi-agent-reviewer/license/installation": installation,
-			}
+			clear(values)
+			values["/multi-agent-reviewer/setup/identity"] = identity
+			values["/multi-agent-reviewer/license/installation"] = installation
 			if phase != "missing" {
 				values["/multi-agent-reviewer/setup/progress"] = `{"phase":"` + phase + `","release":"` + release + `"}`
 			}
@@ -452,7 +539,6 @@ func TestAWSBootstrapRenewalUsesSavedApprovalAndCache(t *testing.T) {
 			}
 		})
 	}
-
 }
 
 type releaseTransport func(*http.Request) (*http.Response, error)
@@ -462,26 +548,7 @@ func (f releaseTransport) RoundTrip(r *http.Request) (*http.Response, error) { r
 func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T) {
 	directory := t.TempDir()
 	t.Setenv("TMPDIR", directory)
-	parameters := map[string]any{"LogLevel": map[string]string{"Type": "String", "Default": "INFO"}}
-	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId", "CatalogURL"} {
-		parameters[key] = map[string]string{"Type": "String"}
-	}
-	parameters["ReleaseID"] = map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}
-	images := map[string]string{}
-	for _, target := range install.Targets {
-		images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("b", 64)
-		parts := strings.Split(target, "-")
-		for i, p := range parts {
-			parts[i] = strings.ToUpper(p[:1]) + p[1:]
-		}
-		parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
-	}
-	lambdaCode, archives := lambdaFixture(parameters)
-	template, _ := json.Marshal(map[string]any{"Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}, "Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}})
-	bundle := install.Bundle{Schema: strings.Repeat("a", 64), NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID(), PreparedImages: map[string]string{}, Version: "v1.2.3", Images: images, LambdaCode: lambdaCode, AssetsTemplate: template, ApplicationTemplate: template, BootstrapTemplate: template, LifecycleTemplate: template}
-	for _, p := range install.NativeTargets {
-		bundle.PreparedImages[p] = "sha256:" + strings.Repeat("a", 64)
-	}
+	bundle, archives := testBundle(t)
 	body, _ := json.Marshal(bundle)
 	sum := sha256.Sum256(body)
 	checksum := hex.EncodeToString(sum[:])
@@ -496,23 +563,9 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 	const repository = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
 	created := map[string]map[string]string{}
 	uploads, cachedGets, downloads := 0, 0, 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		target := r.Header.Get("X-Amz-Target")
-		if strings.HasSuffix(target, ".GetParameter") || strings.HasSuffix(target, ".PutParameter") {
-			var input struct{ Name, Value string }
-			json.NewDecoder(r.Body).Decode(&input)
-			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-			if strings.HasSuffix(target, ".GetParameter") {
-				v, ok := values[input.Name]
-				if !ok {
-					w.WriteHeader(400)
-					fmt.Fprint(w, `{"__type":"ParameterNotFound"}`)
-					return
-				}
-				json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Value": v}})
-				return
-			}
-			if input.Name == "/multi-agent-reviewer/setup/attempt" && !allowAttempt {
+	awsServer := fakeAWS{role: "customer-deployer", values: values,
+		putError: func(name, value string) string {
+			if name == "/multi-agent-reviewer/setup/attempt" && !allowAttempt {
 				attempted = true
 				manifests, _ := filepath.Glob(filepath.Join(directory, "mar-browser-*", "release.json"))
 				if len(manifests) != 1 {
@@ -520,95 +573,89 @@ func TestBootstrapCachesOnlyMetadataAndResumesWithoutVendorDownload(t *testing.T
 				} else if raw, err := os.ReadFile(manifests[0]); err != nil || !bytes.Equal(raw, body) {
 					t.Error("setup checkpoint preceded verified release metadata")
 				}
+
+				return "AccessDeniedException"
+			}
+			return ""
+		},
+		other: func(w http.ResponseWriter, r *http.Request) {
+			target := r.Header.Get("X-Amz-Target")
+			if target == "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken" {
+				w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+				fmt.Fprintf(w, `{"authorizationData":[{"authorizationToken":%q}]}`, base64.StdEncoding.EncodeToString([]byte("AWS:fixture")))
+				return
+			}
+			if r.Method == "PUT" {
+				uploads++
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(200)
+				return
+			}
+			if r.URL.Path == "/2016-08-19/account-settings" {
+				w.Header().Set("Content-Type", "application/json")
+				available := 0
+				if deploy {
+					available = 10
+				}
+				fmt.Fprintf(w, `{"AccountLimit":{"UnreservedConcurrentExecutions":%d}}`, available)
+				return
+			}
+			if r.Method == "GET" {
+				cachedGets++
+				w.Write(body)
+				return
+			}
+
+			name := r.Form.Get("StackName")
+			switch r.Form.Get("Action") {
+			case "CreateStack":
+				if !deploy {
+					t.Errorf("unexpected CreateStack for %s", name)
+					http.Error(w, "unexpected stack creation", http.StatusBadRequest)
+					return
+				}
+				params := map[string]string{}
+				for i := 1; ; i++ {
+					key := r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i))
+					if key == "" {
+						break
+					}
+					params[key] = r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
+				}
+				created[name] = params
+				fmt.Fprint(w, "<CreateStackResponse><CreateStackResult/></CreateStackResponse>")
+				return
+			case "DescribeStacks":
+				w.Header().Set("Content-Type", "text/xml")
+				if params := created[name]; params != nil {
+					outputs := map[string]string{"ReleaseID": params["ReleaseID"]}
+					switch name {
+					case "MarAssets":
+						outputs["Bucket"], outputs["RepositoryName"], outputs["RepositoryUri"] = "assets-bucket", "images", repository+"/images"
+					case "MultiAgentReviewer":
+						outputs["ManagementUrl"], outputs["WebhookUrl"], outputs["InstallPhase"] = "https://dashboard.example", "https://webhook.example", "bootstrap"
+					}
+					fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/id</StackId><StackStatus>CREATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member>`, name, name, params["ReleaseID"])
+					if name == "MultiAgentReviewerLifecycle" {
+						fmt.Fprint(w, "<member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>https://multiagentreviewer.com/api/releases</ParameterValue></member>")
+					}
+					fmt.Fprint(w, "</Parameters><Outputs>")
+					for key, value := range outputs {
+						fmt.Fprintf(w, "<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>", key, value)
+					}
+					fmt.Fprint(w, "</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>")
+					return
+				}
+				missingStack(w)
+			default:
+				t.Errorf("unexpected AWS action %q", r.Form.Get("Action"))
 				w.WriteHeader(400)
-				fmt.Fprint(w, `{"__type":"AccessDeniedException"}`)
-				return
 			}
-			values[input.Name] = input.Value
-			fmt.Fprint(w, `{"Version":1}`)
-			return
-		}
-		if target == "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken" {
-			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-			fmt.Fprintf(w, `{"authorizationData":[{"authorizationToken":%q}]}`, base64.StdEncoding.EncodeToString([]byte("AWS:fixture")))
-			return
-		}
-		if r.Method == "PUT" {
-			uploads++
-			io.Copy(io.Discard, r.Body)
-			w.WriteHeader(200)
-			return
-		}
-		if r.URL.Path == "/2016-08-19/account-settings" {
-			w.Header().Set("Content-Type", "application/json")
-			available := 0
-			if deploy {
-				available = 10
-			}
-			fmt.Fprintf(w, `{"AccountLimit":{"UnreservedConcurrentExecutions":%d}}`, available)
-			return
-		}
-		if r.Method == "GET" {
-			cachedGets++
-			w.Write(body)
-			return
-		}
-		_ = r.ParseForm()
-		name := r.Form.Get("StackName")
-		switch r.Form.Get("Action") {
-		case "CreateStack":
-			if !deploy {
-				t.Errorf("unexpected CreateStack for %s", name)
-				http.Error(w, "unexpected stack creation", http.StatusBadRequest)
-				return
-			}
-			params := map[string]string{}
-			for i := 1; ; i++ {
-				key := r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterKey", i))
-				if key == "" {
-					break
-				}
-				params[key] = r.Form.Get(fmt.Sprintf("Parameters.member.%d.ParameterValue", i))
-			}
-			created[name] = params
-			fmt.Fprint(w, "<CreateStackResponse><CreateStackResult/></CreateStackResponse>")
-			return
-		case "DescribeStacks":
-			w.Header().Set("Content-Type", "text/xml")
-			if params := created[name]; params != nil {
-				outputs := map[string]string{"ReleaseID": params["ReleaseID"]}
-				switch name {
-				case "MarAssets":
-					outputs["Bucket"], outputs["RepositoryName"], outputs["RepositoryUri"] = "assets-bucket", "images", repository+"/images"
-				case "MultiAgentReviewer":
-					outputs["ManagementUrl"], outputs["WebhookUrl"], outputs["InstallPhase"] = "https://dashboard.example", "https://webhook.example", "bootstrap"
-				}
-				fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>%s</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/%s/id</StackId><StackStatus>CREATE_COMPLETE</StackStatus><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member>`, name, name, params["ReleaseID"])
-				if name == "MultiAgentReviewerLifecycle" {
-					fmt.Fprint(w, "<member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>https://multiagentreviewer.com/api/releases</ParameterValue></member>")
-				}
-				fmt.Fprint(w, "</Parameters><Outputs>")
-				for key, value := range outputs {
-					fmt.Fprintf(w, "<member><OutputKey>%s</OutputKey><OutputValue>%s</OutputValue></member>", key, value)
-				}
-				fmt.Fprint(w, "</Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>")
-				return
-			}
-			w.WriteHeader(400)
-			fmt.Fprint(w, `<ErrorResponse><Error><Code>ValidationError</Code><Message>Stack does not exist</Message></Error></ErrorResponse>`)
-			return
-		}
-		w.Header().Set("Content-Type", "text/xml")
-		fmt.Fprint(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:role/customer-deployer</Arn><UserId>fake</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`)
-	}))
-	defer server.Close()
-	t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
-	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-	t.Setenv("AWS_ENDPOINT_URL", server.URL)
-	t.Setenv("AWS_ENDPOINT_URL_ECR", server.URL)
-	t.Setenv("AWS_ENDPOINT_URL_ECR_PUBLIC", server.URL)
-	t.Setenv("MAR_INSTALL_EXECUTION", "")
+		},
+	}
+	endpoint := awsServer.start(t)
+	t.Setenv("AWS_ENDPOINT_URL_ECR", endpoint)
+	t.Setenv("AWS_ENDPOINT_URL_ECR_PUBLIC", endpoint)
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
 	http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
@@ -739,7 +786,6 @@ finally:
 			t.Errorf("MarAssets CreateStack unexpectedly sent LogLevel %q", value)
 		}
 	})
-
 }
 
 func TestDownloadAuthorizationFailuresClassifyHTTPStatus(t *testing.T) {
@@ -870,26 +916,7 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 		{"skips delete when complete progress write fails", http.StatusOK, `<DeleteRolePolicyResponse/>`, true, true, false, "failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parameters := map[string]any{"ReleaseID": map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}}
-			for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId", "CatalogURL"} {
-				parameters[key] = map[string]string{"Type": "String"}
-			}
-			bundle := install.Bundle{Schema: strings.Repeat("a", 64), Version: "v1.2.3", Images: map[string]string{}, PreparedImages: map[string]string{}, NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID()}
-			for _, target := range install.Targets {
-				bundle.Images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
-				parts := strings.Split(target, "-")
-				for i, p := range parts {
-					parts[i] = strings.ToUpper(p[:1]) + p[1:]
-				}
-				parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
-			}
-			for _, target := range install.NativeTargets {
-				bundle.PreparedImages[target] = "sha256:" + strings.Repeat("a", 64)
-			}
-			lambdaCode, archives := lambdaFixture(parameters)
-			bundle.LambdaCode = lambdaCode
-			tmpl, _ := json.Marshal(map[string]any{"Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}})
-			bundle.AssetsTemplate, bundle.ApplicationTemplate, bundle.BootstrapTemplate, bundle.LifecycleTemplate = tmpl, tmpl, tmpl, tmpl
+			bundle, archives := testBundle(t)
 			rawBundle, _ := json.Marshal(bundle)
 			release := bundle.ID()
 			sum := sha256.Sum256(rawBundle)
@@ -966,153 +993,98 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 				w.Header().Set("X-Amz-Crc32", strconv.FormatUint(uint64(crc32.ChecksumIEEE(b)), 10))
 				_, _ = w.Write(b)
 			}
-			var mu sync.Mutex
+
 			events := []string{}
 			failCompleteWrite := tc.progressFail
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				target := r.Header.Get("X-Amz-Target")
-				if strings.HasPrefix(target, "AmazonSSM.") {
-					w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-					var req struct {
-						Name, Value string
-						Names       []string
-						Overwrite   bool
+			awsServer := fakeAWS{role: "MultiAgentReviewerInstallation", values: values, release: release, manifest: rawBundle,
+				putError: func(name, value string) string {
+					if name == "/multi-agent-reviewer/setup/progress" {
+						var p struct{ Phase string }
+						_ = json.Unmarshal([]byte(value), &p)
+						events = append(events, "progress:"+p.Phase)
+						if p.Phase == "complete" && failCompleteWrite {
+							failCompleteWrite = false
+
+							return "AccessDeniedException"
+						}
 					}
-					_ = json.NewDecoder(r.Body).Decode(&req)
-					switch {
-					case strings.HasSuffix(target, ".GetParameter"):
-						v, ok := values[req.Name]
-						if !ok {
-							w.WriteHeader(400)
-							fmt.Fprint(w, `{"__type":"ParameterNotFound"}`)
-							return
-						}
-						_ = json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]any{"Name": req.Name, "Value": v, "Type": "SecureString"}})
-					case strings.HasSuffix(target, ".GetParameters"):
-						params := []map[string]string{}
-						for _, name := range req.Names {
-							if v, ok := values[name]; ok {
-								params = append(params, map[string]string{"Name": name, "Value": v})
+					return ""
+				},
+				other: func(w http.ResponseWriter, r *http.Request) {
+					target := r.Header.Get("X-Amz-Target")
+					if strings.HasPrefix(target, "DynamoDB_") {
+						switch {
+						case strings.HasSuffix(target, ".GetItem"):
+							var req struct {
+								TableName string
+								Key       map[string]map[string]string
 							}
-						}
-						_ = json.NewEncoder(w).Encode(map[string]any{"Parameters": params})
-					case strings.HasSuffix(target, ".GetParametersByPath"):
-						fmt.Fprint(w, `{"Parameters":[]}`)
-					case strings.HasSuffix(target, ".PutParameter"):
-						if req.Name == "/multi-agent-reviewer/setup/progress" {
-							var p struct{ Phase string }
-							_ = json.Unmarshal([]byte(req.Value), &p)
-							events = append(events, "progress:"+p.Phase)
-							if p.Phase == "complete" && failCompleteWrite {
-								failCompleteWrite = false
-								w.WriteHeader(400)
-								fmt.Fprint(w, `{"__type":"AccessDeniedException"}`)
-								return
-							}
-						}
-						values[req.Name] = req.Value
-						fmt.Fprint(w, `{"Version":1}`)
-					}
-					return
-				}
-				if strings.HasPrefix(target, "DynamoDB_") {
-					switch {
-					case strings.HasSuffix(target, ".GetItem"):
-						var req struct {
-							TableName string
-							Key       map[string]map[string]string
-						}
-						_ = json.NewDecoder(r.Body).Decode(&req)
-						table := dynamoItems[req.TableName]
-						key := req.Key["pk"]["S"] + "|" + req.Key["sk"]["S"]
-						if req.TableName == "MultiAgentReviewerLifecycle" && req.Key["sk"]["S"] == "control" {
-							key = "control"
-						}
-						if item, ok := table[key]; ok {
-							writeDynamo(w, map[string]any{"Item": item})
-							return
-						}
-						writeDynamo(w, map[string]any{})
-					case strings.HasSuffix(target, ".PutItem"):
-						var req struct {
-							TableName string
-							Item      map[string]map[string]any
-						}
-						_ = json.NewDecoder(r.Body).Decode(&req)
-						if dynamoItems[req.TableName] == nil {
-							dynamoItems[req.TableName] = map[string]map[string]any{}
-						}
-						pk, _ := req.Item["pk"]["S"].(string)
-						sk, _ := req.Item["sk"]["S"].(string)
-						stored := make(map[string]any, len(req.Item))
-						for k, v := range req.Item {
-							stored[k] = v
-						}
-						dynamoItems[req.TableName][pk+"|"+sk] = stored
-						writeDynamo(w, map[string]any{})
-					case strings.HasSuffix(target, ".DeleteItem"):
-						var req struct {
-							TableName string
-							Key       map[string]map[string]string
-						}
-						_ = json.NewDecoder(r.Body).Decode(&req)
-						if table := dynamoItems[req.TableName]; table != nil {
+							_ = json.NewDecoder(r.Body).Decode(&req)
+							table := dynamoItems[req.TableName]
 							key := req.Key["pk"]["S"] + "|" + req.Key["sk"]["S"]
-							if old, ok := table[key]; ok {
-								delete(table, key)
-								writeDynamo(w, map[string]any{"Attributes": old})
+							if req.TableName == "MultiAgentReviewerLifecycle" && req.Key["sk"]["S"] == "control" {
+								key = "control"
+							}
+							if item, ok := table[key]; ok {
+								writeDynamo(w, map[string]any{"Item": item})
 								return
 							}
+							writeDynamo(w, map[string]any{})
+						case strings.HasSuffix(target, ".PutItem"):
+							var req struct {
+								TableName string
+								Item      map[string]map[string]any
+							}
+							_ = json.NewDecoder(r.Body).Decode(&req)
+							if dynamoItems[req.TableName] == nil {
+								dynamoItems[req.TableName] = map[string]map[string]any{}
+							}
+							pk, _ := req.Item["pk"]["S"].(string)
+							sk, _ := req.Item["sk"]["S"].(string)
+							stored := make(map[string]any, len(req.Item))
+							for k, v := range req.Item {
+								stored[k] = v
+							}
+							dynamoItems[req.TableName][pk+"|"+sk] = stored
+							writeDynamo(w, map[string]any{})
+						case strings.HasSuffix(target, ".DeleteItem"):
+							var req struct {
+								TableName string
+								Key       map[string]map[string]string
+							}
+							_ = json.NewDecoder(r.Body).Decode(&req)
+							if table := dynamoItems[req.TableName]; table != nil {
+								key := req.Key["pk"]["S"] + "|" + req.Key["sk"]["S"]
+								if old, ok := table[key]; ok {
+									delete(table, key)
+									writeDynamo(w, map[string]any{"Attributes": old})
+									return
+								}
+							}
+							writeDynamo(w, map[string]any{})
+						default:
+							writeDynamo(w, map[string]any{})
 						}
-						writeDynamo(w, map[string]any{})
+						return
+					}
+					switch r.Form.Get("Action") {
+					case "DescribeStacks":
+						name := r.Form.Get("StackName")
+						if name == "MultiAgentReviewerLifecycle" || strings.Contains(name, "/MultiAgentReviewerLifecycle/") {
+							fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewerLifecycle</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewerLifecycle/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>ControllerDigest</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>https://multiagentreviewer.com/api/releases</ParameterValue></member></Parameters><Outputs><member><OutputKey>ReleaseID</OutputKey><OutputValue>%s</OutputValue></member><member><OutputKey>LifecycleTable</OutputKey><OutputValue>MultiAgentReviewerLifecycle</OutputValue></member><member><OutputKey>LifecycleCache</OutputKey><OutputValue>cache</OutputValue></member><member><OutputKey>LifecycleKey</OutputKey><OutputValue>key</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, strings.Repeat("c", 64), release)
+							return
+						}
+						fmt.Fprint(w, applicationStack(release, "complete", "https://dashboard123.lambda-url.us-east-1.on.aws/"))
+					case "DeleteRolePolicy":
+						events = append(events, "DeleteRolePolicy")
+						w.WriteHeader(tc.deleteStatus)
+						_, _ = io.WriteString(w, tc.deleteBody)
 					default:
-						writeDynamo(w, map[string]any{})
+						t.Errorf("unexpected AWS action: %s", r.Form.Get("Action"))
+						w.WriteHeader(400)
 					}
-					return
-				}
-				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/release.json") {
-					_, _ = w.Write(rawBundle)
-					return
-				}
-				_ = r.ParseForm()
-				w.Header().Set("Content-Type", "text/xml")
-				switch r.Form.Get("Action") {
-				case "GetCallerIdentity":
-					fmt.Fprint(w, `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:role/MultiAgentReviewerInstallation</Arn><UserId>fixture</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
-				case "GetTemplate":
-					fmt.Fprint(w, `<GetTemplateResponse><GetTemplateResult><TemplateBody>{"Resources":{"Endpoint":{"Type":"AWS::Lambda::Function"}}}</TemplateBody></GetTemplateResult></GetTemplateResponse>`)
-				case "ListStackResources":
-					fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries><member><LogicalResourceId>Endpoint</LogicalResourceId><ResourceType>AWS::Lambda::Function</ResourceType><PhysicalResourceId>retained-function</PhysicalResourceId></member></StackResourceSummaries></ListStackResourcesResult></ListStackResourcesResponse>`)
-				case "DescribeStacks":
-					name := r.Form.Get("StackName")
-					if name == "MarAssets" || strings.Contains(name, "/MarAssets/") {
-						fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MarAssets</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>bucket</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release)
-						return
-					}
-					if name == "MultiAgentReviewerLifecycle" || strings.Contains(name, "/MultiAgentReviewerLifecycle/") {
-						fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewerLifecycle</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewerLifecycle/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>ControllerDigest</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>CatalogURL</ParameterKey><ParameterValue>https://multiagentreviewer.com/api/releases</ParameterValue></member></Parameters><Outputs><member><OutputKey>ReleaseID</OutputKey><OutputValue>%s</OutputValue></member><member><OutputKey>LifecycleTable</OutputKey><OutputValue>MultiAgentReviewerLifecycle</OutputValue></member><member><OutputKey>LifecycleCache</OutputKey><OutputValue>cache</OutputValue></member><member><OutputKey>LifecycleKey</OutputKey><OutputValue>key</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, strings.Repeat("c", 64), release)
-						return
-					}
-					fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>GitHubAppId</ParameterKey><ParameterValue>123</ParameterValue></member><member><ParameterKey>GitHubInstallationId</ParameterKey><ParameterValue>456</ParameterValue></member></Parameters><Outputs><member><OutputKey>ManagementAuthTable</OutputKey><OutputValue>auth-table</OutputValue></member><member><OutputKey>InstallPhase</OutputKey><OutputValue>complete</OutputValue></member><member><OutputKey>ManagementUrl</OutputKey><OutputValue>https://dashboard123.lambda-url.us-east-1.on.aws/</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release)
-				case "DeleteRolePolicy":
-					events = append(events, "DeleteRolePolicy")
-					w.WriteHeader(tc.deleteStatus)
-					_, _ = io.WriteString(w, tc.deleteBody)
-				default:
-					t.Errorf("unexpected AWS action: %s", r.Form.Get("Action"))
-					w.WriteHeader(400)
-				}
-			}))
-			defer server.Close()
-			t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
-			t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
-			t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-			t.Setenv("AWS_ENDPOINT_URL", server.URL)
-			t.Setenv("AWS_ENDPOINT_URL_IAM", server.URL)
-			t.Setenv("AWS_MAX_ATTEMPTS", "1")
-			t.Setenv("MAR_INSTALL_EXECUTION", "")
+				}}
+			t.Setenv("AWS_ENDPOINT_URL_IAM", awsServer.start(t))
 			original := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = original })
 			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
@@ -1147,8 +1119,8 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 			if (err != nil) != tc.wantRunErr {
 				t.Fatalf("Run err = %v, wantErr = %v", err, tc.wantRunErr)
 			}
-			mu.Lock()
-			defer mu.Unlock()
+			awsServer.mu.Lock()
+			defer awsServer.mu.Unlock()
 			var progress struct{ Phase string }
 			_ = json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress)
 			if progress.Phase != tc.wantPhase {

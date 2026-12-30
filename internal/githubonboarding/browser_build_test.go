@@ -285,7 +285,7 @@ func TestBrowserRecoveryUsesNativeWorkflowHistory(t *testing.T) {
 		{name: "unknown workflow state", native: types.ExecutionStatus("UNKNOWN"), action: "could not be checked", code: 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &connectSSM{values: map[string]string{}}
+			p := &memoryParameters{values: map[string]string{}}
 			prefix := strings.Replace(testInstallMachine, ":stateMachine:", ":execution:", 1) + ":"
 			values := map[string]any{"workflow": testInstallMachine, "execution": prefix + "github-old", "progress": BrowserProgress{Phase: "connect_github", Release: release}, "attempt": BrowserAttempt{Expires: now.Unix()}}
 			for key, value := range values {
@@ -332,7 +332,7 @@ func TestUnconfirmedBrowserStartReconcilesSameExecutionThroughHTTP(t *testing.T)
 	now := time.Now()
 	release := strings.Repeat("a", 64)
 	token := strings.Repeat("s", 43)
-	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for key, value := range map[string]any{"workflow": testInstallMachine, "identity": BrowserIdentity{Release: release, Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}}, "selection": Owner{ID: 42, Login: "org", Type: "Organization"}, "progress": BrowserProgress{Phase: "connecting_github", Release: release}, "attempt": BrowserAttempt{Digest: SetupDigest(token), Expires: now.Add(time.Hour).Unix()}} {
 		if err := WriteSetup(ctx, p, key, value, false); err != nil {
 			t.Fatal(err)
@@ -387,7 +387,7 @@ func TestFinishSetupEstimateFollowsTheRunningExecution(t *testing.T) {
 	now := time.Date(2026, 10, 23, 13, 0, 0, 0, time.UTC)
 	release, token := strings.Repeat("a", 64), strings.Repeat("s", 43)
 	prefix := strings.Replace(testInstallMachine, ":stateMachine:", ":execution:", 1) + ":"
-	p := &connectSSM{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
+	p := &memoryParameters{values: map[string]string{managementconfig.OutputsParameter: `{"url":"https://customer.example"}`}}
 	for key, value := range map[string]any{
 		"workflow":  testInstallMachine,
 		"identity":  BrowserIdentity{Admin: managementconfig.User{ID: 77, Login: "admin", Type: "User"}, Release: release},
@@ -498,8 +498,8 @@ func TestInstallationCompletionOutlivesInstallerHistory(t *testing.T) {
 	}
 }
 
-func installationParameters(release string) *connectSSM {
-	return &connectSSM{values: map[string]string{
+func installationParameters(release string) *memoryParameters {
+	return &memoryParameters{values: map[string]string{
 		SetupPrefix + "workflow": fmt.Sprintf("%q", testInstallMachine),
 		SetupPrefix + "identity": fmt.Sprintf(`{"release":%q,"admin":{"id":77}}`, release),
 	}}
