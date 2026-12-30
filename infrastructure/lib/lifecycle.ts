@@ -14,9 +14,7 @@ import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
 import {
-  BUCKET_LIFECYCLE_ACTION,
-  BUCKET_READ_ACTIONS,
-  BUCKET_UPDATE_ACTIONS,
+  BUCKET_ACTIONS,
   VAULT_ACCESS_ACTIONS,
   conditionalKeyPolicy,
 } from "./iam";
@@ -1295,13 +1293,7 @@ export class LifecycleStack extends cdk.Stack {
       ],
     );
     allow(
-      [
-        ...BUCKET_READ_ACTIONS,
-        "s3:PutBucketPolicy",
-        "s3:DeleteBucketPolicy",
-        ...BUCKET_UPDATE_ACTIONS,
-        BUCKET_LIFECYCLE_ACTION,
-      ],
+      [...BUCKET_ACTIONS, "s3:PutBucketPolicy", "s3:DeleteBucketPolicy"],
       [cache.bucketArn],
     );
     // The application owns the policy on the imported artifacts bucket.

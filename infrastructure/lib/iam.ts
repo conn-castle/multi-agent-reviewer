@@ -4,9 +4,10 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import { Construct } from "constructs";
 import type { StageTask } from "./tasks";
 
-// CloudFormation reads bucket metadata, including absent settings.
-export const BUCKET_READ_ACTIONS = [
+// What CloudFormation needs to read and update a bucket that already exists.
+export const BUCKET_ACTIONS = [
   "s3:GetBucket*",
+  // CFN's read handler discovers metadata, including absent settings.
   "s3:GetAccelerateConfiguration",
   "s3:GetLifecycleConfiguration",
   "s3:GetAnalyticsConfiguration",
@@ -17,20 +18,16 @@ export const BUCKET_READ_ACTIONS = [
   "s3:GetIntelligentTieringConfiguration",
   "s3:ListTagsForResource",
   "s3:ListBucket",
-];
-
-export const BUCKET_UPDATE_ACTIONS = [
   "s3:PutBucketTagging",
   "s3:TagResource",
   "s3:UntagResource",
   "s3:PutBucketVersioning",
   "s3:PutEncryptionConfiguration",
   "s3:PutBucketNotification",
+  "s3:PutLifecycleConfiguration",
 ];
 
-export const BUCKET_LIFECYCLE_ACTION = "s3:PutLifecycleConfiguration";
-
-// Access to read and tag an existing vault.
+// What CloudFormation needs to read and tag a vault that already exists.
 export const VAULT_ACCESS_ACTIONS = [
   "backup:DescribeBackupVault",
   "backup:GetBackupVaultAccessPolicy",

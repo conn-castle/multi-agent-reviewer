@@ -10,12 +10,7 @@ import * as rds from "aws-cdk-lib/aws-rds";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as ssm from "aws-cdk-lib/aws-ssm";
-import {
-  BUCKET_LIFECYCLE_ACTION,
-  BUCKET_READ_ACTIONS,
-  BUCKET_UPDATE_ACTIONS,
-  VAULT_ACCESS_ACTIONS,
-} from "./iam";
+import { BUCKET_ACTIONS, VAULT_ACCESS_ACTIONS } from "./iam";
 import { reviewBackupVaultName } from "./review-backup";
 import type { ProviderAccessPoints } from "./tasks";
 
@@ -63,12 +58,7 @@ export function createStorage(
       new iam.PolicyStatement({ actions, resources: [resource] }),
     );
   allowAssetUpdate(
-    [
-      ...BUCKET_READ_ACTIONS,
-      ...BUCKET_UPDATE_ACTIONS,
-      "s3:PutBucketObjectLockConfiguration",
-      BUCKET_LIFECYCLE_ACTION,
-    ],
+    [...BUCKET_ACTIONS, "s3:PutBucketObjectLockConfiguration"],
     bucket.bucketArn,
   );
   allowAssetUpdate(

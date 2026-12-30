@@ -979,18 +979,9 @@ function stateMachine(
   });
 }
 
-function jsonataTask(
-  scope: Construct,
-  id: string,
-  task: Record<string, unknown>,
-): sfn.CustomState {
-  const state = new sfn.CustomState(scope, id, {
-    stateJson: { Type: "Task", QueryLanguage: "JSONata", ...task },
-  });
-  // CustomState does not take queryLanguage, so Catch Output is omitted unless set.
-  (state as unknown as { queryLanguage: sfn.QueryLanguage }).queryLanguage =
-    sfn.QueryLanguage.JSONATA;
-  return state;
+// CustomState does not take queryLanguage, so Catch Output is omitted unless set.
+class JsonataState extends sfn.CustomState {
+  protected readonly queryLanguage = sfn.QueryLanguage.JSONATA;
 }
 
 function invokeLambda(
@@ -1001,12 +992,16 @@ function invokeLambda(
   output: string,
   timeoutSeconds: string,
 ): sfn.CustomState {
-  return jsonataTask(scope, id, {
-    Resource: "arn:aws:states:::lambda:invoke",
-    Arguments: { FunctionName: fn.functionArn, Payload: payload },
-    Output: output,
-    TimeoutSeconds: timeoutSeconds,
-    Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
+  return new JsonataState(scope, id, {
+    stateJson: {
+      Type: "Task",
+      QueryLanguage: "JSONata",
+      Resource: "arn:aws:states:::lambda:invoke",
+      Arguments: { FunctionName: fn.functionArn, Payload: payload },
+      Output: output,
+      TimeoutSeconds: timeoutSeconds,
+      Retry: [LAMBDA_CAPACITY_RETRY, LAMBDA_INVOCATION_RETRY],
+    },
   });
 }
 
@@ -1730,6 +1725,7 @@ function stageRetryProbe(
   const probe = invokeLambda(
     scope,
     id,
+    // Share the least-privileged serialized host probe and invocation budget.
     opts.normalizationStatus,
     {
       stage_started_at: lambdaStartedAt(id),
@@ -1881,43 +1877,47 @@ function reportThen(
     : retainResult
       ? '{% $merge([$states.input, {"review_result": $states.result}]) %}'
       : "{% $states.input %}";
-  const report = jsonataTask(scope, id, {
-    Resource: "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
-    Arguments: {
-      QueueUrl: queue.queueUrl,
-      MessageGroupId: "review-status",
-      MessageBody: {
-        version: 1,
-        kind: "workflow",
-        task_token: "{% $states.context.Task.Token %}",
-        deadline: executionDeadline(),
-        event: {
-          execution_deadline: executionDeadline(),
-          execution_arn: "{% $states.context.Execution.Id %}",
-          failed,
-          workflow_failure:
-            "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
-          ...(branchOutcome
-            ? {
-                provider_branch:
-                  '{% {"reviewer_id": $states.input.reviewer_id, "provider": $states.input.provider, "provider_attempt_id": $states.input.provider_attempt_id} %}',
-              }
-            : {}),
-          ...(joinDecision
-            ? {
-                join: {
-                  decision: joinDecision,
-                  results: "{% $states.input.provider_results %}",
-                },
-              }
-            : {}),
+  const report = new JsonataState(scope, id, {
+    stateJson: {
+      Type: "Task",
+      QueryLanguage: "JSONata",
+      Resource: "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      Arguments: {
+        QueueUrl: queue.queueUrl,
+        MessageGroupId: "review-status",
+        MessageBody: {
+          version: 1,
+          kind: "workflow",
+          task_token: "{% $states.context.Task.Token %}",
+          deadline: executionDeadline(),
+          event: {
+            execution_deadline: executionDeadline(),
+            execution_arn: "{% $states.context.Execution.Id %}",
+            failed,
+            workflow_failure:
+              "{% $exists($states.input.workflow_failure) ? $states.input.workflow_failure : null %}",
+            ...(branchOutcome
+              ? {
+                  provider_branch:
+                    '{% {"reviewer_id": $states.input.reviewer_id, "provider": $states.input.provider, "provider_attempt_id": $states.input.provider_attempt_id} %}',
+                }
+              : {}),
+            ...(joinDecision
+              ? {
+                  join: {
+                    decision: joinDecision,
+                    results: "{% $states.input.provider_results %}",
+                  },
+                }
+              : {}),
+          },
         },
       },
+      Output: output,
+      TimeoutSeconds: `{% $max([1, $min([1200, $floor(($toMillis($states.context.Execution.StartTime) + 3600000 - $millis()) / 1000)])]) %}`,
+      // Do not automatically re-enqueue a report after an ambiguous send or
+      // callback failure. Lambda pre-start capacity retries are independent.
     },
-    Output: output,
-    TimeoutSeconds: `{% $max([1, $min([1200, $floor(($toMillis($states.context.Execution.StartTime) + 3600000 - $millis()) / 1000)])]) %}`,
-    // Do not automatically re-enqueue a report after an ambiguous send or
-    // callback failure. Lambda pre-start capacity retries are independent.
   });
   // The queue worker logs reporting errors. Failed invocations are also retained in
   // execution history, but cannot change the underlying review's outcome.
@@ -2000,6 +2000,8 @@ export function ecsTask(
     environment.MAR_ECS_COMPLETION_DEADLINE = `{% $fromMillis($min([$toMillis($states.context.State.EnteredTime) + ${timeoutSeconds * 1000}, $toMillis($states.context.Execution.StartTime) + 3600000])) %}`;
   }
   const state: Record<string, unknown> = {
+    Type: "Task",
+    QueryLanguage: "JSONata",
     ...fargateRunTask(cluster, vpc, task, sg, environment),
     TimeoutSeconds: startId
       ? // A redrive can enter the stage late in the original hour. Rounding that
@@ -2022,7 +2024,7 @@ export function ecsTask(
     },
   ];
   if (retryTransient) state.Retry = retries;
-  return jsonataTask(scope, id, state);
+  return new JsonataState(scope, id, { stateJson: state });
 }
 
 function prepareRequest(): string {
