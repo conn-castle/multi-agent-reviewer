@@ -9,11 +9,10 @@ import AccountHome from "./AccountHome";
 import BillingSection, {
   readBillingSummary,
   statusBadge,
-  type BillingSectionProps,
 } from "./BillingSection";
 import type { AccountTrial } from "../lib/licensing";
 import type { BillingSummary } from "../lib/stripe-types";
-import { readJSONResponse } from "../lib/client-response";
+import { requestJSON } from "../lib/client-response";
 import {
   useCallback,
   useEffect,
@@ -33,20 +32,10 @@ type DialogState =
 export type InitialAccountState =
   | { workspace: Workspace; trial: AccountTrial; installations: Installation[] }
   | { error: string };
-async function request(path = "", value?: unknown) {
-  const response = await fetch(`/api/account${path}`, {
-    ...(value === undefined
-      ? {}
-      : {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(value),
-        }),
-    cache: "no-store",
-    signal: AbortSignal.timeout(30_000),
-  });
-  return readJSONResponse(
-    response,
+function request(path = "", value?: unknown) {
+  return requestJSON(
+    `/api/account${path}`,
+    value,
     "The account request could not be confirmed. Refresh the saved account before trying again.",
     (value) =>
       path === "/license"
@@ -67,9 +56,6 @@ function message(error: unknown) {
   return error instanceof Error && error.name !== "TimeoutError"
     ? error.message
     : "We couldn't confirm the change. Refresh the saved account before retrying.";
-}
-function renderBillingContent(props: BillingSectionProps) {
-  return <BillingSection {...props} />;
 }
 export default function AccountWorkspace({
   name,
@@ -614,15 +600,15 @@ export default function AccountWorkspace({
                   </p>
                 </div>
               </div>
-              {renderBillingContent({
-                accountId: workspace.account.id,
-                accountRevision: workspace.account.revision,
-                selectedAccounts: github,
-                trial,
-                onWorkspaceChanged: () => refresh({ silent: true }),
-                initialBilling: currentBilling,
-                onBillingChanged: setBillingSummary,
-              })}
+              <BillingSection
+                accountId={workspace.account.id}
+                accountRevision={workspace.account.revision}
+                selectedAccounts={github}
+                trial={trial}
+                onWorkspaceChanged={() => refresh({ silent: true })}
+                initialBilling={currentBilling}
+                onBillingChanged={setBillingSummary}
+              />
             </>
           )}
           {view === "installations" && (

@@ -119,7 +119,7 @@ export function captureBuildInputs(root) {
   return {controls,roots,exclusions,records,stage_bind_inputs,native_inventory_sha256:hash(readFileSync(join(root,"internal/install/native-tools.json"))),inputs_sha256:hash(JSON.stringify({controls,records,stage_bind_inputs}))};
 }
 
-export function main(root=resolve(import.meta.dirname,'..')) {
+function main(root=resolve(import.meta.dirname,'..')) {
   const started=performance.now();
   const evidenceDir=join(resolve(process.env.MAR_CI_BUILD_EVIDENCE_ROOT || process.env.RUNNER_TEMP || tmpdir()),'ci-build-evidence');
   const output=join(evidenceDir,'build-inputs.json');
