@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
+	"syscall"
 
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -126,13 +128,48 @@ func ServiceFailure(ctx context.Context, service, operation, key string, err err
 // newServiceFailure builds the allowlisted diagnosis without logging it, for
 // outcomes the caller handles as normal control flow (a conditional conflict).
 func newServiceFailure(service, operation, key string, err error) *storageError {
-	cause := logctx.CauseOf(err)
-	code, request, status := safeServiceToken(cause.ErrorCode), safeServiceToken(cause.ServiceRequestID), cause.HTTPStatus
-	transport := cause.Transport
-	if transport == "" {
-		transport = "service"
+	// err can join several failures, such as a launch and the save of its
+	// outcome. Each field is the first in the whole tree; logctx.CauseOf would
+	// keep only one failure's fields and transport.
+	code, request, transport := "unavailable", "unavailable", "service"
+	status := 0
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		code = safeServiceToken(api.ErrorCode())
 	}
-	causes := cause.ErrorTypes
+	var id interface{ ServiceRequestID() string }
+	if errors.As(err, &id) {
+		request = safeServiceToken(id.ServiceRequestID())
+	}
+	var httpStatus interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpStatus) {
+		status = httpStatus.HTTPStatusCode()
+	}
+	if errors.Is(err, context.Canceled) {
+		transport = "cancelled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		transport = "timeout"
+	}
+	if transport == "service" {
+		var dns *net.DNSError
+		var network net.Error
+		switch {
+		case errors.As(err, &dns):
+			transport = "dns"
+		case errors.Is(err, syscall.ECONNRESET):
+			transport = "connection_reset"
+		case errors.Is(err, syscall.ECONNREFUSED):
+			transport = "connection_refused"
+		case errors.Is(err, syscall.EPIPE):
+			transport = "broken_pipe"
+		case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+			transport = "network_unreachable"
+		case errors.As(err, &network) && network.Timeout():
+			transport = "timeout"
+		}
+	}
+	causes := logctx.CauseTypes(err)
 	message := fmt.Sprintf("%s %s %s failed: code=%s http_status=%d request_id=%s transport=%s cause_types=%s", service, operation, key, code, status, request, transport, strings.Join(causes, ","))
 	return &storageError{message: message, cause: err, causes: causes, diagnostic: ServiceDiagnostic{
 		Service: service, Operation: operation, Code: code, HTTPStatus: status,

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -160,11 +161,10 @@ func (d *delivery) reply(code int, message string) events.LambdaFunctionURLRespo
 		if detail, ok := artifacts.ServiceMessage(d.cause); ok {
 			attrs = append(attrs, "service_failure", detail)
 		}
-		if id := logctx.CauseOf(d.cause).ServiceRequestID; identifier.Safe(id) {
-			attrs = append(attrs, "service_request_id", id)
+		var requestID interface{ ServiceRequestID() string }
+		if errors.As(d.cause, &requestID) && identifier.Safe(requestID.ServiceRequestID()) {
+			attrs = append(attrs, "service_request_id", requestID.ServiceRequestID())
 		}
-		// Status 0, a request that got no response, is logged; logctx.CauseOf
-		// cannot tell it from an absent status.
 		var httpStatus interface{ HTTPStatusCode() int }
 		if errors.As(d.cause, &httpStatus) {
 			attrs = append(attrs, "service_http_status", httpStatus.HTTPStatusCode())
@@ -455,8 +455,11 @@ func safeErrorCode(err error) string {
 		}
 		return "unavailable"
 	}
-	if code := logctx.CauseOf(err).ErrorCode; code != "" {
-		return code
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		if code := logctx.Token(apiErr.ErrorCode()); code != "" {
+			return code
+		}
 	}
 	return "unavailable"
 }
