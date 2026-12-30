@@ -22,8 +22,6 @@ import {
   waitUntil,
 } from "./aws-cli.mjs";
 
-export { awsCLI };
-
 const APP_STACK = "MultiAgentReviewer";
 const DRILL_PREFIX = "mar-restore-drill-";
 const DRILL_TAG_KEY = "mar:restore-drill";

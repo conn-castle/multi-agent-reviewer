@@ -107,23 +107,15 @@ func invocation(mode string) (lambda.Handler, error) {
 			return management.PaidAuthorizationResult{Allowed: allowed}, err
 		}), nil
 	}
-	h, err := load(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	rawConfig, err := awsbody.LoadConfig(context.Background())
+	cfg, err := awsbody.LoadConfig(context.Background())
 	if err != nil {
 		return nil, &startupError{reason: "aws_config_unavailable", message: awsConfigFailure, cause: err}
 	}
-	return logctx.Lambda(maintenance.Wrap(management.Invocation(h), rawConfig, os.Getenv("MAR_LIFECYCLE_TABLE"))), nil
-}
-
-func load(ctx context.Context) (management.Handler, error) {
-	cfg, err := awsbody.LoadConfig(ctx)
+	h, err := newHandler(cfg, os.Getenv)
 	if err != nil {
-		return management.Handler{}, &startupError{reason: "aws_config_unavailable", message: awsConfigFailure, cause: err}
+		return nil, err
 	}
-	return newHandler(cfg, os.Getenv)
+	return logctx.Lambda(maintenance.Wrap(management.Invocation(h), cfg, os.Getenv("MAR_LIFECYCLE_TABLE"))), nil
 }
 
 func newHandler(cfg aws.Config, getenv func(string) string) (management.Handler, error) {

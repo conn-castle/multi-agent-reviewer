@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 )
 
@@ -34,7 +35,7 @@ func RenderAttempt(runID, headCommit string, a findings.Attribution, review find
 	if findings.ContainsReservedText(review, a) {
 		return ReviewRequest{}, fail("render", "consolidated output contains the publication marker sentinel")
 	}
-	if !validCommit(headCommit) {
+	if !identifier.ValidCommit(headCommit) {
 		return ReviewRequest{}, fail("render", "review commit is invalid")
 	}
 	marker := MarkerLine(runID)

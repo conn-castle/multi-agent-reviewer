@@ -29,8 +29,6 @@ import (
 	"github.com/aws/smithy-go/middleware"
 )
 
-const TableName = "MultiAgentReviewerLifecycle"
-
 type scopeKey struct{}
 type parentKey struct{}
 
@@ -42,7 +40,6 @@ type scope struct {
 	mu         sync.Mutex
 	registered bool
 	id         string
-	store      Store
 
 	notBefore           int64
 	cleanupRegistration bool
@@ -85,7 +82,7 @@ func wrap(handler any, cfg aws.Config, table string, eager, useDeadline bool) la
 		if _, e := rand.Read(attempt[:]); e != nil {
 			return nil, fmt.Errorf("Lambda writer attempt identity unavailable: %w", e)
 		}
-		sc := &scope{id: invocation.AwsRequestID + "-" + hex.EncodeToString(attempt[:]), store: store}
+		sc := &scope{id: invocation.AwsRequestID + "-" + hex.EncodeToString(attempt[:])}
 		if deadline, ok := ctx.Deadline(); ok {
 			now := time.Now()
 			lease := deadline.Add(2 * time.Minute)
@@ -416,17 +413,6 @@ func (s Store) VerifyParent(ctx context.Context, parent string) error {
 		return refusal("native execution launch was authoritatively rejected")
 	}
 	return nil
-}
-func (s Store) Invoke(ctx context.Context, id string, fn func(context.Context) error) error {
-	if s.Table == "" {
-		return fn(ctx)
-	}
-	if e := s.Register(ctx, LambdaWriter(id, time.Now()), true); e != nil {
-		return e
-	}
-	e := fn(ctx)
-	finish := s.Finish(context.WithoutCancel(ctx), id)
-	return errors.Join(e, finish)
 }
 
 type invokeHandler func(context.Context, []byte) ([]byte, error)

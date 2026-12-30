@@ -18,7 +18,7 @@ func agentSettingsRows(effective, defaults reviewsettings.Settings, override rev
 	} {
 		fields := override.ExplicitAgentSelection(strings.TrimPrefix(stage.id, "_"))
 
-		rows = append(rows, settingsRow{ID: stage.id, Name: stage.name, StageAgent: true, Provider: stage.selected.Agent, DefaultProvider: stage.defaults.Agent, AgentChoices: reviewsettings.Providers, Model: stage.selected.Model, Reasoning: stage.selected.Reasoning, DefaultModel: stage.defaults.Model, DefaultReasoning: stage.defaults.Reasoning, HasDefault: true, Repository: repository, Inherited: fields.Empty()})
+		rows = append(rows, settingsRow{ID: stage.id, Name: stage.name, StageAgent: true, Provider: stage.selected.Agent, DefaultProvider: stage.defaults.Agent, AgentChoices: reviewsettings.Providers, Model: stage.selected.Model, Reasoning: stage.selected.Reasoning, DefaultModel: stage.defaults.Model, DefaultReasoning: stage.defaults.Reasoning, Repository: repository, Inherited: fields.Empty()})
 	}
 	return rows
 }

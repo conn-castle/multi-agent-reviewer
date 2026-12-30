@@ -542,6 +542,7 @@ func TestDecodeAdmissionV2RejectsInvalidCheckpointAndDecision(t *testing.T) {
 	}{
 		{"zero checkpoint ordinal", "", "admission record checkpoint is invalid", 2, map[string]any{"ordinal": 0, "head": head, "base": base}},
 		{"non-hex checkpoint head", "", "admission record checkpoint is invalid", 2, map[string]any{"ordinal": 1, "head": strings.Repeat("x", 40), "base": base}},
+		{"uppercase checkpoint head", "", "admission record checkpoint is invalid", 2, map[string]any{"ordinal": 1, "head": strings.Repeat("A", 40), "base": base}},
 		{"missing checkpoint base", "", "admission record checkpoint is invalid", 2, map[string]any{"ordinal": 1, "head": head}},
 		{"unknown checkpoint member", "", "admission record is invalid", 2, map[string]any{"ordinal": 1, "head": head, "base": base, "extra": true}},
 		{"scalar checkpoint", "", "admission record is invalid", 2, 1},

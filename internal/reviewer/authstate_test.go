@@ -79,7 +79,7 @@ func TestProjectCredentialsExcludesContamination(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "auth.json"), []byte(`{"auth_mode":"chatgpt"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ProjectCredentials(Codex, src, dst, true); err != nil {
+	if err := projectCredentials(Codex, src, dst, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dst, "auth.json")); err != nil {
@@ -115,7 +115,7 @@ func TestCredentialImportUsesOnlyCompletedCredentialFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runtimeAuth, "sessions.json"), []byte("session-history"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ProjectCredentials(Codex, runtimeAuth, durable, true); err != nil {
+	if err := projectCredentials(Codex, runtimeAuth, durable, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(filepath.Join(durable, "auth.json"))
@@ -150,7 +150,7 @@ func TestCredentialImportRejectsSymlinkAndEmpty(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(runtimeAuth, "auth.json")); err != nil {
 		t.Fatal(err)
 	}
-	err := ProjectCredentials(Codex, runtimeAuth, durable, true)
+	err := projectCredentials(Codex, runtimeAuth, durable, true, nil)
 	if err == nil || !strings.Contains(err.Error(), "unexpected file link") {
 		t.Fatalf("symlink credential err=%v", err)
 	}
@@ -161,7 +161,7 @@ func TestCredentialImportRejectsSymlinkAndEmpty(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runtimeAuth, "auth.json"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err = ProjectCredentials(Codex, runtimeAuth, durable, true)
+	err = projectCredentials(Codex, runtimeAuth, durable, true, nil)
 	if err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("empty credential err=%v", err)
 	}

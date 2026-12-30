@@ -120,7 +120,7 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 			if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 || entries[0].Name() != "auth.json" {
 				t.Fatal("native non-auth state was published")
 			}
-			nextHome, nextAuth, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(root, "next"), Credential: cred}).InvocationRuntime(Codex)
+			nextHome, nextAuth, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(root, "next"), Credential: cred}).IsolatedInvocationRuntime(Codex)
 			if err != nil {
 				t.Fatal(err)
 			}

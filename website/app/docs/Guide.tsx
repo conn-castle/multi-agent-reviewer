@@ -39,6 +39,24 @@ export default function Guide({
       ? documentationLinks[currentIndex + 1]
       : null;
 
+  const pageLinks = documentationLinks.map(([href, label]) => (
+    <a key={href} href={href} aria-current={href === path ? "page" : undefined}>
+      {label}
+    </a>
+  ));
+  const sectionLinks = sections && sections.length > 0 && (
+    <>
+      <p className="docs-toc-heading">On this page</p>
+      <ul>
+        {sections.map((section) => (
+          <li key={section.id}>
+            <a href={`#${section.id}`}>{section.label}</a>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+
   return (
     <div className={`docs-layout${sections?.length ? " has-toc" : ""}`}>
       <details className="docs-mobile-nav">
@@ -46,42 +64,17 @@ export default function Guide({
           <span className="docs-mobile-nav-eyebrow">Docs</span>
           <strong>{currentLabel}</strong>
         </summary>
-        <nav aria-label="Documentation pages">
-          {documentationLinks.map(([href, label]) => (
-            <a
-              key={href}
-              href={href}
-              aria-current={href === path ? "page" : undefined}
-            >
-              {label}
-            </a>
-          ))}
-        </nav>
+        <nav aria-label="Documentation pages">{pageLinks}</nav>
       </details>
       <nav className="docs-navigation" aria-label="Documentation">
-        {documentationLinks.map(([href, label]) => (
-          <a
-            key={href}
-            href={href}
-            aria-current={href === path ? "page" : undefined}
-          >
-            {label}
-          </a>
-        ))}
+        {pageLinks}
       </nav>
       <article className="docs-article" aria-labelledby="docs-title">
         <h1 id="docs-title">{title}</h1>
         <p className="docs-intro">{description}</p>
-        {sections && sections.length > 0 && (
+        {sectionLinks && (
           <nav className="docs-toc-inline" aria-label="On this page">
-            <p className="docs-toc-heading">On this page</p>
-            <ul>
-              {sections.map((section) => (
-                <li key={section.id}>
-                  <a href={`#${section.id}`}>{section.label}</a>
-                </li>
-              ))}
-            </ul>
+            {sectionLinks}
           </nav>
         )}
         {children}
@@ -104,16 +97,9 @@ export default function Guide({
           </nav>
         )}
       </article>
-      {sections && sections.length > 0 && (
+      {sectionLinks && (
         <aside className="docs-toc-rail" aria-label="On this page">
-          <p className="docs-toc-heading">On this page</p>
-          <ul>
-            {sections.map((section) => (
-              <li key={section.id}>
-                <a href={`#${section.id}`}>{section.label}</a>
-              </li>
-            ))}
-          </ul>
+          {sectionLinks}
         </aside>
       )}
     </div>

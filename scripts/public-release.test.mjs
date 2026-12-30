@@ -90,8 +90,11 @@ test('canonical infrastructure has observed immutable repository subject and onl
       Description: 'Existing installation-distribution Downloads bucket; never replace or clear.',
     },
   });
+  // Index is the CloudFormation logical ID; never derive it from targets, since
+  // renaming a deployed Repository<i> replaces a retained production repository.
   // Releases up to the last image Lambdas still pull the last three.
-  const repositories = [...targets, 'webhook', 'review-status', 'management'];
+  const repositories = ['trusted', 'codex', 'claude', 'antigravity', 'grok', 'muse', 'webhook', 'review-status', 'management'];
+  assert.ok(targets.every(t => repositories.includes(t)));
   // A new resource or attached policy expands the reviewed publisher boundary.
   assert.deepEqual(Object.fromEntries(Object.entries(template.Resources).map(([name, resource]) => [name, resource.Type])), {
     ...Object.fromEntries(repositories.map((_, i) => [`Repository${i}`, 'AWS::ECR::PublicRepository'])),
@@ -104,10 +107,12 @@ test('canonical infrastructure has observed immutable repository subject and onl
     ArtifactDistribution: 'AWS::CloudFront::Distribution',
     ArtifactBucketPolicy: 'AWS::S3::BucketPolicy',
   });
-  const repos = Object.values(template.Resources).filter(r => r.Type === 'AWS::ECR::PublicRepository');
-  assert.deepEqual(repos.map(r => r.Properties.RepositoryName), repositories.map(t => `mar/${t}`));
-  assert.ok(repos.every(r => r.DeletionPolicy === 'Retain' && r.UpdateReplacePolicy === 'Retain'));
+  repositories.forEach((t, i) => assert.deepEqual(template.Resources[`Repository${i}`], {
+    Type: 'AWS::ECR::PublicRepository', DeletionPolicy: 'Retain', UpdateReplacePolicy: 'Retain',
+    Properties: { RepositoryName: `mar/${t}` },
+  }));
   const role = template.Resources.PublisherRole.Properties, trust = role.AssumeRolePolicyDocument.Statement[0];
+  assert.equal(role.RoleName, 'MarECRPublicPublisher');
   assert.equal(role.MaxSessionDuration, 3600);
   assert.equal(role.AssumeRolePolicyDocument.Statement.length, 1);
   assert.equal(trust.Effect, 'Allow');

@@ -20,7 +20,6 @@ import (
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
-	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	marfailure "github.com/conn-castle/multi-agent-reviewer/internal/failure"
@@ -1025,7 +1024,10 @@ func (r Reconciler) probe(ctx context.Context, e Event, at time.Time) manifests.
 	})
 	p.LatencyMS = max(0, time.Since(started).Milliseconds())
 	if err != nil {
-		p.ErrorCode, p.HTTPStatus, p.RequestID = apiMetadata(err)
+		cause := logctx.CauseOf(err)
+		p.ErrorCode = diagnosticOrUnavailable(cause.ErrorCode, 128)
+		p.HTTPStatus = cause.HTTPStatus
+		p.RequestID = diagnosticOrUnavailable(cause.ServiceRequestID, 128)
 		if p.ErrorCode == "ImageNotFoundException" {
 			p.Status = "not_found"
 		}
@@ -1160,19 +1162,10 @@ func sameFailures(got, want []manifests.ProviderLaunchFailure) bool {
 }
 
 func readExisting(ctx context.Context, store artifacts.Store, bucket, key string, limit int64) ([]byte, bool, error) {
-	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
-	if !probed {
+	if _, ok := store.(artifacts.ExistenceProber); !ok {
 		return nil, false, fmt.Errorf("artifact store does not support canonical existence checks")
 	}
-	if err != nil || !found {
-		return nil, false, err
-	}
-	var buf bytes.Buffer
-	_, _, err = store.GetExact(ctx, bucket, key, &buf, limit)
-	if err == nil {
-		return buf.Bytes(), true, nil
-	}
-	return nil, false, err
+	return artifacts.ReadOptional(ctx, store, bucket, key, limit)
 }
 
 // putCanonical commits the orchestration provider manifest, accepting an
@@ -1209,24 +1202,6 @@ func selection(run prepare.Manifest, provider string) (string, string, error) {
 	}
 	s := reviewsettings.DefaultReviewer(provider).Selection
 	return s.Model, s.Reasoning, nil
-}
-
-func apiMetadata(err error) (string, int, string) {
-	code, request := "unavailable", "unavailable"
-	status := 0
-	var api smithy.APIError
-	if errors.As(err, &api) && safe(api.ErrorCode(), 128) {
-		code = api.ErrorCode()
-	}
-	var id interface{ ServiceRequestID() string }
-	if errors.As(err, &id) && safe(id.ServiceRequestID(), 128) {
-		request = id.ServiceRequestID()
-	}
-	var http interface{ HTTPStatusCode() int }
-	if errors.As(err, &http) {
-		status = http.HTTPStatusCode()
-	}
-	return code, status, request
 }
 
 func safe(value string, limit int) bool {

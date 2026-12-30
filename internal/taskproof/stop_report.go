@@ -2,7 +2,6 @@
 package taskproof
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -44,12 +43,15 @@ type StopReport struct {
 
 // Confirm requires a retained stop report with a valid stop code for this task.
 func Confirm(ctx context.Context, store artifacts.Store, bucket, cluster, task, group string) error {
-	body, err := readStopProof(ctx, store, bucket, ReportKey(task))
+	body, found, err := artifacts.ReadOptional(ctx, store, bucket, ReportKey(task), MaxStopReportBytes)
 	if err != nil {
 		return err
 	}
-	if body == nil {
+	if !found {
 		return errors.New("retained ECS STOPPED evidence missing")
+	}
+	if len(body) == 0 {
+		return errors.New("retained ECS STOPPED evidence empty")
 	}
 	report, err := DecodeStopReport(body, cluster, task, group)
 	if err != nil {
@@ -59,25 +61,6 @@ func Confirm(ctx context.Context, store artifacts.Store, bucket, cluster, task, 
 		return errors.New("retained ECS stop report lacks a valid stop code")
 	}
 	return nil
-}
-
-func readStopProof(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, error) {
-	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
-	if err != nil || probed && !found {
-		return nil, err
-	}
-	var body bytes.Buffer
-	_, _, err = store.GetExact(ctx, bucket, key, &body, MaxStopReportBytes)
-	if !probed && artifacts.IsNotFound(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if body.Len() == 0 {
-		return nil, errors.New("retained ECS STOPPED evidence empty")
-	}
-	return body.Bytes(), nil
 }
 
 func ReportKey(task string) string {

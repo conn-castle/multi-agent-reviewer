@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
@@ -92,7 +93,11 @@ func writePreparedImage(ctx context.Context, image v1.Image, want, tag string, d
 
 // prepareTargets prepares every release image in the private repository. First
 // installation and updates use this same loop.
-func prepareTargets(ctx context.Context, b Bundle, repository string, source func() (authn.Authenticator, error), destination authn.Authenticator, progress func(string) error) error {
+func prepareTargets(ctx context.Context, cfg aws.Config, b Bundle, repository string, destination authn.Authenticator, progress func(string) error) error {
+	// Images already in the destination need no public access.
+	source := sync.OnceValues(func() (authn.Authenticator, error) {
+		return PublicECRAuthenticator(ctx, cfg)
+	})
 	for _, target := range Targets {
 		if err := prepareImage(ctx, b, target, repository, source, destination, progress); err != nil {
 			return prefixed(target, preparationFailure(err))
@@ -120,16 +125,7 @@ func PrepareImages(ctx context.Context, cfg aws.Config, b Bundle, repository str
 	if err != nil {
 		return preparationFailure(err)
 	}
-	var sourceAuth authn.Authenticator
-	return prepareTargets(ctx, b, repository, func() (authn.Authenticator, error) {
-		if sourceAuth == nil {
-			var e error
-			if sourceAuth, e = PublicECRAuthenticator(ctx, cfg); e != nil {
-				return nil, e
-			}
-		}
-		return sourceAuth, nil
-	}, destination, progress)
+	return prepareTargets(ctx, cfg, b, repository, destination, progress)
 }
 
 // NativeFailureCode is safe diagnostic metadata; it never contains URLs,

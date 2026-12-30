@@ -9,6 +9,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 )
 
 type resolvedPR struct {
@@ -71,7 +72,7 @@ func resolvePullRequest(ctx context.Context, hub githubcli.Client, owner, name s
 	head, _ := pull["head"].(map[string]any)
 	baseSHA := lowerHex(jsonString(base["sha"]))
 	headSHA := lowerHex(jsonString(head["sha"]))
-	if !validCommit(baseSHA) || !validCommit(headSHA) || baseSHA == headSHA {
+	if !identifier.ValidCommit(baseSHA) || !identifier.ValidCommit(headSHA) || baseSHA == headSHA {
 		return resolvedPR{}, invalidPull("pull request does not have exact distinct base and head commits")
 	}
 	id, ok := asInt64(repo["id"])

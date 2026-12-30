@@ -564,7 +564,7 @@ func TestLoginFlowCreationIsBoundedPerClient(t *testing.T) {
 	}
 }
 
-func TestPublicOwnerLookupSeparatesOrganizationFromAdministrator(t *testing.T) {
+func TestPublicAdministratorLookupRejectsOrganizations(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -578,18 +578,16 @@ func TestPublicOwnerLookupSeparatesOrganizationFromAdministrator(t *testing.T) {
 	}))
 	defer server.Close()
 	g := GitHub{HTTP: server.Client(), APIURL: server.URL}
-	if owner, err := g.LookupAccount(context.Background(), "example-org", "Organization"); err != nil || owner.ID != 42 {
-		t.Fatalf("organization lookup: %+v %v", owner, err)
-	}
-	if _, err := g.Lookup(context.Background(), "example-org"); err == nil {
-		t.Fatal("organization accepted as an administrator")
+	_, err := g.Lookup(context.Background(), "example-org")
+	if gh, ok := errors.AsType[*GitHubError](err); !ok || gh.Reason != "account_not_user" {
+		t.Fatalf("organization accepted as an administrator: %v", err)
 	}
 	for _, name := range []string{"../example-org", "example-org?x=1", "https://github.com/example-org"} {
-		if _, err := g.LookupAccount(context.Background(), name, "Organization"); err == nil {
+		if _, err := g.Lookup(context.Background(), name); err == nil {
 			t.Fatalf("invalid lookup accepted: %q", name)
 		}
 	}
-	if calls != 2 {
+	if calls != 1 {
 		t.Fatalf("invalid inputs reached GitHub: %d calls", calls)
 	}
 }

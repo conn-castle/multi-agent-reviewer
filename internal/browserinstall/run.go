@@ -539,11 +539,11 @@ func Run(ctx context.Context, opts Options) (result error) {
 	connection := management.LicenseConnection{Store: management.DynamoStore{API: dynamodb.NewFromConfig(cfg), Table: table}, Parameters: p, Client: licensing.NewClient(), SignSetup: func(ctx context.Context, binding string) (map[string]string, error) {
 		return setupAWSIdentity(ctx, cfg, binding)
 	}}
-	proof, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/license/setup-link/" + opts.Installation), WithDecryption: aws.Bool(true)})
-	if err != nil || proof == nil || proof.Parameter == nil || proof.Parameter.Type != ssmtypes.ParameterTypeSecureString || len(aws.ToString(proof.Parameter.Value)) != 43 {
+	proof, err := connectionProof(ctx, p, opts.Installation, false)
+	if err != nil {
 		return failure.Wrap("private initial account-link authorization is unavailable", err)
 	}
-	if err := connection.ConnectSetup(ctx, opts.Installation, opts.ReleaseID, aws.ToString(proof.Parameter.Value), "AWS account "+opts.Account); err != nil {
+	if err := connection.ConnectSetup(ctx, opts.Installation, opts.ReleaseID, proof, "AWS account "+opts.Account); err != nil {
 		return err
 	}
 	if err := reportLifecycle(ctx, cfg, p, &connection); err != nil {
@@ -669,7 +669,7 @@ func saveBootstrapResult(ctx context.Context, p management.Parameters, requestID
 // Direct worker fallback uses the same vendor-authenticated boundary as the
 // short preflight. It never sleeps or calls unauthenticated GitHub.
 func installationAdministrator(ctx context.Context, p management.Parameters, cfg aws.Config, opts Options) (management.User, error) {
-	proof, err := prepareConnectionProof(ctx, p, opts.Installation)
+	proof, err := connectionProof(ctx, p, opts.Installation, true)
 	if err != nil {
 		return management.User{}, err
 	}
@@ -723,12 +723,12 @@ func writeAttempt(ctx context.Context, p management.Parameters, next githubonboa
 	} else if !errors.Is(err, management.ErrMissing) {
 		return err
 	}
-	return githubonboarding.WriteSetup(ctx, p, "attempt", next, err == nil)
+	return githubonboarding.WriteSetup(ctx, p, "attempt", next, false)
 }
 
 // Only the trusted preflight/installer can read this write-once secret. Public
 // setup/control and progress roles never receive it or permission to read it.
-func prepareConnectionProof(ctx context.Context, p management.Parameters, installation string) (string, error) {
+func connectionProof(ctx context.Context, p management.Parameters, installation string, createIfMissing bool) (string, error) {
 	name := "/multi-agent-reviewer/license/setup-link/" + installation
 	read := func() (string, error) {
 		out, err := p.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name), WithDecryption: aws.Bool(true)})
@@ -740,8 +740,8 @@ func prepareConnectionProof(ctx context.Context, p management.Parameters, instal
 		}
 		return aws.ToString(out.Parameter.Value), nil
 	}
-	if proof, err := read(); err == nil {
-		return proof, nil
+	if proof, err := read(); err == nil || !createIfMissing {
+		return proof, err
 	} else {
 		var missing *ssmtypes.ParameterNotFound
 		if !errors.As(err, &missing) {

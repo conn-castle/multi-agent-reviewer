@@ -8,7 +8,7 @@ import {
   type FormEvent,
 } from "react";
 import type { GitHubAccount } from "../lib/account";
-import { readJSONResponse } from "../lib/client-response";
+import { requestJSON } from "../lib/client-response";
 import type { AccountTrial } from "../lib/licensing";
 import type {
   BillingSummary,
@@ -17,7 +17,7 @@ import type {
   SeatAddResult,
 } from "../lib/stripe-types";
 
-export type BillingSectionProps = {
+type BillingSectionProps = {
   accountId: string;
   accountRevision: number;
   selectedAccounts: GitHubAccount[];
@@ -85,27 +85,17 @@ function errorMessage(error: unknown): string {
     : "Billing status could not be confirmed. Refresh and try again.";
 }
 
-async function fetchBillingJSON<T>(
+function fetchBillingJSON<T>(
   path: string,
   body?: Record<string, unknown>,
   valid: (value: Record<string, unknown>) => boolean = () => true,
 ): Promise<T> {
-  const response = await fetch(`/api/account/billing${path}`, {
-    ...(body === undefined
-      ? { method: "GET" }
-      : {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        }),
-    cache: "no-store",
-    signal: AbortSignal.timeout(30_000),
-  });
-  return (await readJSONResponse(
-    response,
+  return requestJSON(
+    `/api/account/billing${path}`,
+    body,
     "The billing request could not be confirmed. Refresh your billing status before retrying.",
     valid,
-  )) as T;
+  );
 }
 
 const isSummary = (value: Record<string, unknown>) =>

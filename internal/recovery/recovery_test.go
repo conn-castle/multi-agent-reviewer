@@ -1716,3 +1716,19 @@ func TestLicenseBlockedOfferHandleAndReusePreservation(t *testing.T) {
 		}
 	}
 }
+
+type deletedAfterProbe struct{ memory }
+
+func (*deletedAfterProbe) ExactObjectExists(context.Context, string, string) (bool, error) {
+	return true, nil
+}
+
+func TestReadsOfRecordDeletedAfterProbe(t *testing.T) {
+	store := &deletedAfterProbe{}
+	if h, err := (Controller{Store: store, Bucket: bucket}).readAdmission(t.Context(), runID); h != nil || err != nil {
+		t.Fatalf("admission=%v err=%v", h, err)
+	}
+	if block, err := loadLicenseBlockEvidence(t.Context(), store, bucket, runID, 0); block != nil || !artifacts.IsNotFound(err) {
+		t.Fatalf("license block=%v err=%v", block, err)
+	}
+}

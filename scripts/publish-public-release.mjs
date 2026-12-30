@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { dockerfileInstructions } from './dockerfile-instructions.mjs';
 import { targets, validPublicAlias } from './package-release.mjs';
 import { validateArtifactDestination, stackName, vendorAccount } from './publish-public-artifacts.mjs';
 
@@ -33,7 +34,7 @@ function aws(args, receipt) {
 }
 // Read-only qualification under the actual OIDC role, before any image build or
 // push. Keep raw CLI observations, including empty inventories, for review.
-export function recordPublisherInventory(env = process.env) {
+function recordPublisherInventory(env = process.env) {
   const account = vendorAccount(env);
   if (!/^refs\/tags\/v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(env.GITHUB_REF ?? '') || !/^[a-f0-9]{40}$/.test(env.GITHUB_SHA ?? '') || !/^\d+$/.test(env.GITHUB_RUN_ID ?? '') || !/^\d+$/.test(env.GITHUB_RUN_ATTEMPT ?? '')) throw new Error('Inventory probe requires the exact tagged workflow revision and run identity');
   const directory = path.join(releaseImagesRoot(env), 'publisher-inventory');
@@ -105,9 +106,7 @@ const stageForTarget = target => ['codex', 'claude', 'antigravity', 'grok', 'mus
 // notices remain inherited by every shipped target, with no clearance ledger.
 export function checkBaseInstructions(text) {
  const stages=new Map();let current;
- const logical=text.replace(/\\\n/g,' ').split('\n');
- for(const raw of logical) {
-  const line=raw.trim();if(!line || line.startsWith('#'))continue;
+ for(const line of dockerfileInstructions(text)) {
   const from=line.match(/^FROM (?:--platform=\S+ )?(\S+) AS (\S+)$/i);
   if(from){current={notice:stages.get(from[1])?.notice??false};stages.set(from[2],current);continue;}
   if(line==='COPY docs/redistribution /usr/share/doc/mar/third-party')current.notice=true;
@@ -117,7 +116,7 @@ export function checkBaseInstructions(text) {
  for(const target of targets)if(!stages.get(stageForTarget(target))?.notice)throw Error('Notice lineage: '+target+' must receive ordinary third-party notices');
 }
 
-export function main(env = process.env) {
+function main(env = process.env) {
   const account = vendorAccount(env);
  checkBaseInstructions(fs.readFileSync("docker/Dockerfile","utf8"));
   const alias = env.MAR_ECR_PUBLIC_ALIAS, tag = env.TAG, revision = env.GITHUB_SHA;

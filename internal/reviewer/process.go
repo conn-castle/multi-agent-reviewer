@@ -254,8 +254,10 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		signalled = true
 		return syscall.Kill(pid, sig)
 	}
-	attachProcessGroupCancel(cmd, diagnostics, func(pid int) error {
-		return stop(-pid, syscall.SIGTERM, logctx.StopReason(ctx))
+	AttachProcessGroupCancel(cmd, func(pid int, sig syscall.Signal) error {
+		err := stop(-pid, sig, logctx.StopReason(ctx))
+		signalDiagnostic(diagnostics, pid, sig, err)
+		return err
 	})
 
 	finishFiles := capture.followDiagnostics(spec.DiagnosticSources)
@@ -376,7 +378,9 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	return result, &Error{Classification: NativeFailed, Phase: "process", Message: "MAR lost track of the provider's tool before it finished", Cause: waitErr}
 }
 
-func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics, terminate func(int) error) {
+// AttachProcessGroupCancel calls signal once for SIGTERM and, if the group
+// survives the grace period, once for SIGKILL. pid is the group leader's PID.
+func AttachProcessGroupCancel(cmd *exec.Cmd, signal func(pid int, sig syscall.Signal) error) {
 	var once sync.Once
 	var cancelErr error
 	cmd.Cancel = func() error {
@@ -385,8 +389,7 @@ func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics, te
 		}
 		pid := cmd.Process.Pid
 		once.Do(func() {
-			cancelErr = terminate(pid)
-			signalDiagnostic(diagnostics, pid, syscall.SIGTERM, cancelErr)
+			cancelErr = signal(pid, syscall.SIGTERM)
 			if errors.Is(cancelErr, syscall.ESRCH) {
 				cancelErr = nil
 				return
@@ -402,9 +405,7 @@ func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics, te
 						return
 					}
 				case <-deadline.C:
-					err := syscall.Kill(-pid, syscall.SIGKILL)
-					signalDiagnostic(diagnostics, pid, syscall.SIGKILL, err)
-					if err != nil && !errors.Is(err, syscall.ESRCH) && cancelErr == nil {
+					if err := signal(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) && cancelErr == nil {
 						cancelErr = err
 					}
 					return
