@@ -215,10 +215,12 @@ test("reports an unreadable images file by reason without the path", t => {
 });
 
 test("release targets are the stack's image targets", () => {
-  const stack = fs.readFileSync(fileURLToPath(new URL("../infrastructure/lib/stack.ts", import.meta.url)), "utf8");
-  const declared = /export const IMAGE_TARGETS = \[([^\]]*)\]/.exec(stack);
-  assert.ok(declared, "IMAGE_TARGETS declaration not found in infrastructure/lib/stack.ts");
-  assert.deepEqual(targets, [...declared[1].matchAll(/"([^"]+)"/g)].map(match => match[1]));
+  const stack = spawnSync(process.execPath, [
+    "-r", "ts-node/register/transpile-only", "-p", 'JSON.stringify(require("./lib/stack").IMAGE_TARGETS)',
+  ], { cwd: new URL("../infrastructure/", import.meta.url), encoding: "utf8",
+    env: { ...process.env, TS_NODE_PREFER_TS_EXTS: "true" } });
+  assert.equal(stack.status, 0, stack.stderr);
+  assert.deepEqual(targets, JSON.parse(stack.stdout));
 });
 
 // The real packaging path: CDK synthesis and browser release
