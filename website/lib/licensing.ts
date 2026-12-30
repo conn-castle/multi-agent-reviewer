@@ -9,13 +9,7 @@ import type { SetupConnection } from "./installation-connection.ts";
 import { isInstallationSelection } from "./installation-selection.ts";
 import { licenseFailureDetails } from "./license-errors.ts";
 import type { InstallationRelease } from "./installation-downloads.ts";
-import {
-  LicenseStore,
-  change,
-  conflict,
-  type Lease,
-  type Saved,
-} from "./license-store.ts";
+import { LicenseStore, change, conflict, type Saved } from "./license-store.ts";
 
 const licenseScopes = ["license:read", "license:trial-start"];
 export const scopes = [...licenseScopes, "installation:write"];

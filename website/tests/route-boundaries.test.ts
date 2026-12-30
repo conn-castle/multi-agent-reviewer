@@ -1,21 +1,17 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import "next/dist/server/node-environment-baseline.js";
 import { unstable_doesMiddlewareMatch as matches } from "next/experimental/testing/server.js";
 import { SSMClient } from "@aws-sdk/client-ssm";
+import { bundleModule } from "./bundle-fixture.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { build } from "esbuild";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as analytics from "../lib/marketing-analytics.ts";
 import { NextRequest } from "next/server.js";
 
-const require = createRequire(import.meta.url);
 // realClerk loads the installed Clerk SDK (as an external module) instead of
 // the fixture, so its middleware and request contract run for real.
 // decision is the proxy's forwarded authentication decision for the request
@@ -26,87 +22,34 @@ async function boundary(
   realClerk = false,
   decision = owner === undefined ? undefined : "ready",
 ) {
-  const directory = mkdtempSync(join(tmpdir(), "website-boundary-"));
-  const outfile = join(directory, "boundary.mjs");
-  try {
-    await build({
-      entryPoints: [fileURLToPath(new URL(`../${entry}`, import.meta.url))],
-      outfile,
-      bundle: true,
-      platform: "node",
-      format: "esm",
-      jsx: "automatic",
-      plugins: [
-        {
-          name: "boundary-dependencies",
-          setup(build) {
-            // Server code loads Clerk with dynamic import(); client components
-            // import it statically and are only client references on the server.
-            // Unready, a server import fails at module init, as Clerk would then
-            // keep an empty secret for the life of the process.
-            build.onResolve(
-              { filter: /^@clerk\/nextjs(?:\/server)?$/ },
-              ({ kind }) =>
-                realClerk
-                  ? undefined
-                  : {
-                      path:
-                        owner === undefined && kind === "dynamic-import"
-                          ? "clerk-unready-server"
-                          : "clerk",
-                      namespace: "fixture",
-                    },
-            );
-            build.onResolve({ filter: /^next\/navigation$/ }, () => ({
-              path: "navigation",
-              namespace: "fixture",
-            }));
-            build.onResolve({ filter: /^next\/headers$/ }, () => ({
-              path: "headers",
-              namespace: "fixture",
-            }));
-            build.onResolve(
-              { filter: /\/(?:account-store|licensing-aws)$/ },
-              () => ({ path: "storage", namespace: "fixture" }),
-            );
-            build.onResolve({ filter: /\.css$/ }, () => ({
-              path: "css",
-              namespace: "fixture",
-            }));
-            build.onLoad(
-              { filter: /.*/, namespace: "fixture" },
-              ({ path }) => ({
-                contents:
-                  path === "clerk-unready-server"
-                    ? 'throw new Error("Clerk server SDK imported before its secret loaded")'
-                    : path === "clerk" && owner !== undefined
-                      ? `export function ClerkProvider({children}){return children}; export async function auth(){return {userId:${JSON.stringify(owner)}}}; export async function clerkClient(){return globalThis.__clerkClientMock ?? {users:{deleteUser:async()=>{}}}}; export function Show(){return null}; export function SignOutButton(){return null}`
-                      : path === "storage" && owner !== undefined
-                        ? `export function accountStore(){return globalThis.__accountStoreMock ?? {limitLookup:async()=>{}}}; export async function licensing(){throw new Error("Unexpected licensing lookup")}`
-                        : path === "clerk"
-                          ? 'export function ClerkProvider(){throw new Error("Unready Clerk provider rendered")}; export function Show(){throw new Error("Unready Clerk UI rendered")}; export function SignOutButton(){throw new Error("Unready account rendered")}; export async function auth(){throw new Error("Unready authentication invoked")}; export async function clerkClient(){throw new Error("Unready clerkClient invoked")}; export async function currentUser(){throw new Error("Unready user lookup")}; export function clerkMiddleware(){throw new Error("Unready Clerk middleware invoked")}'
-                          : path === "headers"
-                            ? `export async function headers(){return new Headers(${JSON.stringify(decision ? { "x-mar-authentication": decision } : {})})}`
-                            : path === "navigation"
-                              ? 'export function usePathname(){return "/"}; export function redirect(){throw new Error("Unexpected redirect")}'
-                              : path === "storage"
-                                ? 'export function accountStore(){throw new Error("Unexpected account storage write")}; export async function licensing(){throw new Error("Unexpected licensing lookup")}; export async function downloadRenewals(){throw new Error("Unexpected renewal lookup")}'
-                                : "",
-                loader: "js",
-              }),
-            );
-            build.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
-              path: require.resolve(path),
-              external: true,
-            }));
-          },
-        },
-      ],
-    });
-    return await import(pathToFileURL(outfile).href);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  return bundleModule(entry, [
+    // Server imports are dynamic. Static client references must still load when unready.
+    [
+      realClerk ? null : /^@clerk\/nextjs(?:\/server)?$/,
+      (kind) => {
+        if (owner !== undefined)
+          return `export function ClerkProvider({children}){return children}; export async function auth(){return {userId:${JSON.stringify(owner)}}}; export async function clerkClient(){return globalThis.__clerkClientMock ?? {users:{deleteUser:async()=>{}}}}; export function Show(){return null}; export function SignOutButton(){return null}`;
+        return kind === "dynamic-import"
+          ? 'throw new Error("Clerk server SDK imported before its secret loaded")'
+          : 'export function ClerkProvider(){throw new Error("Unready Clerk provider rendered")}; export function Show(){throw new Error("Unready Clerk UI rendered")}; export function SignOutButton(){throw new Error("Unready account rendered")}; export async function auth(){throw new Error("Unready authentication invoked")}; export async function clerkClient(){throw new Error("Unready clerkClient invoked")}; export async function currentUser(){throw new Error("Unready user lookup")}; export function clerkMiddleware(){throw new Error("Unready Clerk middleware invoked")}';
+      },
+    ],
+    [
+      /^next\/navigation$/,
+      'export function usePathname(){return "/"}; export function redirect(){throw new Error("Unexpected redirect")}',
+    ],
+    [
+      /^next\/headers$/,
+      `export async function headers(){return new Headers(${JSON.stringify(decision ? { "x-mar-authentication": decision } : {})})}`,
+    ],
+    [
+      /\/(?:account-store|licensing-aws)$/,
+      owner !== undefined
+        ? `export function accountStore(){return globalThis.__accountStoreMock ?? {limitLookup:async()=>{}}}; export async function licensing(){throw new Error("Unexpected licensing lookup")}`
+        : 'export function accountStore(){throw new Error("Unexpected account storage write")}; export async function licensing(){throw new Error("Unexpected licensing lookup")}; export async function downloadRenewals(){throw new Error("Unexpected renewal lookup")}',
+    ],
+    [/\.css$/, ""],
+  ]);
 }
 
 test("Clerk configuration failure preserves public rendering, unavailable account UI and machine proxy routing", async (t) => {
