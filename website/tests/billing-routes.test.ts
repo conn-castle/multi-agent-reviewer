@@ -4,9 +4,9 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { build } from "esbuild";
-import { createElement } from "react";
+import { createElement, isValidElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Stripe from "stripe";
 import {
@@ -15,6 +15,35 @@ import {
 } from "../lib/stripe-types.ts";
 
 const require = createRequire(import.meta.url);
+
+function billingSummary(
+  overrides: Partial<BillingSummary> = {},
+): BillingSummary {
+  return {
+    accountId: "11111111-1111-4111-8111-111111111111",
+    accountRevision: 2,
+    licenseStatus: "trial_active",
+    billingLicense: null,
+    trial: {
+      status: "trial_active",
+      trial_started_at: "2026-10-01T00:00:00.000Z",
+      trial_ends_at: "2026-10-15T00:00:00.000Z",
+    },
+    selectedAccounts: [{ id: 101, login: "alice", name: "Alice", email: null }],
+    paidCapacity: 0,
+    reusableSeats: 0,
+    scheduledQuantity: null,
+    cancelAtPeriodEnd: false,
+    currentPeriodStart: null,
+    currentPeriodEnd: null,
+    recoveryEndsAt: null,
+    currency: "usd",
+    unitAmountCents: 500,
+    pendingSeats: [],
+    staleReason: null,
+    ...overrides,
+  };
+}
 
 async function bundleBillingRoute(
   entry: string,
@@ -101,23 +130,9 @@ async function bundleBillingRoute(
                   return {
                     async getBillingSummary(account) {
                       return {
+                        ...${JSON.stringify(billingSummary({ selectedAccounts: [] }))},
                         accountId: account.id,
                         accountRevision: account.revision,
-                        licenseStatus: "trial_active",
-                        billingLicense: null,
-                        trial: { status: "trial_active", trial_started_at: "2026-10-01T00:00:00.000Z", trial_ends_at: "2026-10-15T00:00:00.000Z" },
-                        selectedAccounts: [],
-                        paidCapacity: 0,
-                        reusableSeats: 0,
-                        scheduledQuantity: null,
-                        cancelAtPeriodEnd: false,
-                        currentPeriodStart: null,
-                        currentPeriodEnd: null,
-                        recoveryEndsAt: null,
-                        currency: "usd",
-                        unitAmountCents: 500,
-                        pendingSeats: [],
-                        staleReason: null,
                       };
                     },
                     async createCheckoutSession() {
@@ -400,29 +415,7 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
   const BillingSection = BillingSectionMod.default;
   const { reconcilePendingActionUrl } = BillingSectionMod;
 
-  const base: BillingSummary = {
-    accountId: "11111111-1111-4111-8111-111111111111",
-    accountRevision: 2,
-    licenseStatus: "trial_active",
-    billingLicense: null,
-    trial: {
-      status: "trial_active",
-      trial_started_at: "2026-10-01T00:00:00.000Z",
-      trial_ends_at: "2026-10-15T00:00:00.000Z",
-    },
-    selectedAccounts: [{ id: 101, login: "alice", name: "Alice", email: null }],
-    paidCapacity: 0,
-    reusableSeats: 0,
-    scheduledQuantity: null,
-    cancelAtPeriodEnd: false,
-    currentPeriodStart: null,
-    currentPeriodEnd: null,
-    recoveryEndsAt: null,
-    currency: "usd",
-    unitAmountCents: 500,
-    pendingSeats: [],
-    staleReason: null,
-  };
+  const base = billingSummary();
 
   const trialHtml = renderToStaticMarkup(
     createElement(BillingSection, {
@@ -599,17 +592,20 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
   );
 });
 
-test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid and user clicks Refresh billing status", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "mar-billing-ui-state-"));
+async function componentHarness(
+  t: TestContext,
+  component: "BillingSection" | "AccountWorkspace",
+) {
+  const dir = mkdtempSync(join(tmpdir(), "mar-billing-hooks-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const outfile = join(dir, "billing-section-harness.mjs");
+  const outfile = join(dir, component + ".mjs");
 
   await build({
-    entryPoints: [
-      fileURLToPath(
-        new URL("../components/BillingSection.tsx", import.meta.url),
-      ),
-    ],
+    stdin: {
+      resolveDir: fileURLToPath(new URL("../components", import.meta.url)),
+      contents: `export { default } from "./${component}.tsx";
+                 export { beginRender, runEffects } from "react";`,
+    },
     outfile,
     bundle: true,
     platform: "node",
@@ -617,23 +613,30 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
     jsx: "automatic",
     plugins: [
       {
-        name: "react-hook-harness",
+        name: "billing-hooks",
         setup(b) {
+          b.onResolve({ filter: /^@clerk\/nextjs$/ }, () => ({
+            path: "clerk-mock",
+            namespace: "fixture",
+          }));
           b.onResolve({ filter: /^react$/ }, () => ({
             path: "react-harness",
             namespace: "fixture",
           }));
-          b.onResolve({ filter: /^real-react$/ }, () => ({
-            path: require.resolve("react"),
-            external: true,
+          b.onLoad({ filter: /^clerk-mock$/, namespace: "fixture" }, () => ({
+            contents: `export function SignOutButton({ children }) { return children; }`,
+            loader: "js",
           }));
-          b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
+          b.onLoad({ filter: /^react-harness$/, namespace: "fixture" }, () => ({
             contents: `
-              import { createElement, Fragment } from "real-react";
-              let states = [];
-              let cursor = 0;
-              export { createElement, Fragment };
-              globalThis.__marBillingBeginRender = () => { cursor = 0; };
+              const states = [];
+              let cursor, effectQueue, ref;
+              export function beginRender(override) {
+                cursor = 0;
+                effectQueue = [];
+                ref = override;
+              }
+              export function runEffects() { for (const fn of effectQueue) fn(); }
               export function useState(init) {
                 const idx = cursor++;
                 if (!(idx in states)) {
@@ -645,8 +648,8 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
                 return [states[idx], setState];
               }
               export function useCallback(fn) { return fn; }
-              export function useEffect() {}
-              export function useRef(init) { return { current: init }; }
+              export function useEffect(fn) { effectQueue.push(fn); }
+              export function useRef(init) { return ref ?? { current: init }; }
             `,
             loader: "js",
           }));
@@ -659,12 +662,31 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
     ],
   });
 
-  const mod = await import(pathToFileURL(outfile).href);
-  const BillingSection = mod.default;
+  return import(pathToFileURL(outfile).href);
+}
 
-  const baseSummary: BillingSummary = {
-    accountId: "11111111-1111-4111-8111-111111111111",
-    accountRevision: 2,
+type TestElement = ReactElement<Record<string, unknown>>;
+
+function collectElements(
+  node: unknown,
+  predicate: (el: TestElement) => boolean,
+  out: TestElement[] = [],
+) {
+  if (Array.isArray(node)) {
+    for (const child of node) collectElements(child, predicate, out);
+  } else if (isValidElement<Record<string, unknown>>(node)) {
+    if (predicate(node)) out.push(node);
+    collectElements(node.props.children, predicate, out);
+  }
+  return out;
+}
+
+test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid and user clicks Refresh billing status", async (t) => {
+  const { default: BillingSection, beginRender } = await componentHarness(
+    t,
+    "BillingSection",
+  );
+  const baseSummary = billingSummary({
     licenseStatus: "paid",
     billingLicense: {
       status: "paid",
@@ -672,42 +694,10 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
       licensed_github_ids: [101],
     },
     trial: { status: "trial_not_started" },
-    selectedAccounts: [{ id: 101, login: "alice", name: "Alice", email: null }],
     paidCapacity: 1,
-    reusableSeats: 0,
-    scheduledQuantity: null,
-    cancelAtPeriodEnd: false,
     currentPeriodStart: "2026-10-01T00:00:00.000Z",
     currentPeriodEnd: "2026-11-01T00:00:00.000Z",
-    recoveryEndsAt: null,
-    currency: "usd",
-    unitAmountCents: 500,
-    pendingSeats: [],
-    staleReason: null,
-  };
-
-  function collectElements(
-    node: unknown,
-    predicate: (el: {
-      type: unknown;
-      props: Record<string, unknown>;
-    }) => boolean,
-    out: Array<{ type: unknown; props: Record<string, unknown> }> = [],
-  ) {
-    if (!node || typeof node !== "object") return out;
-    if (Array.isArray(node)) {
-      for (const child of node) collectElements(child, predicate, out);
-      return out;
-    }
-    const el = node as { type?: unknown; props?: Record<string, unknown> };
-    if (el.props) {
-      if (predicate({ type: el.type, props: el.props })) {
-        out.push({ type: el.type, props: el.props });
-      }
-      if (el.props.children) collectElements(el.props.children, predicate, out);
-    }
-    return out;
-  }
+  });
 
   function hasText(node: unknown, text: string): boolean {
     if (typeof node === "string") return node.includes(text);
@@ -784,13 +774,10 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
   }) as typeof fetch;
   t.after(() => {
     globalThis.fetch = originalFetch;
-    delete (globalThis as Record<string, unknown>).__marBillingBeginRender;
   });
 
   const renderTree = () => {
-    (
-      globalThis as unknown as Record<string, () => void>
-    ).__marBillingBeginRender();
+    beginRender();
     return BillingSection({
       accountId: baseSummary.accountId,
       accountRevision: baseSummary.accountRevision,
@@ -863,79 +850,11 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
 });
 
 test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection dialog effect checks .open", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "mar-account-billing-mount-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const outfile = join(dir, "account-workspace.mjs");
-
-  await build({
-    entryPoints: [
-      fileURLToPath(
-        new URL("../components/AccountWorkspace.tsx", import.meta.url),
-      ),
-    ],
-    outfile,
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    jsx: "automatic",
-    plugins: [
-      {
-        name: "account-billing-harness",
-        setup(b) {
-          b.onResolve({ filter: /^@clerk\/nextjs$/ }, () => ({
-            path: "clerk-mock",
-            namespace: "fixture",
-          }));
-          b.onResolve({ filter: /^react$/ }, () => ({
-            path: "react-harness",
-            namespace: "fixture",
-          }));
-          b.onLoad({ filter: /^clerk-mock$/, namespace: "fixture" }, () => ({
-            contents: `export function SignOutButton({ children }) { return children; }`,
-            loader: "js",
-          }));
-          b.onLoad({ filter: /^react-harness$/, namespace: "fixture" }, () => ({
-            contents: `
-              import { createElement, Fragment } from "real-react";
-              let states = [];
-              let cursor = 0;
-              let effectQueue = [];
-              export { createElement, Fragment };
-              globalThis.__marWorkspaceReset = () => { states = []; cursor = 0; effectQueue = []; };
-              globalThis.__marWorkspaceBeginRender = () => { cursor = 0; effectQueue = []; };
-              globalThis.__marWorkspaceRunEffects = () => { for (const fn of effectQueue) fn(); };
-              export function useState(init) {
-                const idx = cursor++;
-                if (!(idx in states)) {
-                  states[idx] = typeof init === "function" ? init() : init;
-                }
-                const setState = (val) => {
-                  states[idx] = typeof val === "function" ? val(states[idx]) : val;
-                };
-                return [states[idx], setState];
-              }
-              export function useCallback(fn) { return fn; }
-              export function useEffect(fn) { effectQueue.push(fn); }
-              export function useRef(init) { return globalThis.__marWorkspaceRefOverride ?? { current: init }; }
-            `,
-            loader: "js",
-          }));
-          b.onResolve({ filter: /^real-react$/ }, () => ({
-            path: require.resolve("react"),
-            external: true,
-          }));
-          b.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
-            path: require.resolve(path),
-            external: true,
-          }));
-        },
-      },
-    ],
-  });
-
-  const mod = await import(pathToFileURL(outfile).href);
-  const AccountWorkspace = mod.default;
-
+  const {
+    default: AccountWorkspace,
+    beginRender,
+    runEffects,
+  } = await componentHarness(t, "AccountWorkspace");
   const originalWindow = (globalThis as { window?: unknown }).window;
   (globalThis as { window: unknown }).window = {
     location: { hash: "#billing", search: "" },
@@ -948,16 +867,7 @@ test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection 
     } else {
       (globalThis as { window: unknown }).window = originalWindow;
     }
-    delete (globalThis as Record<string, unknown>).__marWorkspaceReset;
-    delete (globalThis as Record<string, unknown>).__marWorkspaceBeginRender;
-    delete (globalThis as Record<string, unknown>).__marWorkspaceRunEffects;
-    delete (globalThis as Record<string, unknown>).__marWorkspaceRefOverride;
   });
-
-  (globalThis as unknown as Record<string, () => void>).__marWorkspaceReset();
-  (
-    globalThis as unknown as Record<string, () => void>
-  ).__marWorkspaceBeginRender();
 
   const initial = {
     workspace: {
@@ -973,15 +883,9 @@ test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection 
     installations: [],
   };
 
-  // First pass sets view="billing" via navigate() effect; second render mounts BillingSection.
-  AccountWorkspace({
-    name: "Tester",
-    email: "tester@example.com",
-    initial,
-  });
   // Verify dialog effect guard does not call showModal/close when ref already matches .open state.
   let modalOps = 0;
-  (globalThis as Record<string, unknown>).__marWorkspaceRefOverride = {
+  beginRender({
     current: {
       open: false,
       showModal() {
@@ -991,44 +895,20 @@ test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection 
         modalOps++;
       },
     },
-  };
-  (
-    globalThis as unknown as Record<string, () => void>
-  ).__marWorkspaceRunEffects();
+  });
+  // First pass sets view="billing" via navigate() effect; second render mounts BillingSection.
+  const props = { name: "Tester", email: "tester@example.com", initial };
+  AccountWorkspace(props);
+  runEffects();
   assert.equal(modalOps, 0);
 
-  delete (globalThis as Record<string, unknown>).__marWorkspaceRefOverride;
-  (
-    globalThis as unknown as Record<string, () => void>
-  ).__marWorkspaceBeginRender();
-  const rendered = AccountWorkspace({
-    name: "Tester",
-    email: "tester@example.com",
-    initial,
-  });
+  beginRender();
+  const rendered = AccountWorkspace(props);
 
-  // Render AccountWorkspace output subtree via BillingSection-included tree inspection:
-  // AccountFrame wraps children; verify BillingSection element is present with expected props.
-  function findType(node: unknown, fnName: string): unknown {
-    if (!node || typeof node !== "object") return null;
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        const found = findType(item, fnName);
-        if (found) return found;
-      }
-      return null;
-    }
-    const el = node as {
-      type?: { name?: string };
-      props?: { children?: unknown };
-    };
-    if (typeof el.type === "function" && el.type.name === fnName) return el;
-    return el.props?.children ? findType(el.props.children, fnName) : null;
-  }
-
-  const billingEl = findType(rendered, "BillingSection") as {
-    props: Record<string, unknown>;
-  } | null;
+  const billingEl = collectElements(
+    rendered,
+    (el) => typeof el.type === "function" && el.type.name === "BillingSection",
+  )[0];
   assert.ok(billingEl, "BillingSection must be mounted in #billing view");
   assert.equal(billingEl.props.accountId, initial.workspace.account.id);
   assert.equal(billingEl.props.accountRevision, 1);
@@ -1036,7 +916,7 @@ test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection 
   assert.equal(typeof billingEl.props.onWorkspaceChanged, "function");
   assert.equal(typeof billingEl.props.onBillingChanged, "function");
 
-  const billingHtml = renderToStaticMarkup(billingEl as never);
+  const billingHtml = renderToStaticMarkup(billingEl);
   assert.match(billingHtml, /Subscription details/);
   assert.match(billingHtml, /notice danger" role="alert"/);
   assert.match(billingHtml, /Subscribe · \$5\.00/);

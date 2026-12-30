@@ -12,6 +12,27 @@ let pages;
 let headers;
 let fixtures;
 
+function stubSettingsResponse(page) {
+  return page.route('**/settings', route => route.fulfill({
+    status: 200, contentType: 'text/html', body: pages['settings-repository'],
+  }));
+}
+
+function settingsPost(page) {
+  return page.waitForRequest(request =>
+    request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
+}
+
+async function captureSettings(page, action) {
+  const submitted = settingsPost(page);
+  await action();
+  return new URLSearchParams((await submitted).postData());
+}
+
+function submitSettings(page, name) {
+  return captureSettings(page, () => page.getByRole('button', { name, exact: true }).click());
+}
+
 test.beforeAll(async () => {
   fixtures = mkdtempSync(join(tmpdir(), 'management-browser-'));
   const generated = spawnSync('go', ['test', '-tags=browserfixture', './internal/management', '-run', '^TestWriteBrowserFixtures$', '-count=1'], {
@@ -208,9 +229,7 @@ test('custom model and effort remain editable without JavaScript', async ({ brow
     await codex.getByLabel('Custom model ID').fill('custom-model-id');
     await codex.getByLabel('Reasoning effort', { exact: true }).selectOption('__custom__');
     await codex.getByLabel('Custom effort').fill('custom-effort');
-    const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
-    await page.getByRole('button', { name: 'Save installation defaults' }).click();
-    const body = new URLSearchParams((await submitted).postData());
+    const body = await captureSettings(page, () => page.getByRole('button', { name: 'Save installation defaults' }).click());
     expect(body.get('codex_model')).toBe('__custom__');
     expect(body.get('codex_model_custom')).toBe('custom-model-id');
     expect(body.get('codex_reasoning')).toBe('__custom__');
@@ -247,9 +266,7 @@ test('repository blocks have complete intent, independent reset and visible inhe
   await expect(page.locator('#_combination_model')).toBeEnabled();
   await expect(page.locator('#_normalization_agent')).toBeDisabled();
   await expect(page.locator('[name=followups_inherit]')).toBeChecked();
-  const submitted=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
-  await page.getByRole('button',{name:'Save repository settings',exact:true}).click();
-  const body=new URLSearchParams((await submitted).postData());
+  const body = await submitSettings(page, 'Save repository settings');
   expect(body.get('reviewer_list_version')).toBe('4');
   expect(body.has('reviewers_inherit')).toBe(false);
   expect(body.get('codex_model')).toBe('gpt-5.6-luna');
@@ -302,10 +319,8 @@ test('no-op reviewer moves retain inherited membership when another setting is s
   expect(await rows.evaluateAll(rows => rows.map(row => row.dataset.reviewerId))).toEqual(original);
   await page.locator('[name=followups_inherit]').uncheck();
   await page.locator('#automatic_followups').fill('1');
-  await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
-  const submitted = page.waitForRequest(request => request.method() === 'POST');
-  await page.getByRole('button', { name: 'Save repository settings', exact: true }).click();
-  const body = new URLSearchParams((await submitted).postData());
+  await stubSettingsResponse(page);
+  const body = await submitSettings(page, 'Save repository settings');
   expect(body.get('reviewers_inherit')).toBe('on');
   expect(body.get('automatic_followups')).toBe('1');
   await expect(page.getByRole('button', { name: 'Save repository settings', exact: true })).toBeDisabled();
@@ -323,10 +338,8 @@ test('removing every reviewer submits an empty customized list with other edits'
   await expect(page.locator('#reviews-paused')).toBeVisible();
   await page.locator('[name=followups_inherit]').uncheck();
   await page.locator('#automatic_followups').fill('0');
-  await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
-  const submitted = page.waitForRequest(request => request.method() === 'POST');
-  await page.getByRole('button', { name: 'Save repository settings', exact: true }).click();
-  const body = new URLSearchParams((await submitted).postData());
+  await stubSettingsResponse(page);
+  const body = await submitSettings(page, 'Save repository settings');
   expect(body.has('reviewer_order')).toBe(false);
   expect(body.has('reviewers_inherit')).toBe(false);
   expect(body.get('automatic_followups')).toBe('0');
@@ -351,11 +364,9 @@ for (const javaScriptEnabled of [true, false]) {
         await page.getByRole('link', { name: 'Reload saved settings', exact: true }).click();
         await reload;
         await expect(page.locator('#review-settings-form [name=revision]')).toHaveValue('1');
-        await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+        await stubSettingsResponse(page);
         if (javaScriptEnabled && !inaccessible) page.once('dialog', dialog => dialog.accept());
-        const submitted = page.waitForRequest(request => request.method() === 'POST');
-        await page.getByRole('button', { name: inaccessible ? 'Remove stored override' : 'Remove all repository overrides', exact: true }).click();
-        const body = new URLSearchParams((await submitted).postData());
+        const body = await submitSettings(page, inaccessible ? 'Remove stored override' : 'Remove all repository overrides');
         expect(body.get('revision')).toBe('1');
         expect(body.get(inaccessible ? 'remove_inaccessible' : 'remove_all')).toBe(inaccessible ? '42' : 'on');
       } finally {
@@ -377,11 +388,9 @@ for (const javaScriptEnabled of [true, false]) {
       await reload;
       await expect(page.locator('#remove-overrides-form [name=revision]')).toHaveValue('1');
       await expect(page.locator('#review-settings-form')).toBeVisible();
-      await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+      await stubSettingsResponse(page);
       if (javaScriptEnabled) page.once('dialog', dialog => dialog.accept());
-      const submitted = page.waitForRequest(request => request.method() === 'POST');
-      await page.getByRole('button', { name: 'Remove all repository overrides', exact: true }).click();
-      const body = new URLSearchParams((await submitted).postData());
+      const body = await submitSettings(page, 'Remove all repository overrides');
       expect(body.get('remove_all')).toBe('on');
       expect(body.get('repository')).toBe('42');
       expect(body.get('revision')).toBe('1');
@@ -448,12 +457,10 @@ test('removal can retry after canceled submission and returning through browser 
   await remove.click();
   await expect(remove).toBeEnabled();
   await expect(page).toHaveURL(`${baseURL}/settings?repository=42&fixture=settings-removal-current`);
-  await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+  await stubSettingsResponse(page);
   for (let attempt = 0; attempt < 2; attempt++) {
     page.once('dialog', dialog => dialog.accept());
-    const submitted = page.waitForRequest(request => request.method() === 'POST');
-    await remove.click();
-    const body = new URLSearchParams((await submitted).postData());
+    const body = await captureSettings(page, () => remove.click());
     expect(body.get('remove_all')).toBe('on');
     expect(body.get('revision')).toBe('1');
     await expect(page.locator('#review-settings-form')).toBeVisible();
@@ -480,7 +487,7 @@ test('removal can submit again when a cached page is restored', async ({ page, c
     recovery.target = 'removal-target';
   });
   const target = await opened;
-  await page.route('**/settings', route => route.fulfill({ status: 200, contentType: 'text/html', body: pages['settings-repository'] }));
+  await stubSettingsResponse(page);
   const first = context.waitForEvent('request', request => request.method() === 'POST');
   await remove.click();
   await first;
@@ -490,9 +497,7 @@ test('removal can submit again when a cached page is restored', async ({ page, c
     document.getElementById('remove-overrides-form').removeAttribute('target');
     window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
   });
-  const submitted = page.waitForRequest(request => request.method() === 'POST');
-  await remove.click();
-  expect(new URLSearchParams((await submitted).postData()).get('remove_all')).toBe('on');
+  expect((await captureSettings(page, () => remove.click())).get('remove_all')).toBe('on');
   await expect(page.locator('#review-settings-form')).toBeVisible();
   await target.close();
 });
@@ -526,10 +531,8 @@ for (const action of ['reset button', 'inherit checkbox']) {
     await reset();
     await expect(rows).toHaveCount(5);
     await expect(page.locator('#codex_label')).toHaveValue('codex');
-    await page.route('**/settings',route=>route.fulfill({status:200,contentType:'text/html',body:pages['settings-repository']}));
-    const submitted=page.waitForRequest(request=>request.method()==='POST');
-    await page.getByRole('button',{name:'Save repository settings',exact:true}).click();
-    const body=new URLSearchParams((await submitted).postData());
+    await stubSettingsResponse(page);
+    const body = await submitSettings(page, 'Save repository settings');
     expect(body.get('reviewers_inherit')).toBe('on');
     expect(body.has('codex_model')).toBe(false);
     expect(body.has('claude_review_intensity')).toBe(false);
@@ -563,10 +566,8 @@ test('customized settings and failed saves retain complete block provenance and 
     await expect(page.locator('#codex_reasoning')).toBeEnabled();
     await expect(page.getByRole('button',{name:'Save repository settings',exact:true})).toBeEnabled();
   }
-  const remove=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
   page.once('dialog', dialog => dialog.accept());
-  await page.getByRole('button',{name:'Remove all repository overrides',exact:true}).click();
-  const body=new URLSearchParams((await remove).postData());
+  const body = await submitSettings(page, 'Remove all repository overrides');
   expect(body.get('remove_all')).toBe('on');expect(body.get('repository')).toBe('42');
   expect(body.has('csrf')).toBe(true);expect(body.has('revision')).toBe(true);
   expect(errors).toEqual([]);
@@ -595,15 +596,11 @@ test('repository controls submit explicit reset and removal without JavaScript',
       : route.continue());
     await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
     await expect(page.locator('[data-reviewer-id=codex]')).toBeVisible();
-    const reset=page.waitForRequest(request=>request.method()==='POST');
-    await page.getByRole('button',{name:'Reset reviewer list to installation',exact:true}).click();
-    const body=new URLSearchParams((await reset).postData());
+    const body = await submitSettings(page, 'Reset reviewer list to installation');
     expect(body.get('reset_list')).toBe('on');
     expect(body.get('reviewer_list_version')).toBe('4');
     expect(body.has('reviewers_inherit')).toBe(false);
-    const remove=page.waitForRequest(request=>request.method()==='POST');
-    await page.getByRole('button',{name:'Remove all repository overrides',exact:true}).click();
-    expect(new URLSearchParams((await remove).postData()).get('remove_all')).toBe('on');
+    expect((await submitSettings(page, 'Remove all repository overrides')).get('remove_all')).toBe('on');
   } finally {await context.close();}
 });
 
@@ -678,7 +675,7 @@ test('actual Save shows Saving feedback and stays disabled while its submission 
     }, { once: true });
   });
   const observed = page.waitForEvent('console', { predicate: message => message.text().startsWith('save-submit-state:') });
-  const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
+  const submitted = settingsPost(page);
   const click = save.click();
   try {
     const state = JSON.parse((await observed).text().slice('save-submit-state:'.length));
@@ -708,9 +705,7 @@ for (const javaScriptEnabled of [true, false]) {
       await page.goto(`${baseURL}/settings?repository=42&fixture=settings-customized`);
       const followups = page.getByRole('spinbutton', { name: 'Maximum automatic follow-ups per pull request' });
       await followups.fill('5');
-      const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
-      await followups.press('Enter');
-      const body = new URLSearchParams((await submitted).postData());
+      const body = await captureSettings(page, () => followups.press('Enter'));
       expect(body.get('automatic_followups')).toBe('5');
       expect(body.has('followups_inherit')).toBe(false);
       expect(body.has('reset_field')).toBe(false);
@@ -749,9 +744,7 @@ test('no-JavaScript resets reach the server even when a form field is invalid', 
       } else {
         await page.getByRole('spinbutton', { name: 'Maximum automatic follow-ups per pull request' }).fill('');
       }
-      const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
-      await page.getByRole('button', { name, exact: true }).first().click();
-      const body = new URLSearchParams((await submitted).postData());
+      const body = await captureSettings(page, () => page.getByRole('button', { name, exact: true }).first().click());
       expect(body.get(resetKey)).toBe(resetValue);
     }
   } finally { await context.close(); }
@@ -779,9 +772,7 @@ for (const dirty of [false, true]) {
     await expect(page.locator('#settings-dirty')).toHaveText(dirty ? 'Unsaved changes' : 'No unsaved changes');
     const dialogs = [];
     page.on('dialog', async dialog => { dialogs.push(dialog.type()); await dialog.accept(); });
-    const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
-    await page.getByRole('button', { name: 'Remove all repository overrides', exact: true }).click();
-    const body = new URLSearchParams((await submitted).postData());
+    const body = await submitSettings(page, 'Remove all repository overrides');
     expect(body.get('remove_all')).toBe('on');
     expect(body.get('repository')).toBe('42');
     expect(body.has('csrf')).toBe(true);
@@ -805,9 +796,7 @@ test('Normalize agent choices and submitted settings stay independent of Consoli
   await expect(page.locator('#_combination_model')).toHaveValue(combinationModel);
   await expect(page.locator('#claude_review_intensity')).toHaveValue(reviewerIntensity);
   await expect(page.locator('#_normalization_review_intensity')).toHaveCount(0);
-  const submitted=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
-  await page.getByRole('button',{name:'Save installation defaults',exact:true}).click();
-  const body=new URLSearchParams((await submitted).postData());
+  const body = await submitSettings(page, 'Save installation defaults');
   expect(body.get('_normalization_agent')).toBe('claude');
   expect(body.get('_normalization_model_custom')).toBe('claude-haiku-5-5');
   expect(body.get('_normalization_reasoning')).toBe('medium');
@@ -826,9 +815,7 @@ test('Antigravity stage variants determine effort without changing the Consolida
   await expect(page.locator('#_normalization_effort_field')).toBeHidden();
   await expect(page.locator('#_normalization_reasoning')).toBeDisabled();
   await expect(page.locator('#_combination_agent')).toHaveValue('codex');
-  const submitted=page.waitForRequest(request=>request.method()==='POST' && new URL(request.url()).pathname==='/settings');
-  await page.getByRole('button',{name:'Save installation defaults',exact:true}).click();
-  const body=new URLSearchParams((await submitted).postData());
+  const body = await submitSettings(page, 'Save installation defaults');
   expect(body.get('_normalization_agent')).toBe('antigravity');
   expect(body.get('_normalization_model_custom')).toBe('claude-opus-5-5-high');
   expect(body.has('_normalization_reasoning')).toBe(false);
@@ -866,9 +853,7 @@ for (const scope of ['installation', 'repository']) {
         await expect(page.locator(`#${otherStage}_agent`)).toHaveValue(otherAgent);
         await expect(page.locator(`#${otherStage}_model`)).toHaveValue(otherModel);
 
-        const submitted = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/settings');
-        await page.getByRole('button', { name: scope === 'repository' ? 'Save repository settings' : 'Save installation defaults', exact: true }).click();
-        const body = new URLSearchParams((await submitted).postData());
+        const body = await submitSettings(page, scope === 'repository' ? 'Save repository settings' : 'Save installation defaults');
         expect(body.get(`${stage}_agent`)).toBe(provider);
         expect(body.get(`${stage}_reasoning`)).toBe('__custom__');
         expect(body.get(`${stage}_reasoning_custom`)).toBe('high');
@@ -946,9 +931,7 @@ for (const scope of ['installation', 'repository']) {
           await expect(page.locator(`#${stage}_model_custom`)).toBeVisible();
           await page.locator(`#${stage}_model_custom`).fill('gpt-5.6-luna');
         }
-        const submitted = page.waitForRequest(request => request.method() === 'POST');
-        await save.click();
-        const body = new URLSearchParams((await submitted).postData());
+        const body = await captureSettings(page, () => save.click());
         expect(body.get(`${stage}_agent`)).toBe('claude');
         expect(body.get(`${stage}_model`)).toBe(newChoice);
         if (newChoice === '__custom__') expect(body.get(`${stage}_model_custom`)).toBe('gpt-5.6-luna');
@@ -1061,9 +1044,7 @@ for (const javaScriptEnabled of [true, false]) {
       expect(posts).toHaveLength(0);
       await page.locator('#_normalization_model').selectOption('__custom__');
       await page.locator('#_normalization_model_custom').fill('gpt-5.6-luna');
-      const submitted = page.waitForRequest(request => request.method() === 'POST');
-      await page.getByRole('button', { name: 'Save repository settings', exact: true }).click();
-      const body = new URLSearchParams((await submitted).postData());
+      const body = await submitSettings(page, 'Save repository settings');
       expect(body.get('_normalization_agent')).toBe('claude');
       expect(body.get('_normalization_model')).toBe('__custom__');
       expect(body.get('_normalization_model_custom')).toBe('gpt-5.6-luna');
@@ -1105,9 +1086,7 @@ test('no-JavaScript customization submits the entire displayed inherited blocks'
   await expect(page.locator('#_normalization_agent')).toBeDisabled();
   await page.locator('#reviewers_inherit').uncheck();
   await page.locator('[name=_normalization_inherit]').uncheck();
-  const submitted=page.waitForRequest(request=>request.method()==='POST');
-  await page.getByRole('button',{name:'Save repository settings',exact:true}).click();
-  const body=new URLSearchParams((await submitted).postData());
+  const body = await submitSettings(page, 'Save repository settings');
   expect(body.getAll('reviewer_order')).toEqual(['codex','claude','antigravity','grok','muse']);
   expect(body.get('codex_model')).toBe('gpt-5.6-luna'); expect(body.get('codex_reasoning')).toBe('low');
   expect(body.get('claude_review_intensity')).toBe('medium');

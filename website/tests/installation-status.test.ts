@@ -1,4 +1,5 @@
 import {
+  licensingHarness,
   installationRelease,
   downloadFixture,
 } from "./installation-fixture.ts";
@@ -14,14 +15,13 @@ import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
 import { ScanCommand } from "@aws-sdk/client-dynamodb";
 import { updateNotice } from "../lib/installation-details.ts";
-import { LicenseStore, change } from "../lib/license-store.ts";
+import { change } from "../lib/license-store.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import { handleInstallationDownload } from "../lib/installation-downloads.ts";
 import {
   handleInstallationStatus,
   statusToken,
 } from "../lib/installation-status.ts";
-import { Licensing } from "../lib/licensing.ts";
 import {
   handleInstallationAccount,
   handleLicense,
@@ -38,10 +38,16 @@ test(
     configureDynamo(table);
     let now = Date.now();
     let owner: string | null = "report-owner";
-    const account = (
-      await new DynamoAccountStore(client, table).workspace(owner)
-    ).account;
-    const store = new LicenseStore(client, table, () => now);
+    const accounts = new DynamoAccountStore(client, table);
+    const account = (await accounts.workspace(owner)).account;
+    const harness = () =>
+      licensingHarness({
+        database: { client, table },
+        now: () => now,
+        account: (id) => accounts.account(id),
+        delivery: { encrypt: async (x) => x, decrypt: async (x) => x },
+      });
+    let { store, service } = harness();
     const release = installationRelease();
     const deps = {
       ...downloadFixture(account, release, () => now),
@@ -447,25 +453,7 @@ finally:fixture.doCleanups()
 
     // Abandonment cleanup is an owner action, not AWS deletion. Exercise it
     // through the same HTTP boundary as the account UI, against real storage.
-    const accounts = new DynamoAccountStore(client, table);
     const outside = (await accounts.workspace("outside-owner")).account;
-    const unavailable = async (): Promise<never> => {
-      throw Error("No external key issuance expected during removal");
-    };
-    let service = new Licensing({
-      store,
-      now: () => now,
-      account: (id) => accounts.account(id),
-      origin: "https://multiagentreviewer.com",
-      keys: {
-        create: unavailable,
-        verify: unavailable,
-        get: unavailable,
-        list: unavailable,
-        revoke: unavailable,
-      },
-      delivery: { encrypt: async (x) => x, decrypt: async (x) => x },
-    });
     const cleanupBefore = await service.setupForCleanup(
       account,
       winner.installation_id,
@@ -537,10 +525,7 @@ finally:fixture.doCleanups()
       200,
       "retry after a lost response is idempotent",
     );
-    service = new Licensing({
-      ...service.deps,
-      store: new LicenseStore(client, table, () => now),
-    });
+    service = harness().service;
     assert.equal(
       (await service.setupForCleanup(account, winner.installation_id)).status,
       "removed",

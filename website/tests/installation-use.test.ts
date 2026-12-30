@@ -1,4 +1,5 @@
 import {
+  licensingHarness,
   installationRelease,
   providerKey,
   machineRequest,
@@ -14,13 +15,8 @@ import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { DynamoDBClient, GetItemCommand } from "@aws-sdk/client-dynamodb";
 import { DynamoAccountStore } from "../lib/account-store.ts";
-import { LicenseStore, change } from "../lib/license-store.ts";
-import {
-  Licensing,
-  type Link,
-  type ProviderKey,
-  type Installation,
-} from "../lib/licensing.ts";
+import { change } from "../lib/license-store.ts";
+import { type ProviderKey, type Installation } from "../lib/licensing.ts";
 import {
   handleConnect,
   handleInstallationAccount,
@@ -57,36 +53,36 @@ test(
       other = (await accounts.workspace("other-owner")).account;
     let now = Date.now();
     const issued = new Map<string, ProviderKey>();
-    const dependencies = {
-      store: new LicenseStore(client, table, () => now),
-      now: () => now,
-      origin: "https://multiagentreviewer.com",
-      account: (id: string) => accounts.account(id),
-      delivery: {
-        encrypt: async (s: string) => s,
-        decrypt: async (s: string) => s,
-      },
-      keys: {
-        create: async (link: Link) => {
-          const key = providerKey(link, `synthetic_${crypto.randomUUID()}`);
-          issued.set(key.secret, key);
-          return key;
+    const harness = (db = client) =>
+      licensingHarness({
+        database: { client: db, table },
+        now: () => now,
+        account: (id: string) => accounts.account(id),
+        delivery: {
+          encrypt: async (s: string) => s,
+          decrypt: async (s: string) => s,
         },
-        verify: async (secret: string) => {
-          const key = issued.get(secret);
-          if (!key) throw Error("invalid fixture key");
-          return key;
+        keys: {
+          create: async (link) => {
+            const key = providerKey(link, `synthetic_${crypto.randomUUID()}`);
+            issued.set(key.secret, key);
+            return key;
+          },
+          verify: async (secret: string) => {
+            const key = issued.get(secret);
+            if (!key) throw Error("invalid fixture key");
+            return key;
+          },
+          get: async (id: string) =>
+            [...issued.values()].find((k) => k.id === id) ?? null,
+          list: async () => [...issued.values()],
+          revoke: async (id: string) => {
+            const k = [...issued.values()].find((k) => k.id === id);
+            if (k) k.revoked = true;
+          },
         },
-        get: async (id: string) =>
-          [...issued.values()].find((k) => k.id === id) ?? null,
-        list: async () => [...issued.values()],
-        revoke: async (id: string) => {
-          const k = [...issued.values()].find((k) => k.id === id);
-          if (k) k.revoked = true;
-        },
-      },
-    };
-    let service = new Licensing(dependencies);
+      });
+    let { store, service } = harness();
     const origin = "https://multiagentreviewer.com";
     const request = (
       path: string,
@@ -157,9 +153,8 @@ test(
           ...(installation ? { installation_id: installation } : {}),
           admin_id: 77,
           aws_account_id: installation
-            ? (await dependencies.store.get<Installation>(
-                `installation/${installation}`,
-              ))!.data.selection!.awsAccountId
+            ? (await store.get<Installation>(`installation/${installation}`))!
+                .data.selection!.awsAccountId
             : use === "commercial"
               ? details
                 ? "012345678901"
@@ -284,10 +279,7 @@ test(
         ).status,
         "unlinked",
       );
-      service = new Licensing({
-        ...dependencies,
-        store: new LicenseStore(counting, table, () => now),
-      });
+      service = harness(counting).service;
       assert.equal(
         (await (await manage()).json()).installations.find(
           (item: any) => item.id === free.installation_id,
@@ -295,7 +287,7 @@ test(
         free.created_at,
       );
       assert.equal(historyReads, 0, "saved dates need no ledger scan");
-      service = new Licensing(dependencies);
+      service = harness().service;
       const originalRelease = structuredClone(release);
       release.version = "v1.2.4";
       release.release_id = "d".repeat(64);
@@ -349,10 +341,7 @@ test(
       downloadDeps.owner = async () => account.owner;
 
       // Read with a new service instance and the real storage adapter, not in-memory form state.
-      service = new Licensing({
-        ...dependencies,
-        store: new LicenseStore(counting, table, () => now),
-      });
+      service = harness(counting).service;
       const rows = (await (await manage()).json()).installations;
       assert.equal(historyReads, 0, "saved dates need no ledger scan");
       assert.equal(
@@ -444,7 +433,7 @@ test(
           ),
         );
       assert.equal((await start(personal.key)).status, 409);
-      assert.equal(await dependencies.store.get(`trial/${account.id}`), null);
+      assert.equal(await store.get(`trial/${account.id}`), null);
       const activated = await start(work.key);
       assert.equal(activated.status, 200);
       const trial = await activated.json();
@@ -506,14 +495,14 @@ test(
       assert.equal(seat.status, 200);
       // Retired installer provenance is opaque to ordinary account/license work.
       // Keep it on a completed record beside current and removed installations.
-      const connected = (await dependencies.store.get<Installation>(
+      const connected = (await store.get<Installation>(
         `installation/${free.installation_id}`,
       ))!;
       const retiredRelease = {
         ...connected.data.release!,
         installer_interface: 4,
       } as unknown as InstallationRelease;
-      await dependencies.store.save([
+      await store.save([
         change(
           connected.pk,
           { ...connected.data, release: retiredRelease },
@@ -534,7 +523,7 @@ test(
       };
       delete retiredSetup.keyId;
       delete retiredSetup.keyHash;
-      await dependencies.store.save([
+      await store.save([
         change(`installation/${removedID}`, {
           ...connected.data,
           id: removedID,
@@ -565,19 +554,15 @@ test(
         },
         dashboard_url: "https://workspace123.lambda-url.us-east-1.on.aws/",
       };
-      const beforeReport = (await dependencies.store.get<Installation>(
-        connected.pk,
-      ))!;
+      const beforeReport = (await store.get<Installation>(connected.pk))!;
       const report = () =>
         machine(request("/api/license/installation", details, personal.key));
       assert.equal((await report()).status, 200);
-      const afterReport = (await dependencies.store.get<Installation>(
-        connected.pk,
-      ))!;
+      const afterReport = (await store.get<Installation>(connected.pk))!;
       assert.deepEqual(afterReport.data, { ...beforeReport.data, details });
       assert.equal((await report()).status, 200);
       assert.deepEqual(
-        await dependencies.store.get(connected.pk),
+        await store.get(connected.pk),
         afterReport,
         "an acknowledged account-details retry must not repin or write",
       );
@@ -587,10 +572,8 @@ test(
         ).details,
         details,
       );
-      const beforeActions = (await dependencies.store.get<Installation>(
-        connected.pk,
-      ))!;
-      const beforeCurrent = await dependencies.store.get<Installation>(
+      const beforeActions = (await store.get<Installation>(connected.pk))!;
+      const beforeCurrent = await store.get<Installation>(
         `installation/${commercial.installation_id}`,
       );
       const mixedList = await manage();
@@ -664,14 +647,12 @@ test(
         "unsupported_installer_interface",
       );
       assert.deepEqual(
-        await dependencies.store.get(connected.pk),
+        await store.get(connected.pk),
         beforeActions,
         "setup rejection never repins or mutates the saved record",
       );
       assert.deepEqual(
-        await dependencies.store.get(
-          `installation/${commercial.installation_id}`,
-        ),
+        await store.get(`installation/${commercial.installation_id}`),
         beforeCurrent,
       );
       const changeRetiredUse = await manage({
@@ -681,9 +662,7 @@ test(
         confirmed: true,
       });
       assert.equal(changeRetiredUse.status, 200);
-      const changedUse = (await dependencies.store.get<Installation>(
-        connected.pk,
-      ))!;
+      const changedUse = (await store.get<Installation>(connected.pk))!;
       assert.deepEqual(changedUse.data.release, retiredRelease);
       assert.equal(
         (
@@ -704,8 +683,7 @@ test(
       assert.equal(reconnected.license.status, "noncommercial");
       assert.equal(reconnected.shown.use, "noncommercial");
       assert.deepEqual(
-        (await dependencies.store.get<Installation>(connected.pk))!.data
-          .release,
+        (await store.get<Installation>(connected.pk))!.data.release,
         retiredRelease,
         "disconnect/reconnect preserves opaque installer provenance",
       );

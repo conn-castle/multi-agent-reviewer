@@ -195,6 +195,11 @@ test("a stopped sign-in handoff recovers through an explicit page reload", async
   await expect.poll(() => posts).toBe(2);
 });
 
+const historyLoading = {
+  status: 503,
+  json: { error: "review_history_loading", message: "Loading your reviews…" },
+};
+
 test("cold review history stays loading and recovers automatically", async ({
   page,
 }) => {
@@ -204,13 +209,7 @@ test("cold review history stays loading and recovers automatically", async ({
     reads++;
     return route.fulfill(
       reads <= 3
-        ? {
-            status: 503,
-            json: {
-              error: "review_history_loading",
-              message: "Loading your reviews…",
-            },
-          }
+        ? historyLoading
         : {
             json: {
               reviews: [
@@ -271,13 +270,7 @@ test("infrastructure startup explains costs and slows its estimate until ready",
               message: "",
             },
           }
-        : {
-            status: 503,
-            json: {
-              error: "review_history_loading",
-              message: "Loading your reviews…",
-            },
-          },
+        : historyLoading,
     );
   });
   await open(page);
@@ -322,13 +315,7 @@ test("startup progress clears as soon as infrastructure is ready", async ({
     reads++;
     return route.fulfill(
       reads === 1
-        ? {
-            status: 503,
-            json: {
-              error: "review_history_loading",
-              message: "Loading your reviews…",
-            },
-          }
+        ? historyLoading
         : {
             json: {
               reviews: [
@@ -359,13 +346,7 @@ test("changing a history filter cancels its pending resume retries", async ({
     const query = new URL(route.request().url()).searchParams;
     if (!query.get("search")) {
       oldReads++;
-      return route.fulfill({
-        status: 503,
-        json: {
-          error: "review_history_loading",
-          message: "Loading your reviews…",
-        },
-      });
+      return route.fulfill(historyLoading);
     }
     return route.fulfill({
       json: {
@@ -415,10 +396,7 @@ test("a manual history retry stops when a new filter supersedes it", async ({
                 error: "review_history_unavailable",
                 message: "Review history could not be read. Retry shortly.",
               }
-            : {
-                error: "review_history_loading",
-                message: "Loading your reviews…",
-              },
+            : historyLoading.json,
       });
     }
     return route.fulfill({
@@ -468,13 +446,7 @@ test("a stalled history retry stops at the loading deadline", async ({
     reads++;
     // Later reads never answer, like a request stuck behind a cold database.
     if (reads > 1) return;
-    return route.fulfill({
-      status: 503,
-      json: {
-        error: "review_history_loading",
-        message: "Loading your reviews…",
-      },
-    });
+    return route.fulfill(historyLoading);
   });
   await open(page);
   await expect.poll(() => reads).toBe(1);
@@ -510,13 +482,7 @@ test("a history retry wait never runs past the loading deadline", async ({
   await page.route("**/api/workspace/reviews?**", async (route) => {
     reads++;
     if (reads === 1) await slow;
-    return route.fulfill({
-      status: 503,
-      json: {
-        error: "review_history_loading",
-        message: "Loading your reviews…",
-      },
-    });
+    return route.fulfill(historyLoading);
   });
   await open(page);
   await expect.poll(() => reads).toBe(1);
@@ -563,13 +529,7 @@ test("background startup progress gives way to a retry at the loading deadline",
               message: "",
             },
           }
-        : {
-            status: 503,
-            json: {
-              error: "review_history_loading",
-              message: "Loading your reviews…",
-            },
-          },
+        : historyLoading,
     );
   });
   await open(page);
@@ -645,13 +605,7 @@ test("a startup seen before leaving Reviews does not time out a later resume", a
               message: "",
             },
           }
-        : {
-            status: 503,
-            json: {
-              error: "review_history_loading",
-              message: "Loading your reviews…",
-            },
-          },
+        : historyLoading,
     );
   });
   await open(page);
@@ -697,13 +651,7 @@ test("a background refresh during a resume keeps shown reviews without an error"
     reads++;
     return route.fulfill(
       reads === 2
-        ? {
-            status: 503,
-            json: {
-              error: "review_history_loading",
-              message: "Loading your reviews…",
-            },
-          }
+        ? historyLoading
         : {
             json: {
               reviews: [
@@ -757,13 +705,7 @@ test("startup progress replaces an earlier history error until reviews load", as
         },
       });
     if (reads === 2)
-      return route.fulfill({
-        status: 503,
-        json: {
-          error: "review_history_loading",
-          message: "Loading your reviews…",
-        },
-      });
+      return route.fulfill(historyLoading);
     return route.fulfill({
       json: {
         reviews: [
@@ -806,13 +748,7 @@ test("history loading eventually offers a retry instead of spinning forever", as
   await page.route("**/api/workspace/reviews?**", async (route) => {
     reads++;
     if (reads === 1) await firstResponse;
-    return route.fulfill({
-      status: 503,
-      json: {
-        error: "review_history_loading",
-        message: "Loading your reviews…",
-      },
-    });
+    return route.fulfill(historyLoading);
   });
   await open(page);
   await expect.poll(() => reads).toBe(1);
@@ -2524,6 +2460,43 @@ test("failed pagination does not stop polling or hide newly arriving reviews", a
   expect(reads).toBeGreaterThan(1);
 });
 
+async function openRetainedReviews(page, { newest, older, running, detailError }) {
+  let finished = false;
+  await page.route("**/api/workspace/reviews**", (route) => {
+    const url = new URL(route.request().url());
+    const review = running.find((row) => url.pathname.endsWith(row.id));
+    if (review) {
+      const error = detailError(review);
+      if (error) return route.fulfill(error);
+      return route.fulfill({
+        json: {
+          review: { ...review, state: "complete", findings: 0 },
+          agents: [],
+          findings: [],
+          message: "",
+        },
+      });
+    }
+    const more = url.searchParams.get("cursor");
+    return route.fulfill({
+      json: {
+        reviews: more ? [older] : finished ? [newest] : [newest, ...running],
+        nextCursor: more ? "" : "older",
+        message: "",
+      },
+    });
+  });
+  await open(page);
+  const table = page.getByRole("table");
+  await expect(table.locator(".review-title")).toHaveCount(running.length + 1);
+  await page
+    .getByRole("button", { name: "Load more reviews", exact: true })
+    .click();
+  await expect(table.locator(".review-title")).toHaveCount(running.length + 2);
+  finished = true;
+  return table;
+}
+
 test("retained status refresh is bounded and recovers after a partial failure", async ({
   page,
 }) => {
@@ -2543,47 +2516,18 @@ test("retained status refresh is bounded and recovers after a partial failure", 
       4 + i,
     ),
   );
-  let finished = false;
   const detailReads = [];
-  await page.route("**/api/workspace/reviews**", (route) => {
-    const url = new URL(route.request().url());
-    const review = running.find((row) => url.pathname.endsWith(row.id));
-    if (review) {
+  const table = await openRetainedReviews(page, {
+    newest, older, running,
+    detailError(review) {
       detailReads.push(review.id);
       if (detailReads.length === 1)
-        return route.fulfill({
+        return {
           status: 503,
           json: { message: "Retained status temporarily unavailable" },
-        });
-      return route.fulfill({
-        json: {
-          review: { ...review, state: "complete", findings: 0 },
-          agents: [],
-          findings: [],
-          message: "",
-        },
-      });
-    }
-    return route.fulfill({
-      json: {
-        reviews: url.searchParams.get("cursor")
-          ? [older]
-          : finished
-            ? [newest]
-            : [newest, ...running],
-        nextCursor: url.searchParams.get("cursor") ? "" : "older",
-        message: "",
-      },
-    });
+        };
+    },
   });
-  await open(page);
-  const table = page.getByRole("table");
-  await expect(table.locator(".review-title")).toHaveCount(6);
-  await page
-    .getByRole("button", { name: "Load more reviews", exact: true })
-    .click();
-  await expect(table.locator(".review-title")).toHaveCount(7);
-  finished = true;
   await page.clock.fastForward(15001);
   await expect(
     page.getByText(/Review #\d+: Retained status temporarily unavailable/),
@@ -2611,49 +2555,11 @@ test("a retained status refresh during a resume shows startup progress over cach
     "running",
     3,
   );
-  let finished = false;
   let detailReads = 0;
-  await page.route("**/api/workspace/reviews**", (route) => {
-    const url = new URL(route.request().url());
-    if (url.pathname.endsWith(running.id)) {
-      // The first status check finds the infrastructure still starting.
-      if (++detailReads === 1)
-        return route.fulfill({
-          status: 503,
-          json: {
-            error: "review_history_loading",
-            message: "Loading your reviews…",
-          },
-        });
-      return route.fulfill({
-        json: {
-          review: { ...running, state: "complete", findings: 0 },
-          agents: [],
-          findings: [],
-          message: "",
-        },
-      });
-    }
-    return route.fulfill({
-      json: {
-        reviews: url.searchParams.get("cursor")
-          ? [older]
-          : finished
-            ? [newest]
-            : [newest, running],
-        nextCursor: url.searchParams.get("cursor") ? "" : "older",
-        message: "",
-      },
-    });
+  const table = await openRetainedReviews(page, {
+    newest, older, running: [running],
+    detailError: () => ++detailReads === 1 ? historyLoading : null,
   });
-  await open(page);
-  const table = page.getByRole("table");
-  await expect(table.locator(".review-title")).toHaveCount(2);
-  await page
-    .getByRole("button", { name: "Load more reviews", exact: true })
-    .click();
-  await expect(table.locator(".review-title")).toHaveCount(3);
-  finished = true;
   await page.clock.fastForward(15001);
   await expect.poll(() => detailReads).toBe(1);
   const bar = page.getByRole("progressbar", {
@@ -2683,49 +2589,15 @@ test("a retained status that stays resuming reports the loading limit without re
     "running",
     3,
   );
-  let finished = false;
   let ready = false;
   let detailReads = 0;
-  await page.route("**/api/workspace/reviews**", (route) => {
-    const url = new URL(route.request().url());
-    if (url.pathname.endsWith(running.id)) {
+  const table = await openRetainedReviews(page, {
+    newest, older, running: [running],
+    detailError() {
       detailReads++;
-      if (!ready)
-        return route.fulfill({
-          status: 503,
-          json: {
-            error: "review_history_loading",
-            message: "Loading your reviews…",
-          },
-        });
-      return route.fulfill({
-        json: {
-          review: { ...running, state: "complete", findings: 0 },
-          agents: [],
-          findings: [],
-          message: "",
-        },
-      });
-    }
-    return route.fulfill({
-      json: {
-        reviews: url.searchParams.get("cursor")
-          ? [older]
-          : finished
-            ? [newest]
-            : [newest, running],
-        nextCursor: url.searchParams.get("cursor") ? "" : "older",
-        message: "",
-      },
-    });
+      if (!ready) return historyLoading;
+    },
   });
-  await open(page);
-  const table = page.getByRole("table");
-  await page
-    .getByRole("button", { name: "Load more reviews", exact: true })
-    .click();
-  await expect(table.locator(".review-title")).toHaveCount(3);
-  finished = true;
   const bar = page.getByRole("progressbar", {
     name: "Estimated infrastructure startup progress",
   });
@@ -2817,10 +2689,6 @@ test("review details show startup progress instead of a stale error until ready"
     1,
   );
   let detailReads = 0;
-  const loading = {
-    status: 503,
-    json: { error: "review_history_loading", message: "Loading your reviews…" },
-  };
   await page.route("**/api/workspace/reviews**", (route) => {
     const url = new URL(route.request().url());
     if (!url.pathname.endsWith(running.id))
@@ -2828,7 +2696,7 @@ test("review details show startup progress instead of a stale error until ready"
         json: { reviews: [running], nextCursor: "", message: "" },
       });
     const read = ++detailReads;
-    if (read === 1) return route.fulfill(loading);
+    if (read === 1) return route.fulfill(historyLoading);
     if (read === 3)
       return route.fulfill({
         status: 503,
@@ -2837,7 +2705,7 @@ test("review details show startup progress instead of a stale error until ready"
           message: "Review history could not be read. Retry shortly.",
         },
       });
-    if (read === 4) return route.fulfill(loading);
+    if (read === 4) return route.fulfill(historyLoading);
     return route.fulfill({
       json: {
         review:

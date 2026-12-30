@@ -131,6 +131,7 @@ export function memoryDynamo() {
   } as unknown as DynamoDBClient;
   return {
     client,
+    table: "fixture",
     items: rows,
     put,
     failRelease(failure?: Error) {

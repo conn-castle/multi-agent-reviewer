@@ -1,11 +1,53 @@
 import { handleLicense } from "../lib/license-http.ts";
-import { scopes, type Licensing, type Link } from "../lib/licensing.ts";
+import {
+  scopes,
+  Licensing,
+  type LicensingDependencies,
+  type Keys,
+  type Link,
+} from "../lib/licensing.ts";
 import type { AccountRecord } from "../lib/account.ts";
 import type {
   DownloadDependencies,
   InstallationRelease,
 } from "../lib/installation-downloads.ts";
 import { installationDownloads } from "../lib/installation-downloads-aws.ts";
+import { LicenseStore } from "../lib/license-store.ts";
+import { memoryDynamo } from "./memory-dynamo.ts";
+
+async function unexpected(): Promise<never> {
+  throw Error("Unexpected licensing dependency call");
+}
+
+export function licensingHarness({
+  database = memoryDynamo(),
+  now,
+  keys,
+  ...overrides
+}: Partial<Omit<LicensingDependencies, "store" | "keys" | "origin">> & {
+  now: () => number;
+  database?: Pick<LicenseStore, "client" | "table">;
+  keys?: Partial<Keys>;
+}) {
+  const store = new LicenseStore(database.client, database.table, now);
+  const service = new Licensing({
+    store,
+    now,
+    origin: "https://multiagentreviewer.com",
+    account: unexpected,
+    delivery: { encrypt: unexpected, decrypt: unexpected },
+    keys: {
+      create: unexpected,
+      verify: unexpected,
+      get: unexpected,
+      list: unexpected,
+      revoke: unexpected,
+      ...keys,
+    },
+    ...overrides,
+  });
+  return { store, service };
+}
 
 export function installationRelease(): InstallationRelease {
   return {
