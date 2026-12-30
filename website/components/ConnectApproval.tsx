@@ -1,10 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ClientResponseError, readJSONResponse } from "../lib/client-response";
-import {
-  InstallationUseOptions,
-  NoncommercialConfirmation,
-} from "./InstallationUse";
+import InstallationUse from "./InstallationUse";
 
 type Preview = {
   link_id: string;
@@ -164,23 +161,12 @@ export default function ConnectApproval({ email }: { email: string }) {
                 Opening this page approves nothing.
               </p>
               {!preview.use && (
-                <fieldset>
-                  <legend>How will you use this installation?</legend>
-                  <InstallationUseOptions
-                    use={use}
-                    trial="trial"
-                    onSelect={(value) => {
-                      setUse(value);
-                      setConfirmed(false);
-                    }}
-                  />
-                  {use === "noncommercial" && (
-                    <NoncommercialConfirmation
-                      confirmed={confirmed}
-                      onChange={setConfirmed}
-                    />
-                  )}
-                </fieldset>
+                <InstallationUse
+                  use={use}
+                  setUse={setUse}
+                  confirmed={confirmed}
+                  setConfirmed={setConfirmed}
+                />
               )}
               {["failed", "expired"].includes(preview.status) && (
                 <p role="status">

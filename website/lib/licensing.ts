@@ -72,7 +72,7 @@ export type AccountTrial = {
   trial_ends_at?: string;
 };
 export function projectAccountTrial(
-  trial: Trial | null,
+  trial: Trial | undefined,
   nowMs: number,
 ): AccountTrial {
   if (!trial) return { status: "trial_not_started" };
@@ -928,7 +928,7 @@ export class Licensing {
   }
   async accountTrial(account: string): Promise<AccountTrial> {
     const trial = await this.store.get<Trial>(`trial/${account}`);
-    return projectAccountTrial(trial?.data ?? null, this.deps.now());
+    return projectAccountTrial(trial?.data, this.deps.now());
   }
   async license(
     registration: Pick<Registration, "account" | "installation">,

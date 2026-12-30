@@ -14,10 +14,7 @@ import { readJSONResponse } from "../lib/client-response";
 import InstallationProgress, {
   installationAction,
 } from "./InstallationProgress";
-import {
-  InstallationUseOptions,
-  NoncommercialConfirmation,
-} from "./InstallationUse";
+import InstallationUse from "./InstallationUse";
 import {
   awsSetupConsoleURL,
   isInstallationSelection,
@@ -913,24 +910,14 @@ export default function Installations({
                 </a>
               </p>
             )}
-            <fieldset disabled={busy}>
-              <legend>License type</legend>
-              <InstallationUseOptions
-                use={use}
-                trial="shared trial"
-                onSelect={(value) => {
-                  setUse(value);
-                  setConfirmed(false);
-                }}
-              />
-            </fieldset>
-            {use === "noncommercial" && (
-              <NoncommercialConfirmation
-                confirmed={confirmed}
-                disabled={busy}
-                onChange={setConfirmed}
-              />
-            )}
+            <InstallationUse
+              use={use}
+              setUse={setUse}
+              confirmed={confirmed}
+              setConfirmed={setConfirmed}
+              editing
+              disabled={busy}
+            />
             {saveError && <p role="alert">{saveError}</p>}
             <div className="dialog-actions">
               <button disabled={busy} onClick={() => setSelected(null)}>

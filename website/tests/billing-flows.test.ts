@@ -867,16 +867,9 @@ test("Proration quote == charge, double-click & tamper & expiry & period-rollove
     (sub.latest_invoice as Stripe.Invoice).amount_due,
     q2Res.quote.amountDueCents,
   );
-  assert.deepEqual(
-    (await billingStore.getBillingLicense(account.id))?.status === "paid"
-      ? (
-          (await billingStore.getBillingLicense(account.id)) as {
-            licensed_github_ids: number[];
-          }
-        ).licensed_github_ids
-      : [],
-    [101, 202],
-  );
+  const paid = await billingStore.getBillingLicense(account.id);
+  assert.equal(paid?.status, "paid");
+  assert.deepEqual(paid.licensed_github_ids, [101, 202]);
 
   // Double-click replay with stale revision rejected without charging again
   const callsBeforeDoubleClick = stripeState.createCalls.subUpdate;
@@ -1028,14 +1021,9 @@ test("Remove seat preserves paidCapacity, schedules reduction, $0 reuse updates/
   assert.equal(afterRemove.reusableSeats, 1);
   assert.equal(afterRemove.scheduledQuantity, 1);
   assert.equal(stripeState.createCalls.scheduleCreate, 1);
-  assert.equal(
-    (
-      (await billingStore.getBillingLicense(account.id)) as {
-        licensed_github_ids: number[];
-      }
-    ).licensed_github_ids.length,
-    1,
-  );
+  const remaining = await billingStore.getBillingLicense(account.id);
+  assert.equal(remaining?.status, "paid");
+  assert.deepEqual(remaining.licensed_github_ids, [101]);
 
   // $0 reuse for carol -> quotes as reuse_capacity ($0), commits at $0, releases schedule!
   account = await accountStore.ownerAccount("owner_schedule");
