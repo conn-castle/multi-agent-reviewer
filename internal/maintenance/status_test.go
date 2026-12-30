@@ -40,8 +40,6 @@ func TestValidStatusGroup(t *testing.T) {
 func TestDeferStatusAcceptsLegacyAndScopedGroups(t *testing.T) {
 	const queue = "arn:aws:sqs:us-east-1:111122223333:status.fifo"
 	const dlq = queue + "-dlq"
-	t.Setenv("MAR_STATUS_QUEUE_ARN", queue)
-	t.Setenv("MAR_STATUS_DLQ_ARN", dlq)
 
 	for _, tc := range []struct {
 		name      string
@@ -52,6 +50,7 @@ func TestDeferStatusAcceptsLegacyAndScopedGroups(t *testing.T) {
 		{name: "legacy group", source: queue, group: maintenance.StatusGroup, wantSaved: true},
 		{name: "scoped run group", source: queue, group: "review-status/run/testrun000000001", wantSaved: true},
 		{name: "scoped exec dlq", source: dlq, group: "review-status/exec/0123456789abcdef", wantSaved: true},
+		{name: "foreign queue rejected", source: "other", group: maintenance.StatusGroup},
 		{name: "foreign group rejected", source: queue, group: "other", wantSaved: false},
 		{name: "empty scoped suffix rejected", source: queue, group: "review-status/", wantSaved: false},
 	} {
@@ -67,7 +66,11 @@ func TestDeferStatusAcceptsLegacyAndScopedGroups(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			saved, err := (maintenance.Store{API: db, Table: "fixture"}).DeferStatus(context.Background(), raw)
+			delivery, ok := maintenance.DecodeStatus(raw, queue, dlq)
+			if !ok {
+				t.Fatal("single SQS record rejected")
+			}
+			saved, err := (maintenance.Store{API: db, Table: "fixture"}).DeferStatus(context.Background(), delivery)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

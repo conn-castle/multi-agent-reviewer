@@ -869,6 +869,7 @@ func TestQueuedReportFailureCorrelatesHandlerLogReceiptAndCallback(t *testing.T)
 		values[k] = v
 	}
 	values["MAR_STATUS_QUEUE_ARN"] = queueARN
+	values["MAR_STATUS_DLQ_ARN"] = queueARN + "-dlq"
 	store := &queuedReportStore{objectStub{listed: []string{key}, getErr: testevidence.APIError{Code: "SlowDown", Status: 503}, bodies: map[string][]byte{}}}
 	execution := &queuedReportExecution{executionStub: executionStub{input: reportInput(t)}}
 	handler, err := newHandler("", env(values), awsClients{SFN: execution, S3: store})
@@ -882,14 +883,21 @@ func TestQueuedReportFailureCorrelatesHandlerLogReceiptAndCallback(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: messageID, EventSource: "aws:sqs", EventSourceARN: queueARN,
+	batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: messageID, EventSource: "aws:sqs",
 		Body: string(body), Attributes: map[string]string{"MessageGroupId": statusqueue.Group}}}}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "queue-report-request"})
-	if _, err := logctxtest.Invoke(t, ctx, invocation("", handler, aws.Config{}, ""), batch); err != nil {
-		t.Fatal(err)
-	}
-	if len(execution.failures) != 1 {
-		t.Fatalf("got %d failure callbacks", len(execution.failures))
+	// Without a lifecycle table, the DLQ goes directly to the worker. A
+	// subsequent main-queue delivery must reuse its receipt and callback.
+	entry := invocation("", handler, aws.Config{}, "")
+	for i, source := range []string{values["MAR_STATUS_DLQ_ARN"], queueARN} {
+		batch.Records[0].EventSourceARN = source
+		if _, err := logctxtest.Invoke(t, ctx, entry, batch); err != nil {
+			t.Fatal(err)
+		}
+		if len(execution.failures) != i+1 || aws.ToString(execution.failures[i].Error) != code {
+			t.Fatalf("source %s: expected callback %d with %s", source, i+1, code)
+		}
+		store.getErr = nil // Allow the retry to read the committed receipt.
 	}
 	callback := execution.failures[0]
 	if aws.ToString(callback.Error) != code || aws.ToString(callback.Cause) != cause || aws.ToString(callback.TaskToken) != envelope.TaskToken {

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -42,24 +41,51 @@ func ValidStatusGroup(group string) bool {
 	return true
 }
 
-// DeferStatus acknowledges SQS only after its exact private envelope has been
-// retained in encrypted control storage without TTL. DLQ deliveries use the same
-// durable route, so maintenance can outlast either queue's retention period.
-func (s Store) DeferStatus(ctx context.Context, raw []byte) (bool, error) {
-	queue, dlq := os.Getenv("MAR_STATUS_QUEUE_ARN"), os.Getenv("MAR_STATUS_DLQ_ARN")
-	if queue == "" {
-		return false, nil
-	}
+// StatusDelivery keeps the original SQS source until maintenance has decided
+// whether to retain the delivery, even if the ID or group is invalid.
+type StatusDelivery struct {
+	message  events.SQSMessage
+	queueARN string
+	fromDLQ  bool
+}
+
+// DecodeStatus distinguishes a single record from a malformed or batched event.
+// Only a configured SQS DLQ bypasses writer registration.
+func DecodeStatus(raw []byte, queueARN, dlqARN string) (StatusDelivery, bool) {
 	var batch events.SQSEvent
 	if json.Unmarshal(raw, &batch) != nil || len(batch.Records) != 1 {
+		return StatusDelivery{}, false
+	}
+	m := batch.Records[0]
+	return StatusDelivery{
+		message: m, queueARN: queueARN,
+		fromDLQ: dlqARN != "" && m.EventSource == "aws:sqs" && m.EventSourceARN == dlqARN,
+	}, true
+}
+
+// Normalize validates the delivery header and returns a copy under the main
+// queue ARN. Only the worker interprets the private message body.
+func (d StatusDelivery) Normalize() (events.SQSMessage, bool) {
+	m := d.message
+	if d.queueARN == "" || m.EventSource != "aws:sqs" || (!d.fromDLQ && m.EventSourceARN != d.queueARN) ||
+		m.MessageId == "" || !ValidStatusGroup(m.Attributes["MessageGroupId"]) {
+		return events.SQSMessage{}, false
+	}
+	m.EventSourceARN = d.queueARN
+	return m, true
+}
+
+// DeferStatus reports whether the delivery qualifies for retention. SQS can
+// be acknowledged only when the write succeeds and the envelope has no TTL.
+func (s Store) DeferStatus(ctx context.Context, delivery StatusDelivery) (bool, error) {
+	m, ok := delivery.Normalize()
+	if !ok {
 		return false, nil
 	}
-	m := &batch.Records[0]
-	if m.EventSource != "aws:sqs" || (m.EventSourceARN != queue && m.EventSourceARN != dlq) || m.MessageId == "" || !ValidStatusGroup(m.Attributes["MessageGroupId"]) {
-		return false, nil
+	canonical, err := json.Marshal(events.SQSEvent{Records: []events.SQSMessage{m}})
+	if err != nil {
+		return true, err
 	}
-	m.EventSourceARN = queue
-	canonical, _ := json.Marshal(batch)
 	sum := sha256.Sum256(canonical)
 	key := Key("status/" + fmt.Sprintf("%020s", m.Attributes["SentTimestamp"]) + "/" + hex.EncodeToString(sum[:]))
 	key["data"] = S(string(canonical))
@@ -68,12 +94,3 @@ func (s Store) DeferStatus(ctx context.Context, raw []byte) (bool, error) {
 }
 
 var ErrStatusUnavailable = errors.New("queued status could not be retained; delivery remains unacknowledged")
-
-func statusDLQ(raw []byte) bool {
-	arn := os.Getenv("MAR_STATUS_DLQ_ARN")
-	if arn == "" {
-		return false
-	}
-	var batch events.SQSEvent
-	return json.Unmarshal(raw, &batch) == nil && len(batch.Records) == 1 && batch.Records[0].EventSource == "aws:sqs" && batch.Records[0].EventSourceARN == arn
-}

@@ -273,23 +273,31 @@ func TestExpiredCallbackNeverStartsOrClaims(t *testing.T) {
 	}
 }
 func TestPoisonAndDirectEventsAreAcknowledgedWithoutEffects(t *testing.T) {
-	w, store, _, calls := setup()
-	valid := message(envelope())
+	w, store, cb, calls := setup()
+	w.DLQARN = queueARN + "-dlq"
 	var batch events.SQSEvent
-	_ = json.Unmarshal(valid, &batch)
-	wrongGroup := batch
-	wrongGroup.Records = append([]events.SQSMessage(nil), batch.Records...)
-	wrongGroup.Records[0].Attributes = map[string]string{"MessageGroupId": "other"}
-	group, _ := json.Marshal(wrongGroup)
-	wrongSource := batch
-	wrongSource.Records = append([]events.SQSMessage(nil), batch.Records...)
-	wrongSource.Records[0].EventSourceARN = "foreign"
-	source, _ := json.Marshal(wrongSource)
+	_ = json.Unmarshal(message(envelope()), &batch)
+	m := batch.Records[0]
+	m.EventSourceARN = w.DLQARN
+	group, source, service, missingID := m, m, m, m
+	group.Attributes = map[string]string{"MessageGroupId": "other"}
+	source.EventSourceARN = "foreign"
+	service.EventSource = "aws:sns"
+	missingID.MessageId = ""
+	for _, records := range [][]events.SQSMessage{{m, m}, {group}, {source}, {service}, {missingID}} {
+		raw, _ := json.Marshal(events.SQSEvent{Records: records})
+		if err := w.Handle(context.Background(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cb.probes+cb.success+cb.failure != 0 {
+		t.Fatal("untrusted delivery reached callback")
+	}
 	bad := envelope()
 	bad.Version = 2
 	large := envelope()
 	large.Event.ExecutionARN = strings.Repeat("a", MaxBytes)
-	for _, raw := range []json.RawMessage{[]byte(`{"execution_arn":"direct"}`), []byte(`{`), group, source, message(bad), message(large)} {
+	for _, raw := range []json.RawMessage{[]byte(`{"execution_arn":"direct"}`), []byte(`{`), message(bad), message(large)} {
 		if err := w.Handle(context.Background(), raw); err != nil {
 			t.Fatal(err)
 		}

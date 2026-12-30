@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
@@ -185,6 +184,7 @@ func (r Receipt) Matches(messageID, digest, requestID string) bool {
 type Worker struct {
 	Store            Store
 	Bucket, QueueARN string
+	DLQARN           string // Optional direct source when maintenance passes the delivery through.
 	Callbacks        Callbacks
 	Resolve          func(context.Context, reviewstatus.Event) (reviewstatus.Event, bool, error)
 	Report           func(context.Context, reviewstatus.Event) (reviewstatus.Result, error)
@@ -243,17 +243,17 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 			}
 		}
 	}()
-	var batch events.SQSEvent
-	if json.Unmarshal(raw, &batch) != nil || len(batch.Records) != 1 {
+	delivery, ok := maintenance.DecodeStatus(raw, w.QueueARN, w.DLQARN)
+	if !ok {
 		slog.ErrorContext(ctx, "status_queue_rejected", "reason", "expected_one_sqs_record")
 		return nil
 	}
-	m := batch.Records[0]
-	messageID = m.MessageId
-	if m.EventSource != "aws:sqs" || m.EventSourceARN != w.QueueARN || !ValidGroup(m.Attributes["MessageGroupId"]) || m.MessageId == "" {
+	m, ok := delivery.Normalize()
+	if !ok {
 		slog.ErrorContext(ctx, "status_queue_rejected", "reason", "source_or_group_invalid")
 		return nil
 	}
+	messageID = m.MessageId
 	var e Envelope
 	if len(m.Body) > MaxBytes || json.Unmarshal([]byte(m.Body), &e) != nil || validate(e) != nil {
 		slog.ErrorContext(ctx, "status_queue_rejected", "reason", "envelope_invalid", "message_id", m.MessageId)

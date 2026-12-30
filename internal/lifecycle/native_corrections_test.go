@@ -144,45 +144,57 @@ func TestReplayPendingAndPoisonRequestsDoNotStarveOtherPRsAndManualSurvives(t *t
 func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(t *testing.T) {
 	store, api := localStore(t)
 	ctx := context.Background()
-	before, _ := store.Read(ctx)
+	queue := "arn:aws:sqs:us-east-1:111122223333:status.fifo"
+	dlq := queue + "-dlq"
+	t.Setenv("MAR_STATUS_QUEUE_ARN", queue)
+	t.Setenv("MAR_STATUS_DLQ_ARN", dlq)
+	config := syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT"))
+	workerErr := errors.New("delivery reached the worker")
+	handler := func(context.Context, json.RawMessage) error { return workerErr }
+	deliver := func(table, source, id string) error {
+		batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: id, EventSource: "aws:sqs", EventSourceARN: source,
+			Body:       `{"version":1,"kind":"refresh","event_id":"event","event":{"execution_arn":"execution"}}`,
+			Attributes: map[string]string{"MessageGroupId": "review-status", "SentTimestamp": "100" + id}}}}
+		invoke := lambdacontext.NewContext(ctx, &lambdacontext.LambdaContext{AwsRequestID: "deliver-" + id})
+		_, err := maintenance.WrapWriter(handler, config, table).Invoke(invoke, mustJSON(batch))
+		return err
+	}
+	before, err := store.Read(ctx)
+	if err != nil || !before.WritersOpen {
+		t.Fatalf("expected open writers: %v", err)
+	}
+	for _, tc := range []struct {
+		table, source, id string
+		want              error
+	}{
+		{store.Table, queue, "0", workerErr},
+		{store.Table + "-missing", dlq, "0", maintenance.ErrStatusUnavailable},
+		{store.Table, dlq, "", maintenance.ErrStatusUnavailable},
+		{store.Table, dlq, "0", nil},
+	} {
+		if err := deliver(tc.table, tc.source, tc.id); !errors.Is(err, tc.want) {
+			t.Fatalf("open writers, %s message %q: got %v, want %v", tc.source, tc.id, err, tc.want)
+		}
+	}
 	after := before
 	after.AdmissionOpen = false
 	after.WritersOpen = false
 	if e := store.Save(ctx, before, after); e != nil {
 		t.Fatal(e)
 	}
-	queue := "arn:aws:sqs:us-east-1:111122223333:status.fifo"
-	dlq := queue + "-dlq"
-	t.Setenv("MAR_STATUS_QUEUE_ARN", queue)
-	t.Setenv("MAR_STATUS_DLQ_ARN", dlq)
-	wrapped := maintenance.WrapWriter(func(context.Context, json.RawMessage) error {
-		t.Error("paused status writer ran before reopen")
-		return nil
-	}, syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), store.Table)
 	for n, source := range []string{queue, dlq} {
-		batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: fmt.Sprint(n), EventSource: "aws:sqs", EventSourceARN: source, Body: `{"version":1,"kind":"refresh","event_id":"event","event":{"execution_arn":"execution"}}`, Attributes: map[string]string{"MessageGroupId": "review-status", "SentTimestamp": fmt.Sprint(1000 + n)}}}}
-		invoke := lambdacontext.NewContext(ctx, &lambdacontext.LambdaContext{AwsRequestID: fmt.Sprint(n)})
-		if _, e := wrapped.Invoke(invoke, mustJSON(batch)); e != nil {
+		if e := deliver(store.Table, source, fmt.Sprint(n+1)); e != nil {
 			t.Fatal(e)
 		}
 	}
 	rows, e := store.query(ctx, "status/")
-	if e != nil || len(rows) != 2 {
+	if e != nil || len(rows) != 3 {
 		t.Fatalf("acknowledged messages have no durable storage: %d %v", len(rows), e)
 	}
 	for _, row := range rows {
 		if _, ttl := row["expires"]; ttl {
 			t.Fatal("maintenance delivery can expire")
 		}
-	}
-	// Actual retained replay invokes the bound private app handler and deletes
-	// only after its success while the same writer gate remains open.
-	before, _ = store.Read(ctx)
-	after = before
-	after.WritersOpen = true
-	after.AdmissionOpen = true
-	if e = store.Save(ctx, before, after); e != nil {
-		t.Fatal(e)
 	}
 	var invoked atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -200,11 +212,25 @@ func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(
 	defer server.Close()
 	cfg := syntheticConfig(server.URL)
 	a := &AWS{Store: store, Dynamo: api, SSM: ssm.NewFromConfig(cfg), Lambda: awslambda.NewFromConfig(cfg)}
+	// Even a successful invocation cannot retire a saved status while paused.
+	if e = a.replayStatus(ctx); !errors.Is(e, maintenance.ErrPaused) || invoked.Swap(0) != 1 {
+		t.Fatalf("expected paused replay after first invocation: %v", e)
+	}
+	before, e = store.Read(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	after = before
+	after.WritersOpen = true
+	after.AdmissionOpen = true
+	if e = store.Save(ctx, before, after); e != nil {
+		t.Fatal(e)
+	}
 	if e = a.replayStatus(ctx); e != nil {
 		t.Fatal(e)
 	}
 	rows, e = store.query(ctx, "status/")
-	if e != nil || len(rows) != 0 || invoked.Load() != 2 {
+	if e != nil || len(rows) != 0 || invoked.Load() != 3 {
 		t.Fatalf("retained status was not replayed: rows=%d invokes=%d %v", len(rows), invoked.Load(), e)
 	}
 }
