@@ -37,14 +37,21 @@ type APIError struct {
 	RequestID string
 }
 
-func (e APIError) Error() string                 { return e.ErrorMessage() }
-func (e APIError) ErrorCode() string             { return e.Code }
-func (e APIError) ErrorMessage() string          { return "sensitive PRIVATE_SDK_TEXT" }
-func (e APIError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
-func (e APIError) HTTPStatusCode() int           { return e.Status }
-func (e APIError) ServiceRequestID() string      { return e.RequestID }
+func (e APIError) Error() string            { return e.ErrorMessage() }
+func (e APIError) ErrorCode() string        { return e.Code }
+func (e APIError) ErrorMessage() string     { return "sensitive PRIVATE_SDK_TEXT" }
+func (e APIError) HTTPStatusCode() int      { return e.Status }
+func (e APIError) ServiceRequestID() string { return e.RequestID }
+
+func (e APIError) ErrorFault() smithy.ErrorFault {
+	if e.Status >= 500 {
+		return smithy.FaultServer
+	}
+	return smithy.FaultClient
+}
 
 // S3Objects models the SDK calls used by single-bucket tests with MaxKeys=1.
+// Callers must serialize access to the map and its methods.
 type S3Objects map[string][]byte
 
 func (objects *S3Objects) PutObject(in *s3.PutObjectInput) (*s3.PutObjectOutput, error) {
