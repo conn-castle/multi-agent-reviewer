@@ -1202,6 +1202,8 @@ test("installation disconnect confirms, reconciles 503 failures, and updates sta
     disconnects.push(payload);
     if (failOnce) {
       failOnce = false;
+      // Force a native close like a non-cancelable Escape during the request.
+      await page.getByRole("dialog").evaluate((dialog) => dialog.close());
       return route.fulfill({ status: 503, json: { message: "Disconnect storage unavailable." } });
     }
     current = current.map((item) =>

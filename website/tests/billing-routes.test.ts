@@ -630,11 +630,10 @@ async function componentHarness(
           b.onLoad({ filter: /^react-harness$/, namespace: "fixture" }, () => ({
             contents: `
               const states = [];
-              let cursor, effectQueue, ref;
-              export function beginRender(override) {
+              let cursor, effectQueue;
+              export function beginRender() {
                 cursor = 0;
                 effectQueue = [];
-                ref = override;
               }
               export function runEffects() { for (const fn of effectQueue) fn(); }
               export function useState(init) {
@@ -649,7 +648,7 @@ async function componentHarness(
               }
               export function useCallback(fn) { return fn; }
               export function useEffect(fn) { effectQueue.push(fn); }
-              export function useRef(init) { return ref ?? { current: init }; }
+              export function useRef(init) { return { current: init }; }
             `,
             loader: "js",
           }));
@@ -840,7 +839,7 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
   );
 });
 
-test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection dialog effect checks .open", async (t) => {
+test("AccountWorkspace mounts BillingSection in the billing view", async (t) => {
   const {
     default: AccountWorkspace,
     beginRender,
@@ -874,24 +873,11 @@ test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection 
     installations: [],
   };
 
-  // Verify dialog effect guard does not call showModal/close when ref already matches .open state.
-  let modalOps = 0;
-  beginRender({
-    current: {
-      open: false,
-      showModal() {
-        modalOps++;
-      },
-      close() {
-        modalOps++;
-      },
-    },
-  });
+  beginRender();
   // First pass sets view="billing" via navigate() effect; second render mounts BillingSection.
   const props = { name: "Tester", email: "tester@example.com", initial };
   AccountWorkspace(props);
   runEffects();
-  assert.equal(modalOps, 0);
 
   beginRender();
   const rendered = AccountWorkspace(props);

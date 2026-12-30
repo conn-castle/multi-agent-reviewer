@@ -14,12 +14,13 @@ export default function AccountDialog(props: {
 }) {
   const { open, busy, onDismiss, closeLabel } = props;
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  function syncDialog() {
     const dialog = ref.current;
     if (!dialog || dialog.open === open) return;
     if (open) dialog.showModal();
     else dialog.close();
-  }, [open]);
+  }
+  useEffect(syncDialog, [open]);
 
   const heading = <h2 id={props.titleId}>{props.title}</h2>;
   return (
@@ -28,12 +29,11 @@ export default function AccountDialog(props: {
       className={props.className}
       aria-labelledby={props.titleId}
       onCancel={(event) => {
-        if (busy) event.preventDefault();
-        else onDismiss();
+        event.preventDefault();
+        if (!busy) onDismiss();
       }}
-      onClose={() => {
-        if (open && !busy) onDismiss();
-      }}
+      // Repeated Escape can force a native close even when cancellation is blocked.
+      onClose={syncDialog}
       onClick={(event) => {
         if (
           !props.dismissOnBackdrop ||
