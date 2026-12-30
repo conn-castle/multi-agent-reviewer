@@ -2,6 +2,7 @@ package reviewstatus
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -45,7 +46,7 @@ func TestCheckBranchesDistinguishIdenticalReviewerLabels(t *testing.T) {
 			run := h.preparedManifest().Manifest
 			run.SelectedReviewers = []string{tc.provider, "second-reviewer"}
 			settings := reviewsettings.Defaults()
-			selection := settings.Instances[providerIndex(tc.provider)].Reviewer.Selection
+			selection := settings.Instances[slices.Index(reviewsettings.Providers, tc.provider)].Reviewer.Selection
 			if tc.provider == "grok" {
 				selection.Model = "grok-4.7"
 				selection.Reasoning = "medium"

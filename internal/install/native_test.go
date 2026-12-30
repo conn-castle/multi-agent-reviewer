@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -31,7 +32,7 @@ import (
 
 func nativeHash(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
 func nativeClient(f func(*http.Request) (*http.Response, error)) *http.Client {
-	return &http.Client{Transport: roundTripFunc(f)}
+	return &http.Client{Transport: testevidence.RoundTripFunc(f)}
 }
 func nativeResponse(status int, b []byte) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(b)), ContentLength: int64(len(b)), Header: http.Header{"Retry-After": []string{"0"}}}

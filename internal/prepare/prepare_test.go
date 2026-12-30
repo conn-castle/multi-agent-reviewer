@@ -478,14 +478,11 @@ func TestManifestOmitsSelfAndIsDeterministic(t *testing.T) {
 	if err := validateSettings(bad); err == nil {
 		t.Fatal("settings identity mismatch accepted")
 	}
-	disabled := snapshot.Settings.Instances[providerIndex("codex")].Reviewer
-	disabled.Enabled = false
-	snapshot.Settings.Instances[providerIndex("codex")].Reviewer = disabled
+	snapshot.Settings.Instances[slices.Index(reviewsettings.Providers, "codex")].Reviewer.Enabled = false
 	if _, _, err := buildManifest(req, resolved, time.Now(), paths); err == nil {
 		t.Fatal("disabled provider accepted by preparation")
 	}
-	disabled.Enabled = true
-	snapshot.Settings.Instances[providerIndex("codex")].Reviewer = disabled
+	snapshot.Settings.Instances[slices.Index(reviewsettings.Providers, "codex")].Reviewer.Enabled = true
 	second, raw2, err := buildManifest(req, resolved, time.Date(2026, 9, 4, 1, 0, 0, 0, time.UTC), paths)
 	if err != nil {
 		t.Fatal(err)

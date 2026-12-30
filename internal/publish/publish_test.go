@@ -13,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -208,7 +209,7 @@ func TestPublishPersistsReviewerKeysForRepeatedInstances(t *testing.T) {
 	fx := newFixture(t)
 	fx.run.SelectedReviewers = []string{"opus-low", "opus-medium"}
 	settings := reviewsettings.Defaults()
-	claude := settings.Instances[providerIndex(reviewer.Claude)].Reviewer
+	claude := settings.Instances[slices.Index(reviewsettings.Providers, reviewer.Claude)].Reviewer
 
 	settings.Instances = []reviewsettings.Instance{{ID: "opus-low", Label: "Opus low", Provider: reviewer.Claude, Reviewer: claude}, {ID: "opus-medium", Label: "Opus medium", Provider: reviewer.Claude, Reviewer: claude}}
 	fx.run.Settings = &reviewsettings.Snapshot{RepositoryID: fx.run.Repository.ID, Revision: 1, Settings: settings}

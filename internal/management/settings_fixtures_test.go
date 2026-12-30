@@ -22,12 +22,3 @@ func defaultSettingsForm(token string, revision int64, defaults reviewsettings.S
 	}
 	return f
 }
-
-func providerIndex(provider string) int {
-	for i, p := range reviewsettings.Providers {
-		if p == provider {
-			return i
-		}
-	}
-	panic("unknown fixture provider")
-}

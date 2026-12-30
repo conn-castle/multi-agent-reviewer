@@ -14,27 +14,9 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubonboarding"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
-
-type fixtureParameters map[string]string
-
-func (f fixtureParameters) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	value, ok := f[aws.ToString(in.Name)]
-	if !ok {
-		return nil, &types.ParameterNotFound{}
-	}
-	return &ssm.GetParameterOutput{Parameter: &types.Parameter{Value: aws.String(value)}}, nil
-}
-func (f fixtureParameters) GetParameters(context.Context, *ssm.GetParametersInput, ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
-	return &ssm.GetParametersOutput{}, nil
-}
-func (f fixtureParameters) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
-	f[aws.ToString(in.Name)] = aws.ToString(in.Value)
-	return &ssm.PutParameterOutput{}, nil
-}
 
 // Produces actual worker bootstrap outcomes for the browser-generated setup
 // token supplied by browser-tests, plus envelopes that must never navigate.
@@ -46,7 +28,7 @@ func TestWriteSetupHandoffFixture(t *testing.T) {
 	}
 	dashboard := "https://abcdefghijklmnop0123456789.lambda-url." + region + ".on.aws/"
 	outcome := func(setupToken, frozenInstallation, url string, expires int64) string {
-		p := fixtureParameters{}
+		p := testevidence.Parameters{}
 		for key, value := range map[string]any{
 			"control": map[string]string{"installation": frozenInstallation, "release": release},
 			"attempt": githubonboarding.BrowserAttempt{Digest: githubonboarding.SetupDigest(setupToken), Expires: expires},
@@ -54,7 +36,7 @@ func TestWriteSetupHandoffFixture(t *testing.T) {
 			raw, _ := json.Marshal(value)
 			p[githubonboarding.SetupPrefix+key] = string(raw)
 		}
-		if err := saveBootstrapResult(context.Background(), p, "fixture-request", url, setupToken); err != nil {
+		if err := saveBootstrapResult(context.Background(), &p, "fixture-request", url, setupToken); err != nil {
 			t.Fatal(err)
 		}
 		var saved struct {

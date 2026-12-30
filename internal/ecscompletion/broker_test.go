@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
-	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -258,18 +257,6 @@ func TestBrokerRejectsDuplicateOrOmittedNormalizeProviders(t *testing.T) {
 	}
 }
 
-type inputReadCounter struct {
-	*memory
-	reads int
-}
-
-func (s *inputReadCounter) GetVerified(ctx context.Context, bucket, key string, w io.Writer, n int64, sum string) error {
-	if strings.HasSuffix(key, "/execution-input.json") {
-		s.reads++
-	}
-	return s.memory.GetVerified(ctx, bucket, key, w, n, sum)
-}
-
 func TestBrokerHydratesNormalizeRequestOnce(t *testing.T) {
 	b, req, api, store, _ := brokerFixture(t)
 	var input cloudstage.PrepareRequest
@@ -289,10 +276,15 @@ func TestBrokerHydratesNormalizeRequestOnce(t *testing.T) {
 	d := b.Definitions[aws.ToString(api.task.TaskDefinitionArn)]
 	d.Stage = "normalize"
 	b.Definitions[aws.ToString(api.task.TaskDefinitionArn)] = d
-	counter := &inputReadCounter{memory: store}
-	b.Store = counter
-	if _, err := b.Handle(context.Background(), req); err != nil || api.calls != 1 || counter.reads != 1 {
-		t.Fatalf("normalize completion: error=%v callback calls=%d stored input reads=%d", err, api.calls, counter.reads)
+	reads := 0
+	store.OnGetVerified = func(_ context.Context, key string) error {
+		if strings.HasSuffix(key, "/execution-input.json") {
+			reads++
+		}
+		return nil
+	}
+	if _, err := b.Handle(context.Background(), req); err != nil || api.calls != 1 || reads != 1 {
+		t.Fatalf("normalize completion: error=%v callback calls=%d stored input reads=%d", err, api.calls, reads)
 	}
 }
 

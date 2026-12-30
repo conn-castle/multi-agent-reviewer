@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
@@ -113,7 +114,7 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 	raw, _ := json.Marshal(testInstallMachine)
 	p := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
 	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}, failResponse: true}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	if err := StartBrowserBuild(ctx, api, p, store, release, "github"); err == nil {
 		t.Fatal("lost response reported success")
 	}
@@ -141,7 +142,7 @@ func TestBrowserBuildLostStartResponseReusesAttemptAndFailedBuildGetsFreshRetry(
 	if len(api.names) != 1 || len(api.executions) != 1 {
 		t.Fatal("completed work started again")
 	}
-	records := logRecords(t, logs, "browser_setup_workflow_started")
+	records := logctxtest.Records(t, logs.Bytes(), "browser_setup_workflow_started")
 	if len(records) != 2 {
 		t.Fatalf("want two reuse records, got %v", records)
 	}
@@ -170,7 +171,7 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 	raw, _ := json.Marshal(testInstallMachine)
 	p := &memoryParameters{values: map[string]string{SetupPrefix + "workflow": string(raw)}}
 	api := &buildAPI{executions: map[string]*sfn.DescribeExecutionOutput{}, beforeAcceptance: true}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	if err := StartBrowserBuild(ctx, api, p, store, release, "complete"); err == nil {
 		t.Fatal("undelivered request reported success")
 	}
@@ -185,7 +186,7 @@ func TestBrowserBuildRetriesUnacceptedRequestAfterShortProviderWindow(t *testing
 	if len(api.names) != 2 || api.names[0] != api.names[1] || api.inputs[0] != api.inputs[1] || len(api.executions) != 1 {
 		t.Fatal("retry failed to join the immutable named workflow")
 	}
-	records := logRecords(t, logs, "browser_setup_workflow_started")
+	records := logctxtest.Records(t, logs.Bytes(), "browser_setup_workflow_started")
 	if len(records) != 1 {
 		t.Fatalf("want one confirmed workflow start, got %v", records)
 	}
@@ -353,7 +354,7 @@ func TestUnconfirmedBrowserStartReconcilesSameExecutionThroughHTTP(t *testing.T)
 	if view.Code != 200 || !strings.Contains(view.Body.String(), "Reconcile GitHub setup") || strings.Contains(view.Body.String(), "Installation work stopped") || !strings.Contains(view.Body.String(), "Support reference: "+requestID) {
 		t.Fatalf("unconfirmed request lacks safe reconciliation: %s", view.Body.String())
 	}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	for _, want := range []struct{ result, reason string }{
 		{"requested", ""},
 		{"skipped", "workflow_running"},
