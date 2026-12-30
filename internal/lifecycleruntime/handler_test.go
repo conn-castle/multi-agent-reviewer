@@ -400,7 +400,7 @@ func TestWakeLogVolume(t *testing.T) {
 		{"shared delivery with no wait", "stack-application-updated", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := logctxtest.Capture(t, "lifecycle")
+			logs := logbudgettest.Capture(t, "lifecycle")
 			event, ok := fixtures[tc.event]
 			if !ok {
 				t.Fatalf("missing %s fixture", tc.event)
@@ -469,7 +469,7 @@ func TestLifecycleHTTPDependencyFailureIsAnError(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			logs := logctxtest.Capture(t, "lifecycle")
+			logs := logbudgettest.Capture(t, "lifecycle")
 			serve := handler.(func(context.Context, events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error))
 			response, err := serve(context.Background(), events.LambdaFunctionURLRequest{RawPath: "/", RequestContext: events.LambdaFunctionURLRequestContext{
 				RequestID: "http-one", DomainName: "controller.example", HTTP: events.LambdaFunctionURLRequestContextHTTPDescription{Method: http.MethodGet},
@@ -479,7 +479,6 @@ func TestLifecycleHTTPDependencyFailureIsAnError(t *testing.T) {
 			}
 			lines := logctxtest.Lines(t, logs.Bytes())
 			if tc.empty {
-				lines = slices.DeleteFunc(lines, func(line map[string]any) bool { return line["level"] == "DEBUG" })
 				if len(lines) != 1 || lines[0]["level"] != "INFO" || lines[0]["msg"] != "lifecycle_http_unavailable" ||
 					lines[0]["operation"] != "read_installation_binding" || lines[0]["reason"] != "binding_missing" || lines[0]["http_request_id"] != "http-one" {
 					t.Fatalf("missing binding records: %s", logs)

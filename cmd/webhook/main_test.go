@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
@@ -149,7 +150,7 @@ func TestResumeEnqueuesWithFreshIngressIdentityAndRequiresAcknowledgment(t *test
 func TestProductionWebhookHealthIsSilent(t *testing.T) {
 	for _, bootstrap := range []string{"", "1"} {
 		t.Run("bootstrap="+bootstrap, func(t *testing.T) {
-			logs := logctxtest.Capture(t, "webhook")
+			logs := logbudgettest.Capture(t, "webhook")
 			env := validEnvironment()
 			env["MAR_BOOTSTRAP"] = bootstrap
 			loads := 0

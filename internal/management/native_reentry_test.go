@@ -41,7 +41,6 @@ func nativeReentryClient(t *testing.T, lost, running bool, respond ...http.Handl
 type reviewExecution struct {
 	mu         sync.Mutex
 	input, arn string
-	missing    atomic.Bool
 	onStart    func(string)
 	lookupMode string
 	describes  atomic.Int32
@@ -68,6 +67,12 @@ func (e *reviewExecution) request(t *testing.T) cloudstage.PrepareRequest {
 	return req
 }
 
+func (e *reviewExecution) setLookupMode(mode string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lookupMode = mode
+}
+
 func (e *reviewExecution) respond(w http.ResponseWriter, r *http.Request) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -88,17 +93,18 @@ func (e *reviewExecution) respond(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(target, "DescribeExecution"):
 		e.describes.Add(1)
 		e.lookupARN = in["executionArn"]
-		if e.missing.Load() || e.input == "" {
+		if e.lookupMode == "lookup-error" {
+			w.WriteHeader(500)
+			fmt.Fprint(w, `{"__type":"ServiceUnavailableException","message":"synthetic lookup outage"}`)
+			return
+		}
+		if e.lookupMode == "missing" || e.lookupMode == "stale-epoch-missing" || e.input == "" {
 			w.WriteHeader(400)
 			fmt.Fprint(w, `{"__type":"ExecutionDoesNotExist"}`)
 			return
 		}
 		input, arn, status := e.input, e.arn, "RUNNING"
 		switch e.lookupMode {
-		case "lookup-error":
-			w.WriteHeader(500)
-			fmt.Fprint(w, `{"__type":"ServiceUnavailableException","message":"synthetic lookup outage"}`)
-			return
 		case "empty-response":
 			fmt.Fprint(w, "{}")
 			return
@@ -205,9 +211,7 @@ func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
 				s.AdmissionOpen = scenario == "stale-epoch-missing"
 				s.WritersOpen = s.AdmissionOpen
 			})
-			execution.mu.Lock()
-			execution.lookupMode = scenario
-			execution.mu.Unlock()
+			execution.setLookupMode(scenario)
 			lookupBefore := execution.describes.Load()
 			code, review, body := post(form(requestID))
 			wantCode, wantStarts, wantPending := 503, int32(1), 0
@@ -580,7 +584,7 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 				f.h.Reviews.Claims.API = native.Dynamo
 			}
 
-			execution.missing.Store(true)
+			execution.setLookupMode("missing")
 			code, _, body = post(form(id))
 			pending, err := native.Store.Pending(ctx)
 			want := 409
@@ -590,7 +594,7 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 			if code != want || starts.Load() != 1 || err != nil || len(pending) != 0 {
 				t.Fatalf("eventually-consistent native absence duplicated admitted review: status=%d body=%s starts=%d pending=%+v err=%v", code, body, starts.Load(), pending, err)
 			}
-			execution.missing.Store(false)
+			execution.setLookupMode("running")
 			f.h.Reviews.Claims.API = progress.API
 			code, confirmed, body := post(form(id))
 			if code != 200 || confirmed.ID != original.ID || starts.Load() != 1 {
@@ -1018,7 +1022,7 @@ func TestFrozenMissingExecutionDoesNotReadForeignAdmissionTable(t *testing.T) {
 		pauseAdmission(s)
 		s.Binding.AppTable = foreign.Store.Table
 	})
-	execution.missing.Store(true)
+	execution.setLookupMode("missing")
 	code, _, body := post(form(id))
 	pending, err := native.Store.Pending(ctx)
 	if code != 503 || starts.Load() != 1 || err != nil || len(pending) != 0 {

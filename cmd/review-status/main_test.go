@@ -880,7 +880,7 @@ func testQueuedReportFailure(t *testing.T, queueARN, sourceARN string) {
 }
 
 func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
-	logs := logctxtest.Capture(t, "ecs-stopped")
+	logs := logbudgettest.Capture(t, "ecs-stopped")
 	// Deployed-width identity: the stack's cluster name and a 32-hex task ID.
 	task := logbudget.TaskARN
 	cluster := strings.Replace(task[:strings.LastIndexByte(task, '/')], ":task/", ":cluster/", 1)
@@ -978,8 +978,12 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 		sqlFamily     = "multi-agent-reviewer-lifecycle-sql"
 	)
 	settings := map[string]string{
-		"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["sha256:pinned"],"definitions":[{"name":"review:25","stage":"review","image":0}]}`,
-		"MAR_COMPLETION_EXECUTIONS":  `["arn:aws:states:us-east-1:123456789012:execution:ReviewMachine49B6703C-","arn:aws:states:us-east-1:123456789012:execution:ResumeCanaryMachine9EC194D0-","arn:aws:states:us-east-1:123456789012:execution:FixtureMachine4389872B-"]`,
+		"MAR_COMPLETION_DEFINITIONS": `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["sha256:pinned"],"definitions":[
+			{"name":"review:25","stage":"review","image":0},
+			{"name":"fixture-review:25","stage":"review","image":0,"fixture":true},
+			{"name":"fixture-extract:25","stage":"extract","image":0,"fixture":true},
+			{"name":"fixture-normalize:25","stage":"normalize","image":0,"fixture":true}]}`,
+		"MAR_COMPLETION_EXECUTIONS": `["arn:aws:states:us-east-1:123456789012:execution:ReviewMachine49B6703C-","arn:aws:states:us-east-1:123456789012:execution:ResumeCanaryMachine9EC194D0-","arn:aws:states:us-east-1:123456789012:execution:FixtureMachine4389872B-"]`,
 		"MAR_STOP_ONLY_TASKS": `{"prefix":"MultiAgentReviewer","workflows":[
 			{"families":["PrepareTask07F4C9F1","FinalizeTaskC1F747AA"],"machines":["ReviewMachine49B6703C","ResumeCanaryMachine9EC194D0"]},
 			{"families":["FixturePrepareTaskE83DB92B","FixtureFinalizeTaskCD0CA361","FixtureLaunchFailedTask1E917135"],"machines":["FixtureMachine4389872B"]},
@@ -1094,6 +1098,9 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 		name, group, marStop string
 	}{
 		{"review", reviewGroup, "MAR: workflow review-31 has ended"},
+		{"fixture-review", fixtureGroup, "MAR: workflow fixture-31 has ended"},
+		{"fixture-extract", fixtureGroup, "MAR: workflow fixture-31 has ended"},
+		{"fixture-normalize", fixtureGroup, "MAR: workflow fixture-31 has ended"},
 		{prepareFamily, reviewGroup, "MAR: workflow review-31 has ended"},
 		{authFamily, connectionGroup, "MAR: workflow connection-31 has ended"},
 		{authFamily, directGroup, logctx.HostedAuthECSStopReason},
