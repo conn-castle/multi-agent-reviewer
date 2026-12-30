@@ -335,7 +335,7 @@ func writeStatus(path, phase string, err error) {
 	}
 	if writeErr := os.WriteFile(path, append(data, '\n'), 0o600); writeErr != nil {
 		slog.Error("reviewer_status_unwritten", "reason", "write_failed", "phase", phase, "classification", string(status.Classification),
-			"detail", "reviewer status could not be written; check output-directory permissions and capacity", "error_types", artifacts.CauseTypes(writeErr))
+			"detail", "reviewer status could not be written; check output-directory permissions and capacity", "error_types", logctx.CauseTypes(writeErr))
 	}
 }
 
@@ -530,7 +530,7 @@ func runCloudStage(args []string, identity *taskIdentity) int {
 // MAR-authored detail, the classification and phase when the error carries
 // them, the allowlisted AWS metadata of a service failure, and the error type chain.
 func failureAttrs(err error) []any {
-	attrs := []any{"detail", reviewer.FailureMessage(err), "error_types", artifacts.CauseTypes(err)}
+	attrs := []any{"detail", reviewer.FailureMessage(err), "error_types", logctx.CauseTypes(err)}
 	var classified *reviewer.Error
 	var publishErr *publish.Error
 	switch {

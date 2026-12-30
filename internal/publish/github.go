@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 )
 
@@ -332,7 +333,7 @@ func parseCreatedReview(body []byte) (*createdReview, string) {
 	if parsed.CommitID != nil {
 		commit = strings.TrimSpace(*parsed.CommitID)
 	}
-	if !validCommit(commit) {
+	if !identifier.ValidCommit(commit) {
 		return created, "GitHub review commit is missing"
 	}
 	created.Commit = commit

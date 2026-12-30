@@ -38,7 +38,7 @@ func TestCodexLoginPublishesOnlyNewCredentials(t *testing.T) {
 			if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 || entries[0].Name() != "auth.json" {
 				t.Fatalf("login published non-credential state: %v %v", entries, err)
 			}
-			_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).InvocationRuntime(Codex)
+			_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).IsolatedInvocationRuntime(Codex)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,7 +119,7 @@ func TestCodexLoginRejectsUnsafeOrAbsentCredentials(t *testing.T) {
 func TestExistingCodexReaderDoesNotUndoNewLogin(t *testing.T) {
 	shared := t.TempDir()
 	writeLoginTestFile(t, filepath.Join(shared, "auth.json"), "existing-synthetic")
-	_, auth, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).InvocationRuntime(Codex)
+	_, auth, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).IsolatedInvocationRuntime(Codex)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestAntigravityAtomicLoginPublication(t *testing.T) {
 				if err := complete(nil); err != nil {
 					t.Fatal(err)
 				}
-				_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).InvocationRuntime(Antigravity)
+				_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).IsolatedInvocationRuntime(Antigravity)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -227,7 +227,7 @@ func TestAntigravityLoginReplacesAlternateCredentialLayout(t *testing.T) {
 						t.Fatal("empty previous credential directory remained")
 					}
 				}
-				_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).InvocationRuntime(Antigravity)
+				_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).IsolatedInvocationRuntime(Antigravity)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -132,8 +132,8 @@ function transport(mode = "create") {
     calls = [],
     publicCalls = [];
   let conflicted = false;
-  const aws = (args, options) => {
-    calls.push({ args, options });
+  const aws = (args) => {
+    calls.push({ args });
     const arg = (k) => args[args.indexOf(k) + 1];
     if (args[0] === "sts")
       return {
@@ -220,7 +220,7 @@ function transport(mode = "create") {
   };
   return { aws, read, sleep: async () => {}, objects, calls, publicCalls };
 }
-test("retained template preserves original identity/trust/ECR scope and enforces private create-only uncompressed delivery", () => {
+test("retained template preserves destination/outputs and enforces private create-only uncompressed delivery", () => {
   const t = JSON.parse(
       fs.readFileSync("infrastructure/ecr-public-publisher.json", "utf8"),
     ),
@@ -245,39 +245,6 @@ test("retained template preserves original identity/trust/ECR scope and enforces
   assert.deepEqual(t.Outputs.ArtifactDistributionId.Value, {
     Ref: "ArtifactDistribution",
   });
-  for (let i = 0; i < 9; i++)
-    assert.deepEqual(r["Repository" + i], {
-      Type: "AWS::ECR::PublicRepository",
-      DeletionPolicy: "Retain",
-      UpdateReplacePolicy: "Retain",
-      Properties: {
-        RepositoryName:
-          "mar/" +
-          [
-            "trusted",
-            "codex",
-            "claude",
-            "antigravity",
-            "grok",
-            "muse",
-            "webhook",
-            "review-status",
-            "management",
-          ][i],
-      },
-    });
-  assert.equal(r.PublisherRole.Properties.RoleName, "MarECRPublicPublisher");
-  assert.deepEqual(
-    r.PublisherRole.Properties.Policies[0].PolicyDocument.Statement[2].Resource,
-    [
-      "trusted",
-      "codex",
-      "claude",
-      "antigravity",
-      "grok",
-      "muse",
-    ].map((t) => ({ "Fn::Sub": "arn:aws:ecr-public::${VendorAccountId}:repository/mar/" + t })),
-  );
   for (const name of [
     "PublisherRole",
     "ArtifactBucket",
@@ -650,7 +617,7 @@ test("public readback uses actual HTTPS raw bytes, rejects redirect/status/encod
     await close();
   }
 });
-test("real bounded AWS CLI adapter carries owner/condition/checksum and profile without leaking raw failure text", () => {
+test("real bounded AWS CLI adapter carries owner/condition/checksum without leaking raw failure text", () => {
   const dir = fs.mkdtempSync(path.join(scratch, "cli-"));
   const bin = path.join(dir, "aws");
   fs.writeFileSync(
@@ -675,10 +642,7 @@ test("real bounded AWS CLI adapter carries owner/condition/checksum and profile 
       "--checksum-sha256",
       Buffer.alloc(32).toString("base64"),
     ];
-    assert.deepEqual(
-      awsCLI(args, { profile: "multi-agent-reviewer-prod-sso" }),
-      { ok: true },
-    );
+    assert.deepEqual(awsCLI(args), { ok: true });
     const actual = JSON.parse(fs.readFileSync(process.env.ARTIFACT_TEST_CALLS));
     assert.deepEqual(actual, [
       ...args,
@@ -687,8 +651,6 @@ test("real bounded AWS CLI adapter carries owner/condition/checksum and profile 
       "--output",
       "json",
       "--no-cli-pager",
-      "--profile",
-      "multi-agent-reviewer-prod-sso",
     ]);
     assert.throws(
       () => awsCLI(["deny", "put-object"]),

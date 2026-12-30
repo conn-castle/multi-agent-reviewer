@@ -61,17 +61,7 @@ export async function stripeBillingService(): Promise<StripeBillingService> {
 export async function billingLicenseForAccount(
   accountId: string,
 ): Promise<BillingLicense | null> {
-  const store = stripeBillingStore();
-  const [billing, workspace] = await Promise.all([
-    store.getBilling(accountId),
-    store.getWorkspaceByAccountId(accountId),
-  ]);
-  const { projectBillingLicense } = await import("./stripe-projection.ts");
-  return projectBillingLicense(
-    billing?.data ?? null,
-    workspace.github.map((item) => item.id),
-    Date.now(),
-  );
+  return stripeBillingStore().getBillingLicense(accountId);
 }
 
 /**

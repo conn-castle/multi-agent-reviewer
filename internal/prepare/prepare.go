@@ -11,6 +11,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -142,7 +143,7 @@ func Prepare(ctx context.Context, req Request, deps Deps) (Result, error) {
 		return Result{}, err
 	}
 	if a := req.Admission; a != nil {
-		if !validCommit(a.Head) || !validCommit(a.Base) {
+		if !identifier.ValidCommit(a.Head) || !identifier.ValidCommit(a.Base) {
 			return Result{}, failure.New("admitted commits are invalid")
 		}
 		resolved.HeadCommit, resolved.BaseCommit = a.Head, a.Base
@@ -226,20 +227,6 @@ func validateRequest(req Request) error {
 		return failure.New("preparation directory must be an absolute path")
 	}
 	return nil
-}
-
-func validCommit(value string) bool {
-	if len(value) != 40 {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func lowerHex(value string) string {

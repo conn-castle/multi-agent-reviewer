@@ -30,7 +30,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
-	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
@@ -336,10 +335,6 @@ func consolidationPublish(t *testing.T) (*memStore, publish.Request) {
 		t.Fatal(err)
 	}
 	return store, req
-}
-
-func testRunManifest() prepare.Manifest {
-	return prepare.Manifest{Repository: prepare.RepositoryIdentity{Owner: "acme", Name: "widget"}}
 }
 
 func testRunBody() []byte {

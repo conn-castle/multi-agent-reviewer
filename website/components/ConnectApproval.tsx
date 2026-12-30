@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ClientResponseError, readJSONResponse } from "../lib/client-response";
+import InstallationUse from "./InstallationUse";
 
 type Preview = {
   link_id: string;
@@ -160,45 +161,12 @@ export default function ConnectApproval({ email }: { email: string }) {
                 Opening this page approves nothing.
               </p>
               {!preview.use && (
-                <fieldset>
-                  <legend>How will you use this installation?</legend>
-                  <label className="checkbox">
-                    <input
-                      type="radio"
-                      name="installation-use"
-                      checked={use === "commercial"}
-                      onChange={() => {
-                        setUse("commercial");
-                        setConfirmed(false);
-                      }}
-                    />
-                    Commercial · $5 per licensed GitHub account / month after
-                    the trial
-                  </label>
-                  <label className="checkbox">
-                    <input
-                      type="radio"
-                      name="installation-use"
-                      checked={use === "noncommercial"}
-                      onChange={() => {
-                        setUse("noncommercial");
-                        setConfirmed(false);
-                      }}
-                    />
-                    Non-commercial · Free
-                  </label>
-                  {use === "noncommercial" && (
-                    <label className="checkbox">
-                      <input
-                        type="checkbox"
-                        checked={confirmed}
-                        onChange={(event) => setConfirmed(event.target.checked)}
-                      />
-                      I confirm this installation will be used only for
-                      non-commercial purposes.
-                    </label>
-                  )}
-                </fieldset>
+                <InstallationUse
+                  use={use}
+                  setUse={setUse}
+                  confirmed={confirmed}
+                  setConfirmed={setConfirmed}
+                />
               )}
               {["failed", "expired"].includes(preview.status) && (
                 <p role="status">

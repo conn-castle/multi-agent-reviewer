@@ -627,7 +627,7 @@ test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants p
   assert.equal(stripeState.customers.size, 1);
   assert.match(checkout.url, /^https:\/\/checkout\.stripe\.test\//);
 
-  // Incomplete checkout session -> subscription incomplete -> billingLicenseForAccount stays null (no premature grant!)
+  // Incomplete checkout session -> subscription incomplete -> getBillingLicense stays null (no premature grant!)
   const session = stripeState.sessions.get(checkout.session_id)!;
   assert.deepEqual(
     stripeState.customers.get(session.customer as string)?.metadata,
@@ -658,7 +658,7 @@ test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants p
     webhookSecret: stripeState.webhookSecret,
     service,
   });
-  assert.equal(await service.billingLicenseForAccount(account.id), null);
+  assert.equal(await billingStore.getBillingLicense(account.id), null);
 
   assert.equal(post.mock.callCount(), 0);
   const invoice = sub.latest_invoice as Stripe.Invoice;
@@ -709,7 +709,7 @@ test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants p
   await captureServerConversion("first_payment_received", account.id);
   assert.equal(post.mock.callCount(), 1);
 
-  const license = await service.billingLicenseForAccount(account.id);
+  const license = await billingStore.getBillingLicense(account.id);
   assert.deepEqual(license, {
     status: "paid",
     paid_through: new Date(
@@ -867,16 +867,9 @@ test("Proration quote == charge, double-click & tamper & expiry & period-rollove
     (sub.latest_invoice as Stripe.Invoice).amount_due,
     q2Res.quote.amountDueCents,
   );
-  assert.deepEqual(
-    (await service.billingLicenseForAccount(account.id))?.status === "paid"
-      ? (
-          (await service.billingLicenseForAccount(account.id)) as {
-            licensed_github_ids: number[];
-          }
-        ).licensed_github_ids
-      : [],
-    [101, 202],
-  );
+  const paid = await billingStore.getBillingLicense(account.id);
+  assert.equal(paid?.status, "paid");
+  assert.deepEqual(paid.licensed_github_ids, [101, 202]);
 
   // Double-click replay with stale revision rejected without charging again
   const callsBeforeDoubleClick = stripeState.createCalls.subUpdate;
@@ -933,7 +926,7 @@ test("Proration quote == charge, double-click & tamper & expiry & period-rollove
   assert.equal(scaResult.summary.paidCapacity, 2);
   assert.equal(scaResult.summary.pendingSeats.length, 1);
   // Still only [101, 202] licensed!
-  const before3dsLic = await service.billingLicenseForAccount(account.id);
+  const before3dsLic = await billingStore.getBillingLicense(account.id);
   assert.deepEqual(
     before3dsLic?.status === "paid" ? before3dsLic.licensed_github_ids : [],
     [101, 202],
@@ -1028,14 +1021,9 @@ test("Remove seat preserves paidCapacity, schedules reduction, $0 reuse updates/
   assert.equal(afterRemove.reusableSeats, 1);
   assert.equal(afterRemove.scheduledQuantity, 1);
   assert.equal(stripeState.createCalls.scheduleCreate, 1);
-  assert.equal(
-    (
-      (await service.billingLicenseForAccount(account.id)) as {
-        licensed_github_ids: number[];
-      }
-    ).licensed_github_ids.length,
-    1,
-  );
+  const remaining = await billingStore.getBillingLicense(account.id);
+  assert.equal(remaining?.status, "paid");
+  assert.deepEqual(remaining.licensed_github_ids, [101]);
 
   // $0 reuse for carol -> quotes as reuse_capacity ($0), commits at $0, releases schedule!
   account = await accountStore.ownerAccount("owner_schedule");
@@ -1076,7 +1064,7 @@ test("Remove seat preserves paidCapacity, schedules reduction, $0 reuse updates/
   assert.equal(zeroSeatSummary.selectedAccounts.length, 0);
   assert.equal(zeroSeatSummary.paidCapacity, 2);
   assert.equal(zeroSeatSummary.scheduledQuantity, 0);
-  const zeroLicense = await service.billingLicenseForAccount(account.id);
+  const zeroLicense = await billingStore.getBillingLicense(account.id);
   assert.equal(zeroLicense?.status, "paid");
 
   // Cancel renewal releases schedule and sets cancel_at_period_end=true; Restore re-attaches schedule at 0 seats!
@@ -1210,7 +1198,7 @@ test("14-day single-anchor payment_recovery -> payment_paused -> blocked seat ad
   const expectedRecoveryEndIso = new Date(
     (periodEnd + 14 * 86_400) * 1000,
   ).toISOString();
-  assert.deepEqual(await service.billingLicenseForAccount(account.id), {
+  assert.deepEqual(await billingStore.getBillingLicense(account.id), {
     status: "payment_recovery",
     recovery_ends_at: expectedRecoveryEndIso,
     licensed_github_ids: [101],
@@ -1238,7 +1226,7 @@ test("14-day single-anchor payment_recovery -> payment_paused -> blocked seat ad
     webhookSecret: stripeState.webhookSecret,
     service,
   });
-  const duringRetry = await service.billingLicenseForAccount(account.id);
+  const duringRetry = await billingStore.getBillingLicense(account.id);
   assert.equal(duringRetry?.status, "payment_recovery");
   assert.equal(
     duringRetry?.status === "payment_recovery"
@@ -1259,7 +1247,7 @@ test("14-day single-anchor payment_recovery -> payment_paused -> blocked seat ad
 
   // Exact 14-day boundary -> payment_paused (no licensed_github_ids, no paid_through)
   stripeState.nowSec = periodEnd + 14 * 86_400;
-  assert.deepEqual(await service.billingLicenseForAccount(account.id), {
+  assert.deepEqual(await billingStore.getBillingLicense(account.id), {
     status: "payment_paused",
     recovery_ends_at: expectedRecoveryEndIso,
   });
@@ -1275,7 +1263,7 @@ test("14-day single-anchor payment_recovery -> payment_paused -> blocked seat ad
   assert.equal(reconcileResult.updated, 1);
   assert.equal(reconcileResult.failures.length, 0);
 
-  const recovered = await service.billingLicenseForAccount(account.id);
+  const recovered = await billingStore.getBillingLicense(account.id);
   assert.deepEqual(recovered, {
     status: "paid",
     paid_through: new Date((periodEnd + 30 * 86_400) * 1000).toISOString(),
@@ -1426,7 +1414,7 @@ test("Late incomplete_expired & canceled resubscription incomplete webhooks do n
     webhookSecret: stripeState.webhookSecret,
     service,
   });
-  assert.equal(await service.billingLicenseForAccount(account.id), null);
+  assert.equal(await billingStore.getBillingLicense(account.id), null);
 
   // 2. User changes seats and starts checkout #2 -> sub_2 becomes active!
   await accountStore.add(account, profiles.bob);
@@ -1491,7 +1479,7 @@ test("Late incomplete_expired & canceled resubscription incomplete webhooks do n
     service,
   });
 
-  const activeLic = await service.billingLicenseForAccount(account.id);
+  const activeLic = await billingStore.getBillingLicense(account.id);
   assert.equal(activeLic?.status, "paid");
   assert.deepEqual(
     activeLic?.status === "paid" ? activeLic.licensed_github_ids : [],
@@ -1524,7 +1512,7 @@ test("Late incomplete_expired & canceled resubscription incomplete webhooks do n
     service,
   });
   assert.equal(
-    (await service.billingLicenseForAccount(account.id))?.status,
+    (await billingStore.getBillingLicense(account.id))?.status,
     "subscription_expired",
   );
 
@@ -1562,7 +1550,7 @@ test("Late incomplete_expired & canceled resubscription incomplete webhooks do n
     service,
   });
   assert.equal(
-    (await service.billingLicenseForAccount(account.id))?.status,
+    (await billingStore.getBillingLicense(account.id))?.status,
     "subscription_expired",
   );
 
@@ -1579,7 +1567,7 @@ test("Late incomplete_expired & canceled resubscription incomplete webhooks do n
     service,
   });
   assert.equal(
-    (await service.billingLicenseForAccount(account.id))?.status,
+    (await billingStore.getBillingLicense(account.id))?.status,
     "subscription_expired",
   );
 
@@ -2008,6 +1996,11 @@ test("reconcileBillingAccounts paginates across >100 active accounts via Exclusi
     });
   }
 
+  assert.equal((await billingStore.listActiveBilling(102)).length, 102);
+  assert.equal(
+    (await service.reconcileBillingAccounts({ limit: 0 })).checked,
+    0,
+  );
   const summary = await service.reconcileBillingAccounts({
     maxAgeMs: 60_000,
   });

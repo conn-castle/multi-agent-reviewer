@@ -195,21 +195,11 @@ func loadLicenseBlockEvidence(ctx context.Context, store artifacts.Store, bucket
 	if err != nil {
 		return nil, err
 	}
-	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
-	if err != nil {
+	body, found, err := artifacts.ReadOptional(ctx, store, bucket, key, artifacts.MaxManifestBytes)
+	if err != nil || !found {
 		return nil, err
 	}
-	if probed && !found {
-		return nil, nil
-	}
-	var body bytes.Buffer
-	if _, _, err := store.GetExact(ctx, bucket, key, &body, artifacts.MaxManifestBytes); err != nil {
-		if !probed && artifacts.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	block, err := cloudstage.DecodeLicenseBlock(body.Bytes(), runID, gen)
+	block, err := cloudstage.DecodeLicenseBlock(body, runID, gen)
 	if err != nil {
 		return nil, err
 	}

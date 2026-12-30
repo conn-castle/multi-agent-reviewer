@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 )
 
 const (
@@ -49,7 +50,7 @@ func materializeCheckout(ctx context.Context, deps Deps, req Request, resolved *
 		return gitStepFailure("pull ref does not match the reviewed head commit", err)
 	}
 	mergeBase, err := deps.git(ctx, dest, "merge-base", "--end-of-options", resolved.BaseCommit, resolved.HeadCommit)
-	if err != nil || !validCommit(lowerHex(mergeBase)) {
+	if err != nil || !identifier.ValidCommit(lowerHex(mergeBase)) {
 		return gitStepFailure("exact local merge-base could not be verified", err)
 	}
 	resolved.MergeBase = lowerHex(mergeBase)

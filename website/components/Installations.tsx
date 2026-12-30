@@ -14,6 +14,7 @@ import { readJSONResponse } from "../lib/client-response";
 import InstallationProgress, {
   installationAction,
 } from "./InstallationProgress";
+import InstallationUse from "./InstallationUse";
 import {
   awsSetupConsoleURL,
   isInstallationSelection,
@@ -909,46 +910,14 @@ export default function Installations({
                 </a>
               </p>
             )}
-            <fieldset disabled={busy}>
-              <legend>License type</legend>
-              <label className="checkbox">
-                <input
-                  type="radio"
-                  name="installation-use"
-                  checked={use === "commercial"}
-                  onChange={() => {
-                    setUse("commercial");
-                    setConfirmed(false);
-                  }}
-                />
-                Commercial · $5 per licensed GitHub account / month after the
-                shared trial
-              </label>
-              <label className="checkbox">
-                <input
-                  type="radio"
-                  name="installation-use"
-                  checked={use === "noncommercial"}
-                  onChange={() => {
-                    setUse("noncommercial");
-                    setConfirmed(false);
-                  }}
-                />
-                Non-commercial · Free
-              </label>
-            </fieldset>
-            {use === "noncommercial" && (
-              <label className="checkbox">
-                <input
-                  type="checkbox"
-                  checked={confirmed}
-                  disabled={busy}
-                  onChange={(event) => setConfirmed(event.target.checked)}
-                />
-                I confirm this installation will be used only for non-commercial
-                purposes.
-              </label>
-            )}
+            <InstallationUse
+              use={use}
+              setUse={setUse}
+              confirmed={confirmed}
+              setConfirmed={setConfirmed}
+              editing
+              disabled={busy}
+            />
             {saveError && <p role="alert">{saveError}</p>}
             <div className="dialog-actions">
               <button disabled={busy} onClick={() => setSelected(null)}>

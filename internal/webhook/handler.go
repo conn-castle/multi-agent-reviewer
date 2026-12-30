@@ -20,6 +20,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
@@ -95,14 +96,14 @@ func newDelivery(ctx context.Context, logger *slog.Logger, req events.LambdaFunc
 	// the saved execution input read for a paused Resume.
 	correlation := []any{logctx.HTTPRequestID, req.RequestContext.RequestID}
 	for key, value := range req.Headers {
-		if strings.EqualFold(key, "x-github-event") && safeLogIdentity(value) {
+		if strings.EqualFold(key, "x-github-event") && identifier.Safe(value) {
 			d.fields = append(d.fields, "event", value)
 		}
 		if strings.EqualFold(key, "x-github-delivery") {
 			sum := sha256.Sum256([]byte(value))
 			d.fields = append(d.fields, "delivery_sha256", hex.EncodeToString(sum[:]))
 			correlation = append(correlation, "delivery_sha256", hex.EncodeToString(sum[:]))
-			if safeLogIdentity(value) {
+			if identifier.Safe(value) {
 				d.fields = append(d.fields, "delivery_id", value)
 				correlation = append(correlation, "delivery_id", value)
 			}
@@ -161,7 +162,7 @@ func (d *delivery) reply(code int, message string) events.LambdaFunctionURLRespo
 			attrs = append(attrs, "service_failure", detail)
 		}
 		var requestID interface{ ServiceRequestID() string }
-		if errors.As(d.cause, &requestID) && safeLogIdentity(requestID.ServiceRequestID()) {
+		if errors.As(d.cause, &requestID) && identifier.Safe(requestID.ServiceRequestID()) {
 			attrs = append(attrs, "service_request_id", requestID.ServiceRequestID())
 		}
 		var httpStatus interface{ HTTPStatusCode() int }
@@ -369,7 +370,7 @@ func (h Handler) reviewPullRequest(d *delivery, body []byte, deliveryID string) 
 }
 
 func (h Handler) checkInstallation(d *delivery, event reviewEvent) (events.LambdaFunctionURLResponse, bool) {
-	if safeLogIdentity(event.Action) {
+	if identifier.Safe(event.Action) {
 		d.fields = append(d.fields, "action", event.Action)
 	}
 	if event.Installation.ID != h.InstallationID || h.InstallationID <= 0 {
@@ -386,7 +387,7 @@ func (event reviewEvent) validatePull(d *delivery, state string, number int, del
 	}
 	if state != "open" {
 		d.fields = append(d.fields, "code", "pull_request_not_open")
-		if safeLogIdentity(state) {
+		if identifier.Safe(state) {
 			d.fields = append(d.fields, "pull_request_state", state)
 		}
 		return d.reply(400, "invalid pull request"), false
@@ -443,19 +444,6 @@ func failureDetail(err error) (string, bool) {
 		return "", false
 	}
 	return reviewer.FailureMessage(err), true
-}
-
-// Only bounded identifier characters are copied from delivery-controlled input.
-func safeLogIdentity(value string) bool {
-	if len(value) == 0 || len(value) > 128 {
-		return false
-	}
-	for _, c := range value {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
-			return false
-		}
-	}
-	return true
 }
 
 // safeErrorCode returns the service error code only when it passes

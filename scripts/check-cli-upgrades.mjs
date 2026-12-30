@@ -109,7 +109,7 @@ export async function checkFreshness(dockerfile, read) {
   }));
 }
 
-export function hasBypass(pr) {
+function hasBypass(pr) {
   return Array.isArray(pr.labels) && pr.labels.some(label => label.name === bypassLabel);
 }
 
