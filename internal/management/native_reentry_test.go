@@ -113,7 +113,7 @@ func nativeProgress(native *lifecycle.AWS) *reviewprogress.DynamoStore {
 }
 
 func admitReview(ctx context.Context, progress *reviewprogress.DynamoStore, frozen cloudstage.PrepareRequest) error {
-	_, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: frozen.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: frozen.LifecycleEpoch})
+	_, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: frozen.RunID, Automatic: frozen.Automatic, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: frozen.LifecycleEpoch})
 	return err
 }
 

@@ -100,7 +100,7 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 	sourceDrift := false
 	completionMode := ""
 	completionReads := 0
-	awsServer := fakeAWS{values: values, role: "fixture", manifest: raw, release: release,
+	awsServer := fakeAWS{values: values, role: "fixture", manifest: raw, release: release, allowBulkReads: true,
 		other: func(w http.ResponseWriter, r *http.Request) {
 			target := r.Header.Get("X-Amz-Target")
 			if appApproval && strings.HasPrefix(target, "DynamoDB") {

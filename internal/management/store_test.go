@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
@@ -226,7 +227,7 @@ type fakeParameters struct {
 	put                             *ssm.PutParameterInput
 	gets, batches, writes, deletes  int
 	getErr, batchErr                error
-	beforePut                       func()
+	competingWrites                 map[string]string
 	observeGet                      func(context.Context)
 	private, loseWrite, failCleanup bool
 }
@@ -236,12 +237,12 @@ func ownerParameters() *fakeParameters {
 }
 
 func (p *fakeParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.gets++
 	if p.observeGet != nil {
 		p.observeGet(ctx)
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gets++
 	if p.getErr != nil {
 		return nil, p.getErr
 	}
@@ -287,15 +288,14 @@ func (p *fakeParameters) PutParameter(_ context.Context, in *ssm.PutParameterInp
 	if p.private && (in.Type != ssmtypes.ParameterTypeSecureString || aws.ToBool(in.Overwrite)) {
 		return nil, errors.New("credentials require create-only SecureString")
 	}
-	if p.beforePut != nil {
-		p.beforePut()
+	if p.values == nil {
+		p.values = map[string]string{}
 	}
+	maps.Copy(p.values, p.competingWrites)
+	p.competingWrites = nil
 	name := aws.ToString(in.Name)
 	if _, ok := p.values[name]; ok && !aws.ToBool(in.Overwrite) {
 		return nil, &ssmtypes.ParameterAlreadyExists{}
-	}
-	if p.values == nil {
-		p.values = map[string]string{}
 	}
 	p.values[name] = aws.ToString(in.Value)
 	if p.loseWrite {
@@ -376,7 +376,7 @@ func TestConfigureGeneratedResumesMatchingConcurrentWrite(t *testing.T) {
 	ctx := context.Background()
 	race := func() *fakeParameters {
 		p := ownerParameters()
-		p.beforePut = func() { p.values[managementconfig.ConfigParameter] = string(raw) }
+		p.competingWrites = map[string]string{managementconfig.ConfigParameter: string(raw)}
 		return p
 	}
 	p := race()

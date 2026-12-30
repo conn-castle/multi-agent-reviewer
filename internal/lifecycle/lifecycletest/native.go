@@ -29,6 +29,9 @@ import (
 // caller initializes the test-owned lifecycle table with its binding.
 func NativeClient(t *testing.T, lost, running bool, respond ...http.HandlerFunc) (*sfn.Client, *lifecycle.AWS, *atomic.Int32) {
 	t.Helper()
+	if len(respond) > 1 || (len(respond) == 1 && respond[0] == nil) {
+		t.Fatal("NativeClient accepts at most one non-nil response handler")
+	}
 	endpoint := os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")
 	if endpoint == "" {
 		t.Skip("set MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT to loopback Dynamo")

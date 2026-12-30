@@ -37,18 +37,22 @@ import (
 )
 
 type fakeAWS struct {
-	mu       sync.Mutex
-	values   map[string]string
-	role     string
-	getError func(name string) string
-	putError func(name, value string) string
-	release  string
-	manifest []byte
-	other    http.HandlerFunc
+	allowBulkReads bool
+	mu             sync.Mutex
+	values         map[string]string
+	role           string
+	getError       func(name string) string
+	putError       func(name, value string) string
+	release        string
+	manifest       []byte
+	other          http.HandlerFunc
 }
 
 func (f *fakeAWS) start(t *testing.T) string {
 	t.Helper()
+	if f.values == nil {
+		f.values = map[string]string{}
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -67,13 +71,16 @@ func (f *fakeAWS) start(t *testing.T) string {
 				w.WriteHeader(400)
 				return
 			}
-			w.Header().Set("Content-Type", "text/xml")
-			if r.Form.Get("Action") == "GetCallerIdentity" {
+			action := r.Form.Get("Action")
+			if action != "" {
+				w.Header().Set("Content-Type", "text/xml")
+			}
+			if action == "GetCallerIdentity" {
 				fmt.Fprintf(w, `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:role/%s</Arn><UserId>fake</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`, f.role)
 				return
 			}
 			if f.release != "" {
-				switch r.Form.Get("Action") {
+				switch action {
 				case "GetTemplate":
 					fmt.Fprint(w, `<GetTemplateResponse><GetTemplateResult><TemplateBody>{"Resources":{"Endpoint":{"Type":"AWS::Lambda::Function"}}}</TemplateBody></GetTemplateResult></GetTemplateResponse>`)
 					return
@@ -120,8 +127,8 @@ func (f *fakeAWS) ssm(t *testing.T, w http.ResponseWriter, r *http.Request, oper
 	}
 
 	fail := func(code string) { w.WriteHeader(400); fmt.Fprintf(w, `{"__type":%q}`, code) }
-	switch operation {
-	case "GetParameter":
+	switch {
+	case operation == "GetParameter":
 		if f.getError != nil {
 			if code := f.getError(request.Name); code != "" {
 				fail(code)
@@ -134,7 +141,7 @@ func (f *fakeAWS) ssm(t *testing.T, w http.ResponseWriter, r *http.Request, oper
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Name": request.Name, "Value": value, "Type": "SecureString"}})
-	case "GetParameters":
+	case f.allowBulkReads && operation == "GetParameters":
 		params := []map[string]string{}
 		for _, name := range request.Names {
 			if value, ok := f.values[name]; ok {
@@ -142,9 +149,9 @@ func (f *fakeAWS) ssm(t *testing.T, w http.ResponseWriter, r *http.Request, oper
 			}
 		}
 		json.NewEncoder(w).Encode(map[string]any{"Parameters": params})
-	case "GetParametersByPath":
+	case f.allowBulkReads && operation == "GetParametersByPath":
 		fmt.Fprint(w, `{"Parameters":[]}`)
-	case "PutParameter":
+	case operation == "PutParameter":
 		if f.putError != nil {
 			if code := f.putError(request.Name, request.Value); code != "" {
 				fail(code)
@@ -996,7 +1003,7 @@ func TestCompletePhaseDeletesInstallerPolicyAfterProgressAndKeepsCompleteOnClean
 
 			events := []string{}
 			failCompleteWrite := tc.progressFail
-			awsServer := fakeAWS{role: "MultiAgentReviewerInstallation", values: values, release: release, manifest: rawBundle,
+			awsServer := fakeAWS{role: "MultiAgentReviewerInstallation", values: values, release: release, manifest: rawBundle, allowBulkReads: true,
 				putError: func(name, value string) string {
 					if name == "/multi-agent-reviewer/setup/progress" {
 						var p struct{ Phase string }

@@ -125,11 +125,15 @@ func (s *memoryParameters) PutParameter(_ context.Context, in *ssm.PutParameterI
 	}
 	for suffix, code := range s.failPutSuffix {
 		if strings.HasSuffix(name, suffix) {
+			s.failedPuts++
 			return nil, &smithy.GenericAPIError{Code: code, Message: "raw service text"}
 		}
 	}
 	if _, ok := s.values[name]; ok && !aws.ToBool(in.Overwrite) {
 		return nil, &ssmtypes.ParameterAlreadyExists{}
+	}
+	if s.values == nil {
+		s.values = map[string]string{}
 	}
 	s.values[name] = aws.ToString(in.Value)
 	if s.secure != nil {
