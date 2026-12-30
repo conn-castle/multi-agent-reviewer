@@ -10,13 +10,12 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestConnectedReceiptSurvivesCleanupAndRejectsWrongBinding(t *testing.T) {
@@ -111,42 +110,29 @@ func TestLifecycleLogsCorrelateWithoutSecrets(t *testing.T) {
 
 type fakeSSM struct {
 	mu      sync.Mutex
-	values  map[string]string
+	values  testevidence.Parameters
 	failDel bool
 }
 
-func (f *fakeSSM) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+func (f *fakeSSM) GetParameter(ctx context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	value, ok := f.values[aws.ToString(in.Name)]
-	if !ok {
-		return nil, &types.ParameterNotFound{}
-	}
-	return &ssm.GetParameterOutput{Parameter: &types.Parameter{Value: aws.String(value)}}, nil
+	return f.values.GetParameter(ctx, in)
 }
 
-func (f *fakeSSM) PutParameter(_ context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
+func (f *fakeSSM) PutParameter(ctx context.Context, in *ssm.PutParameterInput, _ ...func(*ssm.Options)) (*ssm.PutParameterOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.values == nil {
-		f.values = map[string]string{}
-	}
-	f.values[aws.ToString(in.Name)] = aws.ToString(in.Value)
-	return &ssm.PutParameterOutput{}, nil
+	return f.values.PutParameter(ctx, in)
 }
 
-func (f *fakeSSM) DeleteParameter(_ context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
+func (f *fakeSSM) DeleteParameter(ctx context.Context, in *ssm.DeleteParameterInput, _ ...func(*ssm.Options)) (*ssm.DeleteParameterOutput, error) {
 	if f.failDel {
 		return nil, errors.New("access denied")
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	name := aws.ToString(in.Name)
-	if _, ok := f.values[name]; !ok {
-		return nil, &types.ParameterNotFound{}
-	}
-	delete(f.values, name)
-	return &ssm.DeleteParameterOutput{}, nil
+	return f.values.DeleteParameter(ctx, in)
 }
 
 func testHandoff(t *testing.T, client SSMClient) *Handoff {

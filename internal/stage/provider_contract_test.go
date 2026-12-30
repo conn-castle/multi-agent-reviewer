@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -26,29 +26,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
-
-// Only the external services are fixtures: native processes run for real and
-// the artifact sink checks bytes, size, digest, and immutable object identity.
-type contractStore struct {
-	failUploadStore
-	objects map[string][]byte
-}
-
-func (s *contractStore) PutImmutable(_ context.Context, _, key string, r io.Reader, size int64, sum, _ string) error {
-	body, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
-	actualSize, actualSum := artifacts.HashBytes(body)
-	if size != actualSize || sum != actualSum {
-		return errors.New("artifact identity does not match bytes")
-	}
-	if _, exists := s.objects[key]; exists {
-		return artifacts.ErrAlreadyExists
-	}
-	s.objects[key] = body
-	return nil
-}
 
 type contractNativeRunner struct{ behavior string }
 
@@ -100,7 +77,7 @@ func TestFourProvidersShareRequestAndCompletionContract(t *testing.T) {
 						t.Fatalf("failed review retained output: %v", err)
 					}
 				}
-				store := &contractStore{objects: map[string][]byte{}}
+				store := &artifactstest.Store{}
 				commit := contractCommit(provider, store)
 				commit.Inspected, commit.RunErr = &inspected, reviewErr
 				result := CommitProvider(context.Background(), commit)
@@ -108,7 +85,7 @@ func TestFourProvidersShareRequestAndCompletionContract(t *testing.T) {
 					t.Fatalf("not committed: %v", result.Err)
 				}
 				key, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(provider, provider, commit.Manifest.ProviderAttemptID))
-				stored, err := manifests.DecodeReviewResult(store.objects[key])
+				stored, err := manifests.DecodeReviewResult(store.Objects[key])
 				manifest := stored.Manifest
 				if err != nil {
 					t.Fatalf("invalid common manifest: %v", err)
@@ -124,10 +101,10 @@ func TestFourProvidersShareRequestAndCompletionContract(t *testing.T) {
 					if string(stored.NativeOutput) != want {
 						t.Fatalf("native prose changed: %q", stored.NativeOutput)
 					}
-					if manifest.Outcome != "success" || len(store.objects) != 1 {
-						t.Fatalf("success artifacts=%v", store.objects)
+					if manifest.Outcome != "success" || len(store.Objects) != 1 {
+						t.Fatalf("success artifacts=%v", store.Objects)
 					}
-				} else if manifest.Outcome != "failed" || manifest.NativeOutput != nil || len(store.objects) != 1 {
+				} else if manifest.Outcome != "failed" || manifest.NativeOutput != nil || len(store.Objects) != 1 {
 					t.Fatalf("failed attempt retained native output: %+v", manifest)
 				}
 				if !bytes.Equal(inspected.Body, make([]byte, len(inspected.Body))) {
@@ -201,7 +178,7 @@ func TestCommitProviderDerivesOutputFromCurrentBytesAndFailure(t *testing.T) {
 		{"native failure", []byte("partial review"), Classified(reviewer.Grok, reviewer.NativeFailed, "review", "process failed"), reviewer.NativeFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &contractStore{objects: map[string][]byte{}}
+			store := &artifactstest.Store{}
 			commit := contractCommit(reviewer.Grok, store)
 			commit.Manifest.NativeOutput = &RetainedObject{Path: "stale-output"}
 			commit.Manifest.DiscardedNativeOutput = &DiscardedObject{SHA256: "stale"}
@@ -212,10 +189,10 @@ func TestCommitProviderDerivesOutputFromCurrentBytesAndFailure(t *testing.T) {
 				t.Fatalf("result=%+v", result)
 			}
 			key, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(commit.Manifest.Provider, commit.Manifest.Provider, commit.Manifest.ProviderAttemptID))
-			if _, err := manifests.DecodeReviewResult(store.objects[key]); err != nil {
+			if _, err := manifests.DecodeReviewResult(store.Objects[key]); err != nil {
 				t.Fatalf("invalid completion: %v", err)
 			}
-			if tc.class != reviewer.Success && len(store.objects) != 1 {
+			if tc.class != reviewer.Success && len(store.Objects) != 1 {
 				t.Fatal("rejected output uploaded")
 			}
 		})
@@ -237,7 +214,7 @@ func TestCommitProviderRejectsMalformedCompletionBeforePublishingManifest(t *tes
 		{"invalid model identity", func(c *ProviderCommit) { c.Manifest.Model = "" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &contractStore{objects: map[string][]byte{}}
+			store := &artifactstest.Store{}
 			commit := contractCommit(reviewer.Grok, store)
 			inspected := reviewer.InspectNativeBytes(reviewer.Grok, []byte("native review"))
 			commit.Inspected = &inspected
@@ -246,7 +223,7 @@ func TestCommitProviderRejectsMalformedCompletionBeforePublishingManifest(t *tes
 			if result.Err == nil || ManifestCommitted(result) || reviewer.Classify(result.Err) != ClassificationArtifactTransfer {
 				t.Fatalf("malformed completion was reported committed: %+v", result)
 			}
-			for key := range store.objects {
+			for key := range store.Objects {
 				if strings.HasSuffix(key, "/"+manifests.ReviewResultFile) {
 					t.Fatalf("invalid completion published at %s", key)
 				}
@@ -285,14 +262,14 @@ func TestAntigravityDeclaredAPIErrorReachesProviderManifest(t *testing.T) {
 			}
 			reviewErr := adapter.Review(context.Background(), req)
 			inspected, _ := reviewer.InspectNativeFile(reviewer.Antigravity, req.OutputPath)
-			store := &contractStore{objects: map[string][]byte{}}
+			store := &artifactstest.Store{}
 			commit := contractCommit(reviewer.Antigravity, store)
 			commit.Inspected, commit.RunErr = &inspected, reviewErr
 			if result := CommitProvider(context.Background(), commit); !ManifestCommitted(result) {
 				t.Fatalf("not committed: %v", result.Err)
 			}
 			key, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(reviewer.Antigravity, reviewer.Antigravity, commit.Manifest.ProviderAttemptID))
-			stored, err := manifests.DecodeReviewResult(store.objects[key])
+			stored, err := manifests.DecodeReviewResult(store.Objects[key])
 			manifest := stored.Manifest
 			if err != nil {
 				t.Fatal(err)
@@ -303,7 +280,7 @@ func TestAntigravityDeclaredAPIErrorReachesProviderManifest(t *testing.T) {
 			if (tc.code == nil) != (manifest.NativeExitCode == nil) || tc.code != nil && *manifest.NativeExitCode != *tc.code {
 				t.Fatalf("exit code=%v", manifest.NativeExitCode)
 			}
-			if strings.Contains(string(store.objects[key]), "Private") {
+			if strings.Contains(string(store.Objects[key]), "Private") {
 				t.Fatal("native partial review reached the manifest")
 			}
 		})
@@ -382,7 +359,7 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 				t.Fatalf("native review replayed: %q %v", count, err)
 			}
 			inspected, _ := reviewer.InspectNativeFile(reviewer.Muse, req.OutputPath)
-			store := &contractStore{objects: map[string][]byte{}}
+			store := &artifactstest.Store{}
 			commit := contractCommit(reviewer.Muse, store)
 			commit.Inspected, commit.RunErr = &inspected, reviewErr
 			result := CommitProvider(context.Background(), commit)
@@ -390,7 +367,7 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 				t.Fatalf("not committed: %v", result.Err)
 			}
 			key, _ := artifacts.RunKey(commit.Manifest.RunID, manifests.ReviewResultPath(reviewer.Muse, reviewer.Muse, commit.Manifest.ProviderAttemptID))
-			stored, err := manifests.DecodeReviewResult(store.objects[key])
+			stored, err := manifests.DecodeReviewResult(store.Objects[key])
 			m := stored.Manifest
 			if err != nil || m.Classification != string(tc.class) {
 				t.Fatalf("completion=%+v: %v", m, err)
@@ -406,7 +383,7 @@ func TestMuseQuotaFailureReachesManifestAndReviewSummary(t *testing.T) {
 				t.Fatalf("false success or missing diagnosis: %+v", m)
 			}
 			for _, private := range []string{"private-request-id", "/private/work", "sk-ant-api03-"} {
-				if strings.Contains(string(store.objects[key]), private) {
+				if strings.Contains(string(store.Objects[key]), private) {
 					t.Fatalf("private native data reached completion record: %s", private)
 				}
 			}

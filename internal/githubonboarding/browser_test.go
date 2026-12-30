@@ -257,7 +257,7 @@ func TestSetupIconResumesOnlyAnAuthorizedSavedApp(t *testing.T) {
 			w := icon("GET", true)
 			body := w.Body.String()
 			// The redirect and the icon page are logged with the status page's fields.
-			records := logRecords(t, &logs, "browser_setup_response")
+			records := logctxtest.Records(t, logs.Bytes(), "browser_setup_response")
 			if len(records) != 2 {
 				t.Fatalf("Icon requests logged %d responses, want 2", len(records))
 			}
@@ -498,7 +498,7 @@ func TestBrowserSetupShowsUsefulActionsAsGitHubBecomesReady(t *testing.T) {
 		delete(p.values, path(state, "conversion"))
 	}
 	expiredLogged := false
-	for _, record := range logRecords(t, &logs, "browser_setup_failed") {
+	for _, record := range logctxtest.Records(t, logs.Bytes(), "browser_setup_failed") {
 		if record["reason"] == "request_expired" {
 			expiredLogged = record["level"] == "INFO"
 		}
@@ -645,7 +645,7 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 	running := func(context.Context) (BuildStatus, error) { return BuildStatus{State: "RUNNING"}, nil }
 	for _, after := range []string{SetupPrefix + "onboarding", path(state, "request")} {
 		t.Run("installation status, cleanup after "+strings.TrimPrefix(after, AppParameterPrefix), func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "githubonboarding")
 			p := attempt(t, after)
 			r := httptest.NewRequest("GET", "https://customer.example/setup?github=returned", nil)
 			r.AddCookie(&http.Cookie{Name: setupCookie, Value: token})
@@ -658,7 +658,7 @@ func TestSuccessfulCleanupNeverReoffersAppCreation(t *testing.T) {
 			if w.Code != 200 || strings.Contains(body, `name="manifest"`) || strings.Contains(body, "settings/apps/new") || !strings.Contains(body, "Confirming your GitHub connection.") || !strings.Contains(body, `data-poll="true"`) {
 				t.Fatalf("cleanup re-offered App creation or lost progress: %d %s", w.Code, body)
 			}
-			if records := logRecords(t, logs, "browser_setup_failed"); len(records) != 0 {
+			if records := logctxtest.Records(t, logs.Bytes(), "browser_setup_failed"); len(records) != 0 {
 				t.Fatalf("successful cleanup was logged as a failure: %v", records)
 			}
 		})

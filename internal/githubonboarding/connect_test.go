@@ -23,6 +23,7 @@ import (
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
 )
 
@@ -499,14 +500,14 @@ func TestUpdateConnectionFailureStatesAreNotSuccess(t *testing.T) {
 		{name: "update rejected", reason: "connection_update_failed", message: "(ValidationError)", updateErr: &smithy.GenericAPIError{Code: "ValidationError", Message: "raw service text"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "githubonboarding")
 			f := &fakeCloudFormation{stack: connectionStack("0", "0"), script: test.script, updateErr: test.updateErr, describeErr: test.describe}
 			err := UpdateConnection(context.Background(), f, &f.stack, 123, 456)
 			if typed := wantReason(t, err, test.reason); !strings.Contains(typed.Message, test.message) {
 				t.Fatalf("message %q lacks %q", typed.Message, test.message)
 			}
 			if test.script != nil {
-				statuses := logRecords(t, logs, "stack_status")
+				statuses := logctxtest.Records(t, logs.Bytes(), "stack_status")
 				if len(statuses) != len(test.script) || statuses[len(statuses)-1]["status"] != string(test.script[len(test.script)-1]) || statuses[0]["stack_id"] != "stack-id" || statuses[0]["level"] != "DEBUG" {
 					t.Fatalf("stack transitions: %v", statuses)
 				}
@@ -517,7 +518,7 @@ func TestUpdateConnectionFailureStatesAreNotSuccess(t *testing.T) {
 
 func TestUpdateConnectionWithholdsUnrecognizedStackStatus(t *testing.T) {
 	useFastStackPoll(t)
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	f := &fakeCloudFormation{stack: connectionStack("0", "0"), script: []types.StackStatus{"UPDATE_FAILED: raw service text"}}
 	err := UpdateConnection(context.Background(), f, &f.stack, 123, 456)
 	if typed := wantReason(t, err, "connection_update_failed_state"); typed.Message != "GitHub connection stack update ended in UNRECOGNIZED" {
@@ -727,7 +728,7 @@ func TestConnectResumesExpiredAttemptAfterCredentialsSecured(t *testing.T) {
 		t.Fatal("first run did not secure credentials")
 	}
 	e.installed = true
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	err = e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	if err != nil {
 		t.Fatalf("expired attempt with secured credentials was not resumed: %v", err)
@@ -736,7 +737,7 @@ func TestConnectResumesExpiredAttemptAfterCredentialsSecured(t *testing.T) {
 		t.Fatalf("created another onboarding request: %v", puts)
 	}
 	e.wantConnectedAndCleaned(t)
-	records := logRecords(t, logs, "github_onboarding_attempt")
+	records := logctxtest.Records(t, logs.Bytes(), "github_onboarding_attempt")
 	if len(records) != 1 || records[0]["action"] != "resumed" || records[0]["expired"] != true || records[0]["state_digest"] != stateDigest(e.state) || strings.Contains(logs.String(), e.state) {
 		t.Fatalf("attempt record: %v", records)
 	}
@@ -785,7 +786,7 @@ func TestConnectRefusesNewRequestWhileAnUnreadableAttemptHoldsCredentials(t *tes
 func TestConnectReplacesAndRemovesExpiredAttemptWithoutCredentials(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("h", 43), time.Hour)
 	e.params.values[path(e.state, "complete")] = "mar-test"
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	if err != AwaitingAppApproval {
 		t.Fatalf("expected an App approval checkpoint: %v", err)
@@ -800,7 +801,7 @@ func TestConnectReplacesAndRemovesExpiredAttemptWithoutCredentials(t *testing.T)
 		}
 	}
 	var removed []map[string]any
-	for _, r := range logRecords(t, logs, "github_onboarding_attempt") {
+	for _, r := range logctxtest.Records(t, logs.Bytes(), "github_onboarding_attempt") {
 		if r["action"] == "expired_removed" {
 			removed = append(removed, r)
 		}
@@ -813,7 +814,7 @@ func TestConnectReplacesAndRemovesExpiredAttemptWithoutCredentials(t *testing.T)
 func TestConnectExpiredAttemptRemovalFailureDoesNotBlockNewRequest(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("p", 43), time.Hour)
 	e.params.failDelete = map[string]string{path(e.state, "request"): "ThrottlingException"}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	err := e.connect(context.Background(), e.now.Add(25*time.Hour), "admin-user")
 	if err != AwaitingAppApproval {
 		t.Fatalf("expected an App approval checkpoint: %v", err)
@@ -821,7 +822,7 @@ func TestConnectExpiredAttemptRemovalFailureDoesNotBlockNewRequest(t *testing.T)
 	if puts := e.requestPuts(); len(puts) != 1 {
 		t.Fatalf("new request not created after a failed removal: %v", puts)
 	}
-	records := logRecords(t, logs, "github_onboarding_cleanup_failed")
+	records := logctxtest.Records(t, logs.Bytes(), "github_onboarding_cleanup_failed")
 	if len(records) != 1 || records[0]["level"] != "WARN" || records[0]["reason"] != "attempt_cleanup_failed" || records[0]["error_code"] != "ThrottlingException" || records[0]["state_digest"] != stateDigest(e.state) || strings.Contains(logs.String(), "raw service text") {
 		t.Fatalf("removal failure record: %v", records)
 	}
@@ -831,7 +832,7 @@ func TestConnectExpiredAttemptRemovalFailureDoesNotBlockNewRequest(t *testing.T)
 // unusable because its expiry lies beyond the accepted window has not expired.
 func TestConnectKeepsUnexpiredUnusableAttempt(t *testing.T) {
 	e := newConnectEnv(t, strings.Repeat("u", 43), 30*time.Hour)
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	err := e.connect(context.Background(), e.now, "admin-user")
 	if err != AwaitingAppApproval {
 		t.Fatalf("expected an App approval checkpoint: %v", err)
@@ -839,7 +840,7 @@ func TestConnectKeepsUnexpiredUnusableAttempt(t *testing.T) {
 	if _, ok := e.params.values[path(e.state, "request")]; !ok {
 		t.Fatal("unexpired attempt was removed")
 	}
-	for _, r := range logRecords(t, logs, "github_onboarding_attempt") {
+	for _, r := range logctxtest.Records(t, logs.Bytes(), "github_onboarding_attempt") {
 		if r["action"] == "expired_removed" {
 			t.Fatalf("unexpired attempt logged as removed: %v", r)
 		}
@@ -894,7 +895,7 @@ func TestConnectKeepsExpiredAttemptsThatMayStillMatter(t *testing.T) {
 			if test.failed {
 				e.params.values[path(e.state, "failed")] = "result-invalid"
 			}
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "githubonboarding")
 			err := e.connect(context.Background(), e.now.Add(test.elapsed), "admin-user")
 			if err != AwaitingAppApproval {
 				t.Fatalf("expected an App approval checkpoint: %v", err)
@@ -910,7 +911,7 @@ func TestConnectKeepsExpiredAttemptsThatMayStillMatter(t *testing.T) {
 			if _, ok := e.params.values[path(e.state, "request")]; !ok {
 				t.Fatal("expired attempt request removed")
 			}
-			for _, r := range logRecords(t, logs, "github_onboarding_attempt") {
+			for _, r := range logctxtest.Records(t, logs.Bytes(), "github_onboarding_attempt") {
 				if r["action"] == "expired_removed" {
 					t.Fatalf("attempt logged as removed: %v", r)
 				}
@@ -988,7 +989,7 @@ func TestConnectRecordsUnwritableFailedMarker(t *testing.T) {
 	e.result.Owner.ID = e.req.OwnerID + 1
 	e.storeResult(t)
 	e.params.failPut = map[string]string{path(e.state, "failed"): "ThrottlingException"}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	err := e.connect(context.Background(), e.now, "admin-user")
 	wantReason(t, err, "app_settings_mismatch")
 	if e.params.values[PrivateKeyParameter] != "" {
@@ -997,7 +998,7 @@ func TestConnectRecordsUnwritableFailedMarker(t *testing.T) {
 	if strings.Contains(logs.String(), e.state) || strings.Contains(logs.String(), "raw service text") {
 		t.Fatalf("log exposed state or SDK text: %s", logs.String())
 	}
-	records := logRecords(t, logs, "github_onboarding_marker_failed")
+	records := logctxtest.Records(t, logs.Bytes(), "github_onboarding_marker_failed")
 	if len(records) != 1 || records[0]["level"] != "WARN" || records[0]["reason"] != "parameter_store_failed" || records[0]["error_code"] != "ThrottlingException" || records[0]["state_digest"] != stateDigest(e.state) {
 		t.Fatalf("failed-marker record: %v", records)
 	}
@@ -1057,7 +1058,7 @@ func TestConnectRerunAfterAppSettingsMismatchRefusesWithRecovery(t *testing.T) {
 		t.Fatal("failed marker was not recorded")
 	}
 	putsAfterFailure := len(e.params.puts)
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "githubonboarding")
 	for _, rerun := range []struct {
 		name  string
 		now   time.Time

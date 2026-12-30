@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -123,9 +124,8 @@ func TestSettingsChangesAndNewReviewerKeepCommonCheckpoint(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			claude := snapshot.Settings.Instances[providerIndex("claude")].Reviewer
+			claude := snapshot.Settings.Instances[slices.Index(reviewsettings.Providers, "claude")].Reviewer
 			claude.Model, claude.Reasoning, claude.ReviewIntensity = "opus", tc.reasoning, tc.intensity
-			snapshot.Settings.Instances[providerIndex("claude")].Reviewer = claude
 			snapshot.Settings.Instances = []reviewsettings.Instance{{ID: "new-reviewer", Label: "New reviewer", Provider: "claude", Reviewer: claude}}
 
 			a := reviewprogress.Admission{RunID: "abcdefghijklmnop", Ordinal: 2, Head: head, Base: base, Checkpoint: &reviewprogress.Checkpoint{Head: previous, Base: base}}

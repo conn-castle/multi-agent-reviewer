@@ -16,9 +16,7 @@ func TestSettingsBoundProviderSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := snapshot.Settings.Instances[providerIndex("claude")].Reviewer
-	v.Enabled = false
-	snapshot.Settings.Instances[providerIndex("claude")].Reviewer = v
+	snapshot.Settings.Instances[slices.Index(reviewsettings.Providers, "claude")].Reviewer.Enabled = false
 	for _, providers := range [][]string{nil, {}, {"codex"}} {
 		input, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: providers})
 		if err != nil {
@@ -50,10 +48,8 @@ func TestSettingsBoundProviderSelection(t *testing.T) {
 	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot, Providers: []string{" claude"}}); err == nil {
 		t.Fatal("trimmed disabled reviewer accepted")
 	}
-	for _, fixtureReviewer := range snapshot.Settings.ReviewerInstances() {
-		p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
-		v.Enabled = false
-		snapshot.Settings.Instances[providerIndex(p)].Reviewer = v
+	for i := range snapshot.Settings.Instances {
+		snapshot.Settings.Instances[i].Reviewer.Enabled = false
 	}
 	if _, err := NewExecutionInput(StartOptions{Settings: &snapshot}); err == nil {
 		t.Fatal("all-disabled started")
@@ -91,17 +87,13 @@ func TestNewExecutionInputRejectionsAreAuthored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claude := snapshot.Settings.Instances[providerIndex("claude")].Reviewer
-	claude.Enabled = false
-	snapshot.Settings.Instances[providerIndex("claude")].Reviewer = claude
+	snapshot.Settings.Instances[slices.Index(reviewsettings.Providers, "claude")].Reviewer.Enabled = false
 	disabled, err := reviewsettings.Empty().Resolve(42)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fixtureReviewer := range disabled.Settings.ReviewerInstances() {
-		p, v := fixtureReviewer.Provider, fixtureReviewer.Reviewer
-		v.Enabled = false
-		disabled.Settings.Instances[providerIndex(p)].Reviewer = v
+	for i := range disabled.Settings.Instances {
+		disabled.Settings.Instances[i].Reviewer.Enabled = false
 	}
 	for want, opts := range map[string]StartOptions{
 		"all reviewers are disabled for this repository": {Settings: &disabled},
@@ -116,11 +108,11 @@ func TestNewExecutionInputRejectionsAreAuthored(t *testing.T) {
 
 // Configuration rejections must retain their specific MAR-authored message.
 func TestHostedConfigurationRejectionsAreAuthored(t *testing.T) {
-	valid := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket"}`
+	valid := `{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","bucket":"mar-dev-bucket"}`
 	for value, want := range map[string]string{
 		"":         "hosted operational configuration could not be read",
 		`not json`: "hosted operational configuration is invalid",
-		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","fixtureStateMachineArn":"arn:fixture","bucket":"mar-dev-bucket","githubAppId":"x"}`: "hosted operational configuration is invalid",
+		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","bucket":"mar-dev-bucket","githubAppId":"x"}`: "hosted operational configuration is invalid",
 	} {
 		api := &fakeSSM{}
 		if value != "" {

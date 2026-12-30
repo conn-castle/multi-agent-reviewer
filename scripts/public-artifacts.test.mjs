@@ -617,19 +617,27 @@ test("public readback uses actual HTTPS raw bytes, rejects redirect/status/encod
     await close();
   }
 });
-test("real bounded AWS CLI adapter carries owner/condition/checksum without leaking raw failure text", () => {
+async function withFakeAwsBin(script, run) {
   const dir = fs.mkdtempSync(path.join(scratch, "cli-"));
-  const bin = path.join(dir, "aws");
+  const stateFile = path.join(dir, "state.json");
   fs.writeFileSync(
-    bin,
-    `#!${process.execPath}\nconst fs=require('node:fs');const args=process.argv.slice(2);fs.writeFileSync(process.env.ARTIFACT_TEST_CALLS,JSON.stringify(args));if(args[0]==='deny'||args[0]==='ChecksumMismatch'||args[0]==='ValidationError'){console.error('An error occurred ('+(args[0]==='deny'?'AccessDenied':args[0])+') when calling PutObject: timeout secret-token');process.exit(254);}console.log(JSON.stringify({ok:true}));\n`,
+    path.join(dir, "aws"),
+    `#!${process.execPath}\nconst stateFile = ${JSON.stringify(stateFile)};\n${script}`,
     { mode: 0o755 },
   );
-  const oldPath = process.env.PATH,
-    oldFile = process.env.ARTIFACT_TEST_CALLS;
-  process.env.PATH = dir + ":" + oldPath;
-  process.env.ARTIFACT_TEST_CALLS = path.join(dir, "calls.json");
+  const oldPath = process.env.PATH;
+  process.env.PATH = dir + path.delimiter + oldPath;
   try {
+    await run(stateFile);
+  } finally {
+    process.env.PATH = oldPath;
+  }
+}
+
+test("real bounded AWS CLI adapter carries owner/condition/checksum without leaking raw failure text", async () => {
+  await withFakeAwsBin(`
+const fs=require('node:fs');const args=process.argv.slice(2);fs.writeFileSync(stateFile,JSON.stringify(args));if(args[0]==='deny'||args[0]==='ChecksumMismatch'||args[0]==='ValidationError'){console.error('An error occurred ('+(args[0]==='deny'?'AccessDenied':args[0])+') when calling PutObject: timeout secret-token');process.exit(254);}console.log(JSON.stringify({ok:true}));
+`, (stateFile) => {
     const args = [
       "s3api",
       "put-object",
@@ -643,7 +651,7 @@ test("real bounded AWS CLI adapter carries owner/condition/checksum without leak
       Buffer.alloc(32).toString("base64"),
     ];
     assert.deepEqual(awsCLI(args), { ok: true });
-    const actual = JSON.parse(fs.readFileSync(process.env.ARTIFACT_TEST_CALLS));
+    const actual = JSON.parse(fs.readFileSync(stateFile));
     assert.deepEqual(actual, [
       ...args,
       "--region",
@@ -664,11 +672,7 @@ test("real bounded AWS CLI adapter carries owner/condition/checksum without leak
         () => awsCLI([code, "put-object"]),
         (e) => e.awsCode === code && !e.ambiguous,
       );
-  } finally {
-    process.env.PATH = oldPath;
-    if (oldFile === undefined) delete process.env.ARTIFACT_TEST_CALLS;
-    else process.env.ARTIFACT_TEST_CALLS = oldFile;
-  }
+  });
 });
 test("release publication requires fresh validation and a passing qualification or a verified reuse", () => {
   const yaml = createRequire(new URL("../infrastructure/package.json", import.meta.url))("js-yaml");
@@ -923,15 +927,9 @@ test("full orchestrator uses bounded native CLI adapter for committed coded fail
     "numeric-503",
     "numeric-get-exhaust",
   ]) {
-    const f = fixture(),
-      bin = path.join(f.directory, "bin");
-    fs.mkdirSync(bin);
-    const stateFile = path.join(f.directory, "native-state.json");
-    fs.writeFileSync(stateFile, encode({ mode, objects: {}, calls: [] }));
-    fs.writeFileSync(
-      path.join(bin, "aws"),
-      `#!${process.execPath}
-const fs=require('node:fs'),crypto=require('node:crypto');const a=process.argv.slice(2),s=JSON.parse(fs.readFileSync(process.env.ARTIFACT_TEST_STATE));s.calls.push(a);const save=()=>fs.writeFileSync(process.env.ARTIFACT_TEST_STATE,JSON.stringify(s)),out=v=>{save();console.log(JSON.stringify(v));},arg=k=>a[a.indexOf(k)+1],error=code=>{save();console.error('An error occurred ('+code+') when calling the operation (reached max retries: 0): secret-token');process.exit(254);};
+    const f = fixture();
+    await withFakeAwsBin(`
+const fs=require('node:fs'),crypto=require('node:crypto');const a=process.argv.slice(2),s=JSON.parse(fs.readFileSync(stateFile));s.calls.push(a);const save=()=>fs.writeFileSync(stateFile,JSON.stringify(s)),out=v=>{save();console.log(JSON.stringify(v));},arg=k=>a[a.indexOf(k)+1],error=code=>{save();console.error('An error occurred ('+code+') when calling the operation (reached max retries: 0): secret-token');process.exit(254);};
 if(a[0]==='sts')out({Account:'555566667777',Arn:'arn:aws:sts::555566667777:assumed-role/MarECRPublicPublisher/mar-release-123'});
 else if(a[0]==='cloudformation')out(${JSON.stringify(stack())});
 else if(a[0]==='s3api'&&a[1]==='put-object'){
@@ -951,14 +949,8 @@ else if(a[0]==='s3api'&&a[1]==='put-object'){
  if(s.mode!=='stale')fs.writeFileSync(outfile,s.mode==='integrity'?Buffer.alloc(raw.length,42):raw);
  out({VersionId:'native-cli-fixture',ServerSideEncryption:'AES256',ContentLength:raw.length,ContentRange:'bytes 0-'+(raw.length-1)+'/'+raw.length});
 }else{save();throw Error('unexpected CLI');}
-`,
-      { mode: 0o755 },
-    );
-    const oldPath = process.env.PATH,
-      oldState = process.env.ARTIFACT_TEST_STATE;
-    process.env.PATH = bin + ":" + oldPath;
-    process.env.ARTIFACT_TEST_STATE = stateFile;
-    try {
+`, async (stateFile) => {
+      fs.writeFileSync(stateFile, encode({ mode, objects: {}, calls: [] }));
       const read = async (url, ref) => {
         const state = JSON.parse(fs.readFileSync(stateFile)),
           raw = Buffer.from(
@@ -1065,11 +1057,7 @@ else if(a[0]==='s3api'&&a[1]==='put-object'){
             !a.join(" ").match(/delete|copy-object|multipart|list-objects/),
         ),
       );
-    } finally {
-      process.env.PATH = oldPath;
-      if (oldState === undefined) delete process.env.ARTIFACT_TEST_STATE;
-      else process.env.ARTIFACT_TEST_STATE = oldState;
-    }
+    });
   }
 });
 test("original version cohort cannot be silently repinned by a later source even when worker/release bytes match", async () => {
@@ -1123,20 +1111,12 @@ test("authoritative GET integrity, encryption and version failures remain perman
   }
 });
 
-test("native CLI numeric 5xx classification is exact and preserves permanent numeric/unknown codes", () => {
-  const dir = fs.mkdtempSync(path.join(scratch, "numeric-cli-"));
-  fs.writeFileSync(
-    path.join(dir, "aws"),
-    `#!${process.execPath}
+test("native CLI numeric 5xx classification is exact and preserves permanent numeric/unknown codes", async () => {
+  await withFakeAwsBin(`
 const args = process.argv.slice(2);
 console.error('An error occurred (' + args[2] + ') when calling the ' + args[1] + ' operation (reached max retries: 0): secret-token');
 process.exit(254);
-`,
-    { mode: 0o755 },
-  );
-  const oldPath = process.env.PATH;
-  process.env.PATH = dir + ":" + oldPath;
-  try {
+`, () => {
     for (const operation of ["put-object", "get-object"])
       for (const [code, ambiguous] of [
         ["500", true],
@@ -1161,7 +1141,5 @@ process.exit(254);
             e.ambiguous === ambiguous &&
             !e.message.includes("secret-token"),
         );
-  } finally {
-    process.env.PATH = oldPath;
-  }
+  });
 });

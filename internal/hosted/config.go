@@ -29,11 +29,9 @@ type Outputs struct {
 	GitHubAppID                 int64               `json:"githubAppId"`
 	GitHubInstallationID        int64               `json:"githubInstallationId"`
 	StateMachineArn             string              `json:"stateMachineArn"`
-	FixtureStateMachineArn      string              `json:"fixtureStateMachineArn,omitempty"`
 	ResumeCanaryStateMachineArn string              `json:"resumeCanaryStateMachineArn,omitempty"`
 	ResumeCanaryRepository      string              `json:"resumeCanaryRepository,omitempty"`
 	Bucket                      string              `json:"bucket"`
-	ClaudeSetupTokenParameter   string              `json:"claudeSetupTokenParameter"`
 	AuthHandoffPrefix           string              `json:"authHandoffPrefix"`
 	Auth                        map[string]AuthTask `json:"auth"`
 
@@ -76,6 +74,16 @@ type Status struct {
 // ParameterReader reads the deployed configuration parameters.
 type ParameterReader interface {
 	GetParameter(ctx context.Context, params *ssm.GetParameterInput, optFns ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
+}
+
+// LoadSecret returns the decrypted value and whether the parameter exists.
+// An existing parameter can have a nil value.
+func LoadSecret(ctx context.Context, api ParameterReader, name string) (*string, bool, error) {
+	out, err := api.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name), WithDecryption: aws.Bool(true)})
+	if err != nil || out == nil || out.Parameter == nil {
+		return nil, false, err
+	}
+	return out.Parameter.Value, true, nil
 }
 
 func LoadOutputs(ctx context.Context, api ParameterReader) (Outputs, error) {

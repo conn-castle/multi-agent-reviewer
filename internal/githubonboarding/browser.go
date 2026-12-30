@@ -55,7 +55,6 @@ type BrowserProgress struct {
 	Message   string    `json:"message"`
 	Release   string    `json:"release"`
 	Updated   time.Time `json:"updated"`
-	RetryAt   string    `json:"retry_at,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
 }
 
@@ -127,7 +126,7 @@ type browserPage struct {
 	Installation                                        branding.Installation
 	Welcome                                             bool
 	CheckedAt                                           string
-	Message, Token, Origin, Onboarding                  string
+	Message, Token, Onboarding                          string
 	ProfileRecovery                                     string
 	WorkflowStatus                                      string
 	Execution, WorkflowURL, BuildLogsURL, StackURL      string

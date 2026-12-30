@@ -35,6 +35,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lambdacapacity"
 	"github.com/conn-castle/multi-agent-reviewer/internal/launchreconcile"
 	"github.com/conn-castle/multi-agent-reviewer/internal/licensing"
@@ -67,10 +68,6 @@ type objectClient interface {
 	artifacts.ListClient
 }
 
-type parameterClient interface {
-	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
-}
-
 // awsClients are the SDK clients a handler mode may use.
 type awsClients struct {
 	ECS           recovery.Tasks
@@ -80,7 +77,7 @@ type awsClients struct {
 	DynamoDB      reviewprogress.API
 	LicenseDB     management.DynamoAPI
 	SFN           reviewstatus.Executions
-	SSM           parameterClient
+	SSM           hosted.ParameterReader
 	LicenseClient *licensing.Client
 	// ManualReview submits manual requests from GitHub Check actions.
 	ManualReview func(table, replay string) func(context.Context, lifecycle.Intent) error
@@ -93,14 +90,14 @@ type awsClients struct {
 func manualReview(cfg aws.Config) func(table, replay string) func(context.Context, lifecycle.Intent) error {
 	return func(table, replay string) func(context.Context, lifecycle.Intent) error {
 		life := lifecycle.Store{API: dynamodb.NewFromConfig(cfg), Table: table}
-		kick := awslambda.NewFromConfig(cfg)
+		kick := lifecycle.ReplayTrigger(awslambda.NewFromConfig(cfg), replay)
 		return func(ctx context.Context, intent lifecycle.Intent) error {
 			logctx.Phase(ctx, "accept_waiting_review")
 			if err := life.AcceptOnce(ctx, intent); err != nil {
 				return err
 			}
 			logctx.Phase(ctx, "wake_review_replay")
-			if _, err := kick.Invoke(ctx, &awslambda.InvokeInput{FunctionName: aws.String(replay), InvocationType: "Event", Payload: []byte(`{}`)}); err != nil {
+			if err := kick(ctx); err != nil {
 				slog.WarnContext(ctx, "waiting_request_kick_failed", logctx.CauseOf(err).Attr())
 			}
 			return nil
@@ -111,7 +108,7 @@ func manualReview(cfg aws.Config) func(table, replay string) func(context.Contex
 // readOnlyParameters exposes GetParameter only so ReviewAdmission can never
 // mutate or delete licensing SSM SecureStrings.
 type readOnlyParameters struct {
-	ssm parameterClient
+	ssm hosted.ParameterReader
 }
 
 func (p readOnlyParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
@@ -376,14 +373,14 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 	// failed read, so a denial is told apart from throttling or a missing value.
 	privateKeyParameter := env("MAR_GITHUB_PRIVATE_KEY_PARAMETER")
 	privateKey := func(ctx context.Context, message string) (string, error) {
-		key, err := c.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(privateKeyParameter), WithDecryption: aws.Bool(true)})
+		key, _, err := hosted.LoadSecret(ctx, c.SSM, privateKeyParameter)
 		if err != nil {
 			return "", failure.Wrap(message, artifacts.ServiceFailure(ctx, "SSM", "GetParameter", privateKeyParameter, err))
 		}
-		if key == nil || key.Parameter == nil || key.Parameter.Value == nil {
+		if key == nil {
 			return "", failure.New(message + "; the parameter has no value")
 		}
-		return *key.Parameter.Value, nil
+		return *key, nil
 	}
 	bucket := env("MAR_BUCKET")
 	progress := reviewprogress.DynamoStore{API: c.DynamoDB, Table: env("MAR_REVIEW_PROGRESS_TABLE"), LifecycleTable: env("MAR_LIFECYCLE_TABLE")}
@@ -492,14 +489,7 @@ func configureHandler(mode string, env func(string) string, c awsClients) (any, 
 		controller := recovery.Controller{Store: reporter.Evidence, Progress: progress, SFN: executions, Tasks: c.ECS, Cluster: env("MAR_CLUSTER_ARN"), Machine: machine, CanaryMachine: env("MAR_CANARY_MACHINE_ARN"), Bucket: bucket, AppID: appID, InstallationID: installation, GitHub: reporter.GitHub, StartManualReview: c.ManualReview(table, replay),
 			Authorize: management.PaidAuthorizer(c.Lambda, authorizer, "resume"),
 			Deployment: func(ctx context.Context) (deployment.Snapshot, error) {
-				out, err := c.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(deployment.Parameter)})
-				if err != nil {
-					return deployment.Snapshot{}, artifacts.ServiceFailure(ctx, "SSM", "GetParameter", deployment.Parameter, err)
-				}
-				if out == nil || out.Parameter == nil {
-					return deployment.Snapshot{}, failure.New("deployment snapshot unavailable")
-				}
-				return deployment.Decode([]byte(aws.ToString(out.Parameter.Value)))
+				return hosted.LoadDeployment(ctx, c.SSM, deployment.Parameter)
 			}}
 		reporter.Published = controller.Published
 		reporter.Recovery = progress.Recovery
@@ -565,7 +555,7 @@ type reportHandler struct {
 }
 
 func (r reportHandler) handle(ctx context.Context, event reviewstatus.Event) (reviewstatus.Result, error) {
-	if arn := reportedExecution(event); arn != "" {
+	if arn := logctx.ExecutionARN(event.ExecutionARN); arn != "" {
 		ctx = logctx.With(ctx, "execution_arn", arn)
 	}
 	stage, cancel, err := stageContext(ctx, event.StageStartedAt, 90*time.Second, event.ExecutionDeadline)
@@ -771,16 +761,6 @@ func workContext(ctx context.Context) (context.Context, context.CancelFunc) {
 		return context.WithDeadline(ctx, deadline.Add(-reportReserve))
 	}
 	return context.WithCancel(ctx)
-}
-
-// reportedExecution is the event's execution ARN when it has the shape of
-// one; the reporter itself verifies it belongs to the configured workflow.
-func reportedExecution(event reviewstatus.Event) string {
-	arn := event.ExecutionARN
-	if !strings.HasPrefix(arn, "arn:") || len(arn) > 2048 || strings.ContainsFunc(arn, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
-		return ""
-	}
-	return arn
 }
 
 // reportClassification is the stable class of a report's primary failure:

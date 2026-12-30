@@ -1697,15 +1697,11 @@ test("join reports both decisions without changing the handoff or blocking on te
 // raw, when given, is passed verbatim instead of the JSON encoding of input.
 function reportContract(args: string[], input: unknown, raw?: string): unknown {
   return JSON.parse(
-    execFileSync(
-      "go",
-      ["run", "./infrastructure/test/reportcontract/main.go", ...args],
-      {
-        cwd: resolve(__dirname, "../.."),
-        input: raw ?? JSON.stringify(input),
-        encoding: "utf8",
-      },
-    ),
+    execFileSync("go", ["run", "./internal/reportcontract", ...args], {
+      cwd: resolve(__dirname, "../.."),
+      input: raw ?? JSON.stringify(input),
+      encoding: "utf8",
+    }),
   );
 }
 
@@ -5229,7 +5225,6 @@ test("deployed HostedOutputs decode through hosted.LoadOutputs", () => {
       /^arn:aws:states:us-east-1:333344445555:stateMachine:ReviewMachine/,
     ),
     clusterName: expect.stringMatching(/^Cluster/),
-    claudeSetupTokenParameter: "/multi-agent-reviewer/claude/setup-token",
     authHandoffPrefix: "/multi-agent-reviewer/auth-handoff",
   });
   // The update's pause and check steps read these from the same parameter.
@@ -5318,7 +5313,6 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "auth",
     "authHandoffPrefix",
     "bucket",
-    "claudeSetupTokenParameter",
     "clusterName",
     "deploymentParameter",
     "githubAppId",
@@ -5333,9 +5327,6 @@ test("HostedOutputs JSON keys match the starter contract", () => {
     "stateMachineArn",
   ]);
   expect(parsed.authHandoffPrefix).toBe("/multi-agent-reviewer/auth-handoff");
-  expect(parsed.claudeSetupTokenParameter).toBe(
-    "/multi-agent-reviewer/claude/setup-token",
-  );
   expect(parsed.githubAppId).toBe("4697897");
   expect(parsed.githubInstallationId).toBe("156094796");
   const auth = parsed.auth as Record<string, Record<string, unknown>>;
