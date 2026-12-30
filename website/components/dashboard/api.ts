@@ -95,7 +95,7 @@ export type ReviewSummary = {
   githubURL: string;
   configuration: string;
 };
-export type ReviewAgent = {
+type ReviewAgent = {
   id: string;
   label: string;
   provider: string;

@@ -1,14 +1,10 @@
 "use client";
 
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type FormEvent,
-} from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { GitHubAccount } from "../lib/account";
-import { requestJSON } from "../lib/client-response";
+import AccountDialog from "./AccountDialog";
+import GitHubLookup, { GitHubProfile } from "./GitHubLookup";
+import { clientErrorMessage, requestJSON } from "../lib/client-response";
 import type { AccountTrial } from "../lib/licensing";
 import type {
   BillingSummary,
@@ -80,9 +76,10 @@ export function statusBadge(
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error && error.name !== "TimeoutError"
-    ? error.message
-    : "Billing status could not be confirmed. Refresh and try again.";
+  return clientErrorMessage(
+    error,
+    "Billing status could not be confirmed. Refresh and try again.",
+  );
 }
 
 function fetchBillingJSON<T>(
@@ -133,10 +130,8 @@ export default function BillingSection({
   const [pendingActionUrl, setPendingActionUrl] = useState<string | null>(null);
   const [dialog, setDialog] = useState<BillingDialog | null>(null);
   const [dialogError, setDialogError] = useState("");
-  const [lookupLogin, setLookupLogin] = useState("");
   const [quoteResult, setQuoteResult] = useState<QuoteResult | null>(null);
   const [clientNowMs, setClientNowMs] = useState<number | null>(null);
-  const dialogRef = useRef<HTMLDialogElement>(null);
 
   const applySummary = useCallback(
     (next: BillingSummary) => {
@@ -174,11 +169,6 @@ export default function BillingSection({
         "checkout_success";
     void loadSummary(hasCheckoutReturn);
   }, [loadSummary]);
-
-  useEffect(() => {
-    if (dialog && !dialogRef.current?.open) dialogRef.current?.showModal();
-    else if (!dialog && dialogRef.current?.open) dialogRef.current?.close();
-  }, [dialog]);
 
   const effectiveRevision = summary?.accountRevision ?? accountRevision;
   const effectiveAccounts = summary?.selectedAccounts ?? selectedAccounts;
@@ -270,16 +260,14 @@ export default function BillingSection({
     }
   }
 
-  async function requestQuote(event: FormEvent) {
-    event.preventDefault();
-    if (busy) return;
+  async function requestQuote(login: string) {
     setBusy(true);
     setDialogError("");
     setQuoteResult(null);
     try {
       const result = await fetchBillingJSON<QuoteResult>(
         "/quote",
-        { revision: effectiveRevision, login: lookupLogin },
+        { revision: effectiveRevision, login },
         (value) =>
           value.mode === "reuse_capacity" || value.mode === "proration_quote",
       );
@@ -325,7 +313,6 @@ export default function BillingSection({
       await onWorkspaceChanged?.();
       setDialog(null);
       setQuoteResult(null);
-      setLookupLogin("");
       if (result.status === "requires_action") {
         setPendingActionUrl(result.hosted_invoice_url);
         setNotice(
@@ -643,7 +630,6 @@ export default function BillingSection({
                       onClick={() => {
                         setDialogError("");
                         setQuoteResult(null);
-                        setLookupLogin("");
                         setDialog({ kind: "add_seat" });
                       }}
                       disabled={busy}
@@ -803,78 +789,48 @@ export default function BillingSection({
         </div>
       )}
 
-      <dialog
-        ref={dialogRef}
-        aria-labelledby="billing-dialog-title"
-        onCancel={(event) => {
-          if (busy) event.preventDefault();
-          else setDialog(null);
-        }}
+      <AccountDialog
+        open={!!dialog}
+        titleId="billing-dialog-title"
+        title={
+          dialog &&
+          (dialog.kind === "add_seat"
+            ? "Add licensed GitHub seat"
+            : dialog.kind === "remove_seat"
+              ? `Remove @${dialog.profile.login}?`
+              : dialog.kind === "cancel_renewal"
+                ? "Cancel subscription renewal?"
+                : "Restore subscription renewal?")
+        }
+        closeLabel="Close dialog"
+        busy={busy}
+        onDismiss={() => setDialog(null)}
       >
         {dialog && (
           <>
-            <div className="dialog-header">
-              <h2 id="billing-dialog-title">
-                {dialog.kind === "add_seat"
-                  ? "Add licensed GitHub seat"
-                  : dialog.kind === "remove_seat"
-                    ? `Remove @${dialog.profile.login}?`
-                    : dialog.kind === "cancel_renewal"
-                      ? "Cancel subscription renewal?"
-                      : "Restore subscription renewal?"}
-              </h2>
-              <button
-                className="close"
-                aria-label="Close dialog"
-                disabled={busy}
-                onClick={() => setDialog(null)}
-              >
-                ×
-              </button>
-            </div>
-
             {dialog.kind === "add_seat" && (
               <>
                 <p className="muted">
                   Look up the GitHub user or bot account to preview the exact
                   cost before adding.
                 </p>
-                <form className="lookup-form" onSubmit={requestQuote}>
-                  <label htmlFor="billing-github-login">GitHub username</label>
-                  <input
-                    id="billing-github-login"
-                    type="text"
-                    maxLength={40}
-                    value={lookupLogin}
-                    required
-                    autoComplete="off"
-                    disabled={busy}
-                    onChange={(event) => {
-                      setLookupLogin(event.target.value);
-                      setQuoteResult(null);
-                    }}
-                  />
-                  <button disabled={busy}>
-                    {busy ? "Checking…" : "Preview seat"}
-                  </button>
-                </form>
+                <GitHubLookup
+                  id="billing-github-login"
+                  busy={busy}
+                  label="Preview seat"
+                  onLookup={requestQuote}
+                  onEdit={() => setQuoteResult(null)}
+                />
 
                 {quoteResult?.mode === "reuse_capacity" && (
-                  <div className="profile">
-                    <span className="avatar" aria-hidden="true">
-                      {quoteResult.profile.login[0].toUpperCase()}
-                    </span>
-                    <div>
-                      <strong>
-                        {quoteResult.profile.name ?? quoteResult.profile.login}
-                      </strong>
-                      <p>
-                        @{quoteResult.profile.login} ·{" "}
-                        <strong>$0.00 due</strong> (reuses paid capacity through{" "}
-                        {formatDate(summary?.currentPeriodEnd)})
-                      </p>
-                    </div>
-                  </div>
+                  <GitHubProfile
+                    login={quoteResult.profile.login}
+                    name={quoteResult.profile.name}
+                  >
+                    {" "}
+                    · <strong>$0.00 due</strong> (reuses paid capacity through{" "}
+                    {formatDate(summary?.currentPeriodEnd)})
+                  </GitHubProfile>
                 )}
 
                 {quoteResult?.mode === "proration_quote" && (
@@ -967,29 +923,22 @@ export default function BillingSection({
             </div>
           </>
         )}
-      </dialog>
+      </AccountDialog>
     </div>
   );
 }
 
 function QuoteSummaryCard({ quote }: { quote: ProrationQuote }) {
   return (
-    <div className="profile">
-      <span className="avatar" aria-hidden="true">
-        {quote.githubLogin[0].toUpperCase()}
-      </span>
-      <div>
-        <strong>{quote.githubName ?? quote.githubLogin}</strong>
-        <p>
-          @{quote.githubLogin} · New total: {quote.quantity} seats
-          <br />
-          Prorated charge today:{" "}
-          <strong>
-            {formatCurrency(quote.amountDueCents, quote.currency)}
-          </strong>{" "}
-          (through {formatDate(new Date(quote.periodEnd * 1000).toISOString())})
-        </p>
-      </div>
-    </div>
+    <GitHubProfile login={quote.githubLogin} name={quote.githubName}>
+      {" "}
+      · New total: {quote.quantity} seats
+      <br />
+      Prorated charge today:{" "}
+      <strong>
+        {formatCurrency(quote.amountDueCents, quote.currency)}
+      </strong>{" "}
+      (through {formatDate(new Date(quote.periodEnd * 1000).toISOString())})
+    </GitHubProfile>
   );
 }

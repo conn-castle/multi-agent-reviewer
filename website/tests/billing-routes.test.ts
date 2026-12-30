@@ -498,7 +498,7 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
 });
 
 async function componentHarness(
-  component: "BillingSection" | "AccountWorkspace",
+  component: "BillingSection" | "AccountWorkspace" | "AccountDialog",
 ) {
   return bundleModule(
     {
@@ -533,6 +533,7 @@ async function componentHarness(
           }
           export function useCallback(fn) { return fn; }
           export function useEffect(fn) { effectQueue.push(fn); }
+          export const useLayoutEffect = useEffect;
           export function useRef(init) { return ref ?? { current: init }; }
         `,
       ],
@@ -671,21 +672,12 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
   (addSeatBtn.props.onClick as () => void)();
 
   tree = renderTree();
-  const lookupInput = collectElements(
+  const lookup = collectElements(
     tree,
-    (el) => el.type === "input" && el.props.id === "billing-github-login",
+    (el) => el.props.id === "billing-github-login",
   )[0];
-  (lookupInput.props.onChange as (e: { target: { value: string } }) => void)({
-    target: { value: "bob" },
-  });
-
-  tree = renderTree();
-  const form = collectElements(tree, (el) => el.type === "form")[0];
-  await (
-    form.props.onSubmit as (e: { preventDefault(): void }) => Promise<void>
-  )({
-    preventDefault() {},
-  });
+  assert.ok(lookup);
+  await (lookup.props.onLookup as (login: string) => Promise<void>)("bob");
 
   tree = renderTree();
   const confirmBtn = collectElements(
@@ -722,7 +714,34 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
   );
 });
 
-test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection dialog effect checks .open", async (t) => {
+test("AccountDialog synchronizes the native dialog only when needed", async () => {
+  const {
+    default: AccountDialog,
+    beginRender,
+    runEffects,
+  } = await componentHarness("AccountDialog");
+  for (const [open, nativeOpen, isConnected, expected] of [
+    [true, true, true, []],
+    [false, false, true, []],
+    [true, false, true, ["show"]],
+    [false, true, true, ["close"]],
+    [true, false, false, []],
+  ] as const) {
+    const calls: string[] = [];
+    const current = {
+      open: nativeOpen,
+      isConnected,
+      showModal: () => calls.push("show"),
+      close: () => calls.push("close"),
+    };
+    beginRender({ current });
+    AccountDialog({ open, onDismiss: () => calls.push("dismiss") });
+    runEffects();
+    assert.deepEqual(calls, expected);
+  }
+});
+
+test("AccountWorkspace mounts BillingSection in the billing view", async (t) => {
   const {
     default: AccountWorkspace,
     beginRender,
@@ -756,24 +775,11 @@ test("AccountWorkspace mounts real BillingSection (not stub) and BillingSection 
     installations: [],
   };
 
-  // Verify dialog effect guard does not call showModal/close when ref already matches .open state.
-  let modalOps = 0;
-  beginRender({
-    current: {
-      open: false,
-      showModal() {
-        modalOps++;
-      },
-      close() {
-        modalOps++;
-      },
-    },
-  });
+  beginRender();
   // First pass sets view="billing" via navigate() effect; second render mounts BillingSection.
   const props = { name: "Tester", email: "tester@example.com", initial };
   AccountWorkspace(props);
   runEffects();
-  assert.equal(modalOps, 0);
 
   beginRender();
   const rendered = AccountWorkspace(props);

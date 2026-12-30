@@ -31,7 +31,7 @@ import {
 // Step 2 is the AWS guide before AWS opens. A launched installation keeps the
 // same view (3 is the restored launch value), driven by live status.
 export type WizardStep = 2 | 3;
-export type WizardContext = {
+type WizardContext = {
   accountId: string;
   region: string;
   admin: string;
