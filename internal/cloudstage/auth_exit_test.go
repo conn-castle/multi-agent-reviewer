@@ -87,7 +87,6 @@ func assertNativeExit(t *testing.T, records *bytes.Buffer, provider string, err 
 }
 
 func TestDeviceLoginExitKeepsExitCodeOrSignal(t *testing.T) {
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	for _, provider := range []string{reviewer.Codex, reviewer.Grok} {
 		for _, tc := range nativeExitCases {
 			t.Run(provider+" "+tc.name, func(t *testing.T) {
@@ -102,7 +101,6 @@ func TestDeviceLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 }
 
 func TestAntigravityLoginExitKeepsExitCodeOrSignal(t *testing.T) {
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	for _, tc := range nativeExitCases {
 		t.Run(tc.name, func(t *testing.T) {
 			records := logctxtest.Capture(t, "cloudstage")
@@ -116,7 +114,6 @@ func TestAntigravityLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 }
 
 func TestClaudeLoginExitKeepsExitCodeOrSignal(t *testing.T) {
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	for _, tc := range nativeExitCases {
 		t.Run(tc.name, func(t *testing.T) {
 			records := logctxtest.Capture(t, "cloudstage")
@@ -135,7 +132,6 @@ func TestClaudeLoginExitKeepsExitCodeOrSignal(t *testing.T) {
 // A sign-in that exits cleanly before any code was submitted is its own
 // failure, distinct from a crash or a rejected code.
 func TestClaudeLoginCleanExitBeforeSubmissionIsNamed(t *testing.T) {
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
 	records := logctxtest.Capture(t, "cloudstage")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"path"
 	"slices"
 	"strings"
@@ -15,7 +16,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 

@@ -110,9 +110,7 @@ func testAggregateRetryProbe(t *testing.T, stage string) {
 					if stored {
 						h.input.StoredInput = &manifests.FixedObjectIdentity{SizeBytes: 100, SHA256: strings.Repeat("a", 64)}
 						h.input.StoredInputPath = "recovery/1/execution-input.json"
-						if publish {
-							h.input.Recovery = &cloudstage.RecoveryReference{Generation: 1, RequestedBy: 42, OriginalInput: *h.input.StoredInput, PreviousInput: manifests.ObjectIdentity{Path: "execution-input.json", SizeBytes: 100, SHA256: strings.Repeat("a", 64)}}
-						}
+						h.input.Recovery = &cloudstage.RecoveryReference{Generation: 1, RequestedBy: 42, OriginalInput: *h.input.StoredInput, PreviousInput: manifests.ObjectIdentity{Path: "execution-input.json", SizeBytes: 100, SHA256: strings.Repeat("a", 64)}}
 					}
 					h.r.Recovery = func(context.Context, string) (reviewprogress.Recovery, error) {
 						t.Fatal("probe read supersession")
@@ -121,45 +119,27 @@ func testAggregateRetryProbe(t *testing.T, stage string) {
 					raw, _ := json.Marshal(h.input)
 					h.execution.description.Input = aws.String(string(raw))
 					probe := &ConsolidationRetryProbe{Task: StageRetryProbe{ClusterARN: "cluster", TaskDefinitionARN: stage + ":1", Image: "image@sha256:" + strings.Repeat("a", 64)}, Fixture: !stored, SkipGitHub: !stored}
-					event := Event{ExecutionARN: executionARN}
-					var providers []cloudstage.ProviderWork
-					if !stored {
-						providers = h.input.Providers
-					}
+					event := Event{ExecutionARN: executionARN, Consolidation: probe}
 					if publish {
-						event.Publish = probe
-						raw, _ = json.Marshal(cloudstage.PublishRequest{
-							RunID: runID, Bucket: h.input.Bucket, Repository: h.input.Repository, PullNumber: 7, ConsolidationAttemptID: normID,
-							StoredInput: h.input.StoredInput, StoredInputPath: h.input.StoredInputPath, Providers: providers, Fixture: !stored, SkipGitHub: !stored,
-						})
-					} else {
-						event.Consolidation = probe
-						raw, _ = json.Marshal(cloudstage.ConsolidateRequest{
-							RunID: runID, Bucket: h.input.Bucket, Repository: h.input.Repository, PullNumber: 7, ConsolidationAttemptID: normID,
-							StoredInput: h.input.StoredInput, StoredInputPath: h.input.StoredInputPath, Providers: providers, Fixture: !stored, SkipGitHub: !stored,
-						})
+						event = Event{ExecutionARN: executionARN, Publish: probe}
 					}
+					// Both stage requests encode these shared fields identically.
+					request := cloudstage.ConsolidateRequest{RunID: runID, Bucket: h.input.Bucket, Repository: h.input.Repository, PullNumber: 7, ConsolidationAttemptID: normID, StoredInput: h.input.StoredInput, StoredInputPath: h.input.StoredInputPath, Fixture: !stored, SkipGitHub: !stored}
+					if !stored {
+						request.Providers = h.input.Providers
+					}
+					raw, _ = json.Marshal(request)
 					var req map[string]any
-					if err := json.Unmarshal(raw, &req); err != nil {
+					json.Unmarshal(raw, &req)
+					// Retained native ECS shape: StartedAt and ExitCode are absent.
+					// Replace only identities/request with this controlled execution.
+					native, err := os.ReadFile("../launchreconcile/testdata/live-task-failed-to-start.json")
+					if err != nil {
 						t.Fatal(err)
 					}
 					var task map[string]any
-					if publish {
-						// Retained native ECS shape: StartedAt and ExitCode are absent.
-						// Replace only identities/request with this controlled execution.
-						native, err := os.ReadFile("../launchreconcile/testdata/live-task-failed-to-start.json")
-						if err != nil {
-							t.Fatal(err)
-						}
-						if err := json.Unmarshal(native, &task); err != nil {
-							t.Fatal(err)
-						}
-					} else {
-						task = map[string]any{
-							"CreatedAt": 1789184759913, "StoppedAt": 1789184824142, "StopCode": "TaskFailedToStart",
-							"Containers": []any{map[string]any{"Name": "host", "LastStatus": "STOPPED"}},
-							"Overrides":  map[string]any{"ContainerOverrides": []any{map[string]any{"Name": "host", "Environment": []any{map[string]any{"Name": "MAR_CLOUD_REQUEST", "Value": ""}}}}},
-						}
+					if err := json.Unmarshal(native, &task); err != nil {
+						t.Fatal(err)
 					}
 					task["TaskArn"] = taskARN
 					task["ClusterArn"] = probe.Task.ClusterARN
