@@ -4,7 +4,7 @@ import { statusCredentialChange } from "./installation-status.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { AccountError, type AccountRecord } from "./account.ts";
 import type { Installation, Delivery } from "./licensing.ts";
-import { LicenseStore, change } from "./license-store.ts";
+import { LicenseStore, change, downloadChanges } from "./license-store.ts";
 import { trustedClientAddress } from "./client-address.ts";
 import {
   data,
@@ -16,6 +16,7 @@ import {
 } from "./http.ts";
 import { isUUIDv4 } from "./identifiers.ts";
 import {
+  downloadGrant,
   validRelease,
   type DownloadDependencies,
   type DownloadAuthorization,
@@ -256,16 +257,13 @@ export class DownloadRenewals {
         "Saved installation use is missing. Contact MAR support.",
       );
     const token = randomBytes(32).toString("base64url");
-    const now = this.downloads.now();
-    const grant: DownloadAuthorization = {
-      account: account.id,
-      owner: account.owner,
-      installation: installation.data.id,
-      use: installation.data.use!,
-      release: installation.data.release!,
-      requestedAt: new Date(now).toISOString(),
-      expiresAt: Math.floor(now / 1000) + 8 * 3600,
-    };
+    const grant = downloadGrant(
+      account,
+      installation.data.id,
+      installation.data.use,
+      installation.data.release!,
+      this.downloads.now(),
+    );
     const encryptedToken = await this.delivery.encrypt(token, id);
     // The request version and installation version gate the grant and ledger in
     // one transaction. Losing approvals mint no usable second authorization.
@@ -275,6 +273,8 @@ export class DownloadRenewals {
         "renewal_expired",
         "The request expired before approval completed. Request a new renewal from AWS.",
       );
+    const downloadHash = hash(token);
+    const { download, ledger } = downloadChanges(downloadHash, grant, id);
     await this.store.save([
       change(
         saved.pk,
@@ -287,21 +287,9 @@ export class DownloadRenewals {
         saved,
       ),
       change(installation.pk, installation.data, installation),
-      change(`installation-download/${hash(token)}`, grant, null, "grant"),
-      ...(statusCredentialChange(hash(token), grant)
-        ? [statusCredentialChange(hash(token), grant)!]
-        : []),
-      change(
-        `account/${account.id}`,
-        {
-          account: account.id,
-          installation: grant.installation,
-          release: grant.release.release_id,
-          requestedAt: grant.requestedAt,
-        },
-        null,
-        `download/${grant.requestedAt}/${id}`,
-      ),
+      download,
+      statusCredentialChange(downloadHash, grant),
+      ledger,
     ]);
     return { status: "ready" };
   }

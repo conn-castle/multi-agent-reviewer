@@ -1,4 +1,5 @@
 import { UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import type { DownloadAuthorization } from "./installation-downloads.ts";
 import { AccountError } from "./account.ts";
 import { conditionalFailure, key, type Item } from "./dynamodb.ts";
 import {
@@ -31,7 +32,25 @@ function busy(): never {
   );
 }
 
-function extraAttributes({ pk, sk, data }: Change): Item {
+export function downloadChanges(
+  hash: string,
+  { selection: _selection, ...grant }: DownloadAuthorization,
+  ledgerSuffix: string,
+) {
+  const { account, installation, release, requestedAt } = grant;
+  return {
+    download: change(`installation-download/${hash}`, grant, null, "grant"),
+    // The ledger never contains the bearer or its hash.
+    ledger: change(
+      `account/${account}`,
+      { account, installation, release: release.release_id, requestedAt },
+      null,
+      `download/${requestedAt}/${ledgerSuffix}`,
+    ),
+  };
+}
+
+export function extraAttributes({ pk, sk, data }: Change): Item {
   if (!data || typeof data !== "object") return {};
   const attributes: Item = {};
   if (pk.startsWith("installation-download/") && "expiresAt" in data)
