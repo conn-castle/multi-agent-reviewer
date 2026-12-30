@@ -1,10 +1,8 @@
 package cloudstage
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,11 +35,7 @@ func TestClaudeNativeTokenCapture(t *testing.T) {
 		{"rejected-stays-interactive", "OAuth error: Invalid code. Please make sure the full code was copied", "sleep 30", false, reviewer.AuthenticationRequired},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var logs bytes.Buffer
-			previous := slog.Default()
-			t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-			logctx.Start(&logs, "auth", logctx.TaskARN, logbudget.TaskARN)
-			defer slog.SetDefault(previous)
+			logs := logctxtest.Capture(t, "auth", logctx.TaskARN, logbudget.TaskARN)
 			root := t.TempDir()
 			path := filepath.Join(root, "claude")
 			end := "exit " + test.exit

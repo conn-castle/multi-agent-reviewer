@@ -3,49 +3,17 @@ package stage
 import (
 	"context"
 	"errors"
-	"io"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
-// storageFailureStore fails reads of one existing key the way the S3 store
-// does: a service failure carrying allowlisted metadata.
-type storageFailureStore struct {
-	*memStore
-	suffix string
-	api    testevidence.APIError
-}
-
-func (s storageFailureStore) fail(ctx context.Context, key string) error {
-	if !strings.HasSuffix(key, s.suffix) {
-		return nil
-	}
-	return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, s.api)
-}
-
-func (s storageFailureStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if err := s.fail(ctx, key); err != nil {
-		return 0, "", err
-	}
-	return s.memStore.GetExact(ctx, bucket, key, dest, max)
-}
-
-func (s storageFailureStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sum string) error {
-	if err := s.fail(ctx, key); err != nil {
-		return err
-	}
-	return s.memStore.GetVerified(ctx, bucket, key, dest, size, sum)
-}
-
-// A storage failure while reading an existing normalization record says nothing
-// about the record, so it is NormalizationTransfer (retryable by a reader), not
-// TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord. A corrupt linked object is still invalid.
 func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T) {
 	base := newMemStore()
 	ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
@@ -62,28 +30,31 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 		t.Fatal(err)
 	}
 
-	manifestKey := committed.ManifestPath
-
-	for _, tc := range []struct {
-		name, suffix string
-		api          testevidence.APIError
-		reason       string
-		message      string
-	}{
-		{name: "throttled manifest read", suffix: manifestKey, api: testevidence.APIError{Code: "SlowDown", Status: 503, RequestID: "req-1"}, reason: NormalizationTransfer, message: "the Normalize result could not be read from S3"},
-		{name: "denied manifest read", suffix: manifestKey, api: testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "req-1"}, reason: NormalizationTransfer, message: "the Normalize result could not be read from S3"},
+	failRead := func(api testevidence.APIError) *artifactstest.Store {
+		store := &artifactstest.Store{Objects: base.Objects}
+		store.OnGetExact = func(ctx context.Context, key string) error {
+			if strings.HasSuffix(key, committed.ManifestPath) {
+				return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, api)
+			}
+			return nil
+		}
+		store.OnGetVerified = store.OnGetExact
+		return store
+	}
+	for _, api := range []testevidence.APIError{
+		{Code: "SlowDown", Status: 503, RequestID: "req-1"},
+		{Code: "AccessDenied", Status: 403, RequestID: "req-1"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := storageFailureStore{memStore: base, suffix: tc.suffix, api: tc.api}
-			_, err := LoadNormalization(context.Background(), store, testBucket, run, loaded[0], testNorm)
+		t.Run(api.Code, func(t *testing.T) {
+			_, err := LoadNormalization(context.Background(), failRead(api), testBucket, run, loaded[0], testNorm)
 			var loadErr *NormalizationLoadError
-			if !errors.As(err, &loadErr) || loadErr.Reason != tc.reason || loadErr.Classification != ClassificationArtifactTransfer {
+			if !errors.As(err, &loadErr) || loadErr.Reason != NormalizationTransfer || loadErr.Classification != ClassificationArtifactTransfer {
 				t.Fatalf("err=%v", err)
 			}
-			if tc.message != "" && failure.Message(loadErr.Err) != tc.message {
-				t.Fatalf("detail=%q want %q", failure.Message(loadErr.Err), tc.message)
+			if failure.Message(loadErr.Err) != "the Normalize result could not be read from S3" {
+				t.Fatalf("detail=%q", failure.Message(loadErr.Err))
 			}
-			if d, ok := artifacts.ServiceDetails(err); !ok || d.Code != tc.api.Code {
+			if d, ok := artifacts.ServiceDetails(err); !ok || d.Code != api.Code {
 				t.Fatalf("service metadata lost: %+v", d)
 			}
 			if strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") {
@@ -97,7 +68,7 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 		for k, v := range base.Objects {
 			corrupt.Objects[k] = v
 		}
-		corrupt.Objects[corrupt.key(manifestKey)] = []byte("PRIVATE altered bytes")
+		corrupt.Objects[corrupt.key(committed.ManifestPath)] = []byte("PRIVATE altered bytes")
 		_, err := LoadNormalization(context.Background(), corrupt, testBucket, run, loaded[0], testNorm)
 		var loadErr *NormalizationLoadError
 		if !errors.As(err, &loadErr) || loadErr.Reason != NormalizationInvalid {
@@ -106,7 +77,7 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 	})
 
 	t.Run("Consolidate names the storage failure", func(t *testing.T) {
-		store := storageFailureStore{memStore: base, suffix: manifestKey, api: testevidence.APIError{Code: "SlowDown", Status: 503, RequestID: "req-1"}}
+		store := failRead(testevidence.APIError{Code: "SlowDown", Status: 503, RequestID: "req-1"})
 		result := group(t, store, ids, reviewAgent)
 		m := loadConsolidation(t, base, result)
 		if m.Outcome != "failed" || !strings.Contains(m.Failure, "reviewer codex: MAR could not read the Normalize result from S3") {

@@ -5,11 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
-	"io"
-	"log/slog"
+	"maps"
 	"strings"
 	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -29,15 +30,6 @@ const taskARN = "arn:aws:ecs:us-east-1:123456789012:task/review/0123456789abcdef
 
 func normalizationKey(provider string) string {
 	return "runs/" + runID + "/" + manifests.NormalizeResultPath(provider, normID)
-}
-
-func captureLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "reviewstatus"))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logs
 }
 
 func branchEvent(provider, attempt string, failure *TaskFailure) Event {
@@ -97,7 +89,7 @@ func TestBranchNormalizationResultIsDerivedFromArtifacts(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
 			tc.setup(h)
-			logs := captureLogs(t)
+			logs := logbudgettest.Capture(t, "reviewstatus")
 			providerBefore := string(h.objects[manifests.ReviewResultPath("codex", "codex", "codexattempt0001")])
 			result := invokeBudgetedBranch(t, h, branchEvent("codex", "codexattempt0001", tc.failure))
 			want := BranchResult{ReviewerID: "codex", Provider: "codex", ProviderAttemptID: "codexattempt0001", Reconciliation: ReconciliationRecorded, Normalization: tc.want}
@@ -169,7 +161,7 @@ func TestBranchNormalizationRetriesOnlyProvenPrestartPull(t *testing.T) {
 	})
 	event := branchEvent("codex", "codexattempt0001", &TaskFailure{Error: "States.TaskFailed", Cause: string(cause)})
 	event.Normalization.RetryProbe = probe
-	logs := captureLogs(t)
+	logs := logbudgettest.Capture(t, "reviewstatus")
 	result := invokeBudgetedBranch(t, h, event)
 	if result.NormalizationRetry == nil || !*result.NormalizationRetry || result.Branch != nil {
 		t.Fatalf("pre-start retry verdict = %+v", result)
@@ -255,12 +247,12 @@ func TestUnrecordedLaunchFailureIsABranchError(t *testing.T) {
 	h.prepared()
 	h.provider(0, "success")
 	h.store.fail = true
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	cause := `{"TaskArn":"` + logbudget.TaskARN + `","Detail":"PRIVATE_CAUSE_DETAIL"}`
 	if _, err := h.r.ReportResult(context.Background(), branchEvent("codex", "codexattempt0001", &TaskFailure{Error: "States.TaskFailed", Cause: cause})); err == nil {
 		t.Fatal("unrecorded launch failure reported success")
 	}
-	record := oneRecord(t, logs, "review_normalize_branch")
+	record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_normalize_branch")
 	if record["level"] != "ERROR" || record["task_failure"] != true || record["failure_recorded"] != false ||
 		record["record_failure"] == nil || record["record_failure"] == "" || record["task_arn"] != logbudget.TaskARN ||
 		record["workflow_error"] != "States.TaskFailed" || record["derivation_failed"] != nil || strings.Contains(logs.String(), "PRIVATE_CAUSE_DETAIL") {
@@ -385,7 +377,12 @@ func TestCheckNormalizationProgressAndInvalidRecords(t *testing.T) {
 		h := newHarness(t)
 		h.prepared()
 		h.provider(0, "success")
-		h.r.Evidence = &unreadableStore{h.store}
+		h.store.OnGetExact = func(_ context.Context, key string) error {
+			if strings.Contains(key, "/normalize/") {
+				return errors.New("access denied")
+			}
+			return nil
+		}
 		err := h.r.Report(context.Background(), Event{ExecutionARN: executionARN})
 		if err == nil || len(h.checks) != 1 || !strings.Contains(h.checks[0].Output.Summary, "**codex Normalize:** MAR could not save or read this run's files in S3") {
 			t.Fatalf("err=%v checks=%+v", err, h.checks)
@@ -403,18 +400,24 @@ func TestNormalizationStorageFailureIsARetryableReportingError(t *testing.T) {
 		h.prepared()
 		h.provider(0, "success")
 		h.normalization(0, nil)
-		h.r.Evidence = &throttledStore{evidenceStore: h.store, key: normalizationKey("codex")}
+		store := h.probedEvidence()
+		store.OnGetExact = func(ctx context.Context, key string) error {
+			if key == normalizationKey("codex") {
+				return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, &smithy.GenericAPIError{Code: "SlowDown", Message: "PRIVATE_SDK_TEXT"})
+			}
+			return nil
+		}
 		return h
 	}
 	t.Run("branch", func(t *testing.T) {
 		h := setup(t)
-		logs := captureLogs(t)
+		logs := logctxtest.Capture(t, "reviewstatus")
 		result, err := h.r.ReportResult(context.Background(), branchEvent("codex", "codexattempt0001", nil))
 		var classified *reviewer.Error
 		if !errors.As(err, &classified) || classified.Classification != reviewer.ArtifactTransfer || classified.Message != "Normalize record could not be read from storage" || result.Branch != nil {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}
-		record := oneRecord(t, logs, "review_normalize_branch")
+		record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_normalize_branch")
 		if record["level"] != "ERROR" || record["derivation_failed"] != true || record["extraction"] != "" ||
 			record["reviewer_id"] != "codex" || record["provider_attempt_id"] != "codexattempt0001" || record["task_failure"] != false {
 			t.Fatalf("branch record = %v", record)
@@ -435,34 +438,6 @@ func TestNormalizationStorageFailureIsARetryableReportingError(t *testing.T) {
 			t.Fatalf("summary = %s", summary)
 		}
 	})
-}
-
-// throttledStore answers GetObject of one existing key with a retryable S3
-// service failure, the shape the production store returns.
-type throttledStore struct {
-	*evidenceStore
-	key string
-}
-
-func (s *throttledStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	_, ok := s.get(key)
-	return ok, nil
-}
-
-func (s *throttledStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
-	if key == s.key {
-		return 0, "", artifacts.ServiceFailure(ctx, "S3", "GetObject", key, &smithy.GenericAPIError{Code: "SlowDown", Message: "PRIVATE_SDK_TEXT"})
-	}
-	return s.evidenceStore.GetExact(ctx, bucket, key, dest, maxBytes)
-}
-
-type unreadableStore struct{ *evidenceStore }
-
-func (s *unreadableStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if !strings.Contains(key, "/normalize/") {
-		return s.evidenceStore.GetExact(ctx, bucket, key, dest, max)
-	}
-	return 0, "", errors.New("access denied")
 }
 
 func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) {
@@ -488,7 +463,7 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 	t.Run("warnings succeed", func(t *testing.T) {
 		h, warnings := setup(t)
 		h.normalized("success", warnings...)
-		logs := captureLogs(t)
+		logs := logctxtest.Capture(t, "reviewstatus")
 		c := h.report(t)
 		if strings.Contains(logs.String(), `"msg":"review_report_fidelity_warnings"`) {
 			t.Fatalf("verified warning count repeated in logs: %s", logs)
@@ -505,7 +480,7 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 	t.Run("no warnings is not claimed as fidelity", func(t *testing.T) {
 		h, _ := setup(t)
 		h.normalized("success")
-		logs := captureLogs(t)
+		logs := logctxtest.Capture(t, "reviewstatus")
 		c := h.report(t)
 		if c.Conclusion != "success" || strings.Contains(c.Output.Summary, "Fidelity") {
 			t.Fatalf("check = %+v", c)
@@ -525,7 +500,7 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 				result.Warnings = bytes.Replace(result.Warnings, []byte("codex-entry-1"), []byte("codex-entry-9"), 1)
 			}
 			h.objects[manifests.ConsolidateResultPath(normID)] = testevidence.Gzip(t, result)
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "reviewstatus")
 			// The workflow's own final report, after Publish succeeded but
 			// while the execution still runs, shows the record but does not
 			// log it; the report after the execution ends logs it once.
@@ -543,7 +518,7 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 			// Committed consolidation referenced the record, so a missing one is
 			// lost evidence like a corrupt one.
 			want := "invalid_manifest"
-			record := oneRecord(t, logs, "review_evidence_unavailable")
+			record := logctxtest.OnlyRecord(t, logs.Bytes(), "review_evidence_unavailable")
 			if record["level"] != "ERROR" || record["evidence"] != "fidelity_warnings" || record["classification"] != want || record["run_id"] == nil ||
 				strings.Contains(logs.String(), "PRIVATE_REASON") {
 				t.Fatalf("evidence record = %v", record)
@@ -552,27 +527,32 @@ func TestFidelityWarningsAreVisibleWithoutFailingOrLeakingReasons(t *testing.T) 
 	}
 }
 
-// listedStore models the status role's prefix-conditioned ListBucket grant:
-// GetObject on an absent key is denied (403), so only an exact-key listing
-// proves absence. deny lists keys whose listing is itself denied.
-type listedStore struct {
-	*evidenceStore
-	deny map[string]bool
+// The harness keeps prepared inputs under run-relative paths. Expose them
+// alongside the full evidence keys for tests with exact-key list access.
+func (h *harness) probedEvidence() *artifactstest.ProbedStore {
+	store := artifactstest.NewProbedStore()
+	for key, body := range h.objects {
+		store.Objects["runs/"+runID+"/"+key] = body
+	}
+	maps.Copy(store.Objects, h.store.Objects)
+	h.r.Evidence = store
+	return store
 }
 
-func (s *listedStore) ExactObjectExists(ctx context.Context, _, key string) (bool, error) {
-	if s.deny[key] {
-		return false, artifacts.ServiceFailure(ctx, "S3", "ListObjectsV2", key, &smithy.GenericAPIError{Code: "AccessDenied"})
+func (h *harness) conditionListing(deny bool) {
+	store := h.probedEvidence()
+	store.OnGetExact = func(ctx context.Context, key string) error {
+		if _, ok := store.Lookup(key); !ok {
+			return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, &smithy.GenericAPIError{Code: "AccessDenied"})
+		}
+		return nil
 	}
-	_, ok := s.get(key)
-	return ok, nil
-}
-
-func (s *listedStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
-	if _, ok := s.get(key); !ok {
-		return 0, "", artifacts.ServiceFailure(ctx, "S3", "GetObject", key, &smithy.GenericAPIError{Code: "AccessDenied"})
+	store.OnExists = func(ctx context.Context, key string) error {
+		if deny && key == normalizationKey("codex") {
+			return artifacts.ServiceFailure(ctx, "S3", "ListObjectsV2", key, &smithy.GenericAPIError{Code: "AccessDenied"})
+		}
+		return nil
 	}
-	return s.evidenceStore.GetExact(ctx, bucket, key, dest, maxBytes)
 }
 
 func TestInProgressNormalizationAbsenceLogsNoServiceFailure(t *testing.T) {
@@ -582,21 +562,20 @@ func TestInProgressNormalizationAbsenceLogsNoServiceFailure(t *testing.T) {
 		h.prepared()
 		h.provider(0, "success")
 		// The codex review succeeded and Normalize has not written its record.
-		h.r.Evidence = &listedStore{evidenceStore: h.store, deny: map[string]bool{normalizationKey("codex"): deny}}
+		h.conditionListing(deny)
 		h.execution.history = []types.HistoryEvent{iteration, entered(2, "ClaudeReview1")}
 		return h
 	}
 	t.Run("absent record is pending without an error record", func(t *testing.T) {
 		h := setup(t, false)
-		logs := captureLogs(t)
+		logs := logctxtest.Capture(t, "reviewstatus")
 		c := h.report(t)
 		if c.Status != "in_progress" || !strings.Contains(c.Output.Summary, "**codex Normalize:**") || strings.Contains(c.Output.Summary, "**codex Normalize:** MAR could not save or read this run's files in S3") {
 			t.Fatalf("summary = %s", c.Output.Summary)
 		}
-		for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-			var record map[string]any
-			if json.Unmarshal([]byte(line), &record) == nil && (record["level"] == "ERROR" || record["msg"] == "service_failure") {
-				t.Fatalf("healthy in-progress report logged %s", line)
+		for _, record := range logctxtest.Lines(t, logs.Bytes()) {
+			if record["level"] == "ERROR" || record["msg"] == "service_failure" {
+				t.Fatalf("healthy in-progress report logged %v", record)
 			}
 		}
 	})
@@ -631,7 +610,7 @@ func TestProviderReportReturnsVerifiedNativeOutcome(t *testing.T) {
 		{"corrupt record", "native_failed", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logbudgettest.Capture(t, "reviewstatus")
 			h := newHarness(t)
 			h.prepared()
 			if tc.class != "" {

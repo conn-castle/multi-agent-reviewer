@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
@@ -29,7 +30,7 @@ func TestLimitReportsOneSkippedCheckOnResolvedHead(t *testing.T) {
 	h.r.Read = func(_ context.Context, key string) ([]byte, error) {
 		return h.objects[anyRun.ReplaceAllString(key, "")], nil
 	}
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	for _, run := range []string{runID, runID, "otherdelivery001"} {
 		logs.Reset()
 		h.admit(run, head, "review_limit_reached", &reviewprogress.Checkpoint{Ordinal: 3, Head: checkpoint, Base: strings.Repeat("d", 40)})
@@ -78,7 +79,7 @@ func TestLimitCheckIsAttributedToItsPullRequest(t *testing.T) {
 func TestLimitWithoutCheckpointSaysNoneExists(t *testing.T) {
 	h := newHarness(t)
 	h.admit(runID, strings.Repeat("c", 40), "review_limit_reached", nil)
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "reviewstatus")
 	check := h.report(t)
 	if check.Conclusion != "skipped" || !strings.Contains(check.Output.Summary, "there was no shared review checkpoint") {
 		t.Fatalf("check=%+v", check)
@@ -88,7 +89,7 @@ func TestLimitWithoutCheckpointSaysNoneExists(t *testing.T) {
 
 func checkLimitCompletion(t *testing.T, logs *bytes.Buffer, run string) {
 	t.Helper()
-	oneRecord(t, logs, "github_check_receipt")
+	logctxtest.OnlyRecord(t, logs.Bytes(), "github_check_receipt")
 }
 
 // Missing or corrupt cap evidence fails the report instead of guessing a head

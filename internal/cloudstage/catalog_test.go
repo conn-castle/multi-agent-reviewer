@@ -156,10 +156,7 @@ func TestCatalogWorkerChecksClaimAndConnectionBeforeCredentials(t *testing.T) {
 }
 
 func TestCatalogJobExpiryStopsDiscoveryProcess(t *testing.T) {
-	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "catalog"))
-	defer slog.SetDefault(old)
+	logs := logctxtest.Capture(t, "catalog")
 	job := modelcatalog.Job{Provider: "codex", Connection: modelcatalog.ConnectionHash("original"), Expires: time.Now().Add(2 * time.Second).Unix()}
 	store := &catalogFixtureStore{current: modelcatalog.Catalog{Pending: &job}, connection: "original"}
 	var native reviewer.ProcessResult

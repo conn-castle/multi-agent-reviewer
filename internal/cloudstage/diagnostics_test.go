@@ -1,18 +1,15 @@
 package cloudstage
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
-	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
@@ -20,91 +17,21 @@ import (
 func TestFixturePublicationNeverReportsRealPublication(t *testing.T) {
 	t.Setenv("MAR_FIXTURE_MODE", "1")
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}],"fixture":true,"skip_github":true}`)
-	out, err := Publish(context.Background(), raw, Host{Store: &failStore{err: errors.New("fixture storage failure")}})
+	store := newMemStore()
+	store.OnPut = func(context.Context, string) error { return errors.New("fixture storage failure") }
+	out, err := Publish(context.Background(), raw, Host{Store: store})
 	if err == nil || out.Publication != "skipped_fixture" || out.Stage != "finalize" {
 		t.Fatalf("false fixture publication: %+v %v", out, err)
 	}
 }
 
-// captureStageLogs installs the production JSON slog handler into a buffer
-// and returns a reader of the decoded records.
-func captureStageLogs(t *testing.T) func() []map[string]any {
-	t.Helper()
-	var buf bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(logctx.New(&buf, "cloudstage"))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return func() []map[string]any { return decodeLogRecords(t, buf.Bytes()) }
-}
-
-// decodeLogRecords decodes JSON-lines slog output.
-func decodeLogRecords(t *testing.T, logs []byte) []map[string]any {
-	t.Helper()
-	var out []map[string]any
-	for _, line := range bytes.Split(bytes.TrimSpace(logs), []byte("\n")) {
-		if len(line) == 0 {
-			continue
-		}
-		var record map[string]any
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatalf("log line is not JSON: %q", line)
-		}
-		if key := duplicateKey(line); key != "" {
-			t.Fatalf("log line repeats key %q: %s", key, line)
-		}
-		out = append(out, record)
-	}
-	return out
-}
-
-// duplicateKey returns a top-level key that a JSON object line writes twice;
-// json.Unmarshal would silently keep only the last value.
-func duplicateKey(line []byte) string {
-	decoder := json.NewDecoder(bytes.NewReader(line))
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return ""
-	}
-	seen := map[string]bool{}
-	for decoder.More() {
-		token, err := decoder.Token()
-		key, ok := token.(string)
-		if err != nil || !ok {
-			return ""
-		}
-		if seen[key] {
-			return key
-		}
-		seen[key] = true
-		var value json.RawMessage
-		if decoder.Decode(&value) != nil {
-			return ""
-		}
-	}
-	return ""
-}
-
-// onlyRecord returns the single record with msg, failing on zero or several.
-func onlyRecord(t *testing.T, records []map[string]any, msg string) map[string]any {
-	t.Helper()
-	var found []map[string]any
-	for _, record := range records {
-		if record["msg"] == msg {
-			found = append(found, record)
-		}
-	}
-	if len(found) != 1 {
-		t.Fatalf("want one %s record, got %d in %v", msg, len(found), records)
-	}
-	return found[0]
-}
-
 func TestStageFailureIsOneStructuredErrorRecord(t *testing.T) {
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	code := 3
 	runErr := error(&reviewer.Error{Provider: reviewer.Claude, Classification: reviewer.NativeFailed, Phase: "review", Message: "native process failed", ExitCode: &code, Signal: "SIGKILL"})
 	out := Outcome{Status: StatusStageFailed, Provider: reviewer.Claude, Classification: string(reviewer.NativeFailed)}
 	describeStage(context.Background(), "review", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
-	record := onlyRecord(t, records(), "stage_failure")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 	for key, want := range map[string]any{
 		"level": "ERROR", "run_id": "abcdefghijklmnop", "status": "review_failed", "classification": "native_failed",
 		"reason": "native_failed", "deadline_exceeded": false, "cancelled": false,
@@ -124,11 +51,11 @@ func TestStageFailureIsOneStructuredErrorRecord(t *testing.T) {
 }
 
 func TestStageFailureNamesDeadlineWithoutRawErrorText(t *testing.T) {
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	runErr := fmt.Errorf("PRIVATE_DEPENDENCY_TEXT: %w", context.DeadlineExceeded)
 	out := Outcome{Status: StatusStageFailed}
 	describeStage(context.Background(), "finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
-	record := onlyRecord(t, records(), "stage_failure")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 	if record["reason"] != "stage_deadline" || record["deadline_exceeded"] != true || record["cancelled"] != false || strings.Contains(fmt.Sprint(record), "PRIVATE_DEPENDENCY_TEXT") {
 		t.Fatalf("stage failure = %v", record)
 	}
@@ -161,11 +88,11 @@ func TestStageFailureKeepsAuthoredMessageAndNamesUnauthoredTypes(t *testing.T) {
 		{"unauthored", "task cancelled", fmt.Errorf("wrapped: %w", errors.Join(errors.New("PRIVATE_ONE"), context.Canceled)), []any{"*fmt.wrapError", "*errors.joinError", "*errors.errorString", "*errors.errorString"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			runErr := tc.err
 			out := Outcome{Status: StatusStageFailed, Phase: "load_execution_input"}
 			describeStage(context.Background(), "prepare", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
-			record := onlyRecord(t, records(), "stage_failure")
+			record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 			if record["message"] != tc.message || out.Message != tc.message || record["phase"] != "load_execution_input" || record["status"] != "prepare_failed" {
 				t.Fatalf("record=%v outcome=%+v", record, out)
 			}
@@ -200,11 +127,11 @@ func TestStageFailureCarriesBranchIdentity(t *testing.T) {
 			absent: []string{"reviewer_id", "provider_attempt_id", "normalization_attempt_id"}},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			runErr := failure.New("S3 store could not be opened")
 			out := Outcome{Status: StatusStageFailed}
 			describeStage(context.Background(), tc.stage, []byte(tc.raw), &out, &runErr)
-			record := onlyRecord(t, records(), "stage_failure")
+			record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 			if record["run_id"] != "abcdefghijklmnop" || record["message"] != "S3 store could not be opened" {
 				t.Fatalf("record=%v", record)
 			}
@@ -239,10 +166,10 @@ func TestDeclaredSecondaryDoesNotRelabelPrimary(t *testing.T) {
 		"inside an ordinary join":  errors.Join(typed(), reviewer.WithSecondary(errors.New("unauthored"), context.DeadlineExceeded), errors.New("other")),
 	} {
 		t.Run(name, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			out := Outcome{Status: StatusStageFailed}
 			describeStage(context.Background(), "extract", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &runErr)
-			record := onlyRecord(t, records(), "stage_failure")
+			record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 			if record["reason"] != "output_failed" || record["deadline_exceeded"] != false || record["cancelled"] != false || record["service_request_id"] != nil {
 				t.Fatalf("declared secondary relabeled primary: %v", record)
 			}

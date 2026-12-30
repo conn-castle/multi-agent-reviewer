@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
 
@@ -70,7 +71,7 @@ func recordedReviews(t *testing.T, provider string) func(bound func(context.Cont
 				return runner.Run(ctx, spec)
 			})}, nil
 		}}
-		records := captureStageLogs(t)
+		records := logctxtest.Capture(t, "cloudstage")
 		review := func(t *testing.T) {
 			out, err := Review(bound(context.Background()), raw, host)
 			if err != nil {
@@ -83,7 +84,7 @@ func recordedReviews(t *testing.T, provider string) func(bound func(context.Cont
 		} else {
 			review(t)
 		}
-		completion := onlyRecord(t, records(), "review_completion")
+		completion := logctxtest.OnlyRecord(t, records.Bytes(), "review_completion")
 		r.Reason, r.Diagnostic = completion["reason"], completion["diagnostic"]
 		manifest := storedReviewResult(t, store, "abcdefghijklmnop", provider, attempt).Manifest
 		return r, completion, manifest.Failure

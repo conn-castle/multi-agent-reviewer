@@ -2,7 +2,6 @@ package stage
 
 import (
 	"context"
-	"io"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -17,20 +16,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
-// putFailureStore denies uploads of keys ending in suffix the way the S3
-// store does: it logs service_failure with the context the upload received.
-type putFailureStore struct {
-	*memStore
-	suffix string
-}
-
-func (s putFailureStore) PutImmutable(ctx context.Context, bucket, key string, r io.Reader, size int64, sum, contentType string) error {
-	if strings.HasSuffix(key, s.suffix) {
-		return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "req-1"})
-	}
-	return s.memStore.PutImmutable(ctx, bucket, key, r, size, sum, contentType)
-}
-
 // Commits outlive the caller's cancellation but not its correlation: a failed
 // upload's service_failure record carries the caller's identifiers, and the
 // caller's expected-failure hint still applies.
@@ -42,6 +27,15 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 		Identity: NormalizationIdentity{RunID: testRun, Provider: reviewer.Codex, ProviderAttemptID: ids[0].AttemptID, ConsolidationAttemptID: testNorm},
 		Bucket:   testBucket, Error: "States.TaskFailed", ExecutionARN: execution,
 	}
+	denyUpload := func(store *memStore, suffix string) *memStore {
+		store.OnPut = func(ctx context.Context, key string) error {
+			if strings.HasSuffix(key, suffix) {
+				return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "req-1"})
+			}
+			return nil
+		}
+		return store
+	}
 	correlated := func() context.Context {
 		return logctx.With(context.Background(), "run_id", testRun, "execution_arn", execution)
 	}
@@ -52,19 +46,19 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 		expected bool
 	}{
 		{name: "normalization launch evidence", level: "ERROR", commit: func(ctx context.Context) {
-			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.NormalizationLaunchEvidenceName}
+			store := denyUpload(newMemStoreFrom(base), manifests.NormalizationLaunchEvidenceName)
 			if _, err := RecordNormalizationLaunchFailure(ctx, store, fixedNow, launch); err == nil {
 				t.Fatal("denied launch evidence upload reported success")
 			}
 		}},
 		{name: "Normalize launch evidence retried by the caller", level: "WARN", expected: true, commit: func(ctx context.Context) {
-			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.NormalizationLaunchEvidenceName}
+			store := denyUpload(newMemStoreFrom(base), manifests.NormalizationLaunchEvidenceName)
 			if _, err := RecordNormalizationLaunchFailure(artifacts.WithExpectedFailureLevel(ctx, slog.LevelWarn), store, fixedNow, launch); err == nil {
 				t.Fatal("denied launch evidence upload reported success")
 			}
 		}},
 		{name: "review result", level: "ERROR", commit: func(ctx context.Context) {
-			commit := contractCommit(reviewer.Grok, putFailureStore{memStore: newMemStore(), suffix: manifests.ReviewResultFile})
+			commit := contractCommit(reviewer.Grok, denyUpload(newMemStore(), manifests.ReviewResultFile))
 			body := []byte("native review")
 			size, sum := artifacts.HashBytes(body)
 			commit.Inspected = &reviewer.InspectedOutput{Classification: reviewer.Success, Body: body, Meta: reviewer.OutputMeta{Size: size, SHA256: sum}}
@@ -81,7 +75,7 @@ func TestCommitUploadFailuresCarryCallerCorrelation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := putFailureStore{memStore: newMemStoreFrom(base), suffix: manifests.ConsolidateResultPath(testNorm)}
+			store := denyUpload(newMemStoreFrom(base), manifests.ConsolidateResultPath(testNorm))
 			result := ExecuteConsolidate(ctx, ConsolidateRequest{
 				Store: store, Now: fixedNow, Bucket: testBucket, RunID: testRun, ConsolidationAttemptID: testNorm,
 				Providers: ids, Schemas: schemas, FindingsAgent: reviewAgent, WorkDir: t.TempDir(),

@@ -10,7 +10,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -24,12 +23,12 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -46,17 +45,17 @@ const storedPrepareRequest = `{"run_id":"abcdefghijklmnop","repository":"acme/wi
 func TestPrepareFailureNamesPhaseAndAuthoredReason(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	store := newMemStore()
 	out, err := Prepare(context.Background(), []byte(storedPrepareRequest), Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) { return "token", nil }})
 	if err == nil || out.Status != "prepare_failed" || out.Phase != "load_execution_input" || out.Message != "stored execution input could not be verified" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	record := onlyRecord(t, records(), "stage_failure")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 	if record["level"] != "ERROR" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != "load_execution_input" || record["message"] != "stored execution input could not be verified" {
 		t.Fatalf("stage_failure=%v", record)
 	}
-	for _, r := range records() {
+	for _, r := range logctxtest.Lines(t, records.Bytes()) {
 		if r["msg"] == "stage_deadline_ended_work" {
 			t.Fatalf("a failure within the deadline was attributed to a deadline: %v", r)
 		}
@@ -66,7 +65,7 @@ func TestPrepareFailureNamesPhaseAndAuthoredReason(t *testing.T) {
 func TestPrepareNamesTheBoundThatEndedWork(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	ctx, cancel := context.WithCancel(context.Background())
 	store := newMemStore()
 	// The task runtime stops the container (SIGTERM) while GitHub
@@ -78,7 +77,7 @@ func TestPrepareNamesTheBoundThatEndedWork(t *testing.T) {
 	if err == nil {
 		t.Fatal("canceled preparation succeeded")
 	}
-	record := onlyRecord(t, records(), "stage_deadline_ended_work")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_deadline_ended_work")
 	if record["level"] != "ERROR" || record["stage"] != nil || record["deadline"] != "task_canceled" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != "acquire_github_credentials" {
 		t.Fatalf("deadline record=%v", record)
 	}
@@ -87,14 +86,14 @@ func TestPrepareNamesTheBoundThatEndedWork(t *testing.T) {
 func TestPrepareKeepsFailedPhaseForClassifiedErrorWithoutOne(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	store := newMemStore()
 	minted := &reviewer.Error{Classification: reviewer.AuthenticationRequired, Message: "GitHub App credentials were rejected"}
 	out, err := Prepare(context.Background(), storeAdmission(t, store.Objects, nil), Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) { return "", minted }})
 	if err == nil || out.Phase != "acquire_github_credentials" || out.Message != minted.Message {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	if record := onlyRecord(t, records(), "stage_failure"); record["phase"] != "acquire_github_credentials" || record["message"] != minted.Message {
+	if record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure"); record["phase"] != "acquire_github_credentials" || record["message"] != minted.Message {
 		t.Fatalf("stage_failure=%v", record)
 	}
 }
@@ -167,32 +166,22 @@ func usePrepareWorkRoot(t *testing.T) {
 
 func mintedToken(context.Context, string, string, bool) (string, error) { return "synthetic", nil }
 
-type recordedAdmissionStore struct {
-	*admissionStore
-	writes     []string
-	failResult error
-	onWrite    func()
-}
-
-func (s *recordedAdmissionStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
-	s.writes = append(s.writes, key)
-	if s.onWrite != nil {
-		s.onWrite()
-	}
-	if s.failResult != nil && strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
-		return s.failResult
-	}
-	return s.admissionStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
-}
-
 func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 	if prepareDeadline != logbudget.PreparationLimit {
 		t.Fatalf("preparation work window is %s, budget assumes %s", prepareDeadline, logbudget.PreparationLimit)
 	}
 	usePrepareWorkRoot(t)
 	logs := logbudgettest.Capture(t, "prepare", logctx.TaskARN, logbudget.TaskARN)
-	records := func() []map[string]any { return decodeLogRecords(t, logs.Bytes()) }
-	store := &recordedAdmissionStore{admissionStore: &admissionStore{}}
+	store := newMemStore()
+	ctx, progress := stageprogress.With(t.Context(), false)
+	var written []string
+	store.OnPut = func(_ context.Context, key string) error {
+		written = append(written, key)
+		if part := progress.Part.Load(); len(written) == 2 && (part == nil || *part != "commit_snapshot") {
+			t.Errorf("snapshot upload heartbeat part = %v", part)
+		}
+		return nil
+	}
 	req := admissionRequest()
 	raw, _ := json.Marshal(req)
 	admitted, err := Admit(t.Context(), raw, admissionHost(store, &admissionProgress{}))
@@ -207,12 +196,6 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 		finish(telemetry.Event{HTTPStatus: 200, RequestID: "request-123"}, nil)
 		return stubSnapshot(ctx, req, deps)
 	}
-	ctx, progress := stageprogress.With(t.Context(), false)
-	store.onWrite = func() {
-		if part := progress.Part.Load(); len(store.writes) == 2 && (part == nil || *part != "commit_snapshot") {
-			t.Errorf("snapshot upload heartbeat part = %v", part)
-		}
-	}
 	out, err := Prepare(ctx, raw, Host{Store: store, Mint: mintedToken, Prepare: snapshot})
 	if progress.Part.Load() != nil {
 		t.Fatal("upload heartbeat outlived the upload")
@@ -225,8 +208,8 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 	if got := slices.Sorted(maps.Keys(store.Objects)); !slices.Equal(got, want) {
 		t.Fatalf("stored keys=%v, want %v", got, want)
 	}
-	if !slices.Equal(store.writes, []string{want[0], want[2], want[1]}) {
-		t.Fatalf("write order=%v", store.writes)
+	if !slices.Equal(written, []string{want[0], want[2], want[1]}) {
+		t.Fatalf("write order=%v", written)
 	}
 	result := bytes.Clone(store.Objects[want[1]])
 	_, measurements, err := stage.DecodePrepareResult(result, req.RunID)
@@ -249,12 +232,12 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 		slices.ContainsFunc(measurements.Events, func(e telemetry.Event) bool { return e.Name == "stage" && e.Phase == "completed" }) {
 		t.Fatalf("measurements claim a completed result PUT: %+v", measurements.Events)
 	}
-	for _, line := range records() {
+	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
 		if line["msg"] == "preparation_completion" || line["msg"] == "stage_timing" {
 			t.Fatalf("redundant preparation log: %v", line)
 		}
 	}
-	for _, record := range records() {
+	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
 		if record["msg"] == "stage_failure" || record["msg"] == "prepare_failed_measurements" || record["level"] == "ERROR" {
 			t.Fatalf("successful preparation logged a failure: %v", record)
 		}
@@ -264,13 +247,13 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 		t.Fatal("replay minted credentials")
 		return "", nil
 	}}
-	writes := len(store.writes)
+	writes := len(written)
 	out, err = Prepare(t.Context(), raw, host)
-	if err != nil || out.Status != StatusRecorded || len(store.writes) != writes || !bytes.Equal(result, store.Objects[want[1]]) {
-		t.Fatalf("replay changed result: %+v, %v, writes=%v", out, err, store.writes)
+	if err != nil || out.Status != StatusRecorded || len(written) != writes || !bytes.Equal(result, store.Objects[want[1]]) {
+		t.Fatalf("replay changed result: %+v, %v, writes=%v", out, err, written)
 	}
 	store.Objects[want[2]] = []byte("corrupt")
-	if out, err = Prepare(t.Context(), raw, host); err == nil || out.Phase != "verify_preparation_replay" || len(store.writes) != writes {
+	if out, err = Prepare(t.Context(), raw, host); err == nil || out.Phase != "verify_preparation_replay" || len(written) != writes {
 		t.Fatalf("replay did not verify checkout: %+v %v", out, err)
 	}
 }
@@ -279,7 +262,7 @@ func TestPrepareRebuildsAfterInterruptedResultPut(t *testing.T) {
 	for _, retry := range []string{"checkout", "rebuilt checkout with different bytes"} {
 		t.Run(retry, func(t *testing.T) {
 			usePrepareWorkRoot(t)
-			store := &recordedAdmissionStore{admissionStore: &admissionStore{}}
+			store := newMemStore()
 			req := admissionRequest()
 			raw, _ := json.Marshal(req)
 			admitted, err := Admit(t.Context(), raw, admissionHost(store, &admissionProgress{}))
@@ -288,27 +271,32 @@ func TestPrepareRebuildsAfterInterruptedResultPut(t *testing.T) {
 			}
 			req.Admission = &admitted.Handoff
 			raw, _ = json.Marshal(req)
-			logs := captureStageLogs(t)
+			logs := logctxtest.Capture(t, "cloudstage")
 			commitKey, _ := artifacts.RunKey(req.RunID, artifacts.PrepareResultPath)
 			_, firstSHA := artifacts.HashBytes([]byte("checkout"))
 			firstKey, _ := artifacts.SnapshotKey(req.RunID, firstSHA)
 			interrupted := errors.New("interrupted before result PUT")
-			store.failResult = interrupted
+			store.OnPut = func(_ context.Context, key string) error {
+				if key == commitKey {
+					return interrupted
+				}
+				return nil
+			}
 			out, err := Prepare(t.Context(), raw, Host{Store: store, Mint: mintedToken, Prepare: stubSnapshot})
 			if !errors.Is(err, interrupted) || out.Phase != "commit_result" || store.Objects[commitKey] != nil ||
 				string(store.Objects[firstKey]) != "checkout" || len(store.Objects) != 2 {
 				t.Fatalf("first attempt: outcome=%+v err=%v keys=%v", out, err, slices.Sorted(maps.Keys(store.Objects)))
 			}
-			if log := onlyRecord(t, logs(), "stage_failure"); log["phase"] != "commit_result" {
+			if log := logctxtest.OnlyRecord(t, logs.Bytes(), "stage_failure"); log["phase"] != "commit_result" {
 				t.Fatalf("stage failure log: %v", log)
 			}
-			line := onlyRecord(t, logs(), "prepare_failed_measurements")
+			line := logctxtest.OnlyRecord(t, logs.Bytes(), "prepare_failed_measurements")
 			durations, _ := line["phase_durations_ms"].(map[string]any)
 			if line["level"] != "WARN" || line["phase"] != "commit_result" ||
 				durations["commit_snapshot"] == nil || durations["commit_result"] == nil {
 				t.Fatalf("failed Prepare measurements: %v", line)
 			}
-			store.failResult = nil
+			store.OnPut = nil
 			host := Host{Store: store, PrepareRoot: t.TempDir(), Mint: mintedToken, Prepare: func(_ context.Context, r prepare.Request, _ prepare.Deps) (prepare.Result, error) {
 				return writeStubSnapshot(r, []byte(retry))
 			}}
@@ -373,7 +361,6 @@ func TestPrepareReportsSpecificFailures(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, phase, message string
-		store                func(map[string][]byte) artifacts.Store
 		tamper               func([]byte) []byte
 		mint                 func(context.Context, string, string, bool) (string, error)
 		errIs                error
@@ -386,13 +373,11 @@ func TestPrepareReportsSpecificFailures(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			usePrepareWorkRoot(t)
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			objects := map[string][]byte{}
 			raw := storeAdmission(t, objects, tc.tamper)
-			var store artifacts.Store = &integrityStore{admissionStore{memStore: memStore{Store: artifactstest.Store{Objects: objects}}}}
-			if tc.store != nil {
-				store = tc.store(objects)
-			}
+			store := newMemStore()
+			store.Objects = objects
 			if tc.name == "admission is not JSON" {
 				// Same bytes as retained, so only decoding can fail.
 				body := objects[artifacts.RunPrefix("abcdefghijklmnop")+"/"+AdmissionPath]
@@ -418,16 +403,16 @@ func TestPrepareReportsSpecificFailures(t *testing.T) {
 			if tc.errIs != nil && !errors.Is(err, tc.errIs) {
 				t.Fatalf("cause lost: %v", err)
 			}
-			record := onlyRecord(t, records(), "stage_failure")
+			record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 			if record["phase"] != tc.phase || record["message"] != tc.message || record["run_id"] != "abcdefghijklmnop" {
 				t.Fatalf("stage_failure=%v", record)
 			}
-			for _, line := range records() {
+			for _, line := range logctxtest.Lines(t, records.Bytes()) {
 				if line["msg"] == "preparation_completion" {
 					t.Fatalf("failed preparation logged completion: %v", line)
 				}
 			}
-			if strings.Contains(fmt.Sprint(records()), "PRIVATE_TOKEN") {
+			if strings.Contains(fmt.Sprint(logctxtest.Lines(t, records.Bytes())), "PRIVATE_TOKEN") {
 				t.Fatal("GitHub response text escaped")
 			}
 		})
@@ -439,7 +424,7 @@ func TestPrepareStageDeadlineIsNamed(t *testing.T) {
 	previous := prepareDeadline
 	prepareDeadline = 100 * time.Millisecond
 	t.Cleanup(func() { prepareDeadline = previous })
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	store := newMemStore()
 	raw := storeAdmission(t, store.Objects, nil)
 	out, err := Prepare(context.Background(), raw, Host{Store: store, Prepare: stubSnapshot, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) {
@@ -449,41 +434,30 @@ func TestPrepareStageDeadlineIsNamed(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || out.Phase != "acquire_github_credentials" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	record := onlyRecord(t, records(), "stage_deadline_ended_work")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_deadline_ended_work")
 	if record["level"] != "ERROR" || record["deadline"] != "stage_deadline" || record["phase"] != "acquire_github_credentials" || record["run_id"] != "abcdefghijklmnop" {
 		t.Fatalf("deadline record=%v", record)
 	}
-}
-
-type preparationMarkerStore struct {
-	*admissionStore
-	beforeMarker func()
-}
-
-func (s preparationMarkerStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
-	if key == "runs/abcdefghijklmnop/"+artifacts.PrepareResultPath {
-		s.beforeMarker()
-	}
-	return s.admissionStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
 }
 
 func TestPreparationRetainsReviewRangeWithoutSummary(t *testing.T) {
 	for _, scope := range []string{"full", "incremental", "private unknown scope"} {
 		t.Run(scope, func(t *testing.T) {
 			usePrepareWorkRoot(t)
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			objects := map[string][]byte{}
 			req := admissionRequest()
 			admitted := reviewprogress.Admission{RunID: req.RunID, Ordinal: 2, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40),
 				Checkpoint: &reviewprogress.Checkpoint{Ordinal: 1, Head: strings.Repeat("c", 40), Base: strings.Repeat("b", 40)}}
 			raw := putAdmission(t, req, AdmissionHandoff{Schema: AdmissionSchema, InputSHA256: admissionInputHash(req), RepositoryID: 42, Admission: admitted}, objects, nil)
-			store := preparationMarkerStore{&admissionStore{memStore: memStore{Store: artifactstest.Store{Objects: objects}}}, func() {
-				for _, line := range records() {
-					if line["msg"] == "preparation_completion" {
-						t.Fatalf("completion preceded marker write: %v", line)
-					}
+			store := newMemStore()
+			store.Objects = objects
+			store.OnPut = func(_ context.Context, key string) error {
+				if key == "runs/abcdefghijklmnop/"+artifacts.PrepareResultPath && len(logctxtest.Records(t, records.Bytes(), "preparation_completion")) != 0 {
+					t.Fatal("completion preceded marker write")
 				}
-			}}
+				return nil
+			}
 			var manifestBytes []byte
 			snapshot := func(ctx context.Context, req prepare.Request, deps prepare.Deps) (prepare.Result, error) {
 				p, err := stubSnapshot(ctx, req, deps)
@@ -519,7 +493,7 @@ func TestPreparationRetainsReviewRangeWithoutSummary(t *testing.T) {
 			if err != nil || out.Status != "recorded" || decodeErr != nil || !bytes.Equal(loaded.Raw, manifestBytes) {
 				t.Fatalf("outcome=%+v error=%v decode=%v", out, err, decodeErr)
 			}
-			for _, line := range records() {
+			for _, line := range logctxtest.Lines(t, records.Bytes()) {
 				if line["msg"] == "preparation_completion" || strings.Contains(fmt.Sprint(line), "PRIVATE_SCOPE_REASON") {
 					t.Fatalf("stored preparation facts leaked: %v", line)
 				}
@@ -530,8 +504,7 @@ func TestPreparationRetainsReviewRangeWithoutSummary(t *testing.T) {
 
 func TestPrepareReplaysCommittedRunWithSettings(t *testing.T) {
 	usePrepareWorkRoot(t)
-	memory := newMemStore()
-	store := &probingStore{memStore: memory}
+	store := newMemStore()
 	document := reviewsettings.Empty()
 	snapshot, err := document.Resolve(1)
 	if err != nil {
@@ -540,7 +513,7 @@ func TestPrepareReplaysCommittedRunWithSettings(t *testing.T) {
 	snapshot.Settings.Instances = snapshot.Settings.ReviewerInstances()
 	req := PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", ConsolidationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, Settings: &snapshot}
 	handoff := AdmissionHandoff{Schema: AdmissionSchema, InputSHA256: admissionInputHash(req), RepositoryID: 1, Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
-	raw := putAdmission(t, req, handoff, memory.Objects, nil)
+	raw := putAdmission(t, req, handoff, store.Objects, nil)
 	prepareHost := Host{Store: store, Mint: mintedToken, Prepare: func(ctx context.Context, r prepare.Request, deps prepare.Deps) (prepare.Result, error) {
 		p, err := stubSnapshot(ctx, r, deps)
 		if err != nil {
@@ -703,8 +676,8 @@ func TestPrepareRecordsPullRequestFacts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			usePrepareWorkRoot(t)
-			records := captureStageLogs(t)
-			store := &admissionStore{memStore: memStore{Store: artifactstest.Store{Objects: map[string][]byte{}}}}
+			records := logctxtest.Capture(t, "cloudstage")
+			store := newMemStore()
 			req := admissionRequest()
 			raw := putAdmission(t, req, AdmissionHandoff{Schema: AdmissionSchema, InputSHA256: admissionInputHash(req), RepositoryID: 42,
 				Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: head, Base: base}}, store.Objects, nil)
@@ -733,7 +706,7 @@ func TestPrepareRecordsPullRequestFacts(t *testing.T) {
 				t.Fatalf("outcome=%+v err=%v", out, err)
 			}
 			if tc.fail {
-				if onlyRecord(t, records(), "review_description_not_recorded")["level"] != "WARN" {
+				if logctxtest.OnlyRecord(t, records.Bytes(), "review_description_not_recorded")["level"] != "WARN" {
 					t.Fatal("lost description was not reported")
 				}
 				return

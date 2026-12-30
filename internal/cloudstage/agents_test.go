@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -29,7 +29,7 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 				store, providers := fixtureRun(t, reviewer.Codex)
 				reviewBranch(t, store, providers[0], "success")
 				delete(store.Objects, "runs/"+fixtureRunID+"/"+tc.path)
-				records := captureStageLogs(t)
+				records := logctxtest.Capture(t, "cloudstage")
 				out, err := runStage(t, Consolidate, store, ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Agent: agent, ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
 				wantAgent := agent
 				var failure *reviewer.Error
@@ -39,11 +39,11 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 				if out.Status != "normalize_failed" || out.RunID != fixtureRunID || out.Message == "" || out.Message != failure.Message {
 					t.Fatalf("failure outcome lost diagnosis: %+v", out)
 				}
-				completion := onlyRecord(t, records(), "consolidate_completion")
+				completion := logctxtest.OnlyRecord(t, records.Bytes(), "consolidate_completion")
 				if completion["committed"] != false || completion["diagnostic"] != tc.diagnostic || completion["normalization_attempt_id"] != fixtureNorm {
 					t.Fatalf("uncommitted diagnosis not logged: %v", completion)
 				}
-				failed := onlyRecord(t, records(), "stage_failure")
+				failed := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 				if failed["message"] != out.Message || failed["run_id"] != fixtureRunID {
 					t.Fatalf("returned diagnosis differs from failure log: %v", failed)
 				}
@@ -57,15 +57,6 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 	}
 }
 
-type consolidationManifestFailureStore struct{ *memStore }
-
-func (s consolidationManifestFailureStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
-	if strings.Contains(key, "/consolidate/") && strings.HasSuffix(key, "/result.json.gz") {
-		return errors.New("normalization manifest upload unavailable")
-	}
-	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
-}
-
 func TestConsolidateUncommittedFailurePrefersVerifiedAgent(t *testing.T) {
 	store, providers := fixtureRun(t, reviewer.Codex)
 	reviewBranch(t, store, providers[0], "success")
@@ -74,7 +65,13 @@ func TestConsolidateUncommittedFailurePrefersVerifiedAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := Consolidate(context.Background(), raw, Host{Store: consolidationManifestFailureStore{store}, Schemas: repoSchemas})
+	store.OnPut = func(_ context.Context, key string) error {
+		if strings.Contains(key, "/consolidate/") && strings.HasSuffix(key, "/result.json.gz") {
+			return errors.New("normalization manifest upload unavailable")
+		}
+		return nil
+	}
+	out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
 	var failure *reviewer.Error
 	if !errors.As(err, &failure) || failure.Provider != reviewer.Codex || out.Status != "normalize_failed" || !strings.Contains(err.Error(), "Consolidate was started for a provider that does not match the settings saved for this run") {
 		t.Fatalf("scheduled hint overrode verified frozen selection: outcome=%+v err=%v", out, err)

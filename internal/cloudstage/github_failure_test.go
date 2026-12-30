@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 )
 
@@ -27,7 +28,7 @@ func TestStageFailureRetainsSafeGitHubEvidence(t *testing.T) {
 func TestStagePublishFailureKeepsLookupDeadlineDiagnosticOnly(t *testing.T) {
 	for _, lookupCause := range []error{context.DeadlineExceeded, context.Canceled} {
 		t.Run(lookupCause.Error(), func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			var err error = &publish.Error{
 				Phase: "github", Message: "GitHub review creation failed",
 				Cause:     githubcli.HTTPFailure("POST", "repos/acme/widget/pulls/3/reviews", 502, nil, nil, nil),
@@ -35,7 +36,7 @@ func TestStagePublishFailureKeepsLookupDeadlineDiagnosticOnly(t *testing.T) {
 			}
 			out := Outcome{Status: StatusStageFailed, Classification: StatusStageFailed}
 			describeStage(t.Context(), "finalize", []byte(`{"run_id":"abcdefghijklmnop"}`), &out, &err)
-			record := onlyRecord(t, records(), "stage_failure")
+			record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 			if record["phase"] != "github" || record["reason"] != StatusStageFailed ||
 				record["deadline_exceeded"] != false || record["cancelled"] != false ||
 				!strings.Contains(out.Message, "http_status=502") || !strings.Contains(out.Message, "GitHub review listing failed") {

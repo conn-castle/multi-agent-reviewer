@@ -1,18 +1,17 @@
 package statusqueue
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
 
@@ -37,10 +36,7 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			kind := tc.kind
-			var logs bytes.Buffer
-			previous := slog.Default()
-			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-			t.Cleanup(func() { slog.SetDefault(previous) })
+			logs := logctxtest.Capture(t, "status-queue")
 			w, store, cb, calls := setup()
 			e := envelope()
 			key := ReceiptKey(queueARN, messageID, "")
@@ -80,18 +76,14 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 			if cb.kind != "ReportFailed.invalid_evidence" || *calls != 0 || len(store.Objects) != 1 || string(store.Objects[key]) != string(raw) {
 				t.Fatalf("evidence overwritten or effects repeated: kind=%s calls=%d", cb.kind, *calls)
 			}
-			diagnostics := 0
-			for _, line := range strings.Split(logs.String(), "\n") {
-				var event map[string]any
-				if json.Unmarshal([]byte(line), &event) == nil && event["msg"] == "status_queue_evidence_invalid" {
-					diagnostics++
-					if event["reason"] != tc.reason {
-						t.Fatalf("misleading evidence diagnostic: got=%v want=%s", event["reason"], tc.reason)
-					}
-				}
+			diagnostics := logctxtest.Records(t, logs.Bytes(), "status_queue_evidence_invalid")
+			if len(diagnostics) != 2 {
+				t.Fatalf("missing explicit evidence errors: got %d", len(diagnostics))
 			}
-			if diagnostics != 2 {
-				t.Fatalf("missing explicit evidence errors: got %d", diagnostics)
+			for _, event := range diagnostics {
+				if event["reason"] != tc.reason {
+					t.Fatalf("misleading evidence diagnostic: got=%v want=%s", event["reason"], tc.reason)
+				}
 			}
 			// The next PR's delivery remains runnable.
 			next := envelope()

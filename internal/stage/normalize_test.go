@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -22,6 +21,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
@@ -47,17 +47,19 @@ type memStore struct {
 }
 
 func newMemStore() *memStore {
-	return &memStore{Store: artifactstest.Store{Objects: make(map[string][]byte)}}
-}
-
-func (s *memStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
-	if s.canWrite != nil && !s.canWrite(key) {
-		return errors.New("AccessDenied: " + key)
+	s := &memStore{Store: artifactstest.Store{Objects: make(map[string][]byte)}}
+	s.OnGetExact = s.checkRead
+	s.OnGetVerified = s.checkRead
+	s.OnPut = func(_ context.Context, key string) error {
+		if s.canWrite != nil && !s.canWrite(key) {
+			return errors.New("AccessDenied: " + key)
+		}
+		return nil
 	}
-	return s.Store.PutImmutable(ctx, bucket, key, body, size, sum, kind)
+	return s
 }
 
-func (s *memStore) checkRead(key string) error {
+func (s *memStore) checkRead(_ context.Context, key string) error {
 	if s.canRead != nil && !s.canRead(key) {
 		s.mu.Lock()
 		s.readDenied = append(s.readDenied, key)
@@ -65,20 +67,6 @@ func (s *memStore) checkRead(key string) error {
 		return errors.New("AccessDenied: " + key)
 	}
 	return nil
-}
-
-func (s *memStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sum string) error {
-	if err := s.checkRead(key); err != nil {
-		return err
-	}
-	return s.Store.GetVerified(ctx, bucket, key, dest, size, sum)
-}
-
-func (s *memStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	if err := s.checkRead(key); err != nil {
-		return 0, "", err
-	}
-	return s.Store.GetExact(ctx, bucket, key, dest, max)
 }
 
 func (s *memStore) key(rel string) string { return artifacts.RunPrefix(testRun) + "/" + rel }
@@ -1018,26 +1006,13 @@ func TestIndependentStageSelectionsReachNativeBoundaryAndRetainedHistory(t *test
 	}
 }
 
-type launchResultRaceStore struct {
-	*memStore
-	resultKey string
-	beforePut func()
-}
-
-func (s launchResultRaceStore) PutImmutable(ctx context.Context, bucket, key string, r io.Reader, size int64, sum, contentType string) error {
-	if key == s.resultKey {
-		s.beforePut()
-	}
-	return s.memStore.PutImmutable(ctx, bucket, key, r, size, sum, contentType)
-}
-
 type launchManifestStore struct {
 	*memStore
 	prefixReads int
 }
 
-func (s *launchManifestStore) ReadObjectPrefix(_ context.Context, _, key string, _ int64, parse func(io.Reader) error) (int64, string, error) {
-	if err := s.checkRead(key); err != nil {
+func (s *launchManifestStore) ReadObjectPrefix(ctx context.Context, _, key string, _ int64, parse func(io.Reader) error) (int64, string, error) {
+	if err := s.OnGetExact(ctx, key); err != nil {
 		return 0, "", err
 	}
 	raw, ok := s.Lookup(key)
@@ -1104,11 +1079,14 @@ func TestLaunchFailureReturnsWorkerCommitOnPutConflict(t *testing.T) {
 	resultKey := store.key(manifests.NormalizeResultPath(id.ReviewerKey(), testNorm))
 	winner := store.Objects[resultKey]
 	delete(store.Objects, resultKey)
-	racing := launchResultRaceStore{memStore: store, resultKey: resultKey, beforePut: func() {
-		store.Objects[resultKey] = winner
-	}}
+	store.OnPut = func(_ context.Context, key string) error {
+		if key == resultKey {
+			store.Objects[resultKey] = winner
+		}
+		return nil
+	}
 	f := NormalizationLaunchFailure{Identity: id, Bucket: testBucket, Error: "States.TaskFailed", ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run"}
-	got, err := RecordNormalizationLaunchFailure(t.Context(), racing, fixedNow, f)
+	got, err := RecordNormalizationLaunchFailure(t.Context(), store, fixedNow, f)
 	if err != nil || got.Status != manifests.NormalizationRecorded || !NormalizationCommitted(got) || got.ManifestSHA256 != worker.ManifestSHA256 {
 		t.Fatalf("worker result did not win: %+v, %v", got.Manifest, err)
 	}
@@ -1138,15 +1116,6 @@ func credentialSourceVariants() []struct{ name, source, safe string } {
 		{"escaped", "Finding.\n\n" + escaped, "Finding.\n\n" + strings.Repeat("x", len(escaped))},
 		{"credential first", escaped + "\n\nFinding.", strings.Repeat("x", len(escaped)) + "\n\nFinding."},
 	}
-}
-
-func captureCredentialTestLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var logs bytes.Buffer
-	prior := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(prior) })
-	return &logs
 }
 
 func assertCredentialNotRetained(t *testing.T, logs *bytes.Buffer, store *memStore, sourceKey string) {
@@ -1185,7 +1154,7 @@ func assertCredentialNotRetained(t *testing.T, logs *bytes.Buffer, store *memSto
 }
 
 func TestFindingsStagesRejectReviewResultContainingPlainCredential(t *testing.T) {
-	logs := captureCredentialTestLogs(t)
+	logs := logctxtest.Capture(t, "stage")
 	store := newMemStore()
 	ids := seedRun(t, store, nativeFixture{reviewer.Codex, "Finding."})
 	id := ids[0]
@@ -1229,7 +1198,7 @@ func TestNormalizeCommitsHashForWithheldCredentialSource(t *testing.T) {
 		t.Run(variant.name, func(t *testing.T) {
 			body := variant.source
 
-			logs := captureCredentialTestLogs(t)
+			logs := logctxtest.Capture(t, "stage")
 			store := newMemStore()
 			ids := seedRun(t, store, nativeFixture{reviewer.Codex, body})
 			result := normalize(t, store, ids[0], agent{rejectCall: func() { t.Fatal("model must not be called") }})
@@ -1257,7 +1226,7 @@ func TestConsolidateWithholdsCredentialFoundWhenRecheckingSource(t *testing.T) {
 	for _, variant := range credentialSourceVariants() {
 		t.Run(variant.name, func(t *testing.T) {
 			safe, withheld := variant.safe, variant.source
-			logs := captureCredentialTestLogs(t)
+			logs := logctxtest.Capture(t, "stage")
 			store := newMemStore()
 			ids := seedRun(t, store, nativeFixture{reviewer.Codex, safe})
 			result := normalize(t, store, ids[0], agent{comments: map[string]string{"Finding.": "### Finding\n\nA concern."}})

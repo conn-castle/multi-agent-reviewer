@@ -1,30 +1,19 @@
 package reviewstatus
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
-	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
-
-func captureDebugLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-	var logs bytes.Buffer
-	prior := slog.Default()
-	logctx.Start(&logs, "report")
-	t.Cleanup(func() { slog.SetDefault(prior) })
-	return &logs
-}
 
 func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 	for _, kind := range []string{"review failure", "artifact failure", "reaction failure"} {
@@ -40,7 +29,7 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			if kind == "reaction failure" {
 				h.eyesStatus = 403
 			}
-			logs := captureDebugLogs(t)
+			logs := logctxtest.Capture(t, "report")
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request"})
 			var result Result
 			_, err := logctxtest.Invoke(t, ctx, logctx.Lambda(func(ctx context.Context, event Event) error {
@@ -119,13 +108,10 @@ func TestCaughtWorkflowFailureHasCorrelatedSafeRecord(t *testing.T) {
 		t.Run(tc.stage+"/"+tc.want, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
-			var logs bytes.Buffer
-			prior := slog.Default()
-			slog.SetDefault(logctx.New(&logs, "reviewstatus"))
-			defer slog.SetDefault(prior)
+			logs := logctxtest.Capture(t, "reviewstatus")
 			_, _ = h.r.ReportResult(context.Background(), Event{ExecutionARN: executionARN, Failed: true,
 				WorkflowFailure: &WorkflowFailure{Stage: tc.stage, Error: tc.code}})
-			record := oneRecord(t, &logs, "workflow_stage_failure")
+			record := logctxtest.OnlyRecord(t, logs.Bytes(), "workflow_stage_failure")
 			for k, want := range map[string]any{"level": "ERROR", "run_id": runID,
 				"execution_arn": executionARN, "failed_stage": tc.stage,
 				"reason": "caught_task_failure", "error_code": tc.want} {

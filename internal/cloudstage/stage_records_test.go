@@ -14,6 +14,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
@@ -26,7 +27,7 @@ import (
 func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
 	store, providers := fixtureRun(t, "grok")
 	p := providers[0]
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	out, err := runStage(t, Review, store, ReviewRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Provider: p.Provider, ReviewerID: p.ReviewerID, ProviderAttemptID: p.ProviderAttemptID, ProductOutcome: "uncommitted", Fixture: true})
 	if err == nil || out.Status != "review_failed" || out.Classification != "artifact_transfer_failed" || out.Message != "MAR could not save the result" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
@@ -35,7 +36,7 @@ func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
 	if _, ok := store.Objects[key]; ok {
 		t.Fatal("uncommitted fixture wrote a completion manifest")
 	}
-	record := onlyRecord(t, records(), "stage_failure")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure")
 	if record["message"] != "MAR could not save the result" || record["provider_attempt_id"] != p.ProviderAttemptID || record["reviewer_id"] != p.ReviewerID {
 		t.Fatalf("stage_failure=%v", record)
 	}
@@ -56,11 +57,11 @@ func TestNormalizationCompletionAndSkipRecords(t *testing.T) {
 	t.Run("recorded", func(t *testing.T) {
 		store, providers := fixtureRun(t, "codex")
 		reviewBranch(t, store, providers[0], "")
-		records := captureStageLogs(t)
+		records := logctxtest.Capture(t, "cloudstage")
 		if out, err := runStage(t, Normalize, store, normalizeRequest(providers[0])); err != nil || out.Status != StatusRecorded {
 			t.Fatalf("outcome=%+v err=%v", out, err)
 		}
-		for _, record := range records() {
+		for _, record := range logctxtest.Lines(t, records.Bytes()) {
 			if record["msg"] == "normalize_completion" {
 				t.Fatalf("healthy Normalize summary: %v", record)
 			}
@@ -71,11 +72,11 @@ func TestNormalizationCompletionAndSkipRecords(t *testing.T) {
 		store, providers := fixtureRun(t, "codex")
 		reviewBranch(t, store, providers[0], "")
 		delete(store.Objects, "runs/"+fixtureRunID+"/"+artifacts.PrepareResultPath)
-		records := captureStageLogs(t)
+		records := logctxtest.Capture(t, "cloudstage")
 		if out, err := runStage(t, Normalize, store, normalizeRequest(providers[0])); err != nil || out.Status != StatusRecorded || out.Classification == "success" {
 			t.Fatalf("outcome=%+v err=%v", out, err)
 		}
-		record := onlyRecord(t, records(), "normalize_completion")
+		record := logctxtest.OnlyRecord(t, records.Bytes(), "normalize_completion")
 		identity(record, providers[0])
 		if record["level"] != "WARN" || record["committed"] != true || record["status"] != string(manifests.NormalizationFailed) || record["phase"] == "" || !strings.Contains(record["diagnostic"].(string), "MAR could not verify this run's saved record") {
 			t.Fatalf("record=%v", record)
@@ -84,29 +85,21 @@ func TestNormalizationCompletionAndSkipRecords(t *testing.T) {
 	t.Run("skipped", func(t *testing.T) {
 		store, providers := fixtureRun(t, "codex")
 		reviewBranch(t, store, providers[0], "native_failed")
-		records := captureStageLogs(t)
+		records := logctxtest.Capture(t, "cloudstage")
 		if out, err := runStage(t, Normalize, store, normalizeRequest(providers[0])); err != nil || out.Status != StatusNoop {
 			t.Fatalf("outcome=%+v err=%v", out, err)
 		}
-		record := onlyRecord(t, records(), "normalize_completion")
+		record := logctxtest.OnlyRecord(t, records.Bytes(), "normalize_completion")
 		identity(record, providers[0])
 		if record["level"] != "INFO" || record["committed"] != nil || record["status"] != "skipped" || record["skip_reason"] != string(manifests.NormalizationSkippedNativeFailure) {
 			t.Fatalf("record=%v", record)
 		}
-		for _, r := range records() {
+		for _, r := range logctxtest.Lines(t, records.Bytes()) {
 			if r["msg"] == "extraction_skipped" {
 				t.Fatalf("skipped branch logged the merged line: %v", r)
 			}
 		}
 	})
-}
-
-// deniedReadStore answers every exact read like S3 under a denied grant,
-// logging service_failure with the caller's context as the S3 store does.
-type deniedReadStore struct{ *memStore }
-
-func (s deniedReadStore) GetExact(ctx context.Context, _, key string, _ io.Writer, _ int64) (int64, string, error) {
-	return 0, "", artifacts.ServiceFailure(ctx, "S3", "GetObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"})
 }
 
 // Storage failures inside normalization and consolidation name the branch they
@@ -126,15 +119,14 @@ func TestStageServiceFailuresCarryBranchCorrelation(t *testing.T) {
 		{"normalize", Consolidate, ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true}, map[string]any{"normalization_attempt_id": fixtureNorm}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			raw, _ := json.Marshal(tc.req)
-			tc.stage(context.Background(), raw, Host{Store: deniedReadStore{store}, Schemas: repoSchemas})
-			var found bool
-			for _, record := range records() {
-				if record["msg"] != "service_failure" {
-					continue
-				}
-				found = true
+			store.OnGetExact = func(ctx context.Context, key string) error {
+				return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"})
+			}
+			tc.stage(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
+			failures := logctxtest.Records(t, records.Bytes(), "service_failure")
+			for _, record := range failures {
 				if record["run_id"] != fixtureRunID {
 					t.Fatalf("service_failure without run_id: %v", record)
 				}
@@ -144,35 +136,30 @@ func TestStageServiceFailuresCarryBranchCorrelation(t *testing.T) {
 					}
 				}
 			}
-			if !found {
+			if len(failures) == 0 {
 				t.Fatal("no service_failure was logged")
 			}
 		})
 	}
 }
 
-// evidenceLossStore loses every execution evidence write and keeps every
-// other object.
-type evidenceLossStore struct{ *memStore }
-
-func (s evidenceLossStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
-	if strings.Contains(key, "/evidence/") || strings.Contains(key, "/output/") {
-		return errors.New("evidence storage unavailable")
-	}
-	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
-}
-
 // Each stage hands its validated branch identity to execution evidence, so an
 // evidence gap names the run and branch it belongs to.
 func TestEvidenceGapRecordsCarryTheStageBranchIdentity(t *testing.T) {
 	hostedStore, hostedRaw, hostedHost := hostedReviewRun(t, pacedReviewOutput(5_000_000, false))
-	hostedHost.Store = evidenceLossStore{hostedStore}
+	hostedStore.OnPut = func(_ context.Context, key string) error {
+		if strings.Contains(key, "/evidence/") || strings.Contains(key, "/output/") {
+			return errors.New("evidence storage unavailable")
+		}
+		return nil
+	}
+	hostedHost.Store = hostedStore
 	findingsGap := func(resultPath, reviewerID, attemptID string, operation findings.Operation) error {
 		path := "runs/" + fixtureRunID + "/" + reviewer.StepCapturePath(resultPath)
 		step := &reviewer.StepCapture{Path: resultPath, Identity: agentoutput.Invocation{Local: "localcapture0001"}}
 		cfg := reviewer.Config{}
 		evidence := reviewer.EvidenceConfig{
-			Sealed: &reviewer.SealedCaptureConfig{Step: step}, Store: evidenceLossStore{hostedStore},
+			Sealed: &reviewer.SealedCaptureConfig{Step: step}, Store: hostedStore,
 			Bucket: "mar-dev-bucket", Prefix: path, RunID: fixtureRunID, ReviewerID: reviewerID, AttemptID: attemptID, ConsolidationAttemptID: fixtureNorm,
 		}
 		req := findings.Request{Agent: "codex", Operation: operation, Model: "fixture", Reasoning: "low", Sequence: 1}
@@ -200,22 +187,18 @@ func TestEvidenceGapRecordsCarryTheStageBranchIdentity(t *testing.T) {
 		}, want: map[string]any{"run_id": fixtureRunID, "normalization_attempt_id": fixtureNorm, "operation": "group"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			_ = tc.run() // a lost evidence write may fail the stage; the record is under test
-			var gaps int
-			for _, record := range records() {
-				if record["msg"] != "execution_evidence_gap" {
-					continue
-				}
-				gaps++
+			gaps := logctxtest.Records(t, records.Bytes(), "execution_evidence_gap")
+			for _, record := range gaps {
 				for key, want := range tc.want {
 					if record[key] != want {
 						t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
 					}
 				}
 			}
-			if gaps == 0 {
-				t.Fatalf("no execution_evidence_gap record: %v", records())
+			if len(gaps) == 0 {
+				t.Fatalf("no execution_evidence_gap record: %s", records)
 			}
 		})
 	}

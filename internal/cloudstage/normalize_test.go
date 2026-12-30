@@ -5,17 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -141,10 +144,21 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 	codex, claude := providers[0], providers[1]
 	reviewBranch(t, store, codex, "")
 	// Codex normalizes while Claude has not reviewed yet: no all-reviewer barrier.
-	source := &probingStore{memStore: store}
+	var mu sync.Mutex
+	reads := map[string]int{}
+	var failFirstRead string
+	store.OnGetExact = func(_ context.Context, key string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		reads[key]++
+		if key == failFirstRead && reads[key] == 1 {
+			return errors.New("read interrupted")
+		}
+		return nil
+	}
 	req := normalizeRequest(codex)
 	req.ReviewerID = "" // Resolve the provider alias from the verified result.
-	out, err := runStage(t, Normalize, source, req)
+	out, err := runStage(t, Normalize, store, req)
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) {
 		t.Fatalf("normalize: %+v %v", out, err)
 	}
@@ -152,7 +166,7 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 	if !ok || m.ReviewerID != codex.ReviewerID || m.Outcome != "success" || m.Model != "synthesis-model" || m.Reasoning != "medium" || m.ExecutionEvidence == nil {
 		t.Fatalf("Normalize manifest: %+v", m)
 	}
-	if reads := source.reads["runs/"+fixtureRunID+"/"+m.Input.ProviderAttempt.Path]; reads != 1 {
+	if reads := reads["runs/"+fixtureRunID+"/"+m.Input.ProviderAttempt.Path]; reads != 1 {
 		t.Fatalf("native result reads = %d, want 1", reads)
 	}
 	native := storedReviewResult(t, store, fixtureRunID, codex.Provider, codex.ProviderAttemptID, codex.ReviewerKey()).NativeOutput
@@ -160,17 +174,18 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 		t.Fatalf("native fixture: %q", native)
 	}
 	reviewBranch(t, store, claude, "")
-	source.failFirstRead = "runs/" + fixtureRunID + "/" + manifests.ReviewResultPath(claude.Provider, claude.ReviewerKey(), claude.ProviderAttemptID)
-	out, err = runStage(t, Normalize, source, normalizeRequest(claude))
-	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) || source.reads[source.failFirstRead] != 2 {
-		t.Fatalf("normalize claude: %+v %v, reads=%v", out, err, source.reads)
+	failFirstRead = "runs/" + fixtureRunID + "/" + manifests.ReviewResultPath(claude.Provider, claude.ReviewerKey(), claude.ProviderAttemptID)
+	out, err = runStage(t, Normalize, store, normalizeRequest(claude))
+	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) || reads[failFirstRead] != 2 {
+		t.Fatalf("normalize claude: %+v %v, reads=%v", out, err, reads)
 	}
-	records := captureStageLogs(t)
+	store.OnGetExact = nil
+	records := logctxtest.Capture(t, "cloudstage")
 	out, err = runStage(t, Consolidate, store, ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.Success) {
 		t.Fatalf("normalize: %+v %v", out, err)
 	}
-	for _, record := range records() {
+	for _, record := range logctxtest.Lines(t, records.Bytes()) {
 		if record["msg"] == "consolidate_completion" || record["msg"] == "stage_timing" {
 			t.Fatalf("healthy Consolidate summary: %v", record)
 		}
@@ -202,10 +217,10 @@ func TestFixtureBranchNormalizesBeforeSiblingReviewsAndConsolidatePublishesOnce(
 
 func TestRecordedReviewerFailureWarnsAndSiblingGroups(t *testing.T) {
 	store, providers := fixtureRun(t, "codex", "claude")
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	reviewBranch(t, store, providers[0], "")
 	reviewBranch(t, store, providers[1], "native_failed")
-	warning := onlyRecord(t, records(), "review_completion")
+	warning := logctxtest.OnlyRecord(t, records.Bytes(), "review_completion")
 	if warning["level"] != "WARN" || warning["reviewer_id"] != providers[1].ReviewerID ||
 		warning["provider_attempt_id"] != providers[1].ProviderAttemptID || warning["run_id"] != fixtureRunID ||
 		!strings.Contains(warning["diagnostic"].(string), "fixture native failure") {
@@ -220,7 +235,7 @@ func TestRecordedReviewerFailureWarnsAndSiblingGroups(t *testing.T) {
 	}); err != nil || out.Classification != string(reviewer.Success) {
 		t.Fatalf("Consolidate: %+v %v", out, err)
 	}
-	for _, row := range records() {
+	for _, row := range logctxtest.Lines(t, records.Bytes()) {
 		if row["level"] == "ERROR" || row["msg"] == "finalization_completed" || row["msg"] == "stage_timing" {
 			t.Fatalf("unexpected record after isolated reviewer failure: %v", row)
 		}
@@ -230,7 +245,7 @@ func TestRecordedReviewerFailureWarnsAndSiblingGroups(t *testing.T) {
 func TestNormalizeSkipsFailedNativeWithoutWriting(t *testing.T) {
 	store, providers := fixtureRun(t, "codex", "claude")
 	reviewBranch(t, store, providers[0], "native_failed")
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	out, err := runStage(t, Normalize, store, normalizeRequest(providers[0]))
 	if err != nil || out.Status != StatusNoop || out.Classification != string(manifests.NormalizationSkippedNativeFailure) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
@@ -238,8 +253,8 @@ func TestNormalizeSkipsFailedNativeWithoutWriting(t *testing.T) {
 	if _, ok := normalizationManifest(t, store, "codex"); ok {
 		t.Fatal("skipped Normalize wrote a manifest")
 	}
-	lines := records()
-	record := onlyRecord(t, lines, "normalize_completion")
+	lines := logctxtest.Lines(t, records.Bytes())
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "normalize_completion")
 	for key, want := range map[string]any{"level": "INFO", "run_id": fixtureRunID, "reviewer_id": providers[0].ReviewerID,
 		"provider": providers[0].Provider, "provider_attempt_id": providers[0].ProviderAttemptID, "normalization_attempt_id": fixtureNorm,
 		"status": "skipped", "skip_reason": string(manifests.NormalizationSkippedNativeFailure)} {
@@ -280,7 +295,7 @@ func TestConsolidateFailsWhenSuccessfulNativeLacksNormalization(t *testing.T) {
 	if out, err := runStage(t, Normalize, store, normalizeRequest(providers[0])); err != nil || out.Status != StatusRecorded {
 		t.Fatalf("normalize: %+v %v", out, err)
 	}
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	out, err := runStage(t, Consolidate, store, ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
 	if err != nil || out.Status != StatusRecorded || out.Classification == string(reviewer.Success) {
 		t.Fatalf("missing Normalize did not fail the aggregate: %+v %v", out, err)
@@ -291,7 +306,7 @@ func TestConsolidateFailsWhenSuccessfulNativeLacksNormalization(t *testing.T) {
 	}
 	// A committed FAILED aggregate outside the model call is an ERROR
 	// completion that names the normalization problem.
-	record := onlyRecord(t, records(), "consolidate_completion")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "consolidate_completion")
 	for key, want := range map[string]any{"level": "ERROR", "run_id": fixtureRunID, "normalization_attempt_id": fixtureNorm, "committed": true, "outcome": "failed", "classification": norm.Classification, "phase": "normalize", "provider_count": float64(2)} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
@@ -329,7 +344,8 @@ func TestNormalizeCommitsFailedManifestForUnverifiableSource(t *testing.T) {
 
 func TestNormalizeWithoutDurableStorageFailsLoudly(t *testing.T) {
 	logs := logbudgettest.Capture(t, "extract", logctx.TaskARN, logbudget.TaskARN)
-	store := &failStore{err: errors.New("PRIVATE_STORAGE_ERROR")}
+	store := newMemStore()
+	store.OnPut = func(context.Context, string) error { return errors.New("PRIVATE_STORAGE_ERROR") }
 	raw, _ := json.Marshal(normalizeRequest(ProviderWork{Provider: "codex", ReviewerID: "codex", ProviderAttemptID: "codexattempt0001"}))
 	out, err := Normalize(context.Background(), raw, Host{Store: store})
 	if err == nil || out.Status != "extract_failed" || out.Stage != "extract" || out.RunID != fixtureRunID {
@@ -364,10 +380,7 @@ func TestDecodeNormalizeAcceptsIdentitiesOnly(t *testing.T) {
 func TestCanceledNormalizationCommitsFailureAndNamesEndingDeadline(t *testing.T) {
 	store, providers := fixtureRun(t, "codex")
 	reviewBranch(t, store, providers[0], "")
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logs := logctxtest.Capture(t, "cloudstage")
 	// Orchestration stopping the task cancels the stage context (SIGTERM).
 	ctx, cancel := context.WithCancel(context.Background())
 	raw, _ := json.Marshal(normalizeRequest(providers[0]))
@@ -402,10 +415,7 @@ func (s cancelAfterSourceRead) GetExact(ctx context.Context, bucket, key string,
 }
 
 func TestStageDeadlineIsDistinguishedFromTaskCancellation(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logs := logctxtest.Capture(t, "cloudstage")
 	ctx, cancel := withStageTimeout(context.Background(), time.Nanosecond)
 	defer cancel()
 	<-ctx.Done()

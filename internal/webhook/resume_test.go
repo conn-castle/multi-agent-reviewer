@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 )
@@ -75,7 +76,7 @@ func TestCheckActionExitsHaveNoReviewSideEffects(t *testing.T) {
 		{"resume failure", valid, "failed", "resume request could not be queued; redeliver from GitHub", "ERROR", 503, 1, 123, false, errors.New("queue unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := productionLogs(t)
+			logs := logctxtest.Capture(t, "webhook")
 			db := &fakeLifecycle{}
 			h := testHandler(db)
 			h.InstallationID = tc.installation
@@ -89,7 +90,7 @@ func TestCheckActionExitsHaveNoReviewSideEffects(t *testing.T) {
 			if err != nil || out.StatusCode != tc.status || out.Body != tc.reason || resumes != tc.resumes || db.writes != 0 {
 				t.Fatalf("response=%+v err=%v resumes=%d intent_writes=%d", out, err, resumes, db.writes)
 			}
-			decision := lastRecord(t, logs, "webhook_decision")
+			decision := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision")
 			if decision["decision"] != tc.decision || decision["reason"] != tc.reason || decision["event"] != "check_run" || decision["authenticated"] != true || decision["level"] != tc.level {
 				t.Fatalf("decision = %v", decision)
 			}

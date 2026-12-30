@@ -3,7 +3,6 @@ package artifacts
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 // Exercise the SDK and the loopback HTTP boundary with the caller's context
@@ -30,7 +30,7 @@ func TestVerifiedUploadHonorsCallerCancellationAndDeadline(t *testing.T) {
 		{"deadline", context.DeadlineExceeded, "caller_deadline"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "artifacts")
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			var requests atomic.Int32
@@ -60,13 +60,13 @@ func TestVerifiedUploadHonorsCallerCancellationAndDeadline(t *testing.T) {
 			if !errors.Is(err, tc.failure) || requests.Load() != 1 {
 				t.Fatalf("caller context was not honored: requests=%d err=%v", requests.Load(), err)
 			}
-			text := logs()
+			text := logs.String()
 			for _, secret := range []string{"PRIVATE_ACCESS", "PRIVATE_SECRET", "PRIVATE_SESSION", "PRIVATE_PAYLOAD", "Authorization", "X-Amz-Signature"} {
 				if strings.Contains(text, secret) {
 					t.Fatalf("logs contain %s", secret)
 				}
 			}
-			record := firstServiceRecord(t, text)
+			record := firstServiceRecord(t, logs.Bytes())
 			phases := record["s3_phases"].(map[string]any)
 			if phases["request_written"] == nil || record["deadline_cause"] != tc.diagnosis || record["upload_attempt"] != float64(1) {
 				t.Fatalf("wrong upload deadline diagnosis: %v", record)
@@ -81,23 +81,17 @@ func TestVerifiedUploadHonorsCallerCancellationAndDeadline(t *testing.T) {
 	}
 }
 
-func firstServiceRecord(t *testing.T, text string) map[string]any {
+func firstServiceRecord(t *testing.T, logs []byte) map[string]any {
 	t.Helper()
-	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatal(err)
-		}
-		if record["msg"] == "service_failure" {
-			return record
-		}
+	records := logctxtest.Records(t, logs, "service_failure")
+	if len(records) == 0 {
+		t.Fatal("missing service diagnostic")
 	}
-	t.Fatal("missing service diagnostic")
-	return nil
+	return records[0]
 }
 
 func TestS3CredentialStallIsDiagnosedBeforeHTTP(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "artifacts")
 	var credentialRequests atomic.Int32
 	credentialServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		credentialRequests.Add(1)
@@ -123,7 +117,7 @@ func TestS3CredentialStallIsDiagnosedBeforeHTTP(t *testing.T) {
 	if err == nil || credentialRequests.Load() != 1 {
 		t.Fatalf("credential HTTP stall was not exercised: requests=%d err=%v", credentialRequests.Load(), err)
 	}
-	record := firstServiceRecord(t, logs())
+	record := firstServiceRecord(t, logs.Bytes())
 	phases := record["s3_phases"].(map[string]any)
 	if phases["credentials"] == nil || phases["request_written"] != nil || phases["connection_acquired"] != nil || record["s3_requests_written"] != float64(0) || record["deadline_cause"] != "caller_deadline" {
 		t.Fatalf("credential stall diagnosis: %v", record)

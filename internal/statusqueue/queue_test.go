@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -124,7 +123,7 @@ func deliver(t *testing.T, w Worker, raw json.RawMessage) error {
 }
 
 func TestFinishedDeliveryReplaysOnlyCallbackAfterLostAcknowledgment(t *testing.T) {
-	logs := captureQueueLogs(t)
+	logs := logbudgettest.Capture(t, "report")
 	w, store, cb, calls := setup()
 	e := envelope()
 	raw := message(e)
@@ -155,7 +154,7 @@ func TestFinishedDeliveryReplaysOnlyCallbackAfterLostAcknowledgment(t *testing.T
 }
 
 func TestStatusQueueDeliveryLogBudget(t *testing.T) {
-	logs := captureQueueLogs(t)
+	logs := logbudgettest.Capture(t, "report")
 	w, store, cb, calls := setup()
 	if err := deliver(t, w, message(envelope())); err != nil || *calls != 1 || cb.success != 1 || len(store.Objects) != 2 {
 		t.Fatalf("queue delivery: reports=%d callbacks=%d receipts=%d error=%v", *calls, cb.success, len(store.Objects), err)
@@ -165,7 +164,7 @@ func TestStatusQueueDeliveryLogBudget(t *testing.T) {
 func TestClaimWithoutResultAndAmbiguousClaimNeverReplayReport(t *testing.T) {
 	for _, ambiguous := range []bool{true, false} {
 		t.Run(map[bool]string{true: "ambiguous claim response", false: "crash after report"}[ambiguous], func(t *testing.T) {
-			logs := captureQueueLogs(t)
+			logs := logctxtest.Capture(t, "report")
 			w, store, cb, calls := setup()
 			raw := message(envelope())
 			store.ambiguousClaim = ambiguous
@@ -196,7 +195,7 @@ func TestClaimWithoutResultAndAmbiguousClaimNeverReplayReport(t *testing.T) {
 }
 
 func TestApplicationFailureIsRecordedAcknowledgedAndTyped(t *testing.T) {
-	logs := captureQueueLogs(t)
+	logs := logctxtest.Capture(t, "report")
 	w, _, cb, calls := setup()
 	w.Report = func(context.Context, reviewstatus.Event) (reviewstatus.Result, error) {
 		*calls++
@@ -221,7 +220,7 @@ func TestInvalidOrElapsedDeadlineIsLoggedBeforeReport(t *testing.T) {
 		{"2000-01-01T00:00:00Z", "ExecutionDeadline.timed_out"},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
-			logs := captureQueueLogs(t)
+			logs := logctxtest.Capture(t, "report")
 			w, _, cb, calls := setup()
 			e := envelope()
 			e.Deadline = tc.deadline
@@ -236,30 +235,14 @@ func TestInvalidOrElapsedDeadlineIsLoggedBeforeReport(t *testing.T) {
 	}
 }
 
-func captureQueueLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "report"))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logs
-}
-
 func checkQueueReportFailure(t *testing.T, logs *bytes.Buffer, code string) {
 	t.Helper()
-	found := 0
-	for _, line := range logctxtest.Lines(t, logs.Bytes()) {
-		if line["msg"] == "status_queue_report_failed" {
-			found++
-			if line["level"] != "ERROR" || line["message_id"] != messageID || line["error_type"] != code {
-				t.Fatalf("queue report failure=%v", line)
-			}
-		}
-	}
-	if found != 1 {
-		t.Fatalf("want exactly one queue report failure, got %d: %s", found, logs)
+	line := logctxtest.OnlyRecord(t, logs.Bytes(), "status_queue_report_failed")
+	if line["level"] != "ERROR" || line["message_id"] != messageID || line["error_type"] != code {
+		t.Fatalf("queue report failure=%v", line)
 	}
 }
+
 func TestExpiredCallbackNeverStartsOrClaims(t *testing.T) {
 	for _, code := range []string{"TaskTimedOut", "TaskDoesNotExist", "InvalidToken"} {
 		w, store, cb, calls := setup()
@@ -403,10 +386,7 @@ func TestRejectedResumeIdentityIsAcknowledgedWithoutClaimOrBusinessSpend(t *test
 }
 
 func TestPrivateTransportTextNeverReachesLogsOrReceipt(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "status-queue"))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logs := logctxtest.Capture(t, "status-queue")
 	w, store, cb, _ := setup()
 	e := envelope()
 	cb.sendError = &smithy.GenericAPIError{Code: "ThrottlingException", Message: e.TaskToken + " PRIVATE_SDK_RESPONSE"}
@@ -425,7 +405,7 @@ func TestPrivateTransportTextNeverReachesLogsOrReceipt(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("missing delivery failure: %s", &logs)
+		t.Fatalf("missing delivery failure: %s", logs)
 	}
 	for _, private := range []string{e.TaskToken, "PRIVATE_SDK_RESPONSE"} {
 		if strings.Contains(logs.String(), private) {
@@ -483,10 +463,7 @@ func TestRejectedWorkflowEnvelopeFailsItsCallbackWithoutClaim(t *testing.T) {
 // its AWS fields on the delivery record, and the runtime still receives only
 // the fixed message.
 func TestDeliveryFailureKeepsTheStorageCause(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "status-queue"))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logs := logctxtest.Capture(t, "status-queue")
 	w, store, _, _ := setup()
 	store.readErr = &smithy.OperationError{ServiceID: "S3", OperationName: "HeadObject", Err: &smithy.GenericAPIError{Code: "SlowDown", Message: "PRIVATE_SDK_RESPONSE"}}
 	err := w.Handle(context.Background(), message(envelope()))
@@ -499,12 +476,12 @@ func TestDeliveryFailureKeepsTheStorageCause(t *testing.T) {
 				t.Fatalf("delivery failure lost its storage cause: %v", line)
 			}
 			if strings.Contains(logs.String(), "PRIVATE") {
-				t.Fatalf("dependency text logged: %s", &logs)
+				t.Fatalf("dependency text logged: %s", logs)
 			}
 			return
 		}
 	}
-	t.Fatalf("missing delivery failure: %s", &logs)
+	t.Fatalf("missing delivery failure: %s", logs)
 }
 
 type captureSender struct {

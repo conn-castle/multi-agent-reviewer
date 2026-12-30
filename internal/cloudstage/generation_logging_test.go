@@ -12,6 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 )
 
@@ -98,13 +99,13 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 								publishStore = &publishResultStore{memStore: store, refuse: fallback}
 								host.Store = publishStore
 							}
-							records := captureStageLogs(t)
+							records := logctxtest.Capture(t, "cloudstage")
 							out, stageErr := tc.run(context.Background(), raw, host)
 							if stageErr == nil || out.Message == "cloud request is invalid" || out.Phase == "decode_request" || out.Phase == "hydrate_input" || out.Phase == "load_execution_input" {
 								t.Fatalf("stage did not reach work after hydration: %+v, %v", out, stageErr)
 							}
-							lines := records()
-							checkGeneration(onlyRecord(t, lines, "stage_failure"))
+							lines := logctxtest.Lines(t, records.Bytes())
+							checkGeneration(logctxtest.OnlyRecord(t, records.Bytes(), "stage_failure"))
 							for _, line := range lines {
 								if line["msg"] == "stage_timing" {
 									t.Fatalf("unexpected timing log: %v", line)
@@ -123,7 +124,7 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 									t.Fatalf("publish writes=%v", publishStore.writes)
 								}
 								if fallback {
-									lost := onlyRecord(t, lines, "publish_result_storage_failed")
+									lost := logctxtest.OnlyRecord(t, records.Bytes(), "publish_result_storage_failed")
 									if lost["generation"] != float64(wantGeneration) || lost["key"] != key || !out.DiagnosticsIncomplete {
 										t.Fatalf("result storage failure=%v outcome=%+v", lost, out)
 									}

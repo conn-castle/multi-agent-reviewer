@@ -217,37 +217,27 @@ func TestAuthObserverParsesCodexDeviceInstructionsAcrossWrites(t *testing.T) {
 	}
 }
 
-func TestAuthObserverParsesPinnedGrokDeviceInstructions(t *testing.T) {
-	client := &authSSM{values: map[string]string{}}
-	handoff, err := authhandoff.New(client, authhandoff.Binding{Provider: reviewer.Grok, AttemptID: "grokattempt00001", HandoffID: "0123456789abcdef0123456789abcdef", CheckpointParameter: "/test/checkpoint"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	observer := &authObserver{ctx: context.Background(), provider: reviewer.Grok, handoff: handoff}
-	_, err = observer.Write([]byte("To sign in, open this URL in your browser:\n\n  https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH\n\n  (Could not open browser automatically — open the URL above manually.)\n\nConfirm this code in your browser:\n\n  ABCD-EFGH\n\nWaiting for authorization...\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkpoint, found, err := handoff.PeekCheckpoint(context.Background())
-	if err != nil || !found || checkpoint.Code != "ABCD-EFGH" || checkpoint.URL != "https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH" {
-		t.Fatalf("checkpoint=%+v found=%v err=%v", checkpoint, found, err)
-	}
-}
-
-func TestAuthObserverParsesPinnedMuseDeviceInstructions(t *testing.T) {
-	client := &authSSM{values: map[string]string{}}
-	handoff, err := authhandoff.New(client, authhandoff.Binding{Provider: reviewer.Muse, AttemptID: "museattempt00001", HandoffID: "0123456789abcdef0123456789abcdef", CheckpointParameter: "/test/checkpoint"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	observer := &authObserver{ctx: context.Background(), provider: reviewer.Muse, handoff: handoff}
-	_, err = observer.Write([]byte("To sign in, open this URL in your browser:\n\n  https://auth.meta.com/oauth/device/?code=ABCD-EFGH\n\n  (Could not open browser automatically — open the URL above manually.)\n\nconfirm this code matches:\n\n  ABCD-EFGH\n\nWaiting for authorization...\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkpoint, found, err := handoff.PeekCheckpoint(context.Background())
-	if err != nil || !found || checkpoint.Code != "ABCD-EFGH" || checkpoint.URL != "https://auth.meta.com/oauth/device/?code=ABCD-EFGH" {
-		t.Fatalf("checkpoint=%+v found=%v err=%v", checkpoint, found, err)
+func TestAuthObserverParsesPinnedDeviceInstructions(t *testing.T) {
+	for _, tc := range []struct{ provider, url, prompt string }{
+		{reviewer.Grok, "https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH", "Confirm this code in your browser:"},
+		{reviewer.Muse, "https://auth.meta.com/oauth/device/?code=ABCD-EFGH", "confirm this code matches:"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			client := &authSSM{values: map[string]string{}}
+			handoff, err := authhandoff.New(client, authhandoff.Binding{Provider: tc.provider, AttemptID: tc.provider + "attempt00001", HandoffID: "0123456789abcdef0123456789abcdef", CheckpointParameter: "/test/checkpoint"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			observer := &authObserver{ctx: context.Background(), provider: tc.provider, handoff: handoff}
+			_, err = observer.Write([]byte("To sign in, open this URL in your browser:\n\n  " + tc.url + "\n\n  (Could not open browser automatically — open the URL above manually.)\n\n" + tc.prompt + "\n\n  ABCD-EFGH\n\nWaiting for authorization...\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpoint, found, err := handoff.PeekCheckpoint(context.Background())
+			if err != nil || !found || checkpoint.Code != "ABCD-EFGH" || checkpoint.URL != tc.url {
+				t.Fatalf("checkpoint=%+v found=%v err=%v", checkpoint, found, err)
+			}
+		})
 	}
 }
 
@@ -501,30 +491,6 @@ func TestAntigravityAuthRunsInteractivePTYAndPublishesAtomicToken(t *testing.T) 
 	}
 }
 
-// captureAuthLogs installs the production JSON handler into a buffer and
-// returns a function that decodes the emitted records.
-func captureAuthLogs(t *testing.T) func() []map[string]any {
-	t.Helper()
-	var logs bytes.Buffer
-	previous := slog.Default()
-	logctx.Start(&logs, "cloudstage")
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return func() []map[string]any {
-		var records []map[string]any
-		for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-			if line == "" {
-				continue
-			}
-			var record map[string]any
-			if err := json.Unmarshal([]byte(line), &record); err != nil {
-				t.Fatalf("log line is not JSON: %q", line)
-			}
-			records = append(records, record)
-		}
-		return records
-	}
-}
-
 func authEvent(records []map[string]any, event string) map[string]any {
 	for _, record := range records {
 		if record["event"] == event {
@@ -535,7 +501,7 @@ func authEvent(records []map[string]any, event string) map[string]any {
 }
 
 func TestAuthenticateFailureReportsClassifiedOutcomeAndErrorLog(t *testing.T) {
-	records := captureAuthLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	oldMount := durableAuthMount
 	durableAuthMount = filepath.Join(t.TempDir(), "missing")
 	t.Cleanup(func() { durableAuthMount = oldMount })
@@ -552,7 +518,7 @@ func TestAuthenticateFailureReportsClassifiedOutcomeAndErrorLog(t *testing.T) {
 	if json.Unmarshal(EncodeOutcome(out), &encoded) != nil || encoded["classification"] != "authentication_required" || encoded["stage"] != "auth" {
 		t.Fatalf("stdout outcome lost the classification: %s", EncodeOutcome(out))
 	}
-	logs := records()
+	logs := logctxtest.Lines(t, records.Bytes())
 	// The validated attempt's correlation is bound to the task context, so
 	// every record logged with it (including SSM service failures) carries it.
 	entered := authEvent(logs, "task_entered")
@@ -578,7 +544,7 @@ func TestAuthenticateFailureReportsClassifiedOutcomeAndErrorLog(t *testing.T) {
 }
 
 func TestAuthenticateRejectsInvalidRequestWithStructuredEvent(t *testing.T) {
-	records := captureAuthLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	request := []byte(`{"provider":"grok","attempt_id":"grokattempt00001","handoff_id":"not-a-private-handoff","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/grokattempt00001/checkpoint"}`)
 	out, err := Authenticate(context.Background(), request, Host{})
 	if reviewer.Classify(err) != reviewer.InvalidRequest {
@@ -588,7 +554,7 @@ func TestAuthenticateRejectsInvalidRequestWithStructuredEvent(t *testing.T) {
 	if out.Status != "auth_failed" || out.Stage != "auth" || out.Classification != "invalid_request" || out.Phase != "request" || out.Message != "handoff id is invalid" || out.Provider != "" {
 		t.Fatalf("outcome=%+v", out)
 	}
-	logs := records()
+	logs := logctxtest.Lines(t, records.Bytes())
 	if len(logs) != 1 {
 		t.Fatalf("records=%v", logs)
 	}
@@ -609,18 +575,18 @@ func TestAuthenticateRejectsInvalidRequestWithStructuredEvent(t *testing.T) {
 	}
 
 	// An unknown provider is reported specifically, without repeating the raw input.
-	records = captureAuthLogs(t)
+	records = logctxtest.Capture(t, "cloudstage")
 	out, _ = Authenticate(context.Background(), []byte(`{"provider":"raw-provider-text","attempt_id":"grokattempt00001","handoff_id":"0123456789abcdef0123456789abcdef","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/grokattempt00001/checkpoint"}`), Host{})
 	if out.Classification != "invalid_request" || out.Message != "provider selection names an unknown provider; use codex, claude, antigravity, grok, muse" || strings.Contains(out.Message, "raw-provider-text") {
 		t.Fatalf("outcome=%+v", out)
 	}
-	if strings.Contains(fmt.Sprint(records()), "raw-provider-text") {
+	if strings.Contains(fmt.Sprint(logctxtest.Lines(t, records.Bytes())), "raw-provider-text") {
 		t.Fatal("raw provider text was logged")
 	}
 }
 
 func TestFinishAuthTaskReportsHandoffServiceFailure(t *testing.T) {
-	records := captureAuthLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	const sdkText = "User arn:aws:iam::123456789012:user/private is not authorized"
 	h, err := authhandoff.New(&authSSM{putErr: &smithy.GenericAPIError{Code: "AccessDeniedException", Message: sdkText}}, authhandoff.Binding{
 		Provider: "codex", AttemptID: "codexattempt0001", HandoffID: "0123456789abcdef0123456789abcdef",
@@ -639,7 +605,7 @@ func TestFinishAuthTaskReportsHandoffServiceFailure(t *testing.T) {
 	if !errors.Is(err, publishErr) || out.Status != "auth_failed" || out.Classification != "artifact_transfer_failed" || out.Phase != "auth-handoff" || out.Message != "saved connection could not be confirmed" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	finished := authEvent(records(), "task_finished")
+	finished := authEvent(logctxtest.Lines(t, records.Bytes()), "task_finished")
 	for key, value := range map[string]any{
 		"level": "ERROR", "provider": "codex", "attempt_id": "codexattempt0001", "classification": "artifact_transfer_failed",
 		"phase": "auth-handoff", "message": "saved connection could not be confirmed",
@@ -658,22 +624,22 @@ func TestFinishAuthTaskReportsHandoffServiceFailure(t *testing.T) {
 }
 
 func TestFinishAuthTaskClassifiesDeadlineAndSuccess(t *testing.T) {
-	records := captureAuthLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	req := AuthRequest{Provider: "codex", AttemptID: "codexattempt0001"}
 	out, err := finishAuthTask(context.Background(), req, time.Now(), Outcome{}, context.DeadlineExceeded)
 	if !errors.Is(err, context.DeadlineExceeded) || out.Classification != "timed_out" || out.Message != "sign-in was not completed in time; start the connection again" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	if finished := authEvent(records(), "task_finished"); finished["level"] != "ERROR" || finished["deadline_exceeded"] != true || finished["classification"] != "timed_out" {
+	if finished := authEvent(logctxtest.Lines(t, records.Bytes()), "task_finished"); finished["level"] != "ERROR" || finished["deadline_exceeded"] != true || finished["classification"] != "timed_out" {
 		t.Fatalf("task_finished=%v", finished)
 	}
-	records = captureAuthLogs(t)
+	records = logctxtest.Capture(t, "cloudstage")
 	success := Outcome{Status: StatusRecorded, Provider: "codex", Classification: "success"}
 	out, err = finishAuthTask(context.Background(), req, time.Now(), success, nil)
 	if err != nil || out != success {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	finished := authEvent(records(), "task_finished")
+	finished := authEvent(logctxtest.Lines(t, records.Bytes()), "task_finished")
 	if finished["level"] != "INFO" || finished["success"] != true {
 		t.Fatalf("task_finished=%v", finished)
 	}

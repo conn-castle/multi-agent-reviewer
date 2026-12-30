@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
-	"io"
 	"path"
 	"slices"
 	"strings"
@@ -13,53 +11,13 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
-
-// accessDenied is S3's answer to a read of an absent key when the caller's
-// s3:ListBucket grant is conditioned on s3:prefix.
-type accessDenied struct{}
-
-func (accessDenied) Error() string       { return "AccessDenied" }
-func (accessDenied) HTTPStatusCode() int { return 403 }
-
-// deniedMissStore answers reads of absent keys with 403 and has no exact-key
-// probe, like a role without list authority.
-type deniedMissStore struct{ *memStore }
-
-func (s deniedMissStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	size, sum, err := s.memStore.GetExact(ctx, bucket, key, dest, max)
-	if artifacts.IsNotFound(err) && !probeAllowed(key) {
-		return 0, "", accessDenied{}
-	}
-	return size, sum, err
-}
-
-// conditionedListStore adds the exact-key listing probe that a conditioned
-// s3:ListBucket grant allows, or denies it.
-type conditionedListStore struct {
-	deniedMissStore
-	listDenied  bool
-	deniedReads int
-}
-
-func (s *conditionedListStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	size, sum, err := s.deniedMissStore.GetExact(ctx, bucket, key, dest, max)
-	if errors.As(err, new(accessDenied)) {
-		s.deniedReads++
-	}
-	return size, sum, err
-}
-
-func (s *conditionedListStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	_, ok := s.Lookup(key)
-	if !ok && s.listDenied && !probeAllowed(key) {
-		return false, accessDenied{}
-	}
-	return ok, nil
-}
 
 // The Consolidate writer can prove absence at its own result key even
 // when the test denies absence checks for its Normalize inputs.
@@ -68,16 +26,37 @@ func probeAllowed(key string) bool {
 		key == artifacts.RunPrefix(testRun)+"/"+manifests.ConsolidateResultPath(testNorm)
 }
 
-var absenceStores = []struct {
-	name   string
-	wrap   func(*memStore) artifacts.Store
-	absent bool
-}{
-	{"exact probe proves absence", func(m *memStore) artifacts.Store { return &conditionedListStore{deniedMissStore: deniedMissStore{m}} }, true},
-	{"denied probe is not absence", func(m *memStore) artifacts.Store {
-		return &conditionedListStore{deniedMissStore: deniedMissStore{m}, listDenied: true}
-	}, false},
-	{"denied read without a probe is not absence", func(m *memStore) artifacts.Store { return deniedMissStore{m} }, false},
+type absenceCase struct {
+	name          string
+	probe, absent bool
+}
+
+var absenceStores = []absenceCase{
+	{"exact probe proves absence", true, true},
+	{"denied probe is not absence", true, false},
+	{"denied read without a probe is not absence", false, false},
+}
+
+func (tc absenceCase) wrap(t *testing.T, base *memStore) artifacts.Store {
+	store := artifactstest.NewProbedStore()
+	store.Objects = base.Objects
+	denied := testevidence.APIError{Code: "AccessDenied", Status: 403}
+	store.OnGetExact = func(_ context.Context, key string) error {
+		if _, ok := store.Lookup(key); !ok && !probeAllowed(key) {
+			if tc.absent {
+				t.Errorf("read absent key before probing: %s", key)
+			}
+			return denied
+		}
+		return nil
+	}
+	if !tc.probe {
+		return &store.Store
+	}
+	if !tc.absent {
+		store.OnExists = store.OnGetExact
+	}
+	return store
 }
 
 func TestConditionedListingStillIdentifiesMissingNormalization(t *testing.T) {
@@ -88,7 +67,7 @@ func TestConditionedListingStillIdentifiesMissingNormalization(t *testing.T) {
 			if r := normalize(t, base, ids[0], reviewAgent); r.Status != manifests.NormalizationRecorded {
 				t.Fatalf("sibling Normalize: %v", r.Err)
 			}
-			result := group(t, tc.wrap(base), ids, reviewAgent)
+			result := group(t, tc.wrap(t, base), ids, reviewAgent)
 			m := loadConsolidation(t, base, result)
 			want := "reviewer claude: MAR could not read the Normalize result from S3"
 			if tc.absent {
@@ -107,7 +86,7 @@ func TestConditionedListingStillIdentifiesMissingProviderCompletion(t *testing.T
 			base := newMemStore()
 			ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
 			delete(base.Objects, base.key(manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, ids[0].AttemptID)))
-			_, err := LoadProviderAttempts(context.Background(), tc.wrap(base), testBucket, testRun, ids)
+			_, err := LoadProviderAttempts(context.Background(), tc.wrap(t, base), testBucket, testRun, ids)
 			want := "MAR could not read a reviewer's saved result"
 			if tc.absent {
 				want = "a reviewer's saved result is missing"
@@ -129,16 +108,11 @@ func TestConditionedListingStillRecordsNormalizationLaunchFailure(t *testing.T) 
 				Bucket:   testBucket, Error: "States.TaskFailed",
 				ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run",
 			}
-			store := tc.wrap(base)
+			store := tc.wrap(t, base)
 			r, err := RecordNormalizationLaunchFailure(context.Background(), store, fixedNow, f)
 			if tc.absent {
 				if err != nil || !NormalizationCommitted(r) || r.Manifest.RecordedBy != "orchestration" {
 					t.Fatalf("absent manifest was not recorded: %+v err=%v", r, err)
-				}
-				// Absence is expected here: it is probed first, so no denied
-				// read (and no misleading access-failure log) precedes it.
-				if probe, ok := store.(*conditionedListStore); ok && probe.deniedReads != 0 {
-					t.Fatalf("absent manifest was read before probing: %d denied reads", probe.deniedReads)
 				}
 				return
 			}
@@ -146,7 +120,7 @@ func TestConditionedListingStillRecordsNormalizationLaunchFailure(t *testing.T) 
 			if err == nil || !errors.As(err, &classified) || classified.Message != "Normalize result existence check failed" || reviewer.Classify(err) != ClassificationArtifactTransfer {
 				t.Fatalf("unproven absence was treated as absent: %+v err=%v", r, err)
 			}
-			if !errors.As(err, new(accessDenied)) {
+			if !errors.Is(err, testevidence.APIError{Code: "AccessDenied", Status: 403}) {
 				t.Fatalf("denial cause was dropped: %v", err)
 			}
 			if len(base.keysUnder(path.Dir(manifests.NormalizeResultPath(reviewer.Codex, testNorm)))) != 0 {

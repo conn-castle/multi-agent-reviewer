@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -15,33 +14,30 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 )
 
-type snapshotDeniedStore struct{ *memStore }
-
-func (s snapshotDeniedStore) GetExact(ctx context.Context, bucket, key string, dst io.Writer, max int64) (int64, string, error) {
-	if strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
-		return 0, "", artifacts.ServiceFailure(ctx, "S3", "GetObject", key, &smithy.GenericAPIError{Code: "AccessDenied", Message: "private SDK payload"})
-	}
-	return s.memStore.GetExact(ctx, bucket, key, dst, max)
-}
-
 func TestReviewSnapshotFailureRecordsSafeCause(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	useTaskWorkRoot(t)
-	records := captureStageLogs(t)
-	store := snapshotDeniedStore{&memStore{Store: artifactstest.Store{Objects: map[string][]byte{"runs/abcdefghijklmnop/prepare/result.json.gz": []byte("requires read")}}}}
+	records := logctxtest.Capture(t, "cloudstage")
+	store := newMemStore()
+	store.Objects["runs/abcdefghijklmnop/prepare/result.json.gz"] = []byte("requires read")
+	store.OnGetExact = func(ctx context.Context, key string) error {
+		if strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
+			return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, &smithy.GenericAPIError{Code: "AccessDenied", Message: "private SDK payload"})
+		}
+		return nil
+	}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"test-bucket","provider":"antigravity","reviewer_id":"antigravity","provider_attempt_id":"providerattempt1"}`)
 	out, err := Review(context.Background(), raw, Host{Store: store, PrepareRuntime: func() error { return nil }})
 	if err != nil || out.Status != StatusRecorded || out.Classification != string(stage.ClassificationArtifactTransfer) {
 		t.Fatalf("snapshot failure outcome=%+v err=%v", out, err)
 	}
-	record := onlyRecord(t, records(), "review_completion")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "review_completion")
 	if record["aws_service"] != "S3" || record["reason"] != "snapshot_consumption_failed" || record["run_id"] != "abcdefghijklmnop" || record["provider_attempt_id"] != "providerattempt1" || record["error_code"] != "AccessDenied" || record["aws_operation"] != "GetObject" {
 		t.Fatalf("snapshot failure record=%v", record)
 	}
@@ -80,10 +76,7 @@ func TestReviewCompletionLogsRecordedFailureAndIncompleteEvidence(t *testing.T) 
 	for _, provider := range []string{reviewer.Codex, reviewer.Claude, reviewer.Grok, reviewer.Antigravity} {
 		for _, nativeFailed := range []bool{true, false} {
 			t.Run(provider+"/"+map[bool]string{true: "native failure", false: "capture failure"}[nativeFailed], func(t *testing.T) {
-				var logs bytes.Buffer
-				previous := slog.Default()
-				slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-				t.Cleanup(func() { slog.SetDefault(previous) })
+				logs := logctxtest.Capture(t, "cloudstage")
 				req := ReviewRequest{RunID: "abcdefghijklmnop", Bucket: "test-bucket", Provider: provider, ReviewerID: "reviewer-one", ProviderAttemptID: "providerattempt1"}
 				start := time.Now().UTC()
 				manifest := stage.NewProviderManifest(req.RunID, provider, req.ProviderAttemptID, "model", "high", strings.Repeat("a", 64), 100, start)
@@ -204,7 +197,7 @@ func (r credentialLossRunner) Run(_ context.Context, spec reviewer.ProcessSpec) 
 // the attempt at auth-source. The attempt is committed, but authentication
 // storage needs a person, so review_completion is an Error.
 func TestReviewCompletionPrimaryCredentialFailureIsAnError(t *testing.T) {
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	req := ReviewRequest{RunID: "abcdefghijklmnop", Bucket: "test-bucket", Provider: reviewer.Codex, ProviderAttemptID: "providerattempt1"}
 	start := time.Now().UTC()
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, "model", "high", strings.Repeat("a", 64), 100, start)
@@ -213,7 +206,7 @@ func TestReviewCompletionPrimaryCredentialFailureIsAnError(t *testing.T) {
 	if out, err := commitReview(context.Background(), Host{}.defaults(), store, req, start, &manifest, runErr, nil, nil); err != nil || out.Status != StatusRecorded || out.Classification != string(reviewer.LaunchFailed) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
-	record := onlyRecord(t, records(), "review_completion")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "review_completion")
 	if record["level"] != "ERROR" || record["committed"] != true || record["classification"] != "launch_failed" || record["phase"] != "auth-source" {
 		t.Fatalf("record=%v", record)
 	}
@@ -224,7 +217,7 @@ func TestReviewCompletionPrimaryCredentialFailureIsAnError(t *testing.T) {
 func TestReviewCompletionKeepsCredentialFailureBehindNativeFailure(t *testing.T) {
 	for _, provider := range []string{reviewer.Antigravity, reviewer.Codex} {
 		t.Run(provider, func(t *testing.T) {
-			records := captureStageLogs(t)
+			records := logctxtest.Capture(t, "cloudstage")
 			root := t.TempDir()
 			durable := filepath.Join(root, "auth")
 			if err := os.MkdirAll(durable, 0o700); err != nil {
@@ -257,7 +250,7 @@ func TestReviewCompletionKeepsCredentialFailureBehindNativeFailure(t *testing.T)
 			if !strings.Contains(committed.Failure, "the provider's tool stopped with an error") || !strings.Contains(committed.Failure, "could not confirm that this provider's updated sign-in was saved") {
 				t.Fatalf("manifest failure=%q", committed.Failure)
 			}
-			record := onlyRecord(t, records(), "review_completion")
+			record := logctxtest.OnlyRecord(t, records.Bytes(), "review_completion")
 			if record["level"] != "ERROR" || record["classification"] != "native_failed" || record["reason"] != "native_exit_nonzero" {
 				t.Fatalf("record=%v", record)
 			}
@@ -276,7 +269,7 @@ func TestReviewCompletionKeepsCredentialFailureBehindNativeFailure(t *testing.T)
 // review_completion carries the stable reason and failed invocation, so
 // native failures sharing one classification and phase can be told apart.
 func TestReviewCompletionLogsFailureReasonAndInvocation(t *testing.T) {
-	records := captureStageLogs(t)
+	records := logctxtest.Capture(t, "cloudstage")
 	req := ReviewRequest{RunID: "abcdefghijklmnop", Bucket: "test-bucket", Provider: reviewer.Antigravity, ProviderAttemptID: "providerattempt1"}
 	start := time.Now().UTC()
 	manifest := stage.NewProviderManifest(req.RunID, req.Provider, req.ProviderAttemptID, "model", "high", strings.Repeat("a", 64), 100, start)
@@ -284,7 +277,7 @@ func TestReviewCompletionLogsFailureReasonAndInvocation(t *testing.T) {
 	if _, err := commitReview(context.Background(), Host{}.defaults(), newMemStore(), req, start, &manifest, runErr, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	record := onlyRecord(t, records(), "review_completion")
+	record := logctxtest.OnlyRecord(t, records.Bytes(), "review_completion")
 	for key, want := range map[string]any{"level": "WARN", "reason": "renderer_stall", "invocation": float64(2), "signal": "SIGKILL", "phase": "print"} {
 		if record[key] != want {
 			t.Fatalf("%s=%v want %v in %v", key, record[key], want, record)
