@@ -34,18 +34,18 @@ export function providerReviewPath(pattern: string, provider: string): string {
   return pattern.replace("runs/*/review/*/", `runs/*/review/${provider}/`);
 }
 
-export const REVIEW_WRITES = [REVIEW_RESULT, "runs/*/review/*/*/*/output/*.gz"];
+const REVIEW_WRITES = [REVIEW_RESULT, "runs/*/review/*/*/*/output/*.gz"];
 
 export const NATIVE_SOURCE_OBJECTS = [REVIEW_RESULT, REVIEW_LAUNCH];
 
 export const NORMALIZE_RESULT = "runs/*/normalize/*/*/result.json.gz";
 export const CONSOLIDATE_RESULT = "runs/*/consolidate/*/result.json.gz";
 export const NORMALIZE_LAUNCH = "runs/*/normalize/*/*/launch-evidence";
-export const NORMALIZE_WRITES = [
+const NORMALIZE_WRITES = [
   NORMALIZE_RESULT,
   "runs/*/normalize/*/*/output/??????.gz",
 ];
-export const CONSOLIDATE_WRITES = [
+const CONSOLIDATE_WRITES = [
   CONSOLIDATE_RESULT,
   "runs/*/consolidate/*/output/??????.gz",
 ];
@@ -58,7 +58,7 @@ export const NORMALIZATION_FAILURE_OBJECTS = [
 
 export const SNAPSHOT_OBJECT = "snapshots/*/*.tar.gz";
 export const PREPARE_RESULT = "runs/*/prepare/result.json.gz";
-export const PREPARED_RUN_OBJECTS = [PREPARE_RESULT, SNAPSHOT_OBJECT];
+const PREPARED_RUN_OBJECTS = [PREPARE_RESULT, SNAPSHOT_OBJECT];
 // The pull request as Prepare saw it, for the review recorder only.
 export const PREPARE_DESCRIPTION = "runs/*/prepare/description.json";
 
@@ -69,7 +69,7 @@ export const PUBLISH_EXACT_OBJECTS = [
   NORMALIZE_RESULT,
   CONSOLIDATE_RESULT,
 ];
-export const PUBLISH_RESULT = "runs/*/publish/*-*/result.json";
+const PUBLISH_RESULT = "runs/*/publish/*-*/result.json";
 
 // Every object the Check reporter reads. Its ListBucket is conditioned
 // to the same keys: an exact-key list probe distinguishes an absent object
@@ -117,7 +117,7 @@ export function githubIdString(id: number): string {
   return cdk.Tokenization.stringifyNumber(id);
 }
 
-export interface TasksProps {
+interface TasksProps {
   vpc: ec2.Vpc;
   prepareSg: ec2.ISecurityGroup;
   modelSg: ec2.ISecurityGroup;
@@ -139,7 +139,7 @@ export interface TasksProps {
   droppedCapabilities: readonly string[];
 }
 
-export interface TaskResources {
+interface TaskResources {
   cluster: ecs.Cluster;
   taskImages: Map<ecs.TaskDefinition, ImageTarget>;
   trustedImage: ecs.ContainerImage;
@@ -151,8 +151,6 @@ export interface TaskResources {
   reviewTasks: Record<string, StageTask>;
   normalizationTasks: Record<string, StageTask>;
   consolidationTasks: Record<string, StageTask>;
-  normalizationTask: StageTask;
-  consolidationTask: StageTask;
   canaryTasks?: {
     review: StageTask;
     reviewTasks: Record<string, StageTask>;
@@ -307,8 +305,6 @@ export function createTasks(
       targets[agent] = task;
     }
   }
-  const normalizationTask = normalizationTasks.codex;
-  const consolidationTask = consolidationTasks.codex;
 
   for (const task of Object.values(reviewTasks)) {
     grantExactListing(props.bucket, task.definition.taskRole, [
@@ -513,8 +509,6 @@ export function createTasks(
     reviewTasks,
     normalizationTasks,
     consolidationTasks,
-    normalizationTask,
-    consolidationTask,
     canaryTasks,
     publishTask,
     authTasks,
@@ -618,7 +612,7 @@ interface StageOpts {
   s3CreatePatterns?: string[];
 }
 
-export interface TrustedOpts extends StageOpts {
+interface TrustedOpts extends StageOpts {
   githubKey?: ssm.IStringParameter;
   githubAppId?: number;
   githubInstallationId?: number;
@@ -628,7 +622,7 @@ export interface TrustedOpts extends StageOpts {
   databaseSecret?: secretsmanager.ISecret;
 }
 
-export interface ProviderOpts extends StageOpts {
+interface ProviderOpts extends StageOpts {
   stageAgent?: string;
   authFs?: efs.FileSystem;
   accessPoint?: efs.AccessPoint;
@@ -700,7 +694,7 @@ function grantStageAccess(
   }
 }
 
-export function trustedStage(
+function trustedStage(
   scope: Construct,
   id: string,
   opts: TrustedOpts,
@@ -894,7 +888,7 @@ export function grantCreatePatterns(
   );
 }
 
-export function grantVerifiedWrites(
+function grantVerifiedWrites(
   bucket: s3.IBucket,
   role: iam.IRole,
   patterns: string[],

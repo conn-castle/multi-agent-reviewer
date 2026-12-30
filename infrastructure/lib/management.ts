@@ -37,7 +37,7 @@ import {
 } from "./tasks";
 import { WORKFLOW_RUNTIME, ecsTask } from "./workflow";
 
-export interface ManagementProps {
+interface ManagementProps {
   vpc: ec2.Vpc;
   modelSg: ec2.ISecurityGroup;
   publishSg: ec2.ISecurityGroup;
@@ -72,13 +72,12 @@ export interface ManagementProps {
   functionUrlConcurrencyCap?: number;
 }
 
-export interface ManagementResources {
+interface ManagementResources {
   connectionMachines: Record<string, sfn.StateMachine>;
   authTable: dynamodb.Table;
   authorizer: lambda.Function;
   historyReaderSecret: secretsmanager.Secret;
   lifecycleTable: string;
-  lifecycleCache: string;
   lifecycleKey: string;
   hasLifecycleKey: cdk.CfnCondition;
   lifecycleSQL: StageTask;
@@ -892,7 +891,6 @@ export function createManagement(
     authorizer,
     historyReaderSecret,
     lifecycleTable,
-    lifecycleCache,
     lifecycleKey,
     hasLifecycleKey,
     lifecycleSQL,
@@ -918,8 +916,6 @@ export function wireManagementOutputs(
     reviewTasks: Record<string, StageTask>;
     normalizationTasks: Record<string, StageTask>;
     consolidationTasks: Record<string, StageTask>;
-    normalizationTask: StageTask;
-    consolidationTask: StageTask;
     canaryTasks?: {
       review: StageTask;
       normalization: StageTask;
@@ -1059,8 +1055,8 @@ export function wireManagementOutputs(
     tasks: Object.fromEntries(
       Object.entries({
         prepare: props.prepareTask,
-        extract: props.normalizationTask,
-        normalize: props.consolidationTask,
+        extract: props.normalizationTasks.codex,
+        normalize: props.consolidationTasks.codex,
         ...Object.fromEntries(
           Object.entries(props.normalizationTasks)
             .filter(([agent]) => agent !== "codex")

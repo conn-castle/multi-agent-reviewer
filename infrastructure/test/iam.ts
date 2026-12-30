@@ -42,7 +42,7 @@ export function literal(v: any, refs: Record<string, string> = {}): any {
   }
   return v;
 }
-const matches = (pattern: string, value: string) =>
+export const matches = (pattern: string, value: string) =>
   new RegExp(
     "^" +
       pattern

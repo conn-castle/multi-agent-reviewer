@@ -12,7 +12,7 @@ import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { reviewBackupVaultName } from "./review-backup";
 
-export interface StorageProps {
+interface StorageProps {
   artifactBucketName: string;
   imageRepositoryName: string;
   githubPrivateKeyParameterName: string;
@@ -24,7 +24,7 @@ export interface StorageProps {
   protectHistory: cdk.CfnCondition;
 }
 
-export interface StorageResources {
+interface StorageResources {
   bucket: s3.IBucket;
   authFs: efs.FileSystem;
   accessPoints: Record<

@@ -17,16 +17,12 @@ import jsonata from "jsonata";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-
-// Synthesize with the context release synthesis reads from cdk.json, so the
-// asserted IAM documents are the shipped (minimized) ones.
-const shippedContext = JSON.parse(
-  readFileSync(resolve(__dirname, "../cdk.json"), "utf8"),
-).context as Record<string, unknown>;
-
-function shippedApp(): cdk.App {
-  return new cdk.App({ context: shippedContext });
-}
+import {
+  actions as actionsOf,
+  matches as iamMatches,
+  policiesFor,
+} from "./iam";
+import { shippedApp, synthRelease } from "./synth";
 
 const releaseImages = {
   imageRepositoryName: "mar-images",
@@ -193,9 +189,7 @@ test("release parameters match required installer inputs and the optional catalo
     "GitHubAppId",
     "GitHubInstallationId",
   ].sort();
-  const template = Template.fromStack(
-    releaseStacks(shippedApp()).reviewer,
-  ).toJSON();
+  const template = synthRelease().application;
   expect(
     Object.entries(template.Parameters)
       .filter(([, p]: any) => !p.Type.startsWith("AWS::SSM::Parameter::Value"))
@@ -298,8 +292,7 @@ test("release templates need no development account or local Docker assets", () 
 });
 
 test("release GitHub ID parameters remain CloudFormation references in runtime environment", () => {
-  const { reviewer } = releaseStacks(shippedApp());
-  const template = Template.fromStack(reviewer).toJSON();
+  const template = synthRelease().application;
   const appIds: unknown[] = [];
   const installationIds: unknown[] = [];
   const visit = (node: unknown) => {
@@ -475,8 +468,9 @@ function binding(value: unknown): string {
 }
 
 function completionRelease(canary: boolean): Template {
-  const app = shippedApp();
-  if (canary) app.node.setContext("resumeCanaryRepository", "acme/canary");
+  const app = shippedApp(
+    canary ? { resumeCanaryRepository: "acme/canary" } : {},
+  );
   return Template.fromStack(releaseStacks(app).reviewer);
 }
 
@@ -640,11 +634,6 @@ function walkStates(
   }
 }
 
-function actionsOf(statement: Record<string, unknown>): string[] {
-  const action = statement.Action;
-  return (Array.isArray(action) ? action : [action]).map(String);
-}
-
 function resourcesOf(statement: Record<string, unknown>): string[] {
   const resource = statement.Resource;
   if (resource === undefined) {
@@ -696,26 +685,8 @@ function taskRoleId(resource: Record<string, unknown>): string {
   return arn["Fn::GetAtt"][0];
 }
 
-function statementsForRole(
-  template: Template,
-  roleId: string,
-): Array<Record<string, unknown>> {
-  const policies = {
-    ...template.findResources("AWS::IAM::Policy"),
-    ...template.findResources("AWS::IAM::ManagedPolicy"),
-  };
-  const statements: Array<Record<string, unknown>> = [];
-  for (const resource of Object.values(policies)) {
-    const properties = resource.Properties as {
-      Roles?: unknown[];
-      PolicyDocument: { Statement: Array<Record<string, unknown>> };
-    };
-    if (JSON.stringify(properties.Roles ?? []).includes(`"Ref":"${roleId}"`)) {
-      statements.push(...properties.PolicyDocument.Statement);
-    }
-  }
-  return statements;
-}
+const statementsForRole = (template: Template, role: string) =>
+  policiesFor(template.toJSON().Resources, role);
 
 test("synthesizes without NAT, ECS service, or load balancer", () => {
   const template = synth();
@@ -2143,27 +2114,27 @@ function cloudRequest(args: any): unknown {
   );
 }
 
+const claudeItem = {
+  provider: "claude",
+  reviewer_id: "claude-medium",
+  provider_attempt_id: "a0000000000000001",
+};
+const workflowInput = {
+  run_id: "r0000000000000001",
+  bucket: "mar-artifacts",
+  repository: "acme/widgets",
+  pull_number: 7,
+  normalization_attempt_id: "n0000000000000001",
+};
+const claudeExecution = {
+  ...workflowInput,
+  stage_agents: { normalization: "codex", combination: "codex" },
+  providers: [claudeItem],
+};
+
 test("each branch extracts after its own review and maps every outcome to a typed result", async () => {
   const machines = boundMachines(synthCanary());
-  const item = {
-    provider: "claude",
-    reviewer_id: "claude-medium",
-    provider_attempt_id: "a0000000000000001",
-  };
-  const execution = {
-    run_id: "r0000000000000001",
-    bucket: "mar-artifacts",
-    repository: "acme/widgets",
-    pull_number: 7,
-    normalization_attempt_id: "n0000000000000001",
-    stage_agents: { normalization: "codex", combination: "codex" },
-    providers: [item],
-  };
-  const identity = {
-    reviewer_id: "claude-medium",
-    provider: "claude",
-    provider_attempt_id: "a0000000000000001",
-  };
+  const identity = claudeItem;
   const taskArn = "arn:aws:ecs:us-east-1:333344445555:task/c/0123abcd";
   const derived = (
     extraction: unknown,
@@ -2438,8 +2409,8 @@ test("each branch extracts after its own review and maps every outcome to a type
     for (const scenario of scenarios) {
       const { result, calls } = await runBranch(
         definition,
-        execution,
-        item,
+        claudeExecution,
+        claudeItem,
         (call) => {
           if (call.kind === "reporting" && !call.args.Payload.extraction) {
             return scenario.responses.progress ?? { result: { Payload: {} } };
@@ -2958,20 +2929,8 @@ test("Finalize retries only proven pre-start pulls and preserves publication rou
 }, 90000);
 
 test("a proven pre-start extraction pull retries without retaining the old failure", async () => {
-  const identity = {
-    provider: "claude",
-    reviewer_id: "claude-low",
-    provider_attempt_id: "a0000000000000001",
-  };
-  const execution = {
-    run_id: "r0000000000000001",
-    bucket: "mar-artifacts",
-    repository: "acme/widgets",
-    pull_number: 7,
-    normalization_attempt_id: "n0000000000000001",
-    stage_agents: { normalization: "codex", combination: "codex" },
-    providers: [identity],
-  };
+  const identity = { ...claudeItem, reviewer_id: "claude-low" };
+  const execution = { ...claudeExecution, providers: [identity] };
   for (const definition of Object.values(boundMachines(synthCanary()))) {
     for (const recover of [true, false]) {
       const { result, calls } = await runBranch(
@@ -3064,20 +3023,8 @@ test("relaunch loop is bounded by the launch-attempt contract and names each unr
       }
     }
   }
-  const item = {
-    provider: "claude",
-    reviewer_id: "claude-medium",
-    provider_attempt_id: "a0000000000000001",
-  };
-  const execution = {
-    run_id: "r0000000000000001",
-    bucket: "mar-artifacts",
-    repository: "acme/widgets",
-    pull_number: 7,
-    normalization_attempt_id: "n0000000000000001",
-    stage_agents: { normalization: "codex", combination: "codex" },
-    providers: [item],
-  };
+  const item = claudeItem;
+  const execution = claudeExecution;
   const retry = (next: number): TaskOutcome => ({
     result: { Payload: { status: "retry", launch_attempt: next } },
   });
@@ -3243,14 +3190,7 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
       product_outcome: provider === "grok" ? "uncommitted" : "success",
     }),
   );
-  const execution = {
-    run_id: "r0000000000000001",
-    bucket: "mar-artifacts",
-    repository: "acme/widgets",
-    pull_number: 7,
-    normalization_attempt_id: "n0000000000000001",
-    providers,
-  };
+  const execution = { ...workflowInput, providers };
   // Follows the join gate through its non-blocking reporting task.
   const afterGate = async (input: unknown) => {
     let name: string = map.Next;
@@ -3338,20 +3278,8 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
 });
 
 test("synthesized extraction handoff round-trips the actual Go reporting API", async () => {
-  const item = {
-    provider: "claude",
-    reviewer_id: "claude-medium",
-    provider_attempt_id: "a0000000000000001",
-  };
-  const execution = {
-    run_id: "r0000000000000001",
-    bucket: "mar-artifacts",
-    repository: "acme/widgets",
-    pull_number: 7,
-    normalization_attempt_id: "n0000000000000001",
-    stage_agents: { normalization: "codex", combination: "codex" },
-    providers: [item],
-  };
+  const item = claudeItem;
+  const execution = claudeExecution;
   for (const [machine, definition] of Object.entries(
     boundMachines(synthCanary()),
   )) {
@@ -3443,15 +3371,7 @@ test("siblings finish independently and the join admits failed extraction to gro
         provider_attempt_id: `a000000000000000${i}`,
       }),
     );
-    const execution = {
-      run_id: "r0000000000000001",
-      bucket: "mar-artifacts",
-      repository: "acme/widgets",
-      pull_number: 7,
-      normalization_attempt_id: "n0000000000000001",
-      stage_agents: { normalization: "codex", combination: "codex" },
-      providers,
-    };
+    const execution = { ...claudeExecution, providers };
     const statuses: Record<string, unknown> = {
       codex: "recorded",
       claude: "failed",
@@ -4430,15 +4350,6 @@ test("provider, normalizer, and trusted task authority stays separated", () => {
   }
 });
 
-// IAM wildcard match: "*" spans any characters, including "/".
-function iamMatches(pattern: string, key: string): boolean {
-  const escaped = pattern
-    .split("*")
-    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  return new RegExp(`^${escaped}$`).test(key);
-}
-
 test("S3 key grants match the keys the Go code reads and probes", () => {
   const template = synth();
   // Keys built by the production Go path builders.
@@ -5276,9 +5187,7 @@ function deployedValue(
 // The shipped release template's HostedOutputs and deployment snapshot, as
 // the installer deploys them, decoded by the real Go consumers.
 function releaseParameterValue(name: string): string {
-  const template = Template.fromStack(
-    releaseStacks(shippedApp()).reviewer,
-  ).toJSON();
+  const template = synthRelease().application;
   const parameter = Object.values(
     template.Resources as Record<string, any>,
   ).find(
@@ -6260,19 +6169,8 @@ test("redrive cannot renew original execution bounds or alter immutable ECS requ
 });
 
 test("expired branches retain local catches and do not run extraction or abort siblings", async () => {
-  const item = {
-    provider: "claude",
-    reviewer_id: "claude-medium",
-    provider_attempt_id: "a0000000000000001",
-  };
-  const execution = {
-    run_id: "r0000000000000001",
-    bucket: "mar-artifacts",
-    repository: "acme/widgets",
-    pull_number: 7,
-    normalization_attempt_id: "n0000000000000001",
-    providers: [item],
-  };
+  const item = claudeItem;
+  const execution = { ...workflowInput, providers: [item] };
   for (const definition of Object.values(boundMachines(synthCanary()))) {
     const { result, calls } = await runBranch(
       definition,
@@ -7564,14 +7462,9 @@ test("functionUrlConcurrencyCap optionally caps Webhook and Management without s
     expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
   }
 
-  const app = new cdk.App({
-    context: {
-      ...JSON.parse(readFileSync(resolve(__dirname, "../cdk.json"), "utf8"))
-        .context,
-      functionUrlConcurrencyCap: "10",
-    },
+  const { application: capped } = synthRelease({
+    functionUrlConcurrencyCap: "10",
   });
-  const capped = Template.fromStack(releaseStacks(app).reviewer).toJSON();
   for (const prefix of ["Webhook", "Management"]) {
     const [, fn] = Object.entries<any>(capped.Resources).find(
       ([id, r]) => id.startsWith(prefix) && r.Type === "AWS::Lambda::Function",

@@ -52,7 +52,7 @@ export const WORKFLOW_RUNTIME = {
   platform_version: "LATEST",
 };
 
-export interface WorkflowProps {
+interface WorkflowProps {
   vpc: ec2.Vpc;
   prepareSg: ec2.ISecurityGroup;
   modelSg: ec2.ISecurityGroup;
@@ -66,8 +66,6 @@ export interface WorkflowProps {
   reviewTasks: Record<string, StageTask>;
   normalizationTasks: Record<string, StageTask>;
   consolidationTasks: Record<string, StageTask>;
-  normalizationTask: StageTask;
-  consolidationTask: StageTask;
   canaryTasks?: {
     review: StageTask;
     reviewTasks: Record<string, StageTask>;
@@ -85,20 +83,17 @@ export interface WorkflowProps {
   functionUrlConcurrencyCap?: number;
 }
 
-export interface NativeStage {
+interface NativeStage {
   task: StageTask;
   stage: string;
   fixture: boolean;
 }
 
-export interface WorkflowResources {
+interface WorkflowResources {
   nativeStages: NativeStage[];
-  completionBroker: lambda.Function;
   stoppedObserver: lambda.Function;
   statusDLQ: sqs.Queue;
-  statusQueue: sqs.Queue;
   reporting: lambda.Function;
-  normalizationStatus: lambda.Function;
   reconciliation: lambda.Function;
   admission: lambda.Function;
   reviewMachine: sfn.StateMachine;
@@ -476,8 +471,8 @@ export function createWorkflow(
     prepareSg: props.prepareSg,
     reviewTasks: props.reviewTasks,
     modelSg: props.modelSg,
-    normalization: props.normalizationTask,
-    consolidation: props.consolidationTask,
+    normalization: props.normalizationTasks.codex,
+    consolidation: props.consolidationTasks.codex,
     normalizationTasks: props.normalizationTasks,
     consolidationTasks: props.consolidationTasks,
     publish: props.publishTask,
@@ -757,12 +752,9 @@ export function createWorkflow(
 
   return {
     nativeStages,
-    completionBroker,
     stoppedObserver,
     statusDLQ,
-    statusQueue,
     reporting,
-    normalizationStatus,
     reconciliation,
     admission,
     reviewMachine,

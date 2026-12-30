@@ -1,13 +1,5 @@
-import * as cdk from "aws-cdk-lib";
-import { Template } from "aws-cdk-lib/assertions";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { releaseStacks } from "../lib/release";
-
-const productionContext = JSON.parse(
-  readFileSync(resolve(__dirname, "../cdk.json"), "utf8"),
-).context;
+import { synthRelease } from "./synth";
 
 // Fingerprints of every non-recorder resource, synthesized with the release
 // packaging flags and parameters and sorted by logical ID. They include
@@ -18,23 +10,12 @@ const baseline = {
   canary: "e1703c808dabbb6b0446da7330c81f157bc381dfff8e1e5eefeeeadd9c2a1e60",
 };
 
-function synth(canary: boolean) {
-  const app = new cdk.App({
-    analyticsReporting: false,
-    context: {
-      ...productionContext,
-      "aws:cdk:enable-path-metadata": false,
-      "aws:cdk:enable-asset-metadata": false,
-      ...(canary ? { resumeCanaryRepository: "owner/name" } : {}),
-    },
-  });
-  return Template.fromStack(releaseStacks(app).reviewer).toJSON();
-}
-
 test.each([false, true])(
   "recorder routing is isolated from the rest of the application (canary=%s)",
   (canary) => {
-    const { Resources: resources } = synth(canary);
+    const { Resources: resources } = synthRelease(
+      canary ? { resumeCanaryRepository: "owner/name" } : {},
+    ).application;
     const ids = Object.keys(resources).sort();
     const existing = ids
       .filter((id) => !id.startsWith("ReviewRecorder"))
