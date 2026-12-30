@@ -29,7 +29,8 @@ func runFixture(fx *fixture) (Result, *FakePublisher, *MemoryDB, error) {
 // records history.
 func requireRejected(t *testing.T, fx *fixture, want string) {
 	t.Helper()
-	_, pub, db, err := runFixture(fx)
+	pub, db := &FakePublisher{Login: "publisher"}, NewMemoryDB()
+	_, err := Run(t.Context(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub, AuthenticatePublisher: fx.unexpectedAuthentication})
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("err=%v, want %q", err, want)
 	}
