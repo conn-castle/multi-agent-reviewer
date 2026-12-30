@@ -331,10 +331,7 @@ export default function InstallationCleanup({ id }: { id: string }) {
       {setup && (
         <>
           {context ? (
-            <dl
-              className="install-wizard-context"
-              aria-label="Cleanup destination"
-            >
+            <dl className="journey-context" aria-label="Cleanup destination">
               <div>
                 <dt>AWS account</dt>
                 <dd>{context.awsAccountId}</dd>

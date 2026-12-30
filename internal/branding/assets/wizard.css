@@ -177,7 +177,7 @@
   margin: 24px 0 0;
 }
 :where(.aws-wizard) .actions p,
-.journey-actions p {
+.install-wizard .journey-actions :where(p) {
   font-size: 14px;
   color: var(--muted);
   margin: 0;
@@ -204,7 +204,7 @@
   color: var(--ink);
 }
 :where(.aws-wizard) details p,
-.journey-help p {
+.install-wizard .journey-help :where(p) {
   margin: 14px 0 0;
 }
 @media (max-width: 700px) {
