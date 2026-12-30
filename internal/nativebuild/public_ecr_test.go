@@ -17,11 +17,8 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // Exercise the actual pins entry point, stopping at a deliberate registry 404
 // after authorization so this regression never downloads provider archives.
@@ -109,7 +106,7 @@ func TestNativePinsAuthenticateBeforeRegistryAndFailClosed(t *testing.T) {
 			}))
 			defer registry.Close()
 			previous := registryTransport
-			registryTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			registryTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Host != "public.ecr.aws" {
 					return nil, errors.New("unexpected registry host")
 				}
@@ -193,7 +190,7 @@ func TestNativePinsIgnoreSharedAWSFiles(t *testing.T) {
 	if dir := os.Getenv("MAR_TEST_PINS_SHARED_FILES"); dir != "" {
 		var registryCalls atomic.Int32
 		previous := registryTransport
-		registryTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		registryTransport = testevidence.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 			registryCalls.Add(1)
 			return nil, errors.New("unexpected registry access")
 		})

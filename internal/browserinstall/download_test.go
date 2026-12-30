@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestReleaseDownloadVerifiesSmallOriginalBytesAndIsolatesBearer(t *testing.T) {
@@ -23,7 +25,7 @@ func TestReleaseDownloadVerifiesSmallOriginalBytesAndIsolatesBearer(t *testing.T
 			previous := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = previous })
 			downloads := 0
-			http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
+			http.DefaultTransport = testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				status := 200
 				var raw []byte
 				if r.URL.Host == "multiagentreviewer.com" {

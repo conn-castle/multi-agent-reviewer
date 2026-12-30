@@ -204,9 +204,7 @@ func TestReviewStartupHeartbeatCarriesReviewerIdentity(t *testing.T) {
 			// Force a local failure after a valid request reaches the review
 			// stage without contacting metadata or opening an AWS store.
 			t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "invalid")
-			var logs bytes.Buffer
-			t.Setenv("MAR_LOG_LEVEL", "DEBUG")
-			logctx.Start(&logs, "review")
+			logs := logctxtest.Capture(t, "review")
 			stdout, err := os.CreateTemp(t.TempDir(), "outcome")
 			if err != nil {
 				t.Fatal(err)

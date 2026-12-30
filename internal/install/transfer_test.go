@@ -18,6 +18,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -281,31 +282,34 @@ func TestSourceManifestDigestMismatchStopsBeforeLayers(t *testing.T) {
 // codeBucket is an artifacts bucket that honors If-None-Match. With lost set
 // it stores an object but loses the response; with down set it stores nothing.
 type codeBucket struct {
-	objects    map[string]string // S3 checksum by key
-	bytes      map[string]int64
+	objects    testevidence.S3Objects
+	checksums  map[string]string
 	lost, down bool
 	writes     int
 }
 
 func (b *codeBucket) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
-	key := aws.ToString(in.Key)
-	if _, exists := b.objects[key]; b.down || exists && aws.ToString(in.IfNoneMatch) == "*" {
+	if b.down {
 		return nil, errors.New("refused")
 	}
-	body, _ := io.ReadAll(in.Body)
-	b.objects[key], b.bytes[key] = aws.ToString(in.ChecksumSHA256), int64(len(body))
+	out, err := b.objects.PutObject(in)
+	if err != nil {
+		return nil, err
+	}
+	b.checksums[aws.ToString(in.Key)] = aws.ToString(in.ChecksumSHA256)
 	b.writes++
 	if b.lost {
 		return nil, errors.New("connection reset")
 	}
-	return &s3.PutObjectOutput{}, nil
+	return out, nil
 }
 func (b *codeBucket) HeadObject(_ context.Context, in *s3.HeadObjectInput, _ ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
 	key := aws.ToString(in.Key)
-	if _, exists := b.objects[key]; !exists {
+	body, exists := b.objects[key]
+	if !exists {
 		return nil, errors.New("not found")
 	}
-	return &s3.HeadObjectOutput{ChecksumSHA256: aws.String(b.objects[key]), ContentLength: aws.Int64(b.bytes[key])}, nil
+	return &s3.HeadObjectOutput{ChecksumSHA256: aws.String(b.checksums[key]), ContentLength: aws.Int64(int64(len(body)))}, nil
 }
 
 func TestLambdaCodeIsStagedOnceAndOnlyWhenItMatchesTheRelease(t *testing.T) {
@@ -321,20 +325,20 @@ func TestLambdaCodeIsStagedOnceAndOnlyWhenItMatchesTheRelease(t *testing.T) {
 		name     string
 		bucket   codeBucket
 		archives LambdaArchives
-		existing map[string]string
 		reason   string
 		writes   int
 	}{
 		{name: "new release", archives: archives, writes: 4},
 		{name: "write response lost", bucket: codeBucket{lost: true}, archives: archives, writes: 4},
 		{name: "another build", archives: other, reason: "lambda_code_mismatch"},
-		{name: "stored object differs", archives: archives, existing: map[string]string{webhook: "other"}, reason: "lambda_code_conflict", writes: 1},
+		{name: "stored object differs", archives: archives, bucket: codeBucket{objects: testevidence.S3Objects{webhook: []byte("other")}, checksums: map[string]string{webhook: "other"}}, reason: "lambda_code_conflict", writes: 1},
 		{name: "bucket unavailable", bucket: codeBucket{down: true}, archives: archives, reason: "lambda_code_upload_failed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			b := c.bucket
-			b.objects, b.bytes = map[string]string{}, map[string]int64{}
-			maps.Copy(b.objects, c.existing)
+			if b.checksums == nil {
+				b.checksums = map[string]string{}
+			}
 			err := StageLambdaCode(t.Context(), &b, "bucket", "111122223333", release, c.archives)
 			var typed *Error
 			if errors.As(err, &typed); (err == nil) != (c.reason == "") || err != nil && typed.Reason != c.reason || b.writes != c.writes {

@@ -1,11 +1,8 @@
 package reviewsettings
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"log/slog"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,6 +13,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 func TestIndependentClaudeControlsPersistAndInherit(t *testing.T) {
@@ -222,10 +220,7 @@ func TestFailuresAreAuthoredAndKeepCauses(t *testing.T) {
 // request ID) so hosted-start's stderr JSON and every consumer can tell
 // AccessDenied from throttling, without copying the SDK message.
 func TestStorageFailuresKeepServiceMetadata(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	logs := logctxtest.Capture(t, "reviewsettings")
 	denied := &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "raw-service-text"}
 	store := DynamoStore{API: failingDatabase{denied}, Table: "mar-settings"}
 	_, loadErr := store.Load(context.Background())
@@ -237,11 +232,7 @@ func TestStorageFailuresKeepServiceMetadata(t *testing.T) {
 		}
 	}
 	seen := map[string]bool{}
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		var record map[string]any
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatalf("log line is not JSON: %s", line)
-		}
+	for _, record := range logctxtest.Lines(t, logs.Bytes()) {
 		if record["msg"] != "service_failure" || record["level"] != "ERROR" || record["aws_service"] != "DynamoDB" || record["error_code"] != "AccessDeniedException" || record["key"] != "mar-settings" {
 			t.Fatalf("record=%v", record)
 		}

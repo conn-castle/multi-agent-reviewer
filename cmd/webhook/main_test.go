@@ -1,33 +1,23 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/aws/aws-lambda-go/lambdacontext"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
-	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
-	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
+	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
+	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
 )
-
-func captureLogs(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logs
-}
 
 func environment(values map[string]string) func(string) string {
 	return func(key string) string { return values[key] }
@@ -58,16 +48,17 @@ func TestStartupFailuresLogStableReasonWithoutCauseText(t *testing.T) {
 		{"lifecycle_table_missing", "", func(env map[string]string) { delete(env, "MAR_LIFECYCLE_TABLE") }, loaded},
 	} {
 		t.Run(tc.reason+tc.errorType, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "webhook")
 			env := validEnvironment()
 			tc.env(env)
 			if _, err := invocation(context.Background(), environment(env), tc.load); err == nil {
 				t.Fatal("invalid startup configuration accepted")
 			}
-			var record map[string]any
-			if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
-				t.Fatalf("want one JSON record, got %q: %v", logs.String(), err)
+			lines := logctxtest.Lines(t, logs.Bytes())
+			if len(lines) != 1 {
+				t.Fatalf("want one log record, got %v", lines)
 			}
+			record := lines[0]
 			if record["level"] != "ERROR" || record["msg"] != "webhook_startup_failed" || record["reason"] != tc.reason {
 				t.Fatalf("record = %v", record)
 			}
@@ -82,7 +73,7 @@ func TestStartupFailuresLogStableReasonWithoutCauseText(t *testing.T) {
 }
 
 func TestStartupWiresHandlerFromEnvironment(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "webhook")
 	handler, err := configure(context.Background(), environment(validEnvironment()), aws.Config{Region: "us-east-1"})
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +149,7 @@ func TestResumeEnqueuesWithFreshIngressIdentityAndRequiresAcknowledgment(t *test
 func TestProductionWebhookHealthIsSilent(t *testing.T) {
 	for _, bootstrap := range []string{"", "1"} {
 		t.Run("bootstrap="+bootstrap, func(t *testing.T) {
-			logs := captureLogs(t)
+			logs := logctxtest.Capture(t, "webhook")
 			env := validEnvironment()
 			env["MAR_BOOTSTRAP"] = bootstrap
 			loads := 0
@@ -187,7 +178,7 @@ func TestProductionWebhookHealthIsSilent(t *testing.T) {
 // A delivery refused during setup has the same decision fields as every other
 // webhook_decision, at INFO because the refusal is expected.
 func TestSetupIncompleteDecisionHasTheSharedShape(t *testing.T) {
-	logs := captureLogs(t)
+	logs := logctxtest.Capture(t, "webhook")
 	env := validEnvironment()
 	env["MAR_BOOTSTRAP"] = "1"
 	handler, err := invocation(context.Background(), environment(env), loaded)
@@ -200,10 +191,11 @@ func TestSetupIncompleteDecisionHasTheSharedShape(t *testing.T) {
 	if _, err := handler.Invoke(context.Background(), raw); err != nil {
 		t.Fatal(err)
 	}
-	var record map[string]any
-	if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
-		t.Fatalf("want one record, got %q: %v", logs, err)
+	lines := logctxtest.Lines(t, logs.Bytes())
+	if len(lines) != 1 {
+		t.Fatalf("want one log record, got %v", lines)
 	}
+	record := lines[0]
 	for key, want := range map[string]any{"msg": "webhook_decision", "level": "INFO", "decision": "refused", "reason": "installation_setup_incomplete",
 		"response_status": float64(503), "event": "pull_request", "delivery_id": delivery} {
 		if record[key] != want {

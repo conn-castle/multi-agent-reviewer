@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 	"github.com/conn-castle/multi-agent-reviewer/internal/managementconfig"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 // All service requests terminate in this transport; no socket or live AWS call.
@@ -21,7 +22,7 @@ func bindingTestConfig(t *testing.T, b install.Bundle, ids map[string]string, de
 	t.Helper()
 	calls := []string{}
 	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("synthetic", "synthetic", ""), RetryMaxAttempts: 1}
-	cfg.HTTPClient = catalogReportHTTP(func(r *http.Request) (*http.Response, error) {
+	cfg.HTTPClient = &http.Client{Transport: testevidence.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		contentType, body := "text/xml", ""
 		switch r.Header.Get("X-Amz-Target") {
 		case "AmazonSSM.GetParameter":
@@ -69,7 +70,7 @@ func bindingTestConfig(t *testing.T, b install.Bundle, ids map[string]string, de
 			}
 		}
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{contentType}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
-	})
+	})}
 	return cfg, ssm.NewFromConfig(cfg), &calls
 }
 

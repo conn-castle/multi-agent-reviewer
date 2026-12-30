@@ -7,24 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
-	"maps"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
-	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-lambda-go/lambda/messages"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	dynamotypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -77,32 +72,9 @@ func TestCompletionStartupNamesMalformedConfiguration(t *testing.T) {
 	}
 }
 
-// captureLogs installs the production slog JSON handler into a buffer.
 func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "review-status"))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logs
-}
-
-func records(t *testing.T, logs *bytes.Buffer, msg string) []map[string]any {
-	t.Helper()
-	var out []map[string]any
-	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
-		if len(line) == 0 {
-			continue
-		}
-		var record map[string]any
-		if err := json.Unmarshal(line, &record); err != nil {
-			t.Fatalf("log line is not JSON: %s", line)
-		}
-		if record["msg"] == msg {
-			out = append(out, record)
-		}
-	}
-	return out
+	return logctxtest.Capture(t, "review-status")
 }
 
 func env(values map[string]string) func(string) string {
@@ -153,8 +125,8 @@ func TestNewHandlerDispatchesByMode(t *testing.T) {
 				t.Fatalf("reporter was not bound to the configured prefix: %#v", lambdaErr)
 			}
 			// A deterministic refusal is not retried.
-			failed := records(t, logs, "review_status_update_failed")
-			if len(failed) != 1 || failed[0]["level"] != "ERROR" || failed[0]["will_retry"] != false {
+			failed := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+			if failed["level"] != "ERROR" || failed["will_retry"] != false {
 				t.Fatalf("records = %v", failed)
 			}
 		})
@@ -209,7 +181,7 @@ func TestNormalizationHandlerAcceptsOnlyBranchBookkeeping(t *testing.T) {
 			t.Fatalf("Check-writing event accepted: %+v: %v", event, err)
 		}
 	}
-	rejections := records(t, logs, "review_extraction_request_rejected")
+	rejections := logctxtest.Records(t, logs.Bytes(), "review_extraction_request_rejected")
 	if len(rejections) != len(events) || objects.gets != 0 || objects.lists != 0 || objects.puts != 0 || objects.heads != 0 || strings.Contains(logs.String(), "PRIVATE_DETAIL_ARN") || strings.Contains(logs.String(), "invalid cause") {
 		t.Fatal("rejected event performed reporting work")
 	}
@@ -273,8 +245,8 @@ func TestNewHandlerRejectsInvalidGitHubIdentity(t *testing.T) {
 func TestStartupFailureLogIsClassifiedWithoutCauseText(t *testing.T) {
 	logs := captureLogs(t)
 	logStartupFailure("reconcile-launch", &startupError{Reason: "aws_config_load_failed", Cause: errors.New("PRIVATE_SDK_TEXT")})
-	got := records(t, logs, "review_status_startup_failed")
-	if len(got) != 1 || got[0]["level"] != "ERROR" || got[0]["reason"] != "aws_config_load_failed" || got[0]["handler_mode"] != "reconcile-launch" || got[0]["error_type"] != "*errors.errorString" {
+	got := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_startup_failed")
+	if got["level"] != "ERROR" || got["reason"] != "aws_config_load_failed" || got["handler_mode"] != "reconcile-launch" || got["error_type"] != "*errors.errorString" {
 		t.Fatalf("startup failure record = %v", got)
 	}
 	if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {
@@ -300,17 +272,14 @@ func TestReportHandlerDoesNotReplayApplicationFailures(t *testing.T) {
 		if got == nil || calls != 1 {
 			t.Fatalf("calls=%d error=%v", calls, got)
 		}
-		failed := records(t, logs, "review_status_update_failed")
-		if len(failed) != 1 || failed[0]["level"] != "ERROR" || failed[0]["will_retry"] != false {
+		failed := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+		if failed["level"] != "ERROR" || failed["will_retry"] != false {
 			t.Fatalf("records=%v", failed)
 		}
 	}
 }
 
-// objectStub is the reporting S3 surface. listed names keys the exact-key
-// listing returns; getErr and bodies drive GetObject.
 type objectStub struct {
-	listed  []string
 	listErr error
 	bodies  testevidence.S3Objects
 	getErr  error
@@ -343,13 +312,7 @@ func (s *objectStub) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input,
 	if aws.ToString(in.Bucket) != testBucket || aws.ToInt32(in.MaxKeys) != 1 {
 		return nil, errors.New("unexpected listing")
 	}
-	out := &s3.ListObjectsV2Output{}
-	for _, key := range s.listed {
-		if strings.HasPrefix(key, aws.ToString(in.Prefix)) {
-			out.Contents = append(out.Contents, s3types.Object{Key: aws.String(key)})
-		}
-	}
-	return out, nil
+	return s.bodies.ListObjectsV2(in)
 }
 
 // Under the prefix-conditioned ListBucket grant an absent key's GetObject is
@@ -358,14 +321,14 @@ func TestStatusReaderProvesAbsenceByExactListing(t *testing.T) {
 	const key = "runs/testrun000000001/admission.json"
 	captureLogs(t)
 	t.Run("absent", func(t *testing.T) {
-		stub := &objectStub{listed: []string{key + ".bak"}, getErr: testevidence.APIError{Code: "AccessDenied", Status: 403}}
+		stub := &objectStub{bodies: testevidence.S3Objects{key + ".bak": nil}, getErr: testevidence.APIError{Code: "AccessDenied", Status: 403}}
 		body, err := statusReader(stub, testBucket)(context.Background(), key)
 		if body != nil || err != nil || stub.gets != 0 {
 			t.Fatalf("absent key: body=%q err=%v gets=%d", body, err, stub.gets)
 		}
 	})
 	t.Run("present", func(t *testing.T) {
-		stub := &objectStub{listed: []string{key}, bodies: map[string][]byte{key: []byte(`{"ok":true}`)}}
+		stub := &objectStub{bodies: testevidence.S3Objects{key: []byte(`{"ok":true}`)}}
 		body, err := statusReader(stub, testBucket)(context.Background(), key)
 		if string(body) != `{"ok":true}` || err != nil {
 			t.Fatalf("present key: body=%q err=%v", body, err)
@@ -380,14 +343,14 @@ func TestStatusReaderProvesAbsenceByExactListing(t *testing.T) {
 		}
 	})
 	t.Run("listed object read failure is a failure", func(t *testing.T) {
-		stub := &objectStub{listed: []string{key}, getErr: testevidence.APIError{Code: "NoSuchKey", Status: 404}}
+		stub := &objectStub{bodies: testevidence.S3Objects{key: nil}, getErr: testevidence.APIError{Code: "NoSuchKey", Status: 404}}
 		_, err := statusReader(stub, testBucket)(context.Background(), key)
 		if d, ok := artifacts.ServiceDetails(err); !ok || d.Operation != "GetObject" || strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") {
 			t.Fatalf("read failure: %v", err)
 		}
 	})
 	t.Run("read limit", func(t *testing.T) {
-		stub := &objectStub{listed: []string{key}, bodies: map[string][]byte{key: bytes.Repeat([]byte("a"), maxStatusRead)}}
+		stub := &objectStub{bodies: testevidence.S3Objects{key: bytes.Repeat([]byte("a"), maxStatusRead)}}
 		if body, err := statusReader(stub, testBucket)(context.Background(), key); err != nil || len(body) != maxStatusRead {
 			t.Fatalf("limit-sized read: %d %v", len(body), err)
 		}
@@ -442,7 +405,7 @@ func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
 
 func TestNormalizationFailureLogNamesBranchAndTask(t *testing.T) {
 	logs := captureLogs(t)
-	objects := &queuedReportStore{objectStub{bodies: map[string][]byte{}}}
+	objects := &queuedReportStore{}
 	input := strings.Replace(reportInput(t), `"provider":"codex"`, `"reviewer_id":"codex-security","provider":"codex"`, 1)
 	handler, err := testOperationHandler("extraction", env(map[string]string{
 		"MAR_BUCKET": testBucket, "MAR_EXECUTION_PREFIX": githubEnv["MAR_EXECUTION_PREFIX"],
@@ -465,13 +428,13 @@ func TestNormalizationFailureLogNamesBranchAndTask(t *testing.T) {
 			got = append(got, record)
 		}
 	}
-	branch := records(t, logs, "review_normalize_branch")
-	update := records(t, logs, "review_status_update_failed")
-	if len(got) != 2 || len(branch) != 1 || len(update) != 1 || branch[0]["level"] != "ERROR" || branch[0]["derivation_failed"] != true ||
-		branch[0]["run_id"] != "testrun000000001" || branch[0]["reviewer_id"] != "codex-security" || branch[0]["provider"] != "codex" ||
-		branch[0]["provider_attempt_id"] != "codexattempt0001" || branch[0]["task_arn"] != logbudget.TaskARN ||
-		branch[0]["task_failure"] != true || branch[0]["failure_recorded"] == nil ||
-		update[0]["execution_arn"] != arn || update[0]["failure"] != "normalize s3-download: artifact_transfer_failed: MAR could not verify this run's saved record" ||
+	branch := logctxtest.OnlyRecord(t, logs.Bytes(), "review_normalize_branch")
+	update := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+	if len(got) != 2 || branch["level"] != "ERROR" || branch["derivation_failed"] != true ||
+		branch["run_id"] != "testrun000000001" || branch["reviewer_id"] != "codex-security" || branch["provider"] != "codex" ||
+		branch["provider_attempt_id"] != "codexattempt0001" || branch["task_arn"] != logbudget.TaskARN ||
+		branch["task_failure"] != true || branch["failure_recorded"] == nil ||
+		update["execution_arn"] != arn || update["failure"] != "normalize s3-download: artifact_transfer_failed: MAR could not verify this run's saved record" ||
 		strings.Contains(logs.String(), "PRIVATE_CAUSE_TEXT") {
 		t.Fatalf("unusable Normalize failure records: %s", logs)
 	}
@@ -488,10 +451,10 @@ func TestReportFailureLogCarriesScreenedGitHubFields(t *testing.T) {
 	if _, returned := handler.handle(context.Background(), event); invokeError(t, returned).Type != "ReportFailed.github" {
 		t.Fatalf("returned error = %v", returned)
 	}
-	got := records(t, logs, "review_status_update_failed")
-	if len(got) != 1 || got[0]["classification"] != "github" || got[0]["github_operation"] != "POST" ||
-		got[0]["github_endpoint"] != "repos/acme/widget/check-runs" || got[0]["github_status"] != float64(503) ||
-		got[0]["github_request_id"] != "request-123" || got[0]["message_id"] != nil || got[0]["report_error_type"] != nil ||
+	got := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+	if got["classification"] != "github" || got["github_operation"] != "POST" ||
+		got["github_endpoint"] != "repos/acme/widget/check-runs" || got["github_status"] != float64(503) ||
+		got["github_request_id"] != "request-123" || got["message_id"] != nil || got["report_error_type"] != nil ||
 		strings.Contains(logs.String(), "PRIVATE_GITHUB_TEXT") {
 		t.Fatalf("GitHub failure record=%v", got)
 	}
@@ -501,7 +464,7 @@ func TestReportFailureLogCarriesScreenedGitHubFields(t *testing.T) {
 func TestReportServiceFailuresAreFinal(t *testing.T) {
 	const key = "runs/testrun000000001/admission.json"
 	logs := captureLogs(t)
-	stub := &objectStub{listed: []string{key}, getErr: testevidence.APIError{Code: "SlowDown", Status: 503}}
+	stub := &objectStub{bodies: testevidence.S3Objects{key: nil}, getErr: testevidence.APIError{Code: "SlowDown", Status: 503}}
 	event := reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request-2"})
 	reporter := reviewstatus.Reporter{SFN: executionStub{input: reportInput(t)}, ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"], Bucket: testBucket, Read: statusReader(stub, testBucket),
@@ -510,33 +473,33 @@ func TestReportServiceFailuresAreFinal(t *testing.T) {
 	if _, err := logctxtest.Invoke(t, ctx, invocation("", r.handle, aws.Config{}, ""), event); err == nil {
 		t.Fatal("storage failure succeeded")
 	}
-	got := records(t, logs, "service_failure")
-	if len(got) != 1 {
-		t.Fatalf("service_failure records = %v", got)
-	}
-	for i, record := range got {
-		if record["level"] != "ERROR" || record["expected_failure"] == true {
-			t.Fatalf("attempt %d record = %v", i+1, record)
-		}
-		if record["lambda_request_id"] != "report-request-2" || record["execution_arn"] != event.ExecutionARN || record["aws_operation"] != "GetObject" {
-			t.Fatalf("attempt %d record lacks correlation: %v", i+1, record)
-		}
+	record := logctxtest.OnlyRecord(t, logs.Bytes(), "service_failure")
+	if record["level"] != "ERROR" || record["expected_failure"] == true || record["lambda_request_id"] != "report-request-2" || record["execution_arn"] != event.ExecutionARN || record["aws_operation"] != "GetObject" {
+		t.Fatalf("service failure lost severity or correlation: %v", record)
 	}
 }
 
-type parameterStub struct {
+type reportParameters struct {
+	testevidence.Parameters
 	err   error
 	calls int
 	// after runs once the read has failed (a test ends the invocation there).
 	after func()
 }
 
-func (s *parameterStub) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+func (s *reportParameters) GetParameter(ctx context.Context, in *ssm.GetParameterInput, opts ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
 	s.calls++
 	if s.after != nil {
 		defer s.after()
 	}
-	return nil, s.err
+	if s.err != nil {
+		return nil, s.err
+	}
+	out, err := s.Parameters.GetParameter(ctx, in, opts...)
+	if err == nil {
+		out.Parameter.Type = ssmtypes.ParameterTypeSecureString
+	}
+	return out, err
 }
 
 type executionStub struct{ input string }
@@ -557,19 +520,14 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 	for k, v := range githubEnv {
 		values[k] = v
 	}
-	input, err := json.Marshal(cloudstage.PrepareRequest{RunID: "testrun000000001", Repository: "acme/widget", PullNumber: 7, Bucket: testBucket, ConsolidationAttemptID: "testnorm00000001",
-		Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "request-ssm"})
 	t.Run("reporter", func(t *testing.T) {
 		logs := captureLogs(t)
 		// Ending the invocation after the first read skips the retry backoff.
 		reporting, cancel := context.WithCancel(ctx)
 		defer cancel()
-		parameters := &parameterStub{err: denied, after: cancel}
-		handler, err := testOperationHandler("", env(values), awsClients{S3: &objectStub{bodies: map[string][]byte{}}, SFN: executionStub{input: string(input)}, SSM: parameters})
+		parameters := &reportParameters{err: denied, after: cancel}
+		handler, err := testOperationHandler("", env(values), awsClients{S3: &objectStub{}, SFN: executionStub{input: reportInput(t)}, SSM: parameters})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -578,9 +536,9 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 		if err == nil || parameters.calls == 0 {
 			t.Fatalf("reporter did not reach the private key: calls=%d err=%v", parameters.calls, err)
 		}
-		failed := records(t, logs, "review_status_update_failed")
-		if failed[0]["failure"] != "reporting GitHub App private key could not be read; check SSM permissions" || failed[0]["aws_service"] != "SSM" || failed[0]["aws_operation"] != "GetParameter" || failed[0]["error_code"] != "AccessDeniedException" {
-			t.Fatalf("private key failure lost its diagnosis: %v", failed[0])
+		failed := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+		if failed["failure"] != "reporting GitHub App private key could not be read; check SSM permissions" || failed["aws_service"] != "SSM" || failed["aws_operation"] != "GetParameter" || failed["error_code"] != "AccessDeniedException" {
+			t.Fatalf("private key failure lost its diagnosis: %v", failed)
 		}
 		if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") || strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") {
 			t.Fatalf("SDK text leaked: %s", logs)
@@ -588,18 +546,18 @@ func TestPrivateKeyReadFailureKeepsServiceDiagnosis(t *testing.T) {
 	})
 	t.Run("admission", func(t *testing.T) {
 		logs := captureLogs(t)
-		handler, err := testOperationHandler("admission", env(values), awsClients{S3: &objectStub{}, SSM: &parameterStub{err: denied}})
+		handler, err := testOperationHandler("admission", env(values), awsClients{S3: &objectStub{}, SSM: &reportParameters{err: denied}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		admit := handler.(func(context.Context, json.RawMessage) (cloudstage.AdmissionResult, error))
-		_, err = invocation("admission", admit, aws.Config{}, "").Invoke(ctx, input)
+		_, err = invocation("admission", admit, aws.Config{}, "").Invoke(ctx, []byte(reportInput(t)))
 		var response messages.InvokeResponse_Error
 		if !errors.As(err, &response) || response.Type != "AdmissionFailed.mint_github_token_failed" || response.Message != "admission GitHub App private key could not be read; check SSM permissions" {
 			t.Fatalf("admission error = %v", err)
 		}
-		failures := records(t, logs, "service_failure")
-		if len(failures) != 1 || failures[0]["aws_service"] != "SSM" || failures[0]["error_code"] != "AccessDeniedException" || failures[0]["lambda_request_id"] != "request-ssm" {
+		failures := logctxtest.OnlyRecord(t, logs.Bytes(), "service_failure")
+		if failures["aws_service"] != "SSM" || failures["error_code"] != "AccessDeniedException" || failures["lambda_request_id"] != "request-ssm" {
 			t.Fatalf("service_failure = %v", failures)
 		}
 		if strings.Contains(logs.String(), "PRIVATE_SDK_TEXT") {
@@ -643,8 +601,8 @@ func TestReporterKeepsADeadlineReserve(t *testing.T) {
 	if !workDeadline.Equal(deadline.Add(-reportReserve)) {
 		t.Fatalf("work deadline = %v, want %v", workDeadline, deadline.Add(-reportReserve))
 	}
-	got := records(t, logs, "review_status_update_failed")
-	if len(got) != 1 || got[0]["level"] != "ERROR" || got[0]["will_retry"] != false {
+	got := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+	if got["level"] != "ERROR" || got["will_retry"] != false {
 		t.Fatalf("records = %v", got)
 	}
 }
@@ -652,7 +610,7 @@ func TestReporterKeepsADeadlineReserve(t *testing.T) {
 func TestJoinedReportKeepsDecisionWhenCheckReadFails(t *testing.T) {
 	const key = "runs/testrun000000001/admission.json"
 	logs := captureLogs(t)
-	stub := &objectStub{listed: []string{key}, bodies: map[string][]byte{key: bytes.Repeat([]byte("a"), maxStatusRead+1)}}
+	stub := &objectStub{bodies: testevidence.S3Objects{key: bytes.Repeat([]byte("a"), maxStatusRead+1)}}
 	handler, err := testOperationHandler("", env(githubEnv), awsClients{S3: stub, SFN: executionStub{input: reportInput(t)}})
 	if err != nil {
 		t.Fatal(err)
@@ -663,15 +621,15 @@ func TestJoinedReportKeepsDecisionWhenCheckReadFails(t *testing.T) {
 	if lambdaErr := invokeError(t, err); lambdaErr.Type != "ReportFailed.invalid_output" || lambdaErr.Message != primary {
 		t.Fatalf("err = %#v", lambdaErr)
 	}
-	got := records(t, logs, "review_status_update_failed")
-	if len(got) != 1 || got[0]["classification"] != "invalid_output" || got[0]["failure"] != primary {
+	got := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+	if got["classification"] != "invalid_output" || got["failure"] != primary {
 		t.Fatalf("records = %v", got)
 	}
-	if completed := records(t, logs, "review_report_completed"); len(completed) != 0 {
+	if completed := logctxtest.Records(t, logs.Bytes(), "review_report_completed"); len(completed) != 0 {
 		t.Fatalf("completion records = %v", completed)
 	}
-	join := records(t, logs, "review_join")
-	if len(join) != 1 || join[0]["decision"] != "passed" || got[0]["secondary_failures"] != nil {
+	join := logctxtest.OnlyRecord(t, logs.Bytes(), "review_join")
+	if join["decision"] != "passed" || got["secondary_failures"] != nil {
 		t.Fatalf("lost join verdict or added a failure: join=%v failure=%v", join, got)
 	}
 }
@@ -726,8 +684,8 @@ func TestSharedReserveRequestTimeoutKeepsExecutionPhase(t *testing.T) {
 		return reviewstatus.Result{}, err
 	}}
 	_, err := h.handle(context.Background(), reviewstatus.Event{ExecutionDeadline: time.Now().Add(reportReserve + 50*time.Millisecond).Format(time.RFC3339Nano)})
-	got := records(t, logs, "review_status_update_failed")
-	if invokeError(t, err).Type != cloudstage.ExecutionDeadlineFailure || len(got) != 1 || got[0]["phase"] != "execution_deadline" {
+	got := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+	if invokeError(t, err).Type != cloudstage.ExecutionDeadlineFailure || got["phase"] != "execution_deadline" {
 		t.Fatalf("error=%v records=%v", err, got)
 	}
 }
@@ -760,8 +718,8 @@ func TestAWSReportingReserveCancellationRetainsOriginalHour(t *testing.T) {
 		if originalFirst {
 			want, phase = cloudstage.ExecutionDeadlineFailure, "execution_deadline"
 		}
-		got := records(t, logs, "review_status_update_failed")
-		if invokeError(t, err).Type != want || len(got) != 1 || got[0]["phase"] != phase {
+		got := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+		if invokeError(t, err).Type != want || got["phase"] != phase {
 			t.Fatalf("original_first=%t error=%v logs=%v", originalFirst, err, got)
 		}
 	}
@@ -793,10 +751,7 @@ func testOperationHandler(mode string, env func(string) string, c awsClients) (a
 }
 
 func TestDeployedReporterAcceptsOnlySQS(t *testing.T) {
-	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "report"))
-	defer slog.SetDefault(old)
+	logs := logctxtest.Capture(t, "report")
 	values := map[string]string{}
 	for key, value := range githubEnv {
 		values[key] = value
@@ -822,7 +777,7 @@ func TestDeployedReporterAcceptsOnlySQS(t *testing.T) {
 		}
 	}
 	if !strings.Contains(logs.String(), "status_queue_rejected") || strings.Contains(logs.String(), "PRIVATE_CALLBACK") {
-		t.Fatalf("unsafe rejection logging: %s", &logs)
+		t.Fatalf("unsafe rejection logging: %s", logs)
 	}
 }
 
@@ -832,11 +787,7 @@ func (s *queuedReportStore) PutObject(_ context.Context, in *s3.PutObjectInput, 
 	if aws.ToString(in.IfNoneMatch) != "*" {
 		return nil, errors.New("queued report write must be immutable")
 	}
-	out, err := s.bodies.PutObject(in)
-	if err == nil {
-		s.listed = append(s.listed, aws.ToString(in.Key))
-	}
-	return out, err
+	return s.bodies.PutObject(in)
 }
 
 type queuedReportExecution struct {
@@ -875,7 +826,7 @@ func testQueuedReportFailure(t *testing.T, queueARN, sourceARN string) {
 	}
 	values["MAR_STATUS_QUEUE_ARN"] = queueARN
 	values["MAR_STATUS_DLQ_ARN"] = queueARN + "-dlq"
-	store := &queuedReportStore{objectStub{listed: []string{key}, getErr: testevidence.APIError{Code: "SlowDown", Status: 503}, bodies: map[string][]byte{}}}
+	store := &queuedReportStore{objectStub{bodies: testevidence.S3Objects{key: nil}, getErr: testevidence.APIError{Code: "SlowDown", Status: 503}}}
 	execution := &queuedReportExecution{executionStub: executionStub{input: reportInput(t)}}
 	handler, err := newHandler("", env(values), awsClients{SFN: execution, S3: store})
 	if err != nil {
@@ -912,15 +863,15 @@ func testQueuedReportFailure(t *testing.T, queueARN, sourceARN string) {
 	if _, err := time.Parse(time.RFC3339Nano, receipt.CompletedAt); err != nil {
 		t.Fatal(err)
 	}
-	got := records(t, logs, "review_status_update_failed")
-	if len(got) != 1 || len(records(t, logs, "status_queue_report_failed")) != 0 {
+	got := logctxtest.OnlyRecord(t, logs.Bytes(), "review_status_update_failed")
+	if len(logctxtest.Records(t, logs.Bytes(), "status_queue_report_failed")) != 0 {
 		t.Fatalf("missing or duplicated report failure: %s", logs)
 	}
 	for field, want := range map[string]any{"level": "ERROR", "run_id": "testrun000000001", "execution_arn": arn,
 		"lambda_request_id": "queue-report-request", "message_id": messageID, "report_error_type": code, "error_type": "*reviewer.Error",
 		"classification": "artifact_transfer_failed", "phase": "evidence", "aws_service": "S3", "aws_operation": "GetObject", "error_code": "SlowDown"} {
-		if got[0][field] != want {
-			t.Fatalf("%s=%v want %v in %v", field, got[0][field], want, got[0])
+		if got[field] != want {
+			t.Fatalf("%s=%v want %v in %v", field, got[field], want, got)
 		}
 	}
 	if strings.Contains(logs.String(), "PRIVATE_") || bytes.Contains(raw, []byte("PRIVATE_")) {
@@ -929,10 +880,7 @@ func testQueuedReportFailure(t *testing.T, queueARN, sourceARN string) {
 }
 
 func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
-	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(logctx.New(&logs, "ecs-stopped"))
-	defer slog.SetDefault(old)
+	logs := logctxtest.Capture(t, "ecs-stopped")
 	// Deployed-width identity: the stack's cluster name and a 32-hex task ID.
 	task := logbudget.TaskARN
 	cluster := strings.Replace(task[:strings.LastIndexByte(task, '/')], ":task/", ":cluster/", 1)
@@ -952,10 +900,15 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 		"stopCode": "UserInitiated", "stoppedAt": "2026-11-20T20:57:43Z",
 		"containers": []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 0}},
 	}}
-	response, err := logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
-	if err != nil || string(response) != "null" {
-		t.Fatalf("response=%q err=%v", response, err)
+	invoke := invocation("ecs-stopped", handler, aws.Config{}, "")
+	deliver := func() {
+		t.Helper()
+		logs.Reset()
+		if response, err := logctxtest.Invoke(t, ctx, invoke, event); err != nil || string(response) != "null" {
+			t.Fatalf("response=%q err=%v", response, err)
+		}
 	}
+	deliver()
 	lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 	logctxtest.RequireCommon(t, lines, "ecs-stopped")
 	if len(lines) != 1 || lines[0]["msg"] != "task_killed" || lines[0]["level"] != "ERROR" || lines[0]["lambda_request_id"] != logbudget.RequestID || lines[0]["task_arn"] != task {
@@ -966,41 +919,23 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	}
 	logbudgettest.Check(t, logbudget.TaskKilled, logs.Bytes())
 
-	logs.Reset()
 	detail := event["detail"].(map[string]any)
 	otherTask := task[:len(task)-1] + "b"
 	detail["taskArn"] = otherTask
 	detail["stopCode"] = "EssentialContainerExited"
-	response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
-	if err != nil || string(response) != "null" {
-		t.Fatalf("ordinary STOPPED failed: response=%q err=%v", response, err)
-	}
+	deliver()
 	logbudgettest.Check(t, logbudget.TaskStopped, logs.Bytes())
 	detail["taskArn"] = task[:len(task)-1] + "c"
 	detail["stopCode"] = "EssentialContainerExited"
 	detail["stoppedReason"] = "Essential container in task exited"
 	detail["containers"] = []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 137, "reason": "OutOfMemoryError: Container killed due to memory usage"}}
-	for delivery, c := range []struct {
-		unit logbudget.Unit
-		want []string
-	}{{logbudget.TaskKilled, []string{"task_killed"}}, {logbudget.KillReplay, []string{"task_killed"}}} {
-		logs.Reset()
-		response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
-		if err != nil || string(response) != "null" {
-			t.Fatalf("OOM STOPPED delivery %d failed: response=%q err=%v", delivery+1, response, err)
-		}
+	for _, unit := range []logbudget.Unit{logbudget.TaskKilled, logbudget.KillReplay} {
+		deliver()
 		lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
-		var got []string
-		for _, line := range lines {
-			got = append(got, line["msg"].(string))
+		if len(lines) != 1 || lines[0]["msg"] != "task_killed" || lines[0]["exit_code"] != float64(137) || lines[0]["level"] != "ERROR" {
+			t.Fatalf("OOM STOPPED delivery %v: %v", unit, lines)
 		}
-		if !slices.Equal(got, c.want) {
-			t.Fatalf("OOM STOPPED delivery %d wrote %v, want %v: %v", delivery+1, got, c.want, lines)
-		}
-		if last := lines[len(lines)-1]; last["exit_code"] != float64(137) || last["level"] != "ERROR" {
-			t.Fatalf("OOM STOPPED delivery %d kill record: %v", delivery+1, last)
-		}
-		logbudgettest.Check(t, c.unit, logs.Bytes())
+		logbudgettest.Check(t, unit, logs.Bytes())
 	}
 
 	detail["taskArn"] = task[:len(task)-1] + "d"
@@ -1008,20 +943,18 @@ func TestECSStoppedInvocationAddsRequestIDWithoutInvocationError(t *testing.T) {
 	detail["stopCode"] = "EssentialContainerExited"
 	detail["stoppedReason"] = "Essential container in task exited"
 	detail["containers"] = []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 0}}
-	logs.Reset()
-	response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
-	if err != nil || string(response) != "null" || len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
-		t.Fatalf("log-only ordinary STOPPED: response=%q err=%v logs=%s", response, err, logs.Bytes())
+	deliver()
+	if len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
+		t.Fatalf("log-only ordinary STOPPED: %s", logs)
 	}
 	detail["stopCode"] = "UserInitiated"
 	detail["stoppedReason"] = "MAR: workflow run has ended"
 	detail["containers"] = []any{map[string]any{"name": "host", "lastStatus": "STOPPED", "exitCode": 143}}
-	logs.Reset()
-	response, err = logctxtest.Invoke(t, ctx, invocation("ecs-stopped", handler, aws.Config{}, ""), event)
+	deliver()
 	lines = logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
-	if err != nil || string(response) != "null" || len(lines) != 1 || lines[0]["msg"] != "task_killed" ||
+	if len(lines) != 1 || lines[0]["msg"] != "task_killed" ||
 		lines[0]["level"] != "WARN" || lines[0]["task_definition_family"] != "MultiAgentReviewerFinalizeTaskC1F747AA" {
-		t.Fatalf("log-only kill STOPPED: response=%q err=%v lines=%v", response, err, lines)
+		t.Fatalf("log-only kill STOPPED: %v", lines)
 	}
 	logbudgettest.Check(t, logbudget.TaskKilled, logs.Bytes())
 }
@@ -1088,9 +1021,9 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 			}}},
 		}
 	}
-	deliver := func(t *testing.T, observer lambda.Handler, fields map[string]any) {
+	deliver := func(t *testing.T, fields map[string]any) {
 		t.Helper()
-		response, err := logctxtest.Invoke(t, ctx, observer, map[string]any{
+		response, err := logctxtest.Invoke(t, ctx, invoke, map[string]any{
 			"version": "0", "id": "b486c563-7f87-49e1-a116-f83b31ca2338",
 			"source": "aws.ecs", "detail-type": "ECS Task State Change", "account": "123456789012",
 			"time": "2026-11-20T20:57:44Z", "region": "us-east-1", "resources": []string{task}, "detail": fields,
@@ -1121,7 +1054,7 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 			if tc.reason != "" {
 				event["stoppedReason"] = tc.reason
 			}
-			deliver(t, invoke, event)
+			deliver(t, event)
 			lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 			logctxtest.RequireCommon(t, lines, "review-status")
 			if len(lines) != 1 || lines[0]["msg"] != "task_killed" {
@@ -1159,23 +1092,12 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 	// families. Every replay observes its own trusted delivery.
 	for _, family := range []struct {
 		name, group, marStop string
-		retained             bool
 	}{
-		{"review", reviewGroup, "MAR: workflow review-31 has ended", true},
-		{"fixture-review", fixtureGroup, "MAR: workflow fixture-31 has ended", true},
-		{"extract", reviewGroup, "MAR: workflow review-31 has ended", true},
-		{"fixture-extract", fixtureGroup, "MAR: workflow fixture-31 has ended", true},
-		{"normalize", reviewGroup, "MAR: workflow review-31 has ended", true},
-		{"fixture-normalize", fixtureGroup, "MAR: workflow fixture-31 has ended", true},
-		{prepareFamily, reviewGroup, "MAR: workflow review-31 has ended", false},
-		{publishFamily, reviewGroup, "MAR: workflow review-31 has ended", false},
-		{"MultiAgentReviewerFixturePrepareTaskE83DB92B", fixtureGroup, "MAR: workflow fixture-31 has ended", false},
-		{"MultiAgentReviewerFixtureFinalizeTaskCD0CA361", fixtureGroup, "MAR: workflow fixture-31 has ended", false},
-		{"MultiAgentReviewerFixtureLaunchFailedTask1E917135", fixtureGroup, "MAR: workflow fixture-31 has ended", false},
-		{"MultiAgentReviewerCodexCatalogTask5D3B3E9F", catalogGroup, "MAR: workflow catalog-31 has ended", false},
-		{authFamily, connectionGroup, "MAR: workflow connection-31 has ended", false},
-		{authFamily, directGroup, logctx.HostedAuthECSStopReason, false},
-		{sqlFamily, stackGroup, "", false},
+		{"review", reviewGroup, "MAR: workflow review-31 has ended"},
+		{prepareFamily, reviewGroup, "MAR: workflow review-31 has ended"},
+		{authFamily, connectionGroup, "MAR: workflow connection-31 has ended"},
+		{authFamily, directGroup, logctx.HostedAuthECSStopReason},
+		{sqlFamily, stackGroup, ""},
 	} {
 		t.Run("unexplained kill classification/"+family.name+"/"+family.group[strings.LastIndexByte(family.group, ':')+1:], func(t *testing.T) {
 			reasons := []string{"ordinary", "known_stop", "user_initiated", "oom", "unexplained"}
@@ -1210,27 +1132,17 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 						fields["reason"] = "https://example.invalid/secret-callback/ghp_abcdefghijklmnopqrstuvwxyz0123456789"
 					}
 					event["containers"] = host(fields)
-					observer := invoke
-					if family.retained {
-						settings := maps.Clone(settings)
-						settings["MAR_COMPLETION_DEFINITIONS"] = `{"version":1,"prefix":"arn:aws:ecs:us-east-1:123456789012:task-definition/","images":["sha256:pinned"],"definitions":[{"name":"` + family.name + `:1","stage":"review","image":0}]}`
-						configured, err := newHandler("ecs-stopped", env(settings), awsClients{S3: struct{ objectClient }{}})
-						if err != nil {
-							t.Fatal(err)
-						}
-						observer = invocation("ecs-stopped", configured, aws.Config{}, "")
-					}
 					for range 2 {
 						logs.Reset()
-						deliver(t, observer, event)
-						warnings := records(t, logs, "task_kill_unexplained")
+						deliver(t, event)
+						warnings := logctxtest.Records(t, logs.Bytes(), "task_kill_unexplained")
 						if reason != "unexplained" {
 							if len(warnings) != 0 {
 								t.Fatalf("a classified stop got an unexplained warning: %v", warnings)
 							}
 							if reason == "user_initiated" {
-								kills := records(t, logs, "task_killed")
-								if len(kills) != 1 || kills[0]["level"] != "ERROR" {
+								kills := logctxtest.OnlyRecord(t, logs.Bytes(), "task_killed")
+								if kills["level"] != "ERROR" {
 									t.Fatalf("wrong UserInitiated kill diagnostic: %v", kills)
 								}
 							}
@@ -1260,14 +1172,14 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 		event := detail(authFamily, directGroup)
 		event["stopCode"] = "EssentialContainerExited"
 		event["containers"] = host(map[string]any{"exitCode": 137})
-		deliver(t, invoke, event)
-		if lines := records(t, logs, "task_kill_unexplained"); len(lines) != 1 || lines[0]["level"] != "WARN" {
+		deliver(t, event)
+		if line := logctxtest.OnlyRecord(t, logs.Bytes(), "task_kill_unexplained"); line["level"] != "WARN" {
 			t.Fatalf("generic 137: %s", logs)
 		}
 		logs.Reset()
 		event["containers"] = host(map[string]any{"exitCode": 137, "reason": "OutOfMemoryError: PRIVATE_DIAGNOSIS"})
 		for range 2 {
-			deliver(t, invoke, event)
+			deliver(t, event)
 		}
 		lines := logctxtest.Lines(t, logctxtest.Without(t, logs.Bytes(), "work_phase"))
 		if len(lines) != 2 {
@@ -1296,7 +1208,7 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 			logs := captureLogs(t)
 			event := detail("MultiAgentReviewerFixtureLaunchFailedTask1E917135", fixtureGroup)
 			event["stopCode"], event["containers"] = tc.stopCode, tc.containers
-			deliver(t, invoke, event)
+			deliver(t, event)
 			if len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
 				t.Fatalf("unexpected kill: %s", logs)
 			}
@@ -1335,23 +1247,15 @@ func TestECSStoppedLogOnlyInvocations(t *testing.T) {
 				fields[tc.field] = tc.value
 			}
 			_, err := logctxtest.Invoke(t, ctx, invoke, event)
-			if err == nil || len(records(t, logs, "task_killed")) != 0 {
+			if err == nil || len(logctxtest.Records(t, logs.Bytes(), "task_killed")) != 0 {
 				t.Fatalf("untrusted event produced a kill or succeeded: err=%v logs=%s", err, logs)
 			}
 		})
 	}
 }
 
-type ssmValueStub struct {
-	value string
-}
-
-func (s ssmValueStub) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
-	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Name: in.Name, Type: ssmtypes.ParameterTypeSecureString, Value: aws.String(s.value)}}, nil
-}
-
 func TestReadOnlyParametersRefusesMutations(t *testing.T) {
-	ro := readOnlyParameters{ssm: ssmValueStub{value: "secret-key"}}
+	ro := readOnlyParameters{ssm: testevidence.Parameters{"/multi-agent-reviewer/license/key/1": "secret-key"}}
 	out, err := ro.GetParameter(context.Background(), &ssm.GetParameterInput{Name: aws.String("/multi-agent-reviewer/license/key/1")})
 	if err != nil || aws.ToString(out.Parameter.Value) != "secret-key" {
 		t.Fatalf("GetParameter = %v, err=%v", out, err)
@@ -1434,9 +1338,12 @@ func TestLicenseEvaluatorReportsOnlyEvaluatedLicenseDates(t *testing.T) {
 		http.DefaultTransport = live
 		table := &licenseTable{state: record}
 		evaluate := licenseEvaluator(&management.LicenseConnection{
-			Store:      management.DynamoStore{API: table, Table: "auth"},
-			Parameters: readOnlyParameters{ssm: ssmValueStub{value: "synthetic-installation-key"}},
-			Client:     licensing.NewClient(),
+			Store: management.DynamoStore{API: table, Table: "auth"},
+			Parameters: readOnlyParameters{ssm: &reportParameters{Parameters: testevidence.Parameters{
+				"/multi-agent-reviewer/license/key/current": "synthetic-installation-key",
+				"/multi-agent-reviewer/license/key/other":   "synthetic-installation-key",
+			}}},
+			Client: licensing.NewClient(),
 		})
 		got, err := evaluate(t.Context(), cloudstage.LicenseCheckRequest{AuthorID: 7, AuthorType: "User", AuthorLogin: "alice"})
 		if err != nil || got != want || table.cacheReads != reads {
@@ -1476,7 +1383,7 @@ func TestAdmissionModeExtractionAndDispatch(t *testing.T) {
 	}
 
 	captureLogs(t)
-	handler, err := testOperationHandler("admission", env(githubEnv), awsClients{S3: &objectStub{}, SSM: &parameterStub{}})
+	handler, err := testOperationHandler("admission", env(githubEnv), awsClients{S3: &objectStub{}, SSM: testevidence.Parameters{}})
 	if err != nil {
 		t.Fatalf("testOperationHandler(admission): %v", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestSettingsBoundProviderSelection(t *testing.T) {
@@ -114,16 +115,16 @@ func TestHostedConfigurationRejectionsAreAuthored(t *testing.T) {
 		`not json`: "hosted operational configuration is invalid",
 		`{"lifecycleTable":"mar-lifecycle","stateMachineArn":"arn:live","bucket":"mar-dev-bucket","githubAppId":"x"}`: "hosted operational configuration is invalid",
 	} {
-		api := &fakeSSM{}
+		var api ParameterReader = unavailableParameter{}
 		if value != "" {
-			api.val = &value
+			api = testevidence.Parameters{OutputsParameter: value}
 		}
 		_, err := LoadOutputs(context.Background(), api)
 		if got := reviewer.FailureMessage(err); got != want {
 			t.Errorf("LoadOutputs(%q) FailureMessage = %q, want %q", value, got, want)
 		}
 	}
-	if _, err := LoadOutputs(context.Background(), &fakeSSM{val: &valid}); err != nil {
+	if _, err := LoadOutputs(context.Background(), testevidence.Parameters{OutputsParameter: valid}); err != nil {
 		t.Fatal(err)
 	}
 }
