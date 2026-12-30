@@ -216,7 +216,7 @@ func TestHistoryConflictReasonReachesPublicationSummary(t *testing.T) {
 	}
 	fx.run.RunID, fx.provider.RunID, fx.norm.RunID = fx.runID, fx.runID, fx.runID
 	fx.normalization.RunID, fx.warnings.RunID = fx.runID, fx.runID
-	fx.store.objects = map[string][]byte{}
+	fx.store.Objects = map[string][]byte{}
 	fx.provider.Outcome, fx.provider.Classification, fx.provider.NativeOutput = "failed", "native_failed", nil
 	fx.putAll()
 	deps := Deps{Store: fx.store, DB: db, Publisher: &FakePublisher{}}

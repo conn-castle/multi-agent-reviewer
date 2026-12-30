@@ -14,8 +14,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 type unreliableS3 struct {
@@ -27,7 +27,7 @@ type unreliableS3 struct {
 func (c *unreliableS3) PutObject(ctx context.Context, in *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	c.putsAttempted++
 	if c.mode == "denied" {
-		return nil, diagnosticAPIError{code: "AccessDenied", status: 403, request: "denied"}
+		return nil, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "denied"}
 	}
 	if c.putsAttempted == 1 || c.mode == "exhausted" {
 		switch c.mode {
@@ -40,19 +40,19 @@ func (c *unreliableS3) PutObject(ctx context.Context, in *s3.PutObjectInput, opt
 		}
 		// Consume part of the stream before failure to exercise rewind.
 		_, _ = io.CopyN(io.Discard, in.Body, 2)
-		return nil, diagnosticAPIError{code: "ServiceUnavailable", status: 503, request: "upload-123"}
+		return nil, testevidence.APIError{Code: "ServiceUnavailable", Status: 503, RequestID: "upload-123"}
 	}
 	return c.memoryS3.PutObject(ctx, in, opts...)
 }
 func (c *unreliableS3) GetObject(ctx context.Context, in *s3.GetObjectInput, opts ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
 	c.gets++
 	if c.mode == "read-denied" {
-		return nil, diagnosticAPIError{code: "AccessDenied", status: 403, request: "read-123"}
+		return nil, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "read-123"}
 	}
 	// A prefix-conditioned s3:ListBucket grant makes S3 answer a read of an
 	// absent key with 403 instead of 404.
 	if _, exists := c.objects[aws.ToString(in.Key)]; !exists && c.mode == "conditioned-transient" {
-		return nil, diagnosticAPIError{code: "AccessDenied", status: 403, request: "read-absent"}
+		return nil, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "read-absent"}
 	}
 	out, err := c.memoryS3.GetObject(ctx, in, opts...)
 	if err == nil && (c.mode == "broken-download" && c.gets == 1 || c.mode == "broken-always") {
@@ -88,7 +88,7 @@ func TestVerifiedUploadRecovery(t *testing.T) {
 			c := &unreliableS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, mode: tc.mode}
 			if tc.mode == "read-denied" {
 				// A denied read and a denied exact-key probe never prove absence.
-				c.listErr = diagnosticAPIError{code: "AccessDenied", status: 403, request: "list-denied"}
+				c.listErr = testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "list-denied"}
 			}
 			body := []byte("abcdef")
 			size, sum := HashBytes(body)
@@ -194,11 +194,11 @@ func (c *expiringPutS3) PutObject(context.Context, *s3.PutObjectInput, ...func(*
 func TestUploadEndingWithCallerBudgetKeepsServiceDiagnosis(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		err      diagnosticAPIError
+		err      testevidence.APIError
 		deadline bool
 	}{
-		{"transient failure unrecovered for lack of time", diagnosticAPIError{code: "ServiceUnavailable", status: 503, request: "upload-503"}, true},
-		{"permanent denial is not relabeled", diagnosticAPIError{code: "AccessDenied", status: 403, request: "upload-403"}, false},
+		{"transient failure unrecovered for lack of time", testevidence.APIError{Code: "ServiceUnavailable", Status: 503, RequestID: "upload-503"}, true},
+		{"permanent denial is not relabeled", testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "upload-403"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			marker := errors.New("caller budget")
@@ -207,7 +207,7 @@ func TestUploadEndingWithCallerBudgetKeepsServiceDiagnosis(t *testing.T) {
 			c := &expiringPutS3{memoryS3: &memoryS3{t: t, objects: map[string][]byte{}}, expire: func() { cancel(marker) }, err: tc.err}
 			size, sum := HashBytes([]byte("a"))
 			err := PutVerified(ctx, &S3{Client: c}, "mar-test", "runs/abcdefghijklmnop/prepare/result.json.gz", strings.NewReader("a"), size, sum, "application/json")
-			if d, ok := ServiceDetails(err); !ok || d.RequestID != tc.err.request || d.HTTPStatus != tc.err.status {
+			if d, ok := ServiceDetails(err); !ok || d.RequestID != tc.err.RequestID || d.HTTPStatus != tc.err.Status {
 				t.Fatalf("service diagnosis lost: %+v %v", d, err)
 			}
 			if errors.Is(err, context.Canceled) != tc.deadline || errors.Is(err, marker) != tc.deadline {

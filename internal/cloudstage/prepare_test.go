@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
@@ -46,7 +47,7 @@ func TestPrepareFailureNamesPhaseAndAuthoredReason(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	records := captureStageLogs(t)
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	out, err := Prepare(context.Background(), []byte(storedPrepareRequest), Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) { return "token", nil }})
 	if err == nil || out.Status != "prepare_failed" || out.Phase != "load_execution_input" || out.Message != "stored execution input could not be verified" {
 		t.Fatalf("outcome=%+v err=%v", out, err)
@@ -67,10 +68,10 @@ func TestPrepareNamesTheBoundThatEndedWork(t *testing.T) {
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	records := captureStageLogs(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	// The task runtime stops the container (SIGTERM) while GitHub
 	// credentials are being minted.
-	_, err := Prepare(ctx, storeAdmission(t, store.objects, nil), Host{Store: store, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) {
+	_, err := Prepare(ctx, storeAdmission(t, store.Objects, nil), Host{Store: store, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) {
 		cancel()
 		return "", ctx.Err()
 	}})
@@ -87,9 +88,9 @@ func TestPrepareKeepsFailedPhaseForClassifiedErrorWithoutOne(t *testing.T) {
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 	records := captureStageLogs(t)
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	minted := &reviewer.Error{Classification: reviewer.AuthenticationRequired, Message: "GitHub App credentials were rejected"}
-	out, err := Prepare(context.Background(), storeAdmission(t, store.objects, nil), Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) { return "", minted }})
+	out, err := Prepare(context.Background(), storeAdmission(t, store.Objects, nil), Host{Store: store, Mint: func(context.Context, string, string, bool) (string, error) { return "", minted }})
 	if err == nil || out.Phase != "acquire_github_credentials" || out.Message != minted.Message {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
@@ -221,13 +222,13 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 	}
 	_, snapshotSHA := artifacts.HashBytes([]byte("checkout"))
 	want := []string{"runs/abcdefghijklmnop/admission.json", "runs/abcdefghijklmnop/prepare/result.json.gz", "snapshots/abcdefghijklmnop/" + snapshotSHA + ".tar.gz"}
-	if got := slices.Sorted(maps.Keys(store.objects)); !slices.Equal(got, want) {
+	if got := slices.Sorted(maps.Keys(store.Objects)); !slices.Equal(got, want) {
 		t.Fatalf("stored keys=%v, want %v", got, want)
 	}
 	if !slices.Equal(store.writes, []string{want[0], want[2], want[1]}) {
 		t.Fatalf("write order=%v", store.writes)
 	}
-	result := bytes.Clone(store.objects[want[1]])
+	result := bytes.Clone(store.Objects[want[1]])
 	_, measurements, err := stage.DecodePrepareResult(result, req.RunID)
 	if err != nil {
 		t.Fatal(err)
@@ -265,10 +266,10 @@ func TestPrepareSucceedsThroughSnapshotUpload(t *testing.T) {
 	}}
 	writes := len(store.writes)
 	out, err = Prepare(t.Context(), raw, host)
-	if err != nil || out.Status != StatusRecorded || len(store.writes) != writes || !bytes.Equal(result, store.objects[want[1]]) {
+	if err != nil || out.Status != StatusRecorded || len(store.writes) != writes || !bytes.Equal(result, store.Objects[want[1]]) {
 		t.Fatalf("replay changed result: %+v, %v, writes=%v", out, err, store.writes)
 	}
-	store.objects[want[2]] = []byte("corrupt")
+	store.Objects[want[2]] = []byte("corrupt")
 	if out, err = Prepare(t.Context(), raw, host); err == nil || out.Phase != "verify_preparation_replay" || len(store.writes) != writes {
 		t.Fatalf("replay did not verify checkout: %+v %v", out, err)
 	}
@@ -294,9 +295,9 @@ func TestPrepareRebuildsAfterInterruptedResultPut(t *testing.T) {
 			interrupted := errors.New("interrupted before result PUT")
 			store.failResult = interrupted
 			out, err := Prepare(t.Context(), raw, Host{Store: store, Mint: mintedToken, Prepare: stubSnapshot})
-			if !errors.Is(err, interrupted) || out.Phase != "commit_result" || store.objects[commitKey] != nil ||
-				string(store.objects[firstKey]) != "checkout" || len(store.objects) != 2 {
-				t.Fatalf("first attempt: outcome=%+v err=%v keys=%v", out, err, slices.Sorted(maps.Keys(store.objects)))
+			if !errors.Is(err, interrupted) || out.Phase != "commit_result" || store.Objects[commitKey] != nil ||
+				string(store.Objects[firstKey]) != "checkout" || len(store.Objects) != 2 {
+				t.Fatalf("first attempt: outcome=%+v err=%v keys=%v", out, err, slices.Sorted(maps.Keys(store.Objects)))
 			}
 			if log := onlyRecord(t, logs(), "stage_failure"); log["phase"] != "commit_result" {
 				t.Fatalf("stage failure log: %v", log)
@@ -321,7 +322,7 @@ func TestPrepareRebuildsAfterInterruptedResultPut(t *testing.T) {
 			}
 			_, retrySHA := artifacts.HashBytes([]byte(retry))
 			pin, ok := artifactByName(run.Manifest.Artifacts, "checkout.tar.gz")
-			if !ok || pin.SHA256 != retrySHA || string(store.objects[firstKey]) != "checkout" {
+			if !ok || pin.SHA256 != retrySHA || string(store.Objects[firstKey]) != "checkout" {
 				t.Fatalf("retry committed the wrong archive: %+v", pin)
 			}
 			if err := run.VerifyArtifacts(t.Context(), store, req.Bucket); err != nil {
@@ -331,8 +332,8 @@ func TestPrepareRebuildsAfterInterruptedResultPut(t *testing.T) {
 			if retrySHA != firstSHA {
 				wantObjects++
 			}
-			if len(store.objects) != wantObjects {
-				t.Fatalf("keys=%v, expected %d objects", slices.Sorted(maps.Keys(store.objects)), wantObjects)
+			if len(store.Objects) != wantObjects {
+				t.Fatalf("keys=%v, expected %d objects", slices.Sorted(maps.Keys(store.Objects)), wantObjects)
 			}
 		})
 	}
@@ -388,7 +389,7 @@ func TestPrepareReportsSpecificFailures(t *testing.T) {
 			records := captureStageLogs(t)
 			objects := map[string][]byte{}
 			raw := storeAdmission(t, objects, tc.tamper)
-			var store artifacts.Store = &integrityStore{admissionStore{memStore: memStore{objects: objects}}}
+			var store artifacts.Store = &integrityStore{admissionStore{memStore: memStore{Store: artifactstest.Store{Objects: objects}}}}
 			if tc.store != nil {
 				store = tc.store(objects)
 			}
@@ -439,8 +440,8 @@ func TestPrepareStageDeadlineIsNamed(t *testing.T) {
 	prepareDeadline = 100 * time.Millisecond
 	t.Cleanup(func() { prepareDeadline = previous })
 	records := captureStageLogs(t)
-	store := &memStore{objects: map[string][]byte{}}
-	raw := storeAdmission(t, store.objects, nil)
+	store := newMemStore()
+	raw := storeAdmission(t, store.Objects, nil)
 	out, err := Prepare(context.Background(), raw, Host{Store: store, Prepare: stubSnapshot, Mint: func(ctx context.Context, _, _ string, _ bool) (string, error) {
 		<-ctx.Done()
 		return "", ctx.Err()
@@ -476,7 +477,7 @@ func TestPreparationRetainsReviewRangeWithoutSummary(t *testing.T) {
 			admitted := reviewprogress.Admission{RunID: req.RunID, Ordinal: 2, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40),
 				Checkpoint: &reviewprogress.Checkpoint{Ordinal: 1, Head: strings.Repeat("c", 40), Base: strings.Repeat("b", 40)}}
 			raw := putAdmission(t, req, AdmissionHandoff{Schema: AdmissionSchema, InputSHA256: admissionInputHash(req), RepositoryID: 42, Admission: admitted}, objects, nil)
-			store := preparationMarkerStore{&admissionStore{memStore: memStore{objects: objects}}, func() {
+			store := preparationMarkerStore{&admissionStore{memStore: memStore{Store: artifactstest.Store{Objects: objects}}}, func() {
 				for _, line := range records() {
 					if line["msg"] == "preparation_completion" {
 						t.Fatalf("completion preceded marker write: %v", line)
@@ -529,7 +530,7 @@ func TestPreparationRetainsReviewRangeWithoutSummary(t *testing.T) {
 
 func TestPrepareReplaysCommittedRunWithSettings(t *testing.T) {
 	usePrepareWorkRoot(t)
-	memory := &memStore{objects: map[string][]byte{}}
+	memory := newMemStore()
 	store := &probingStore{memStore: memory}
 	document := reviewsettings.Empty()
 	snapshot, err := document.Resolve(1)
@@ -539,7 +540,7 @@ func TestPrepareReplaysCommittedRunWithSettings(t *testing.T) {
 	snapshot.Settings.Instances = snapshot.Settings.ReviewerInstances()
 	req := PrepareRequest{RunID: "abcdefghijklmnop", Repository: "acme/widget", PullNumber: 1, Bucket: "mar-dev-bucket", ConsolidationAttemptID: "aggregatenorm000", Providers: []ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}}, Settings: &snapshot}
 	handoff := AdmissionHandoff{Schema: AdmissionSchema, InputSHA256: admissionInputHash(req), RepositoryID: 1, Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40)}}
-	raw := putAdmission(t, req, handoff, memory.objects, nil)
+	raw := putAdmission(t, req, handoff, memory.Objects, nil)
 	prepareHost := Host{Store: store, Mint: mintedToken, Prepare: func(ctx context.Context, r prepare.Request, deps prepare.Deps) (prepare.Result, error) {
 		p, err := stubSnapshot(ctx, r, deps)
 		if err != nil {
@@ -569,8 +570,8 @@ func TestPrepareReplaysCommittedRunWithSettings(t *testing.T) {
 func TestPreparationBudgetDoesNotImpersonateOriginalHour(t *testing.T) {
 	for _, kind := range []string{"hour_expired", "stage_expired", "hour_active", "stage_active"} {
 		t.Run(kind, func(t *testing.T) {
-			store := &memStore{objects: map[string][]byte{}}
-			raw := storeAdmission(t, store.objects, nil)
+			store := newMemStore()
+			raw := storeAdmission(t, store.Objects, nil)
 			end, hour, stageEnd := time.Now().Add(-time.Second), time.Now().Add(time.Hour), time.Now().Add(time.Hour)
 			if strings.HasSuffix(kind, "active") {
 				end = time.Now().Add(30 * time.Millisecond)
@@ -602,8 +603,8 @@ func TestPrepareCommandRetainsCancellationAndHourCause(t *testing.T) {
 	for _, kind := range []string{"cancel", "stage", "hour"} {
 		t.Run(kind, func(t *testing.T) {
 			usePrepareWorkRoot(t)
-			store := &memStore{objects: map[string][]byte{}}
-			raw := storeAdmission(t, store.objects, nil)
+			store := newMemStore()
+			raw := storeAdmission(t, store.Objects, nil)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var timerCancel context.CancelFunc
@@ -647,8 +648,8 @@ func TestPrepareCommandRetainsCancellationAndHourCause(t *testing.T) {
 
 func TestPreparePermissionBeforeCleanupCannotBecomeHourTimeout(t *testing.T) {
 	usePrepareWorkRoot(t)
-	store := &memStore{objects: map[string][]byte{}}
-	raw := storeAdmission(t, store.objects, nil)
+	store := newMemStore()
+	raw := storeAdmission(t, store.Objects, nil)
 	ctx, cancel := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, ErrExecutionDeadline)
 	defer cancel()
 	permission := &os.PathError{Op: "open", Path: "prepare config", Err: syscall.EACCES}
@@ -703,13 +704,13 @@ func TestPrepareRecordsPullRequestFacts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			usePrepareWorkRoot(t)
 			records := captureStageLogs(t)
-			store := &admissionStore{memStore: memStore{objects: map[string][]byte{}}}
+			store := &admissionStore{memStore: memStore{Store: artifactstest.Store{Objects: map[string][]byte{}}}}
 			req := admissionRequest()
 			raw := putAdmission(t, req, AdmissionHandoff{Schema: AdmissionSchema, InputSHA256: admissionInputHash(req), RepositoryID: 42,
-				Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: head, Base: base}}, store.objects, nil)
+				Admission: reviewprogress.Admission{RunID: req.RunID, Ordinal: 1, Head: head, Base: base}}, store.Objects, nil)
 			key := artifacts.RunPrefix(req.RunID) + "/" + artifacts.PrepareDescriptionPath
 			if tc.fail {
-				store.objects[key] = []byte("another observation")
+				store.Objects[key] = []byte("another observation")
 			}
 			pull := map[string]any{"head": map[string]any{"sha": head}, "base": map[string]any{"sha": base}}
 			maps.Copy(pull, tc.facts)
@@ -737,7 +738,7 @@ func TestPrepareRecordsPullRequestFacts(t *testing.T) {
 				}
 				return
 			}
-			body, stored := store.objects[key]
+			body, stored := store.Objects[key]
 			if stored != tc.saved {
 				t.Fatalf("description stored=%t: %s", stored, body)
 			}
@@ -748,7 +749,7 @@ func TestPrepareRecordsPullRequestFacts(t *testing.T) {
 			if err != nil || d.AuthorLogin == nil || *d.AuthorLogin != "octocat" || d.Unavailable["title"] != "withheld" || bytes.Contains(body, []byte(credential)) {
 				t.Fatalf("description=%s err=%v", body, err)
 			}
-			loaded, _, err := stage.DecodePrepareResult(store.objects[artifacts.RunPrefix(req.RunID)+"/"+artifacts.PrepareResultPath], req.RunID)
+			loaded, _, err := stage.DecodePrepareResult(store.Objects[artifacts.RunPrefix(req.RunID)+"/"+artifacts.PrepareResultPath], req.RunID)
 			size, sum := artifacts.HashBytes(loaded.Raw)
 			if err != nil || d.RunManifest != (manifests.ObjectIdentity{Path: "run-manifest.json", SizeBytes: size, SHA256: sum}) {
 				t.Fatalf("description names manifest %+v, stored %d %s (%v)", d.RunManifest, size, sum, err)

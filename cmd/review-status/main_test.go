@@ -45,6 +45,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewstatus"
 	"github.com/conn-castle/multi-agent-reviewer/internal/statusqueue"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 const testBucket = "test-artifacts"
@@ -311,7 +312,7 @@ func TestReportHandlerDoesNotReplayApplicationFailures(t *testing.T) {
 type objectStub struct {
 	listed  []string
 	listErr error
-	bodies  map[string][]byte
+	bodies  testevidence.S3Objects
 	getErr  error
 	gets    int
 	lists   int
@@ -332,7 +333,7 @@ func (s *objectStub) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...fu
 	if s.getErr != nil {
 		return nil, s.getErr
 	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(s.bodies[aws.ToString(in.Key)]))}, nil
+	return s.bodies.GetObject(in)
 }
 func (s *objectStub) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
 	s.lists++
@@ -351,24 +352,13 @@ func (s *objectStub) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input,
 	return out, nil
 }
 
-type apiError struct {
-	code   string
-	status int
-}
-
-func (e apiError) Error() string                 { return "PRIVATE_SDK_TEXT" }
-func (e apiError) ErrorCode() string             { return e.code }
-func (e apiError) ErrorMessage() string          { return "PRIVATE_SDK_TEXT" }
-func (e apiError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
-func (e apiError) HTTPStatusCode() int           { return e.status }
-
 // Under the prefix-conditioned ListBucket grant an absent key's GetObject is
 // 403, so only the exact-key listing may report absence.
 func TestStatusReaderProvesAbsenceByExactListing(t *testing.T) {
 	const key = "runs/testrun000000001/admission.json"
 	captureLogs(t)
 	t.Run("absent", func(t *testing.T) {
-		stub := &objectStub{listed: []string{key + ".bak"}, getErr: apiError{"AccessDenied", 403}}
+		stub := &objectStub{listed: []string{key + ".bak"}, getErr: testevidence.APIError{Code: "AccessDenied", Status: 403}}
 		body, err := statusReader(stub, testBucket)(context.Background(), key)
 		if body != nil || err != nil || stub.gets != 0 {
 			t.Fatalf("absent key: body=%q err=%v gets=%d", body, err, stub.gets)
@@ -382,7 +372,7 @@ func TestStatusReaderProvesAbsenceByExactListing(t *testing.T) {
 		}
 	})
 	t.Run("denied listing is a failure", func(t *testing.T) {
-		stub := &objectStub{listErr: apiError{"AccessDenied", 403}}
+		stub := &objectStub{listErr: testevidence.APIError{Code: "AccessDenied", Status: 403}}
 		body, err := statusReader(stub, testBucket)(context.Background(), key)
 		d, ok := artifacts.ServiceDetails(err)
 		if body != nil || !ok || d.Operation != "ListObjectsV2" || d.Code != "AccessDenied" || d.HTTPStatus != 403 || stub.gets != 0 {
@@ -390,7 +380,7 @@ func TestStatusReaderProvesAbsenceByExactListing(t *testing.T) {
 		}
 	})
 	t.Run("listed object read failure is a failure", func(t *testing.T) {
-		stub := &objectStub{listed: []string{key}, getErr: apiError{"NoSuchKey", 404}}
+		stub := &objectStub{listed: []string{key}, getErr: testevidence.APIError{Code: "NoSuchKey", Status: 404}}
 		_, err := statusReader(stub, testBucket)(context.Background(), key)
 		if d, ok := artifacts.ServiceDetails(err); !ok || d.Operation != "GetObject" || strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") {
 			t.Fatalf("read failure: %v", err)
@@ -423,7 +413,7 @@ func invokeError(t *testing.T, err error) messages.InvokeResponse_Error {
 // workflow retains, so it names a stable class and never raw error text.
 func TestFinalReportFailureIsAStableLambdaError(t *testing.T) {
 	event := reviewstatus.Event{ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:other:run"}
-	objects := &objectStub{getErr: &apiError{code: "NoSuchKey", status: 404}}
+	objects := &objectStub{getErr: &testevidence.APIError{Code: "NoSuchKey", Status: 404}}
 	for _, tc := range []struct {
 		name, typ, message string
 		report             func(context.Context, reviewstatus.Event) (reviewstatus.Result, error)
@@ -511,7 +501,7 @@ func TestReportFailureLogCarriesScreenedGitHubFields(t *testing.T) {
 func TestReportServiceFailuresAreFinal(t *testing.T) {
 	const key = "runs/testrun000000001/admission.json"
 	logs := captureLogs(t)
-	stub := &objectStub{listed: []string{key}, getErr: apiError{"SlowDown", 503}}
+	stub := &objectStub{listed: []string{key}, getErr: testevidence.APIError{Code: "SlowDown", Status: 503}}
 	event := reviewstatus.Event{ExecutionARN: githubEnv["MAR_EXECUTION_PREFIX"] + "run"}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request-2"})
 	reporter := reviewstatus.Reporter{SFN: executionStub{input: reportInput(t)}, ExecutionPrefix: githubEnv["MAR_EXECUTION_PREFIX"], Bucket: testBucket, Read: statusReader(stub, testBucket),
@@ -842,14 +832,11 @@ func (s *queuedReportStore) PutObject(_ context.Context, in *s3.PutObjectInput, 
 	if aws.ToString(in.IfNoneMatch) != "*" {
 		return nil, errors.New("queued report write must be immutable")
 	}
-	key := aws.ToString(in.Key)
-	body, err := io.ReadAll(in.Body)
-	if err != nil {
-		return nil, err
+	out, err := s.bodies.PutObject(in)
+	if err == nil {
+		s.listed = append(s.listed, aws.ToString(in.Key))
 	}
-	s.bodies[key] = body
-	s.listed = append(s.listed, key)
-	return &s3.PutObjectOutput{}, nil
+	return out, err
 }
 
 type queuedReportExecution struct {
@@ -882,7 +869,7 @@ func TestQueuedReportFailureCorrelatesHandlerLogReceiptAndCallback(t *testing.T)
 		values[k] = v
 	}
 	values["MAR_STATUS_QUEUE_ARN"] = queueARN
-	store := &queuedReportStore{objectStub{listed: []string{key}, getErr: apiError{"SlowDown", 503}, bodies: map[string][]byte{}}}
+	store := &queuedReportStore{objectStub{listed: []string{key}, getErr: testevidence.APIError{Code: "SlowDown", Status: 503}, bodies: map[string][]byte{}}}
 	execution := &queuedReportExecution{executionStub: executionStub{input: reportInput(t)}}
 	handler, err := newHandler("", env(values), awsClients{SFN: execution, S3: store})
 	if err != nil {

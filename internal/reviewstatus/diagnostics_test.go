@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"log/slog"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
+	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
@@ -32,7 +32,7 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
 			delete(h.objects, cloudstage.AdmissionPath) // Accepted runs need not have a policy artifact.
-			store := &evidenceStore{objects: map[string][]byte{}, fail: true}
+			store := &evidenceStore{fail: true}
 			h.r.Evidence = store
 			if kind == "artifact failure" {
 				h.r.Read = func(context.Context, string) ([]byte, error) { return nil, errors.New("PRIVATE_RESPONSE") }
@@ -64,8 +64,8 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			if strings.Contains(logs.String(), "PRIVATE_RESPONSE") || strings.Contains(logs.String(), "backend secret payload") {
 				t.Fatal("unsafe logging")
 			}
-			if len(store.objects) != 0 {
-				t.Fatalf("status wrote objects: %v", store.objects)
+			if len(store.Objects) != 0 {
+				t.Fatalf("status wrote objects: %v", store.Objects)
 			}
 			var postOpen []telemetry.Event
 			for _, line := range logctxtest.Lines(t, logs.Bytes()) {

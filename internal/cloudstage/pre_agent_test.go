@@ -28,14 +28,14 @@ type preAgentStore struct {
 }
 
 func (s *preAgentStore) PutObject(_ context.Context, _ string, key string, body []byte, _ string) error {
-	s.objects[key] = append([]byte(nil), body...)
+	s.Objects[key] = append([]byte(nil), body...)
 	return nil
 }
 
 func setupPreAgentRun(t *testing.T, diffBody []byte, author *prepare.PullAuthor) (*preAgentStore, []byte, string) {
 	t.Helper()
-	store := &preAgentStore{memStore: &memStore{objects: map[string][]byte{}}}
-	raw := storeAdmission(t, store.objects, nil)
+	store := &preAgentStore{memStore: newMemStore()}
+	raw := storeAdmission(t, store.Objects, nil)
 	req, err := DecodeExecutionInput(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +44,7 @@ func setupPreAgentRun(t *testing.T, diffBody []byte, author *prepare.PullAuthor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	handoff, err := DecodeAdmissionRecord(store.objects[admKey], req.RunID)
+	handoff, err := DecodeAdmissionRecord(store.Objects[admKey], req.RunID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func setupPreAgentRun(t *testing.T, diffBody []byte, author *prepare.PullAuthor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.objects[admKey] = handoffRaw
+	store.Objects[admKey] = handoffRaw
 	hSz, hSum := artifacts.HashBytes(handoffRaw)
 	req.Admission.SizeBytes = hSz
 	req.Admission.SHA256 = hSum
@@ -122,10 +122,10 @@ func TestAdmitPreAgentEmptyDiffSkipsLicensing(t *testing.T) {
 	if err != nil || out.Decision != "no_changes" || called {
 		t.Fatalf("out=%+v err=%v called=%v", out, err, called)
 	}
-	if _, ok := store.objects["runs/"+runID+"/"+LicenseStatusPath]; ok {
+	if _, ok := store.Objects["runs/"+runID+"/"+LicenseStatusPath]; ok {
 		t.Fatal("empty diff unexpectedly wrote license-status.json")
 	}
-	if _, ok := store.objects["runs/"+runID+"/"+LicenseBlockPath(0)]; ok {
+	if _, ok := store.Objects["runs/"+runID+"/"+LicenseBlockPath(0)]; ok {
 		t.Fatal("empty diff unexpectedly wrote license-block/0.json")
 	}
 }
@@ -154,7 +154,7 @@ func TestAdmitPreAgentPaymentRecoveryWarningAndClear(t *testing.T) {
 		t.Fatalf("unexpected evalReq=%+v", evalReq)
 	}
 	statusKey := "runs/" + runID + "/" + LicenseStatusPath
-	st, err := DecodeLicenseStatus(store.objects[statusKey], runID)
+	st, err := DecodeLicenseStatus(store.Objects[statusKey], runID)
 	if err != nil || st.Status != "payment_recovery" || st.RecoveryEndsAt != "2026-12-05T00:00:00Z" || st.Generation != 0 {
 		t.Fatalf("status=%+v err=%v", st, err)
 	}
@@ -179,7 +179,7 @@ func TestAdmitPreAgentPaymentRecoveryWarningAndClear(t *testing.T) {
 	if err != nil || out.Decision != "allowed" {
 		t.Fatalf("gen1 out=%+v err=%v", out, err)
 	}
-	st, err = DecodeLicenseStatus(store.objects[statusKey], runID)
+	st, err = DecodeLicenseStatus(store.Objects[statusKey], runID)
 	if err != nil || st.Status != "paid" || st.RecoveryEndsAt != "" || st.Generation != 1 {
 		t.Fatalf("cleared status=%+v err=%v", st, err)
 	}
@@ -208,7 +208,7 @@ func TestAdmitPreAgentBlockedWritesSafeArtifactAndIsRetryIdempotent(t *testing.T
 		}
 	}
 	blockKey := "runs/" + runID + "/" + LicenseBlockPath(0)
-	blockRaw := store.objects[blockKey]
+	blockRaw := store.Objects[blockKey]
 	block, err := DecodeLicenseBlock(blockRaw, runID, 0)
 	if err != nil || block.Reason != "trial_expired" || block.AuthorID != 101 || block.AuthorLogin != "alice" || block.Use != "commercial" || block.TrialEndsAt != "2026-11-01T00:00:00Z" {
 		t.Fatalf("block=%+v err=%v", block, err)
@@ -272,26 +272,26 @@ func TestAdmitPreAgentLegacyRecoveryAuthorFallbackAndFailClosed(t *testing.T) {
 	if err != nil || out.Decision != "license_blocked" || evalCalled {
 		t.Fatalf("fail-closed out=%+v err=%v evalCalled=%v", out, err, evalCalled)
 	}
-	block, err := DecodeLicenseBlock(store.objects["runs/"+runID+"/"+LicenseBlockPath(2)], runID, 2)
+	block, err := DecodeLicenseBlock(store.Objects["runs/"+runID+"/"+LicenseBlockPath(2)], runID, 2)
 	if err != nil || block.Reason != "author_unavailable" {
 		t.Fatalf("block=%+v err=%v", block, err)
 	}
 
 	// Legacy automatic recovery snapshots have no Manifest.Admission and no
 	// reviewprogress run record; pre-agent skips allowance bookkeeping.
-	legacyStore := &preAgentStore{memStore: &memStore{objects: map[string][]byte{}}}
-	legacyRaw := storeAdmission(t, legacyStore.objects, nil)
+	legacyStore := &preAgentStore{memStore: newMemStore()}
+	legacyRaw := storeAdmission(t, legacyStore.Objects, nil)
 	legacyReq, err := DecodeExecutionInput(legacyRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	legacyAdmKey, _ := artifacts.RunKey(legacyReq.RunID, AdmissionPath)
-	legacyHandoff, err := DecodeAdmissionRecord(legacyStore.objects[legacyAdmKey], legacyReq.RunID)
+	legacyHandoff, err := DecodeAdmissionRecord(legacyStore.Objects[legacyAdmKey], legacyReq.RunID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	legacyHandoff.RepositoryID = 42
-	delete(legacyStore.objects, legacyAdmKey)
+	delete(legacyStore.Objects, legacyAdmKey)
 	legacyReq.Automatic = true
 	legacyReq.Admission = nil
 	legacyReq.Recovery = &RecoveryReference{Generation: 1}
@@ -411,7 +411,7 @@ func memPutConditionMet(expr string, existing, vals map[string]ddbtypes.Attribut
 
 func TestAdmitAndPreAgentLicenseBoundary(t *testing.T) {
 	ctx := context.Background()
-	store := &preAgentStore{memStore: &memStore{objects: map[string][]byte{}}}
+	store := &preAgentStore{memStore: newMemStore()}
 	db := &memProgressDynamo{items: map[string]map[string]ddbtypes.AttributeValue{}}
 	progress := reviewprogress.DynamoStore{API: db, Table: "mar-progress", LifecycleTable: "mar-lifecycle"}
 	host := admissionHost(store, progress)
@@ -474,7 +474,7 @@ func TestAdmitAndPreAgentLicenseBoundary(t *testing.T) {
 	first, paused := push(1, "a", diff, "accepted")
 	db.writeErr = errors.New("storage unavailable")
 	preAgent(first, "release_allowance_failed")
-	if _, ok := store.objects["runs/"+first.RunID+"/"+LicenseBlockPath(0)]; ok {
+	if _, ok := store.Objects["runs/"+first.RunID+"/"+LicenseBlockPath(0)]; ok {
 		t.Fatal("published a license block before returning the allowance")
 	}
 	db.writeErr = nil
@@ -485,7 +485,7 @@ func TestAdmitAndPreAgentLicenseBoundary(t *testing.T) {
 	if _, err := AdmitPreAgent(ctx, rawFirst, host); !errors.Is(err, reviewprogress.ErrAllowanceReleased) {
 		t.Fatalf("late gen-0 allow after release err=%v, want ErrAllowanceReleased", err)
 	}
-	if _, ok := store.objects["runs/"+first.RunID+"/"+LicenseStatusPath]; ok {
+	if _, ok := store.Objects["runs/"+first.RunID+"/"+LicenseStatusPath]; ok {
 		t.Fatal("late gen-0 allow wrote license-status.json after lock failure")
 	}
 	license = LicenseCheckResult{Reason: "trial_expired"}
@@ -508,7 +508,7 @@ func TestAdmitAndPreAgentLicenseBoundary(t *testing.T) {
 	if _, err := AdmitPreAgent(ctx, rawLatest, host); !errors.Is(err, reviewprogress.ErrAllowanceLocked) {
 		t.Fatalf("late gen-0 denial after allow err=%v, want ErrAllowanceLocked", err)
 	}
-	if _, ok := store.objects["runs/"+latest.RunID+"/"+LicenseBlockPath(0)]; ok {
+	if _, ok := store.Objects["runs/"+latest.RunID+"/"+LicenseBlockPath(0)]; ok {
 		t.Fatal("late gen-0 denial wrote license-block/0.json after allowed lock")
 	}
 	if err := progress.Complete(ctx, 42, latest.PullNumber, reviewed); err != nil {
@@ -527,7 +527,7 @@ func TestAdmitAndPreAgentLicenseBoundary(t *testing.T) {
 	license = LicenseCheckResult{Allowed: true, Status: "payment_recovery", PaymentWarning: true}
 	db.writeErr = errors.New("storage unavailable")
 	preAgent(first, "reclaim_allowance_failed")
-	if _, ok := store.objects["runs/"+first.RunID+"/"+LicenseStatusPath]; ok {
+	if _, ok := store.Objects["runs/"+first.RunID+"/"+LicenseStatusPath]; ok {
 		t.Fatal("wrote license-status.json before reclaim succeeded")
 	}
 	db.writeErr = nil

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
@@ -26,56 +26,10 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
-type memory struct {
-	objects map[string][]byte
-}
-
-func (m *memory) HeadBucket(context.Context, string) error { return nil }
-func (m *memory) PutImmutable(_ context.Context, _, key string, r io.Reader, size int64, sum, _ string) error {
-	if _, ok := m.objects[key]; ok {
-		return artifacts.ErrAlreadyExists
-	}
-	body, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
-	n, got := artifacts.HashBytes(body)
-	if n != size || got != sum {
-		return artifacts.ErrIntegrity
-	}
-	m.objects[key] = body
-	return nil
-}
-func (m *memory) GetExact(_ context.Context, _, key string, w io.Writer, max int64) (int64, string, error) {
-	body, ok := m.objects[key]
-	if !ok {
-		return 0, "", errors.New("missing")
-	}
-	if int64(len(body)) > max {
-		return 0, "", errors.New("oversized")
-	}
-	_, err := w.Write(body)
-	n, sum := artifacts.HashBytes(body)
-	return n, sum, err
-}
-func (m *memory) GetVerified(ctx context.Context, bucket, key string, w io.Writer, n int64, sum string) error {
-	body, ok := m.objects[key]
-	if !ok {
-		return errors.New("missing")
-	}
-	size, sha := artifacts.HashBytes(body)
-	if n != size || sha != sum {
-		return artifacts.ErrIntegrity
-	}
-	_, err := w.Write(body)
-	return err
-}
-func (m *memory) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	_, ok := m.objects[key]
-	return ok, nil
-}
+type memory = artifactstest.ProbedStore
 
 type services struct {
 	task    et.Task
@@ -110,7 +64,7 @@ func brokerFixture(t *testing.T) (Broker, Request, *services, *memory, []byte) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC()
-	store := &memory{objects: map[string][]byte{}}
+	store := artifactstest.NewProbedStore()
 	run := prepare.Manifest{SchemaVersion: prepare.RunManifestSchema, RunID: "abcdefghijklmnop", Repository: prepare.RepositoryIdentity{ID: 1, Owner: "acme", Name: "widget"}, PullRequest: 1, SelectedReviewers: []string{"codex"}, BaseCommit: strings.Repeat("a", 40), HeadCommit: strings.Repeat("b", 40), MergeBaseCommit: strings.Repeat("a", 40), PreparedAt: now.Format(time.RFC3339)}
 	for _, path := range []string{"checkout.tar.gz", "diff.patch"} {
 		n, sum := artifacts.HashBytes([]byte("fixture"))
@@ -120,7 +74,7 @@ func brokerFixture(t *testing.T) (Broker, Request, *services, *memory, []byte) {
 		t.Fatal(err)
 	}
 	body, _ := json.Marshal(run)
-	store.objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath] = testevidence.Preparation(t, body, []byte("fixture"))
+	store.Objects["runs/abcdefghijklmnop/"+artifacts.PrepareResultPath] = testevidence.Preparation(t, body, []byte("fixture"))
 	input := cloudstage.PrepareRequest{RunID: run.RunID, Bucket: "mar-dev-bucket", Repository: "acme/widget", PullNumber: 1, ConsolidationAttemptID: "normalization001", Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001", ProductOutcome: "usage_limit"}}}
 	raw, _ := json.Marshal(cloudstage.ReviewRequest{RunID: run.RunID, Bucket: input.Bucket, Provider: "codex", ProviderAttemptID: "codexattempt0001", Fixture: true, ProductOutcome: "usage_limit"})
 	if _, err := cloudstage.Review(ctx, raw, cloudstage.Host{Store: store}); err != nil {
@@ -163,7 +117,7 @@ func TestBrokerPublicBoundary(t *testing.T) {
 			case "attempt mismatch":
 				api.ex.Input = aws.String(strings.ReplaceAll(aws.ToString(api.ex.Input), "codexattempt0001", "codexattempt0002"))
 			case "missing result":
-				delete(store.objects, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz")
+				delete(store.Objects, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz")
 			case "different result":
 				r.ResultSHA256 = strings.Repeat("0", 64)
 			case "late":
@@ -323,7 +277,7 @@ func TestBrokerHydratesNormalizeRequestOnce(t *testing.T) {
 	if err := json.Unmarshal(body, &input); err != nil {
 		t.Fatal(err)
 	}
-	store.objects["runs/"+input.RunID+"/execution-input.json"] = body
+	store.Objects["runs/"+input.RunID+"/execution-input.json"] = body
 	n, sum := artifacts.HashBytes(body)
 	raw, _ := json.Marshal(cloudstage.ConsolidateRequest{RunID: input.RunID, Bucket: input.Bucket, Repository: input.Repository, PullNumber: input.PullNumber, ConsolidationAttemptID: input.ConsolidationAttemptID, StoredInput: &manifests.FixedObjectIdentity{SizeBytes: n, SHA256: sum}, Fixture: true})
 	var err error
@@ -372,7 +326,7 @@ func TestBrokerCloudFormationExecutionNames(t *testing.T) {
 
 func TestStoppedObserverRejectsUntrustedEvents(t *testing.T) {
 	b, r, api, _, _ := brokerFixture(t)
-	store := &memory{objects: map[string][]byte{}}
+	store := artifactstest.NewProbedStore()
 	b.Store = store
 	detail := map[string]any{"clusterArn": b.Cluster, "taskArn": r.TaskARN, "group": aws.ToString(api.task.Group), "taskDefinitionArn": strings.TrimSuffix(aws.ToString(api.task.TaskDefinitionArn), ":1") + ":99", "lastStatus": "STOPPED", "desiredStatus": "STOPPED", "stoppedAt": time.Now().UTC(), "stopCode": "EssentialContainerExited", "overrides": map[string]any{TokenEnv: "PRIVATE_SYNTHETIC_TOKEN"}}
 	event := map[string]any{"source": "aws.ecs", "detail-type": "ECS Task State Change", "detail": detail}
@@ -383,8 +337,8 @@ func TestStoppedObserverRejectsUntrustedEvents(t *testing.T) {
 			t.Fatalf("trusted stop with code %q was refused: %v", code, err)
 		}
 	}
-	if len(store.objects) != 0 {
-		t.Fatalf("observer wrote objects: %v", store.objects)
+	if len(store.Objects) != 0 {
+		t.Fatalf("observer wrote objects: %v", store.Objects)
 	}
 	for _, revision := range []string{"01", "+1", "0", "-1"} {
 		detail["taskDefinitionArn"] = strings.TrimSuffix(aws.ToString(api.task.TaskDefinitionArn), ":1") + ":" + revision
@@ -449,7 +403,7 @@ func TestStoppedObserverLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 			old := slog.Default()
 			slog.SetDefault(logctx.New(&logs, "ecs-stopped"))
 			defer slog.SetDefault(old)
-			store := &memory{objects: map[string][]byte{}}
+			store := artifactstest.NewProbedStore()
 			b := Broker{Store: store, Bucket: "test-bucket", Cluster: cluster, ExecutionPrefixes: []string{"arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-"}, Definitions: map[string]Definition{definition: {Stage: "review"}}}
 			detail := map[string]any{"clusterArn": cluster, "taskArn": task, "group": group, "taskDefinitionArn": definition, "lastStatus": "STOPPED", "desiredStatus": "STOPPED", "stoppedAt": stopped, "stopCode": tt.code, "startedAt": tt.taskStart, "stoppedReason": tt.reason, "containers": json.RawMessage(tt.containers), "overrides": secret}
 			event := map[string]any{"source": "aws.ecs", "detail-type": "ECS Task State Change", "detail": detail}
@@ -457,7 +411,7 @@ func TestStoppedObserverLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 			// A valid-looking kill in another namespace must not write or log.
 			detail["clusterArn"] = "wrong"
 			untrusted, _ := json.Marshal(event)
-			if err := b.ObserveStopped(ctx, untrusted); err == nil || err.Error() != "ECS stop event outside trusted namespace" || len(store.objects) != 0 || logs.Len() != 0 {
+			if err := b.ObserveStopped(ctx, untrusted); err == nil || err.Error() != "ECS stop event outside trusted namespace" || len(store.Objects) != 0 || logs.Len() != 0 {
 				t.Fatalf("untrusted stop event: err=%v logs=%s", err, logs.String())
 			}
 			detail["clusterArn"] = cluster
@@ -470,8 +424,8 @@ func TestStoppedObserverLogsEachAcceptedDeliveryWithKillEvidence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if len(store.objects) != 0 {
-				t.Fatalf("observer wrote objects: %v", store.objects)
+			if len(store.Objects) != 0 {
+				t.Fatalf("observer wrote objects: %v", store.Objects)
 			}
 			var killed []map[string]any
 			for _, line := range strings.Split(logs.String(), "\n") {
@@ -524,7 +478,7 @@ func TestStoppedObserverLogsKillFromLaterDelivery(t *testing.T) {
 	old := slog.Default()
 	slog.SetDefault(logctx.New(&logs, "ecs-stopped"))
 	defer slog.SetDefault(old)
-	store := &memory{objects: map[string][]byte{}}
+	store := artifactstest.NewProbedStore()
 	b := Broker{Store: store, Bucket: "test-bucket", Cluster: cluster, ExecutionPrefixes: []string{"arn:aws:states:us-east-1:123456789012:execution:ReviewMachine-"}, Definitions: map[string]Definition{definition: {Stage: "review"}}}
 	delivery := func(container string) json.RawMessage {
 		raw, err := json.Marshal(map[string]any{"source": "aws.ecs", "detail-type": "ECS Task State Change", "detail": map[string]any{
@@ -536,8 +490,8 @@ func TestStoppedObserverLogsKillFromLaterDelivery(t *testing.T) {
 		}
 		return raw
 	}
-	if err := b.ObserveStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED"}]`)); err != nil || len(store.objects) != 0 || len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
-		t.Fatalf("first delivery without kill details: err=%v objects=%d logs=%s", err, len(store.objects), logs.String())
+	if err := b.ObserveStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED"}]`)); err != nil || len(store.Objects) != 0 || len(logctxtest.Without(t, logs.Bytes(), "work_phase")) != 0 {
+		t.Fatalf("first delivery without kill details: err=%v objects=%d logs=%s", err, len(store.Objects), logs.String())
 	}
 	if err := b.ObserveStopped(context.Background(), delivery(`[{"name":"host","lastStatus":"STOPPED","exitCode":137}]`)); err != nil {
 		t.Fatal(err)

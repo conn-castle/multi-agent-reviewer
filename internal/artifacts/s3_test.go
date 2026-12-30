@@ -16,7 +16,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"sort"
 	"strings"
 	"syscall"
 	"testing"
@@ -30,6 +29,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestServiceFailureRetainsCancellationCauseBeforeCleanup(t *testing.T) {
@@ -272,7 +272,7 @@ func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			err := ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/prepare/result.json.gz", fmt.Errorf("wrapped: %w", diagnosticAPIError{code: tc.code, status: tc.status, request: "req-1"}))
+			err := ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/prepare/result.json.gz", fmt.Errorf("wrapped: %w", testevidence.APIError{Code: tc.code, Status: tc.status, RequestID: "req-1"}))
 			var record map[string]any
 			if decodeErr := json.Unmarshal([]byte(strings.TrimSpace(logs())), &record); decodeErr != nil {
 				t.Fatalf("service failure is not one JSON record: %v %q", decodeErr, logs())
@@ -283,7 +283,7 @@ func TestServiceFailureLogsStructuredAllowlistedMetadata(t *testing.T) {
 				}
 			}
 			types, _ := record["error_types"].([]any)
-			if len(types) != 2 || types[0] != "*fmt.wrapError" || types[1] != "artifacts.diagnosticAPIError" {
+			if len(types) != 2 || types[0] != "*fmt.wrapError" || types[1] != "testevidence.APIError" {
 				t.Fatalf("error_types=%v", record["error_types"])
 			}
 			if strings.Contains(logs(), "sensitive") || strings.Contains(logs(), "wrapped:") {
@@ -322,7 +322,7 @@ func TestServiceFailureNamesWrappedNetworkTransportWithoutRawText(t *testing.T) 
 }
 
 func TestServiceFailureKeepsFieldsOfJoinedFailures(t *testing.T) {
-	save := diagnosticAPIError{code: "AccessDenied", status: 403, request: "req-1"}
+	save := testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "req-1"}
 	err := ServiceFailure(t.Context(), "StepFunctions", "StartExecution", "machine", errors.Join(syscall.ECONNRESET, save))
 	want := ServiceDiagnostic{Service: "StepFunctions", Operation: "StartExecution", Code: "AccessDenied", HTTPStatus: 403, RequestID: "req-1", Transport: "connection_reset"}
 	if got, _ := ServiceDetails(err); got != want {
@@ -341,7 +341,7 @@ func decodeServiceFailure(t *testing.T, logs string) map[string]any {
 
 func TestStoreServiceFailureCarriesCallerCorrelation(t *testing.T) {
 	logs := captureLogs(t)
-	store := &S3{Client: &memoryS3{t: t, objects: map[string][]byte{}, listErr: diagnosticAPIError{code: "AccessDenied", status: 403, request: "req-1"}}}
+	store := &S3{Client: &memoryS3{t: t, objects: map[string][]byte{}, listErr: testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "req-1"}}}
 	ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop", "lambda_request_id", "lambda-req-1")
 
 	if _, err := store.ExactObjectExists(ctx, "mar-dev-bucket", "runs/abcdefghijklmnop/prepare/result.json.gz"); err == nil {
@@ -379,7 +379,7 @@ func TestExpectedFailureOnlyLowersMatchingServiceFailures(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			store := &S3{Client: &memoryS3{t: t, objects: map[string][]byte{}, listErr: diagnosticAPIError{code: tc.code, status: tc.status, request: "req-1"}}}
+			store := &S3{Client: &memoryS3{t: t, objects: map[string][]byte{}, listErr: testevidence.APIError{Code: tc.code, Status: tc.status, RequestID: "req-1"}}}
 			ctx := logctx.With(context.Background(), "run_id", "abcdefghijklmnop")
 			if tc.match == nil {
 				ctx = WithExpectedFailureLevel(ctx, tc.hint)
@@ -536,7 +536,7 @@ func TestExactObjectExistsUsesOneExactPrefixResult(t *testing.T) {
 
 func TestExactObjectExistsPreservesListDenial(t *testing.T) {
 	key := "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
-	fake := &memoryS3{t: t, listErr: diagnosticAPIError{code: "AccessDenied", status: 403, request: "list-request-1"}}
+	fake := &memoryS3{t: t, listErr: testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "list-request-1"}}
 	_, err := (&S3{Client: fake}).ExactObjectExists(context.Background(), "mar-dev-bucket", key)
 	if err == nil || !strings.Contains(err.Error(), "ListObjectsV2") || !strings.Contains(err.Error(), "code=AccessDenied") || !strings.Contains(err.Error(), "request_id=list-request-1") {
 		t.Fatalf("list denial was hidden: %v", err)
@@ -667,25 +667,13 @@ func TestNewIDHasFixedAlphabetAndLength(t *testing.T) {
 
 type memoryS3 struct {
 	t              *testing.T
-	objects        map[string][]byte
+	objects        testevidence.S3Objects
 	puts           []*s3.PutObjectInput
 	lists          []*s3.ListObjectsV2Input
 	usedNopRetryer bool
 	headErr        error
 	listErr        error
 }
-
-type diagnosticAPIError struct {
-	code, request string
-	status        int
-}
-
-func (e diagnosticAPIError) Error() string                 { return e.code }
-func (e diagnosticAPIError) ErrorCode() string             { return e.code }
-func (e diagnosticAPIError) ErrorMessage() string          { return "sensitive" }
-func (e diagnosticAPIError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
-func (e diagnosticAPIError) HTTPStatusCode() int           { return e.status }
-func (e diagnosticAPIError) ServiceRequestID() string      { return e.request }
 
 func (m *memoryS3) HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
 	if m.headErr != nil {
@@ -703,27 +691,11 @@ func (m *memoryS3) PutObject(_ context.Context, in *s3.PutObjectInput, optFns ..
 		m.usedNopRetryer = true
 	}
 	m.puts = append(m.puts, in)
-	key := aws.ToString(in.Key)
-	if _, exists := m.objects[key]; exists && aws.ToString(in.IfNoneMatch) == "*" {
-		return nil, &smithy.GenericAPIError{Code: "PreconditionFailed", Message: "conflict"}
-	}
-	body, err := io.ReadAll(in.Body)
-	if err != nil {
-		return nil, err
-	}
-	if m.objects == nil {
-		m.objects = map[string][]byte{}
-	}
-	m.objects[key] = body
-	return &s3.PutObjectOutput{}, nil
+	return m.objects.PutObject(in)
 }
 
 func (m *memoryS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
-	body, ok := m.objects[aws.ToString(in.Key)]
-	if !ok {
-		return nil, &smithy.GenericAPIError{Code: "NoSuchKey", Message: "missing"}
-	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(body))}, nil
+	return m.objects.GetObject(in)
 }
 
 func (m *memoryS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -731,19 +703,7 @@ func (m *memoryS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _
 	if m.listErr != nil {
 		return nil, m.listErr
 	}
-	prefix := aws.ToString(in.Prefix)
-	keys := make([]string, 0, len(m.objects))
-	for key := range m.objects {
-		if strings.HasPrefix(key, prefix) {
-			keys = append(keys, key)
-		}
-	}
-	sort.Strings(keys)
-	out := &s3.ListObjectsV2Output{}
-	if len(keys) > 0 {
-		out.Contents = []types.Object{{Key: aws.String(keys[0])}}
-	}
-	return out, nil
+	return m.objects.ListObjectsV2(in)
 }
 
 func TestServiceFailureRetainsJoinedCauseTypesWithoutText(t *testing.T) {

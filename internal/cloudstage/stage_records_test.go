@@ -32,7 +32,7 @@ func TestFixtureReviewUncommittedWritesNoManifest(t *testing.T) {
 		t.Fatalf("outcome=%+v err=%v", out, err)
 	}
 	key := artifacts.RunPrefix(fixtureRunID) + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
-	if _, ok := store.objects[key]; ok {
+	if _, ok := store.Objects[key]; ok {
 		t.Fatal("uncommitted fixture wrote a completion manifest")
 	}
 	record := onlyRecord(t, records(), "stage_failure")
@@ -70,7 +70,7 @@ func TestNormalizationCompletionAndSkipRecords(t *testing.T) {
 	t.Run("failed", func(t *testing.T) {
 		store, providers := fixtureRun(t, "codex")
 		reviewBranch(t, store, providers[0], "")
-		delete(store.objects, "runs/"+fixtureRunID+"/"+artifacts.PrepareResultPath)
+		delete(store.Objects, "runs/"+fixtureRunID+"/"+artifacts.PrepareResultPath)
 		records := captureStageLogs(t)
 		if out, err := runStage(t, Normalize, store, normalizeRequest(providers[0])); err != nil || out.Status != StatusRecorded || out.Classification == "success" {
 			t.Fatalf("outcome=%+v err=%v", out, err)
@@ -106,7 +106,7 @@ func TestNormalizationCompletionAndSkipRecords(t *testing.T) {
 type deniedReadStore struct{ *memStore }
 
 func (s deniedReadStore) GetExact(ctx context.Context, _, key string, _ io.Writer, _ int64) (int64, string, error) {
-	return 0, "", artifacts.ServiceFailure(ctx, "S3", "GetObject", key, stageServiceError{code: "AccessDenied", status: 403})
+	return 0, "", artifacts.ServiceFailure(ctx, "S3", "GetObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"})
 }
 
 // Storage failures inside normalization and consolidation name the branch they
@@ -240,7 +240,7 @@ func TestFindingsFixturesWriteExactKeys(t *testing.T) {
 			for _, p := range providers {
 				path := "normalize/" + p.ReviewerKey() + "/" + fixtureNorm + "/result.json.gz"
 				want = append(want, path)
-				raw := store.objects["runs/"+fixtureRunID+"/"+path]
+				raw := store.Objects["runs/"+fixtureRunID+"/"+path]
 				n, err := testevidence.ReadGzip[manifests.NormalizeResult](raw)
 				if err != nil || n.Capture == nil || len(n.Capture.Parts) != 0 || len(n.Capture.FinalPart) == 0 {
 					t.Fatalf("Normalize capture: %v", err)
@@ -252,7 +252,7 @@ func TestFindingsFixturesWriteExactKeys(t *testing.T) {
 				assertMeasurements(t, n.Measurements, "prepare_normalize", "normalize_source", "verify_normalize_source")
 			}
 			var got []string
-			for key := range store.objects {
+			for key := range store.Objects {
 				path := strings.TrimPrefix(key, "runs/"+fixtureRunID+"/")
 				for _, prefix := range []string{"normalize/", "consolidate/"} {
 					if strings.HasPrefix(path, prefix) {
@@ -313,7 +313,7 @@ func TestFindingsCaptureSealsAcrossCalls(t *testing.T) {
 		{manifests.ConsolidateResultPath(fixtureNorm), "group", []int{3 << 20, 6 << 20}, 2},
 	} {
 		t.Run(tc.path+"/"+strconv.Itoa(tc.fullParts), func(t *testing.T) {
-			store := &memStore{objects: map[string][]byte{}}
+			store := newMemStore()
 			capture := &reviewer.StepCapture{Path: tc.path, Identity: agentoutput.Invocation{Local: "localcapture0001"}}
 			prefix := "runs/" + fixtureRunID + "/" + reviewer.StepCapturePath(tc.path)
 			for i, count := range tc.callBytes {
@@ -341,12 +341,12 @@ func TestFindingsCaptureSealsAcrossCalls(t *testing.T) {
 			if err != nil || final.Bytes != wantBytes-tc.fullParts*agentoutput.SealBytes {
 				t.Fatalf("embedded part bytes=%d, total=%d, err=%v", final.Bytes, wantBytes, err)
 			}
-			if len(store.objects) != tc.fullParts {
-				t.Fatalf("wrote %d part objects, want %d", len(store.objects), tc.fullParts)
+			if len(store.Objects) != tc.fullParts {
+				t.Fatalf("wrote %d part objects, want %d", len(store.Objects), tc.fullParts)
 			}
 			for i, part := range result.Parts {
 				key := prefix + "/" + agentoutput.PartName(i+1)
-				got, info, err := agentoutput.DecodeSealedPart(store.objects[key])
+				got, info, err := agentoutput.DecodeSealedPart(store.Objects[key])
 				if err != nil || info != part || got.Identity != capture.Identity {
 					t.Fatalf("full part %s: %v", key, err)
 				}
@@ -370,7 +370,7 @@ func TestFindingsCommitsKeepOutputWhenDiagnosticsAreInvalid(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix := "runs/" + fixtureRunID + "/"
-	n, err := testevidence.ReadGzip[manifests.NormalizeResult](store.objects[prefix+manifests.NormalizeResultPath(p.ReviewerKey(), fixtureNorm)])
+	n, err := testevidence.ReadGzip[manifests.NormalizeResult](store.Objects[prefix+manifests.NormalizeResultPath(p.ReviewerKey(), fixtureNorm)])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +413,7 @@ func (s *normalizeReplyLossStore) PutImmutable(ctx context.Context, bucket, key 
 	if err := s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType); err != nil {
 		return err
 	}
-	return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, stageServiceError{code: "ServiceUnavailable", status: 503})
+	return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, testevidence.APIError{Code: "ServiceUnavailable", Status: 503, RequestID: "request-456"})
 }
 
 func TestResultRecoveryDoesNotReplayNormalization(t *testing.T) {
@@ -433,7 +433,7 @@ func TestResultRecoveryDoesNotReplayNormalization(t *testing.T) {
 	if err != nil || recovered.Status != manifests.NormalizationRecorded || recovered.Manifest.Outcome != "success" {
 		t.Fatalf("recovered=%+v err=%v", recovered, err)
 	}
-	result, err := testevidence.ReadGzip[manifests.NormalizeResult](store.objects[key])
+	result, err := testevidence.ReadGzip[manifests.NormalizeResult](store.Objects[key])
 	if err != nil {
 		t.Fatal(err)
 	}

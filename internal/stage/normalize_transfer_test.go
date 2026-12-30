@@ -7,33 +7,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aws/smithy-go"
-
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
-
-// s3APIError is the allowlisted shape of an S3 SDK failure.
-type s3APIError struct {
-	code   string
-	status int
-}
-
-func (e s3APIError) Error() string                 { return "PRIVATE_SDK_TEXT" }
-func (e s3APIError) ErrorCode() string             { return e.code }
-func (e s3APIError) ErrorMessage() string          { return "PRIVATE_SDK_TEXT" }
-func (e s3APIError) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
-func (e s3APIError) HTTPStatusCode() int           { return e.status }
-func (e s3APIError) ServiceRequestID() string      { return "req-1" }
 
 // storageFailureStore fails reads of one existing key the way the S3 store
 // does: a service failure carrying allowlisted metadata.
 type storageFailureStore struct {
 	*memStore
 	suffix string
-	api    s3APIError
+	api    testevidence.APIError
 }
 
 func (s storageFailureStore) fail(ctx context.Context, key string) error {
@@ -80,12 +66,12 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 
 	for _, tc := range []struct {
 		name, suffix string
-		api          s3APIError
+		api          testevidence.APIError
 		reason       string
 		message      string
 	}{
-		{name: "throttled manifest read", suffix: manifestKey, api: s3APIError{"SlowDown", 503}, reason: NormalizationTransfer, message: "the Normalize result could not be read from S3"},
-		{name: "denied manifest read", suffix: manifestKey, api: s3APIError{"AccessDenied", 403}, reason: NormalizationTransfer, message: "the Normalize result could not be read from S3"},
+		{name: "throttled manifest read", suffix: manifestKey, api: testevidence.APIError{Code: "SlowDown", Status: 503, RequestID: "req-1"}, reason: NormalizationTransfer, message: "the Normalize result could not be read from S3"},
+		{name: "denied manifest read", suffix: manifestKey, api: testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "req-1"}, reason: NormalizationTransfer, message: "the Normalize result could not be read from S3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := storageFailureStore{memStore: base, suffix: tc.suffix, api: tc.api}
@@ -97,7 +83,7 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 			if tc.message != "" && failure.Message(loadErr.Err) != tc.message {
 				t.Fatalf("detail=%q want %q", failure.Message(loadErr.Err), tc.message)
 			}
-			if d, ok := artifacts.ServiceDetails(err); !ok || d.Code != tc.api.code {
+			if d, ok := artifacts.ServiceDetails(err); !ok || d.Code != tc.api.Code {
 				t.Fatalf("service metadata lost: %+v", d)
 			}
 			if strings.Contains(err.Error(), "PRIVATE_SDK_TEXT") {
@@ -108,10 +94,10 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 
 	t.Run("corrupt document", func(t *testing.T) {
 		corrupt := newMemStoreFrom(base)
-		for k, v := range base.objects {
-			corrupt.objects[k] = v
+		for k, v := range base.Objects {
+			corrupt.Objects[k] = v
 		}
-		corrupt.objects[corrupt.key(manifestKey)] = []byte("PRIVATE altered bytes")
+		corrupt.Objects[corrupt.key(manifestKey)] = []byte("PRIVATE altered bytes")
 		_, err := LoadNormalization(context.Background(), corrupt, testBucket, run, loaded[0], testNorm)
 		var loadErr *NormalizationLoadError
 		if !errors.As(err, &loadErr) || loadErr.Reason != NormalizationInvalid {
@@ -120,7 +106,7 @@ func TestLoadNormalizationSeparatesStorageFailureFromInvalidRecord(t *testing.T)
 	})
 
 	t.Run("Consolidate names the storage failure", func(t *testing.T) {
-		store := storageFailureStore{memStore: base, suffix: manifestKey, api: s3APIError{"SlowDown", 503}}
+		store := storageFailureStore{memStore: base, suffix: manifestKey, api: testevidence.APIError{Code: "SlowDown", Status: 503, RequestID: "req-1"}}
 		result := group(t, store, ids, reviewAgent)
 		m := loadConsolidation(t, base, result)
 		if m.Outcome != "failed" || !strings.Contains(m.Failure, "reviewer codex: MAR could not read the Normalize result from S3") {

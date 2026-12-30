@@ -2,12 +2,12 @@ package launchreconcile
 
 import (
 	"context"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 func TestReconcilePreservesPreInputFailureWithoutInventingSnapshotIdentity(t *testing.T) {
@@ -27,7 +27,7 @@ func TestReconcilePreservesPreInputFailureWithoutInventingSnapshotIdentity(t *te
 				t.Fatal(err)
 			}
 			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-			store.objects[key] = raw
+			store.Objects[key] = raw
 			got, err := (Reconciler{Store: store}).Handle(context.Background(), event)
 			if mismatch {
 				if err == nil {
@@ -36,7 +36,7 @@ func TestReconcilePreservesPreInputFailureWithoutInventingSnapshotIdentity(t *te
 				return
 			}
 			_, sum := artifacts.HashBytes(raw)
-			if err != nil || got.Status != "recorded" || got.ManifestSHA256 != sum || string(store.objects[key]) != string(raw) || len(store.objects) != 2 {
+			if err != nil || got.Status != "recorded" || got.ManifestSHA256 != sum || string(store.Objects[key]) != string(raw) || len(store.Objects) != 2 {
 				t.Fatalf("completion changed or rejected: %+v %v", got, err)
 			}
 		})
@@ -59,10 +59,10 @@ func TestReconcileAcceptsUnresolvedEarlyFailureCompletion(t *testing.T) {
 		t.Fatalf("unresolved early-failure manifest violates the contract: %v", err)
 	}
 	key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-	store.objects[key] = raw
+	store.Objects[key] = raw
 	got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
 	_, sum := artifacts.HashBytes(raw)
-	if err != nil || got.Status != "recorded" || got.ManifestSHA256 != sum || len(store.objects) != 2 {
+	if err != nil || got.Status != "recorded" || got.ManifestSHA256 != sum || len(store.Objects) != 2 {
 		t.Fatalf("unresolved early-failure completion was rejected or replaced: %+v %v", got, err)
 	}
 }

@@ -7,9 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
-	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"os"
@@ -27,86 +24,44 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 type memoryStore struct {
-	objects map[string][]byte
-	getErr  map[string]error
-	putErr  error
+	artifactstest.Store
+	getErr map[string]error
+	putErr error
 }
 
-func (s *memoryStore) HeadBucket(context.Context, string) error { return nil }
 func (s *memoryStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
 	if err := s.getErr[key]; err != nil {
 		return false, artifacts.ServiceFailure(context.Background(), "S3", "ListObjectsV2", key, err)
 	}
-	_, ok := s.objects[key]
+	_, ok := s.Lookup(key)
 	return ok, nil
 }
-func (s *memoryStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha, _ string) error {
+func (s *memoryStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
 	if s.putErr != nil {
 		return s.putErr
 	}
-	if _, ok := s.objects[key]; ok {
-		return artifacts.ErrAlreadyExists
-	}
-	raw, err := io.ReadAll(body)
-	if err != nil || int64(len(raw)) != size {
-		return errors.New("bad body")
-	}
-	_, got := artifacts.HashBytes(raw)
-	if got != sha {
-		return errors.New("bad digest")
-	}
-	s.objects[key] = raw
-	return nil
+	return s.Store.PutImmutable(ctx, bucket, key, body, size, sum, kind)
 }
-func (s *memoryStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sha string) error {
-	raw, ok := s.objects[key]
-	if !ok {
-		return testAPIError{code: "NoSuchKey", status: 404}
-	}
-	gotSize, gotSHA := artifacts.HashBytes(raw)
-	if gotSize != size || gotSHA != sha {
-		return errors.New("identity mismatch")
-	}
-	_, err := dest.Write(raw)
-	return err
-}
-func (s *memoryStore) GetExact(_ context.Context, _, key string, dest io.Writer, max int64) (int64, string, error) {
+func (s *memoryStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
 	if err := s.getErr[key]; err != nil {
 		return 0, "", err
 	}
-	raw, ok := s.objects[key]
-	if !ok {
-		return 0, "", testAPIError{code: "NoSuchKey", status: 404}
-	}
-	if int64(len(raw)) > max {
-		return 0, "", errors.New("too large")
-	}
-	_, _ = dest.Write(raw)
-	size, sha := artifacts.HashBytes(raw)
-	return size, sha, nil
+	return s.Store.GetExact(ctx, bucket, key, dest, max)
 }
-
-type testAPIError struct {
-	code   string
-	status int
-}
-
-func (e testAPIError) Error() string                 { return e.code }
-func (e testAPIError) ErrorCode() string             { return e.code }
-func (e testAPIError) ErrorMessage() string          { return "redacted" }
-func (e testAPIError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
-func (e testAPIError) HTTPStatusCode() int           { return e.status }
-func (e testAPIError) ServiceRequestID() string      { return "request-123" }
 
 type fakeECR struct {
 	err       error
@@ -164,7 +119,7 @@ func TestReconcilePreservesCommittedNativeFailureAfterProcessStarted(t *testing.
 		t.Fatal(err)
 	}
 	key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-	store.objects[key] = raw
+	store.Objects[key] = raw
 	var cause map[string]any
 	if err := json.Unmarshal([]byte(event.Cause), &cause); err != nil {
 		t.Fatal(err)
@@ -179,19 +134,19 @@ func TestReconcilePreservesCommittedNativeFailureAfterProcessStarted(t *testing.
 	event.Cause = string(causeRaw)
 	got, err := (Reconciler{Store: store}).Handle(context.Background(), event)
 	_, wantSHA := artifacts.HashBytes(raw)
-	if err != nil || got.Status != "recorded" || got.ManifestSHA256 != wantSHA || len(store.objects) != 2 || string(store.objects[key]) != string(raw) {
-		t.Fatalf("committed native outcome was replaced or rejected: result=%+v err=%v objects=%d", got, err, len(store.objects))
+	if err != nil || got.Status != "recorded" || got.ManifestSHA256 != wantSHA || len(store.Objects) != 2 || string(store.Objects[key]) != string(raw) {
+		t.Fatalf("committed native outcome was replaced or rejected: result=%+v err=%v objects=%d", got, err, len(store.Objects))
 	}
 	for _, name := range []string{"States.Timeout", "ECS.AmazonECSException"} {
 		event.Error, event.Cause = name, ""
 		got, err := (Reconciler{Store: store}).Handle(context.Background(), event)
-		if err != nil || got.Status != "recorded" || got.ManifestSHA256 != wantSHA || len(store.objects) != 2 {
+		if err != nil || got.Status != "recorded" || got.ManifestSHA256 != wantSHA || len(store.Objects) != 2 {
 			t.Fatalf("%s rejected canonical completion: %+v %v", name, got, err)
 		}
 	}
-	delete(store.objects, key)
+	delete(store.Objects, key)
 	event.Error, event.Cause = "States.Timeout", ""
-	if _, err := (Reconciler{Store: store}).Handle(context.Background(), event); err == nil || len(store.objects) != 1 {
+	if _, err := (Reconciler{Store: store}).Handle(context.Background(), event); err == nil || len(store.Objects) != 1 {
 		t.Fatalf("non-task failure synthesized an absent outcome: %v", err)
 	}
 }
@@ -214,13 +169,13 @@ func TestReconcileAbsentManifestRetriesThenCommitsFailedOutcome(t *testing.T) {
 		}
 		if attempt == 0 {
 			duplicate, duplicateErr := r.Handle(context.Background(), event)
-			if duplicateErr != nil || duplicate.Status != "retry" || len(store.objects) != 2 {
-				t.Fatalf("lost-response retry was not idempotent: %+v %v objects=%d", duplicate, duplicateErr, len(store.objects))
+			if duplicateErr != nil || duplicate.Status != "retry" || len(store.Objects) != 2 {
+				t.Fatalf("lost-response retry was not idempotent: %+v %v objects=%d", duplicate, duplicateErr, len(store.Objects))
 			}
 		}
 	}
 	manifestKey, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID))
-	result, err := manifests.DecodeReviewResult(store.objects[manifestKey])
+	result, err := manifests.DecodeReviewResult(store.Objects[manifestKey])
 	m := result.Manifest
 	if err != nil {
 		t.Fatal(err)
@@ -228,18 +183,18 @@ func TestReconcileAbsentManifestRetriesThenCommitsFailedOutcome(t *testing.T) {
 	if m.RecordedBy != "orchestration" || m.LaunchEvidence == nil || m.ExecutionEvidence != nil || m.NativeOutput != nil || m.Outcome != "failed" {
 		t.Fatalf("invalid orchestration manifest: %+v", m)
 	}
-	if len(store.objects) != 5 { // run manifest, three launch records, completion manifest
-		t.Fatalf("objects=%d want 5", len(store.objects))
+	if len(store.Objects) != 5 { // run manifest, three launch records, completion manifest
+		t.Fatalf("objects=%d want 5", len(store.Objects))
 	}
-	for key, raw := range store.objects {
+	for key, raw := range store.Objects {
 		if strings.Contains(key, "/evidence/launch/") {
 			assertEvidenceSchema(t, "provider-launch-evidence.v1", raw)
 		}
 	}
-	before := len(store.objects)
+	before := len(store.Objects)
 	got, err := r.Handle(context.Background(), event)
-	if err != nil || got.Status != "recorded" || len(store.objects) != before {
-		t.Fatalf("duplicate delivery was not idempotent: %+v %v objects=%d", got, err, len(store.objects))
+	if err != nil || got.Status != "recorded" || len(store.Objects) != before {
+		t.Fatalf("duplicate delivery was not idempotent: %+v %v objects=%d", got, err, len(store.Objects))
 	}
 }
 
@@ -262,22 +217,22 @@ func TestReconcileSanitizedLiveTaskFailedToStart(t *testing.T) {
 		if err != nil || got.Status != "retry" || got.LaunchAttempt != attempt+1 || got.EvidencePath == "" {
 			t.Fatalf("live pre-start cause attempt %d did not retry: %+v %v", attempt, got, err)
 		}
-		if _, exists := store.objects[manifestKey]; exists {
+		if _, exists := store.Objects[manifestKey]; exists {
 			t.Fatalf("live pre-start cause attempt %d recorded a completion before retries were exhausted", attempt)
 		}
-		assertEvidenceSchema(t, "provider-launch-evidence.v1", store.objects["runs/"+event.RunID+"/"+got.EvidencePath])
+		assertEvidenceSchema(t, "provider-launch-evidence.v1", store.Objects["runs/"+event.RunID+"/"+got.EvidencePath])
 	}
 	event.LaunchAttempt = maxLaunchTry
 	got, err := r.Handle(context.Background(), event)
 	if err != nil || got.Status != "recorded" || got.EvidencePath == "" {
 		t.Fatalf("live pre-start cause did not produce a failed outcome: %+v %v", got, err)
 	}
-	result, err := manifests.DecodeReviewResult(store.objects[manifestKey])
+	result, err := manifests.DecodeReviewResult(store.Objects[manifestKey])
 	manifest := result.Manifest
 	if err != nil || manifest.RecordedBy != "orchestration" || manifest.Classification != "launch_failed" || manifest.StartedAt != "2026-09-12T03:45:59.913Z" || manifest.CompletedAt != "2026-09-12T03:47:04.142Z" {
 		t.Fatalf("live pre-start cause produced wrong manifest: %+v %v", manifest, err)
 	}
-	evidence := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+	evidence := store.Objects["runs/"+event.RunID+"/"+got.EvidencePath]
 	assertEvidenceSchema(t, "provider-launch-evidence.v1", evidence)
 	var recorded manifests.ProviderLaunchEvidence
 	if err := json.Unmarshal(evidence, &recorded); err != nil {
@@ -300,7 +255,7 @@ func TestReconcileExistingOrchestrationManifestRequiresVerifiedEvidence(t *testi
 			t.Fatal(err)
 		}
 	}
-	delete(store.objects, "runs/"+event.RunID+"/"+manifests.ReviewPrefix(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID)+"/evidence/launch/2.json")
+	delete(store.Objects, "runs/"+event.RunID+"/"+manifests.ReviewPrefix(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID)+"/evidence/launch/2.json")
 	_, err := r.Handle(context.Background(), event)
 	var classified *reconciliationFailure
 	if !errors.As(err, &classified) || classified.Phase != "launch_evidence_verification" || classified.Code != "verify_failed" || classified.Detail != "provider launch evidence could not be verified" {
@@ -312,7 +267,7 @@ func TestReconcileDoesNotInventOutcomesForDeniedCorruptOrStartedTasks(t *testing
 	t.Run("denied existence", func(t *testing.T) {
 		store, event := fixture(t)
 		key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-		store.getErr[key] = testAPIError{code: "AccessDenied", status: 403}
+		store.getErr[key] = testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"}
 		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "existence check") {
 			t.Fatalf("AccessDenied was hidden: %v", err)
 		}
@@ -320,7 +275,7 @@ func TestReconcileDoesNotInventOutcomesForDeniedCorruptOrStartedTasks(t *testing
 	t.Run("corrupt existing", func(t *testing.T) {
 		store, event := fixture(t)
 		key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-		store.objects[key] = []byte("not-json")
+		store.Objects[key] = []byte("not-json")
 		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "invalid") {
 			t.Fatalf("corrupt manifest was hidden: %v", err)
 		}
@@ -335,21 +290,21 @@ func TestReconcileDoesNotInventOutcomesForDeniedCorruptOrStartedTasks(t *testing
 		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil || !strings.Contains(err.Error(), "does not prove") {
 			t.Fatalf("started task was reconciled: %v", err)
 		}
-		if len(store.objects) != 1 {
-			t.Fatalf("started task wrote %d objects", len(store.objects)-1)
+		if len(store.Objects) != 1 {
+			t.Fatalf("started task wrote %d objects", len(store.Objects)-1)
 		}
 	})
 }
 
 func TestReconcileEvidenceIsSanitizedAndProbeFailureDoesNotReplaceCause(t *testing.T) {
 	store, event := fixture(t)
-	probeErr := testAPIError{code: "AccessDeniedException", status: 403}
+	probeErr := testevidence.APIError{Code: "AccessDeniedException", Status: 403, RequestID: "request-123"}
 	r := Reconciler{Store: store, ECR: fakeECR{err: probeErr}}
 	got, err := r.Handle(context.Background(), event)
 	if err != nil || got.Status != "retry" {
 		t.Fatalf("result=%+v err=%v", got, err)
 	}
-	raw := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+	raw := store.Objects["runs/"+event.RunID+"/"+got.EvidencePath]
 	text := string(raw)
 	for _, forbidden := range []string{"registryToken", "signedLayerUrl", "secret-value", "Environment"} {
 		if strings.Contains(text, forbidden) {
@@ -367,8 +322,8 @@ func TestReconcileDoesNotRetryDeterministicallyAbsentImage(t *testing.T) {
 	if err != nil || result.Status != "recorded" {
 		t.Fatalf("deterministic absence was retried: %+v %v", result, err)
 	}
-	if len(store.objects) != 3 {
-		t.Fatalf("deterministic absence objects=%d want run/evidence/manifest", len(store.objects))
+	if len(store.Objects) != 3 {
+		t.Fatalf("deterministic absence objects=%d want run/evidence/manifest", len(store.Objects))
 	}
 }
 
@@ -408,11 +363,11 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 	}{
 		{name: "denied", phase: "provider_manifest_existence", code: "existence_check_failed", detail: "provider completion existence check failed", mutate: func(store *memoryStore, event *Event) {
 			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-			store.getErr[key] = testAPIError{code: "AccessDenied", status: 403}
+			store.getErr[key] = testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"}
 		}},
 		{name: "corrupt", phase: "provider_manifest_validation", code: "invalid_existing_manifest", detail: "existing provider completion manifest is invalid", mutate: func(store *memoryStore, event *Event) {
 			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, event.Provider, event.ProviderAttemptID))
-			store.objects[key] = []byte("not-json")
+			store.Objects[key] = []byte("not-json")
 		}},
 		{name: "malformed", phase: "launch_evidence", code: "malformed_cause", detail: "terminal task cause is malformed", mutate: func(_ *memoryStore, event *Event) {
 			event.Cause = "{"
@@ -487,13 +442,13 @@ func TestHandleRawRetainsActionableSafeFailures(t *testing.T) {
 		}},
 		{name: "invalid existing evidence", phase: "launch_evidence_validation", code: "invalid_existing_evidence", detail: "existing launch evidence is invalid", mutate: func(store *memoryStore, event *Event) {
 			key, _ := artifacts.RunKey(event.RunID, "review/antigravity/antigravity/"+event.ProviderAttemptID+"/evidence/launch/0.json")
-			store.objects[key] = []byte("not-json")
+			store.Objects[key] = []byte("not-json")
 		}},
 		{name: "run manifest for another run", phase: "canonical_run", code: "run_manifest_invalid", detail: "Prepare result: run manifest identity is invalid", mutate: func(store *memoryStore, event *Event) {
 			rewriteRun(t, store, event.RunID, func(run *prepare.Manifest) { run.RunID = "qrstuvwxyzabcdef" })
 		}},
 		{name: "run manifest not JSON", phase: "canonical_run", code: "run_manifest_invalid", detail: "Prepare result gzip header is invalid", mutate: func(store *memoryStore, event *Event) {
-			store.objects["runs/"+event.RunID+"/"+artifacts.PrepareResultPath] = []byte("{")
+			store.Objects["runs/"+event.RunID+"/"+artifacts.PrepareResultPath] = []byte("{")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -588,11 +543,11 @@ func TestHandleRawReturnsTransientTypeOnlyForRetryableStorageFailures(t *testing
 		err       error
 		transient bool
 	}{
-		{name: "server error", err: testAPIError{code: "InternalError", status: 500}, transient: true},
-		{name: "throttled", err: testAPIError{code: "SlowDown", status: 503}, transient: true},
+		{name: "server error", err: testevidence.APIError{Code: "InternalError", Status: 500, RequestID: "request-123"}, transient: true},
+		{name: "throttled", err: testevidence.APIError{Code: "SlowDown", Status: 503, RequestID: "request-123"}, transient: true},
 		{name: "timeout after SDK retries", err: fmt.Errorf("exhausted: %w", context.DeadlineExceeded), transient: true},
 		{name: "connection failure after SDK retries", err: &smithyhttp.RequestSendError{Err: errors.New("connection reset")}, transient: true},
-		{name: "access denied", err: testAPIError{code: "AccessDenied", status: 403}},
+		{name: "access denied", err: testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"}},
 		{name: "request failure without a response", err: errors.New("request could not be signed")},
 		{name: "cancelled", err: context.Canceled},
 	} {
@@ -639,7 +594,7 @@ func TestHandleRawCorrelatesRejectedRequests(t *testing.T) {
 		{name: "not an object", raw: `["secret-value"]`, detail: "launch reconciliation request is not one JSON object"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store.objects = map[string][]byte{"runs/" + event.RunID + "/" + artifacts.PrepareResultPath: store.objects["runs/"+event.RunID+"/"+artifacts.PrepareResultPath]}
+			store.Objects = map[string][]byte{"runs/" + event.RunID + "/" + artifacts.PrepareResultPath: store.Objects["runs/"+event.RunID+"/"+artifacts.PrepareResultPath]}
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-2"})
 			logs := captureReconcileLogs(t)
 			_, err := logctx.Lambda(func(ctx context.Context) error {
@@ -668,7 +623,7 @@ func TestHandleRawCorrelatesRejectedRequests(t *testing.T) {
 				t.Fatalf("rejected request leaked: %s", logs.raw())
 			}
 			found := false
-			for key, body := range store.objects {
+			for key, body := range store.Objects {
 				if strings.Contains(key, "/evidence/reconciliation-failures/") {
 					found = true
 					assertEvidenceSchema(t, "provider-reconciliation-failure.v2", body)
@@ -798,7 +753,7 @@ func rewriteRun(t *testing.T, store *memoryStore, runID string, mutate func(*pre
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.objects[key] = testevidence.Preparation(t, raw, []byte("d"))
+	store.Objects[key] = testevidence.Preparation(t, raw, []byte("d"))
 }
 
 func assertEvidenceSchema(t *testing.T, name string, raw []byte) {
@@ -822,7 +777,7 @@ func assertEvidenceSchema(t *testing.T, name string, raw []byte) {
 
 func retainedDiagnostic(t *testing.T, store *memoryStore) string {
 	t.Helper()
-	for key, body := range store.objects {
+	for key, body := range store.Objects {
 		if strings.Contains(key, "/evidence/reconciliation-failures/") {
 			return string(body)
 		}
@@ -905,7 +860,7 @@ func TestReconcileAcceptsStepFunctionsECSMillisecondTimestamps(t *testing.T) {
 	if err != nil || result.Status != "retry" {
 		t.Fatalf("millisecond cause rejected: %+v %v", result, err)
 	}
-	evidence := string(store.objects["runs/"+event.RunID+"/"+result.EvidencePath])
+	evidence := string(store.Objects["runs/"+event.RunID+"/"+result.EvidencePath])
 	if !strings.Contains(evidence, "2026-09-12T03:45:59.913Z") || !strings.Contains(evidence, "2026-09-12T03:47:04.142Z") {
 		t.Fatalf("millisecond timestamps were misread: %s", evidence)
 	}
@@ -922,7 +877,7 @@ func TestReconcileRecordsAmazonECSUnknownFailuresWithoutTaskProof(t *testing.T) 
 	if err != nil || got.Status != "retry" {
 		t.Fatalf("capacity failure was not recorded for retry: %+v %v", got, err)
 	}
-	raw := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+	raw := store.Objects["runs/"+event.RunID+"/"+got.EvidencePath]
 	assertEvidenceSchema(t, "provider-launch-evidence.v1", raw)
 	if !strings.Contains(string(raw), `"error": "AmazonECS.Unknown"`) || !strings.Contains(string(raw), `"reason": "RESOURCE:MEMORY"`) || strings.Contains(string(raw), `"task"`) {
 		t.Fatalf("failures evidence missing or claimed task-start proof: %s", raw)
@@ -950,8 +905,8 @@ func TestReconcileRejectsFailuresPayloadUnderStatesTaskFailed(t *testing.T) {
 	if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil {
 		t.Fatal("States.TaskFailed failures payload was accepted")
 	}
-	if len(store.objects) != 1 {
-		t.Fatalf("invalid TaskFailed cause wrote %d objects", len(store.objects)-1)
+	if len(store.Objects) != 1 {
+		t.Fatalf("invalid TaskFailed cause wrote %d objects", len(store.Objects)-1)
 	}
 }
 
@@ -977,7 +932,7 @@ func TestReconcileAcceptsBothECSFailureJSONCasings(t *testing.T) {
 		if err != nil || got.Status != "retry" {
 			t.Fatalf("failure casing was rejected: %+v %v cause=%s", got, err, cause)
 		}
-		raw := store.objects["runs/"+event.RunID+"/"+got.EvidencePath]
+		raw := store.Objects["runs/"+event.RunID+"/"+got.EvidencePath]
 		if !strings.Contains(string(raw), `"reason": "RESOURCE:MEMORY"`) || strings.Contains(string(raw), `"task"`) {
 			t.Fatalf("retained failures were not canonical: %s", raw)
 		}
@@ -989,16 +944,16 @@ func TestReconcileRetriesAPILaunchErrorsWithoutInventingOutcome(t *testing.T) {
 		store, event := fixture(t)
 		event.Error, event.Cause = name, "An error occurred (ServerException) when calling the RunTask operation"
 		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
-		if err != nil || got.Status != "retry" || got.EvidencePath != "" || got.ManifestSHA256 != "" || len(store.objects) != 1 {
-			t.Fatalf("%s did not retry without evidence: %+v %v objects=%d", name, got, err, len(store.objects))
+		if err != nil || got.Status != "retry" || got.EvidencePath != "" || got.ManifestSHA256 != "" || len(store.Objects) != 1 {
+			t.Fatalf("%s did not retry without evidence: %+v %v objects=%d", name, got, err, len(store.Objects))
 		}
 		// At the final launch attempt no outcome can be proven: the branch stays
 		// unreconciled with its own code rather than a generic cause failure.
 		event.LaunchAttempt = maxLaunchTry
 		_, err = (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
 		var classified *reconciliationFailure
-		if !errors.As(err, &classified) || classified.Phase != "launch_evidence" || classified.Code != "launch_api_retries_exhausted" || len(store.objects) != 1 {
-			t.Fatalf("exhausted %s synthesized an absent outcome or lost its classification: %v objects=%d", name, err, len(store.objects))
+		if !errors.As(err, &classified) || classified.Phase != "launch_evidence" || classified.Code != "launch_api_retries_exhausted" || len(store.Objects) != 1 {
+			t.Fatalf("exhausted %s synthesized an absent outcome or lost its classification: %v objects=%d", name, err, len(store.Objects))
 		}
 	}
 }
@@ -1013,8 +968,8 @@ func TestReconcileDoesNotRetryOversizedOrJSONScalarAPICauses(t *testing.T) {
 			if err == nil || got.Status == "retry" {
 				t.Fatalf("%s cause %q was retried: %+v %v", name, cause[:min(len(cause), 32)], got, err)
 			}
-			if len(store.objects) != 1 {
-				t.Fatalf("%s wrote %d objects", name, len(store.objects)-1)
+			if len(store.Objects) != 1 {
+				t.Fatalf("%s wrote %d objects", name, len(store.Objects)-1)
 			}
 		}
 		store, event := fixture(t)
@@ -1032,8 +987,8 @@ func TestReconcileAPIErrorRetryClassification(t *testing.T) {
 		store, event := fixture(t)
 		event.Error, event.Cause = errName, cause
 		got, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event)
-		if err != nil || got.Status != "retry" || got.EvidencePath != "" || len(store.objects) != 1 {
-			t.Fatalf("%s: %+v %v objects=%d", errName, got, err, len(store.objects))
+		if err != nil || got.Status != "retry" || got.EvidencePath != "" || len(store.Objects) != 1 {
+			t.Fatalf("%s: %+v %v objects=%d", errName, got, err, len(store.Objects))
 		}
 	}
 	assertUnreconciled := func(t *testing.T, errName, cause string) {
@@ -1044,8 +999,8 @@ func TestReconcileAPIErrorRetryClassification(t *testing.T) {
 		if err == nil || got.Status == "retry" {
 			t.Fatalf("%s was retried: %+v %v", errName, got, err)
 		}
-		if len(store.objects) != 1 {
-			t.Fatalf("%s wrote %d objects", errName, len(store.objects)-1)
+		if len(store.Objects) != 1 {
+			t.Fatalf("%s wrote %d objects", errName, len(store.Objects)-1)
 		}
 	}
 	for _, errName := range []string{"ECS.ServerException", "ECS.AmazonECSException"} {
@@ -1115,8 +1070,8 @@ func TestReconcileDoesNotRetryStructuredAmazonECSExceptionThatFailsProof(t *test
 		if err == nil || got.Status == "retry" || !strings.Contains(err.Error(), "does not prove") {
 			t.Fatalf("started AmazonECSException cause was retried: %+v %v", got, err)
 		}
-		if len(store.objects) != 1 {
-			t.Fatalf("started AmazonECSException wrote %d objects", len(store.objects)-1)
+		if len(store.Objects) != 1 {
+			t.Fatalf("started AmazonECSException wrote %d objects", len(store.Objects)-1)
 		}
 	})
 	t.Run("wrong run", func(t *testing.T) {
@@ -1158,8 +1113,8 @@ func TestReconcileRejectsMalformedFailuresWithoutFallingThroughToTask(t *testing
 		if _, err := (Reconciler{Store: store, ECR: fakeECR{}}).Handle(context.Background(), event); err == nil {
 			t.Fatalf("malformed Failures were accepted: %s", cause)
 		}
-		if len(store.objects) != 1 {
-			t.Fatalf("malformed Failures wrote %d objects", len(store.objects)-1)
+		if len(store.Objects) != 1 {
+			t.Fatalf("malformed Failures wrote %d objects", len(store.Objects)-1)
 		}
 	}
 	store, event := fixture(t)
@@ -1233,7 +1188,7 @@ func TestRetryableNormalizationPullFromLiveECSCause(t *testing.T) {
 		if err != nil || got.Status != tc.status {
 			t.Fatalf("%s: got %+v %v, want %s", tc.reason, got, err, tc.status)
 		}
-		assertEvidenceSchema(t, "provider-launch-evidence.v1", store.objects["runs/"+event.RunID+"/"+got.EvidencePath])
+		assertEvidenceSchema(t, "provider-launch-evidence.v1", store.Objects["runs/"+event.RunID+"/"+got.EvidencePath])
 	}
 	for _, tc := range []struct {
 		name   string
@@ -1288,7 +1243,7 @@ func TestReconcileAcceptsPendingContainerAndZeroStartedAt(t *testing.T) {
 	if err != nil || got.Status != "retry" {
 		t.Fatalf("pending pre-start cause rejected: %+v %v", got, err)
 	}
-	evidence := string(store.objects["runs/"+event.RunID+"/"+got.EvidencePath])
+	evidence := string(store.Objects["runs/"+event.RunID+"/"+got.EvidencePath])
 	if !strings.Contains(evidence, `"container_last_status": "PENDING"`) || !strings.Contains(evidence, `"started_at": "unavailable"`) {
 		t.Fatalf("pending zero-timestamp cause was not retained: %s", evidence)
 	}
@@ -1319,7 +1274,7 @@ func fixture(t *testing.T) (*memoryStore, Event) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &memoryStore{objects: map[string][]byte{"runs/" + runID + "/" + artifacts.PrepareResultPath: testevidence.Preparation(t, raw, []byte("d"))}, getErr: map[string]error{}}
+	store := &memoryStore{Store: artifactstest.Store{Objects: map[string][]byte{"runs/" + runID + "/" + artifacts.PrepareResultPath: testevidence.Preparation(t, raw, []byte("d"))}}, getErr: map[string]error{}}
 	digest := "sha256:" + strings.Repeat("d", 64)
 	repoURI := "123456789012.dkr.ecr.us-east-1.amazonaws.com/mar-images"
 	task := "arn:aws:ecs:us-east-1:123456789012:task/cluster/task-id"
@@ -1330,7 +1285,7 @@ func fixture(t *testing.T) (*memoryStore, Event) {
 	return store, Event{RunID: runID, Bucket: "mar-dev-bucket", Provider: "antigravity", ProviderAttemptID: attemptID, ExecutionARN: "arn:aws:states:us-east-1:123456789012:execution:review:run", Error: "States.TaskFailed", Cause: string(cause), ExpectedCluster: cluster, ExpectedTaskDefinition: taskDef, ExpectedExecutionRole: "arn:aws:iam::123456789012:role/task-execution", ExpectedImage: repoURI + "@" + digest, ImageRepository: "mar-images", ImageRepositoryURI: repoURI, ImageDigest: digest}
 }
 
-var _ smithy.APIError = testAPIError{}
+var _ smithy.APIError = testevidence.APIError{}
 
 func TestReconcileLaunchScreensRootTokenFromECSCause(t *testing.T) {
 	store, event := fixture(t)
@@ -1347,7 +1302,7 @@ func TestReconcileLaunchScreensRootTokenFromECSCause(t *testing.T) {
 	if err != nil || result.Status != "retry" {
 		t.Fatalf("old launch-failure path changed: %+v %v", result, err)
 	}
-	for _, body := range store.objects {
+	for _, body := range store.Objects {
 		if bytes.Contains(body, []byte("PRIVATE_COMPLETION_TOKEN")) || bytes.Contains(body, []byte("MAR_ECS_COMPLETION_TOKEN")) {
 			t.Fatal("launch evidence leaked completion token")
 		}

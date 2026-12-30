@@ -36,7 +36,7 @@ func TestCompletionVerifiesCommittedSuccessFailureAndSkip(t *testing.T) {
 					t.Fatalf("%s completion sum=%s error=%v", mode, sum, err)
 				}
 			}
-			delete(store.objects, "runs/"+fixtureRunID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID))
+			delete(store.Objects, "runs/"+fixtureRunID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID))
 			raw, _ := json.Marshal(review)
 			if _, err := CompletionResult(context.Background(), "review", raw, store); err == nil {
 				t.Fatal("missing result accepted")

@@ -69,7 +69,7 @@ func TestLocalServicesPublication(t *testing.T) {
 			}
 			fx.run.RunID, fx.provider.RunID, fx.norm.RunID = fx.runID, fx.runID, fx.runID
 			fx.normalization.RunID, fx.warnings.RunID = fx.runID, fx.runID
-			fx.store.objects = map[string][]byte{}
+			fx.store.Objects = map[string][]byte{}
 			if failure {
 				fx.provider.Outcome = "failed"
 				fx.provider.Classification = "native_failed"
@@ -78,7 +78,7 @@ func TestLocalServicesPublication(t *testing.T) {
 			fx.putAll()
 			req := fx.request(!failure)
 			req.Bucket = bucket
-			for key, body := range fx.store.objects {
+			for key, body := range fx.store.Objects {
 				contentType := "application/octet-stream"
 				if strings.HasSuffix(key, ".gz") {
 					contentType = "application/gzip"
@@ -97,7 +97,7 @@ func TestLocalServicesPublication(t *testing.T) {
 			}
 			// Conditional writes must not overwrite the retained evidence.
 			key := fx.key(artifacts.PrepareResultPath)
-			body := fx.store.objects[key]
+			body := fx.store.Objects[key]
 			if len(body) == 0 {
 				t.Fatal("Prepare result fixture is missing")
 			}

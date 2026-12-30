@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
@@ -86,7 +87,7 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
-			store := &evidenceStore{objects: map[string][]byte{}}
+			store := &evidenceStore{Store: artifactstest.Store{Objects: map[string][]byte{}}}
 			h.r.Evidence = store
 			var committedNormalizeKey string
 			if tc.name == "Normalize failed" {
@@ -105,9 +106,9 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 					t.Fatal(err)
 				}
 				committedNormalizeKey = artifacts.RunPrefix(runID) + "/" + manifests.NormalizeResultPath(work.ReviewerKey(), normID)
-				store.objects[committedNormalizeKey] = body
+				store.Objects[committedNormalizeKey] = body
 			}
-			storedObjects := len(store.objects)
+			storedObjects := len(store.Objects)
 			logs := captureDebugLogs(t)
 			var event Event
 			if err := json.Unmarshal([]byte(`{"execution_arn":"`+executionARN+`","join":{"decision":"`+tc.decision+`","results":`+tc.results+`}}`), &event); err != nil {
@@ -117,8 +118,8 @@ func TestJoinDiagnosticsThroughReporter(t *testing.T) {
 			if _, err := logctxtest.Invoke(t, ctx, logctx.Lambda(h.r.Report), event); err != nil {
 				t.Fatal(err)
 			}
-			if len(store.objects) != storedObjects || strings.Contains(logs.String(), "PRIVATE_PAYLOAD") {
-				t.Fatalf("status writes=%v or unsafe logs", store.objects)
+			if len(store.Objects) != storedObjects || strings.Contains(logs.String(), "PRIVATE_PAYLOAD") {
+				t.Fatalf("status writes=%v or unsafe logs", store.Objects)
 			}
 			record := oneRecord(t, logs, "review_join")
 			raw, err := json.Marshal(oneRecord(t, logs, "review_join_instances")["instances"])
@@ -182,8 +183,8 @@ func TestFixtureJoinReportsVerdictWithoutGitHubReporting(t *testing.T) {
 	if record := oneRecord(t, logs, "review_join"); record["level"] != "ERROR" {
 		t.Fatalf("fixture join record=%v", record)
 	}
-	if len(h.store.objects) != 0 {
-		t.Fatalf("fixture join wrote objects: %v", h.store.objects)
+	if len(h.store.Objects) != 0 {
+		t.Fatalf("fixture join wrote objects: %v", h.store.Objects)
 	}
 	h = newHarness(t)
 	if _, err := h.r.ReportResult(context.Background(), event); reviewer.Classify(err) != reviewer.InvalidRequest {
@@ -212,7 +213,7 @@ func TestJoinDecisionLoggedWhenReportingStopsBeforeRetention(t *testing.T) {
 		t.Run(tc.reason, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
-			store := &evidenceStore{objects: map[string][]byte{}}
+			store := &evidenceStore{Store: artifactstest.Store{Objects: map[string][]byte{}}}
 			h.r.Evidence = store
 			event := Event{ExecutionARN: executionARN, Join: &JoinObservation{Decision: "passed", Results: []json.RawMessage{json.RawMessage(`true`), json.RawMessage(`true`)}}}
 			tc.mutate(h, &event)
@@ -226,7 +227,7 @@ func TestJoinDecisionLoggedWhenReportingStopsBeforeRetention(t *testing.T) {
 				record["execution_arn"] != event.ExecutionARN || record["lambda_request_id"] != "join-request" {
 				t.Fatalf("unretained join record is incomplete: %v", record)
 			}
-			for key := range store.objects {
+			for key := range store.Objects {
 				if strings.Contains(key, "/status/join/") {
 					t.Fatalf("join was retained after %s", tc.reason)
 				}

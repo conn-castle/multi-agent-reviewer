@@ -7,10 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
-	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -20,8 +16,12 @@ import (
 	"testing"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dynamodbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/postgres"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
@@ -191,9 +191,8 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 			return stage.LoadProviderManifest(ctx, f.s, bucket, run, id)
 		},
 		Read: func(ctx context.Context, key string) ([]byte, error) {
-			f.s.mu.Lock()
-			defer f.s.mu.Unlock()
-			return f.s.objects[key], nil
+			body, _ := f.s.Lookup(key)
+			return body, nil
 		},
 		Published: f.controller.Published, Recovery: f.pr.Recovery, OfferResume: f.controller.Offer,
 		RecordRecoveryCheck: func(_ context.Context, run string, generation, check int64) error {
@@ -326,9 +325,8 @@ func TestTerminalReportDefeatsGitHubListLagWhenOfferingResume(t *testing.T) {
 			return stage.LoadProviderManifest(ctx, f.s, bucket, run, id)
 		},
 		Read: func(ctx context.Context, key string) ([]byte, error) {
-			f.s.mu.Lock()
-			defer f.s.mu.Unlock()
-			return f.s.objects[key], nil
+			body, _ := f.s.Lookup(key)
+			return body, nil
 		},
 		Published:   f.controller.Published,
 		Recovery:    f.pr.Recovery,

@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
@@ -21,7 +22,7 @@ import (
 )
 
 func TestEncodeExecutionRetainsCompactSchedule(t *testing.T) {
-	store := &recordingStore{objects: map[string][]byte{}}
+	store := &recordingStore{}
 	first, err := NewExecutionInput(StartOptions{Repository: "acme/widget", PullNumber: 7, Bucket: "mar-dev-bucket"})
 	if err != nil {
 		t.Fatal(err)
@@ -55,50 +56,13 @@ func TestEncodeExecutionRetainsCompactSchedule(t *testing.T) {
 }
 
 type recordingStore struct {
-	objects map[string][]byte
-	puts    int
+	artifactstest.Store
+	puts int
 }
 
-func (s *recordingStore) HeadBucket(context.Context, string) error { return nil }
-func (s *recordingStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha, _ string) error {
+func (s *recordingStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
 	s.puts++
-	if _, ok := s.objects[key]; ok {
-		return artifacts.ErrAlreadyExists
-	}
-	raw, err := io.ReadAll(body)
-	if err != nil || int64(len(raw)) != size {
-		return errors.New("bad body")
-	}
-	_, got := artifacts.HashBytes(raw)
-	if got != sha {
-		return errors.New("bad digest")
-	}
-	s.objects[key] = append([]byte(nil), raw...)
-	return nil
-}
-func (s *recordingStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sum string) error {
-	body, ok := s.objects[key]
-	if !ok {
-		return errors.New("missing")
-	}
-	gotSize, gotSum := artifacts.HashBytes(body)
-	if gotSize != size || gotSum != sum {
-		return errors.New("identity mismatch")
-	}
-	_, err := dest.Write(body)
-	return err
-}
-func (s *recordingStore) GetExact(_ context.Context, _, key string, dest io.Writer, max int64) (int64, string, error) {
-	raw, ok := s.objects[key]
-	if !ok {
-		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey", Message: "missing"}
-	}
-	if int64(len(raw)) > max {
-		return 0, "", errors.New("too large")
-	}
-	_, _ = dest.Write(raw)
-	size, sha := artifacts.HashBytes(raw)
-	return size, sha, nil
+	return s.Store.PutImmutable(ctx, bucket, key, body, size, sum, kind)
 }
 
 // The Map merges one typed result per reviewer into the execution state, and
@@ -134,16 +98,16 @@ func TestAdmittedRosterFitsWorkflowStateAfterWorstCaseResults(t *testing.T) {
 	}
 	stale := roster(reviewsettings.MaxEnabledReviewers)
 	stale.Settings = &over
-	rejected := &recordingStore{objects: map[string][]byte{}}
+	rejected := &recordingStore{}
 	_, err := EncodeExecution(context.Background(), stale, rejected)
 	if !errors.Is(err, reviewsettings.ErrTooManyReviewers) || failure.Message(err) != "11 reviewers are enabled, but at most 10 reviewers can be enabled per repository; disable or remove reviewers in review settings" {
 		t.Fatalf("over-limit roster error = %v", err)
 	}
-	if rejected.puts != 0 || len(rejected.objects) != 0 {
+	if rejected.puts != 0 || len(rejected.Objects) != 0 {
 		t.Fatalf("over-limit roster touched storage: puts=%d", rejected.puts)
 	}
 	low := reviewsettings.MaxEnabledReviewers
-	raw, err := EncodeExecution(context.Background(), roster(low), &recordingStore{objects: map[string][]byte{}})
+	raw, err := EncodeExecution(context.Background(), roster(low), &recordingStore{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,11 +149,11 @@ func TestEncodeExecutionRejectsScheduleOverStateQuotaBeforeStoring(t *testing.T)
 	for i := len(input.Providers); i < 1500; i++ {
 		input.Providers = append(input.Providers, cloudstage.ProviderWork{ReviewerID: fmt.Sprintf("r%063d", i), Provider: "antigravity", ProviderAttemptID: "abcdefghijklmnop"})
 	}
-	store := &recordingStore{objects: map[string][]byte{}}
+	store := &recordingStore{}
 	if _, err := EncodeExecution(context.Background(), input, store); failure.Message(err) != "reviewer schedule exceeds the Step Functions input payload quota; no reviewers were started" {
 		t.Fatalf("oversized schedule error = %v", err)
 	}
-	if store.puts != 0 || len(store.objects) != 0 {
+	if store.puts != 0 || len(store.Objects) != 0 {
 		t.Fatalf("oversized schedule was frozen before rejection: puts=%d", store.puts)
 	}
 }
@@ -230,7 +194,7 @@ func TestStoredInputStorageFailuresNameTheStepAndKeepServiceDetails(t *testing.T
 		t.Fatal(err)
 	}
 	putDenied := artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/x", &smithy.GenericAPIError{Code: "AccessDenied", Message: "raw-service-text"})
-	_, err = EncodeExecution(context.Background(), input, &failingStore{recordingStore: recordingStore{objects: map[string][]byte{}}, putErr: putDenied})
+	_, err = EncodeExecution(context.Background(), input, &failingStore{putErr: putDenied})
 	if details, ok := artifacts.ServiceDetails(err); failure.Message(err) != "execution input could not be stored" || !ok || details.Operation != "PutObject" {
 		t.Fatalf("store failure = %v", err)
 	}

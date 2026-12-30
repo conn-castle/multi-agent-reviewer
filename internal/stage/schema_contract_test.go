@@ -47,7 +47,7 @@ func TestCommittedDocumentsMatchPublishedSchemas(t *testing.T) {
 		t.Helper()
 		var result map[string]json.RawMessage
 		const limit = manifests.MaxFindingsResultBytes
-		if err := agentoutput.DecodeGzipJSON(store.objects[store.key(path)], limit, limit, &result); err != nil {
+		if err := agentoutput.DecodeGzipJSON(store.Objects[store.key(path)], limit, limit, &result); err != nil {
 			t.Fatal(err)
 		}
 		return result["manifest"]
@@ -87,7 +87,7 @@ func TestCommittedDocumentsMatchPublishedSchemas(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(normalization, manifestJSON(launched, r.ManifestPath))
-	check(launch, launched.objects[launched.key(r.Manifest.LaunchEvidence.Path)])
+	check(launch, launched.Objects[launched.key(r.Manifest.LaunchEvidence.Path)])
 	if !strings.HasPrefix(r.Manifest.LaunchEvidence.Path, "normalize/codex/"+testNorm+"/") {
 		t.Fatalf("launch evidence escaped the Normalize prefix: %s", r.Manifest.LaunchEvidence.Path)
 	}

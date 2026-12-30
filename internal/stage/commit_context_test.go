@@ -15,6 +15,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 // putFailureStore denies uploads of keys ending in suffix the way the S3
@@ -26,7 +27,7 @@ type putFailureStore struct {
 
 func (s putFailureStore) PutImmutable(ctx context.Context, bucket, key string, r io.Reader, size int64, sum, contentType string) error {
 	if strings.HasSuffix(key, s.suffix) {
-		return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, s3APIError{"AccessDenied", 403})
+		return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "req-1"})
 	}
 	return s.memStore.PutImmutable(ctx, bucket, key, r, size, sum, contentType)
 }

@@ -175,15 +175,6 @@ func TestDecodeTaskResultRequiresExactKeys(t *testing.T) {
 	}
 }
 
-type conditionalTaskResultStore struct{ *memStore }
-
-func (s conditionalTaskResultStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
-	if _, exists := s.objects[key]; exists {
-		return artifacts.ErrAlreadyExists
-	}
-	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
-}
-
 func TestWriteTaskResultRetryWithLaterFinalizationTime(t *testing.T) {
 	const run = "abcdefghijklmnop"
 	const bucket = "mar-test-bucket"
@@ -196,7 +187,7 @@ func TestWriteTaskResultRetryWithLaterFinalizationTime(t *testing.T) {
 			if outcome == "published" {
 				r.GitHubReviewID, r.GitHubReviewURL, r.PublisherLogin, r.Marker = 451, "https://example.invalid/451", "publisher", MarkerLine(run)
 			}
-			store := conditionalTaskResultStore{&memStore{objects: make(map[string][]byte)}}
+			store := &memStore{}
 			if err := WriteTaskResult(ctx, store, bucket, r); err != nil {
 				t.Fatal(err)
 			}

@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
-	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +20,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
@@ -36,6 +36,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 const runID = "testrun000000001"
@@ -45,62 +46,50 @@ const executionARN = "arn:aws:states:us-east-1:123456789012:execution:ReviewMach
 // evidenceStore is the artifact store boundary: writes land in objects under
 // full keys; reads also see the harness's run-relative artifacts.
 type evidenceStore struct {
-	objects  map[string][]byte
-	run      map[string][]byte
+	artifactstest.Store
+	run      artifactstest.Store
 	fail     bool
 	failWith error // write failure returned instead of the generic one
 }
 
-func (s *evidenceStore) HeadBucket(context.Context, string) error { return nil }
-func (s *evidenceStore) PutImmutable(_ context.Context, _, key string, r io.Reader, _ int64, _, _ string) error {
+func (s *evidenceStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
 	if s.failWith != nil {
 		return s.failWith
 	}
 	if s.fail {
 		return errors.New("backend secret payload")
 	}
-	b, err := io.ReadAll(r)
-	if prior, ok := s.get(key); ok && string(prior) != string(b) {
-		return errors.New("immutable object already exists")
+	store, key := s.source(key)
+	return store.PutImmutable(ctx, bucket, key, body, size, sum, kind)
+}
+func (s *evidenceStore) source(key string) (*artifactstest.Store, string) {
+	if _, exists := s.Lookup(key); exists {
+		return &s.Store, key
 	}
-	s.objects[key] = b
-	return err
+	if rel, ok := strings.CutPrefix(key, "runs/"+runID+"/"); ok {
+		if _, exists := s.run.Lookup(rel); exists {
+			return &s.run, rel
+		}
+	}
+	return &s.Store, key
 }
 func (s *evidenceStore) get(key string) ([]byte, bool) {
-	if b, ok := s.objects[key]; ok {
-		return b, true
-	}
-	b, ok := s.run[strings.TrimPrefix(key, "runs/"+runID+"/")]
-	return b, ok && strings.HasPrefix(key, "runs/"+runID+"/")
+	store, key := s.source(key)
+	return store.Lookup(key)
 }
-func (s *evidenceStore) GetExact(_ context.Context, _, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
-	b, ok := s.get(key)
-	if !ok {
-		return 0, "", &smithy.GenericAPIError{Code: "NoSuchKey"}
-	}
-	if int64(len(b)) > maxBytes {
-		return 0, "", errors.New("object exceeds limit")
-	}
-	_, err := dest.Write(b)
-	size, sum := artifacts.HashBytes(b)
-	return size, sum, err
+func (s *evidenceStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
+	store, key := s.source(key)
+	return store.GetExact(ctx, bucket, key, dest, max)
 }
-func (s *evidenceStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sum string) error {
-	b, ok := s.get(key)
-	if !ok {
-		return &smithy.GenericAPIError{Code: "NoSuchKey"}
-	}
-	if gotSize, gotSum := artifacts.HashBytes(b); gotSize != size || gotSum != sum {
-		return errors.New("checksum mismatch")
-	}
-	_, err := dest.Write(b)
-	return err
+func (s *evidenceStore) GetVerified(ctx context.Context, bucket, key string, dest io.Writer, size int64, sum string) error {
+	store, key := s.source(key)
+	return store.GetVerified(ctx, bucket, key, dest, size, sum)
 }
 
 func TestReporterLogsSafeCheckTimingWithoutWritingObjects(t *testing.T) {
 	h := newHarness(t)
 	h.prepared()
-	s := &evidenceStore{objects: map[string][]byte{}}
+	s := &evidenceStore{}
 	h.r.Evidence = s
 	h.execution.history = []types.HistoryEvent{{Id: 1, Type: types.HistoryEventTypeExecutionStarted, ExecutionStartedEventDetails: &types.ExecutionStartedEventDetails{Input: aws.String("secret input")}}}
 	h.execution.history = append(h.execution.history,
@@ -111,7 +100,7 @@ func TestReporterLogsSafeCheckTimingWithoutWritingObjects(t *testing.T) {
 	logs := captureDebugLogs(t)
 	h.report(t)
 	if strings.Contains(logs.String(), "secret input") || strings.Contains(logs.String(), "PRIVATE_COMPLETION_TOKEN") ||
-		!strings.Contains(logs.String(), "github_check_update") || len(s.objects) != 0 {
+		!strings.Contains(logs.String(), "github_check_update") || len(s.Objects) != 0 {
 		t.Fatal("unsafe or absent diagnostics or unexpected status objects")
 	}
 }
@@ -158,7 +147,7 @@ type harness struct {
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{t: t, objects: map[string][]byte{}}
-	h.store = &evidenceStore{objects: map[string][]byte{}, run: h.objects}
+	h.store = &evidenceStore{Store: artifactstest.Store{Objects: map[string][]byte{}}, run: artifactstest.Store{Objects: h.objects}}
 	h.input = cloudstage.PrepareRequest{RunID: runID, Repository: "acme/widget", PullNumber: 7, Bucket: "test-artifacts", ConsolidationAttemptID: normID, Providers: []cloudstage.ProviderWork{{Provider: "codex", ProviderAttemptID: "codexattempt0001"}, {Provider: "claude", ProviderAttemptID: "claudeattempt001"}}}
 	raw, _ := json.Marshal(h.input)
 	h.execution = &executionStub{description: sfn.DescribeExecutionOutput{Input: aws.String(string(raw)), Status: types.ExecutionStatusRunning}}
@@ -768,7 +757,7 @@ func TestProviderFailuresShareCheckAndReviewGuidance(t *testing.T) {
 				t.Fatalf("completion not committed: %v", committed.Err)
 			}
 			path = manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
-			h.objects[path] = h.store.objects["runs/"+runID+"/"+path]
+			h.objects[path] = h.store.Objects["runs/"+runID+"/"+path]
 			result, err := manifests.DecodeReviewResult(h.objects[path])
 			m = result.Manifest
 			if err != nil || !strings.Contains(m.Failure, tc.detail) {
@@ -851,7 +840,7 @@ func TestAntigravityStartupFailureCheckGuidance(t *testing.T) {
 			if !stage.ManifestCommitted(committed) {
 				t.Fatalf("completion not committed: %v", committed.Err)
 			}
-			h.objects[path] = h.store.objects["runs/"+runID+"/"+path]
+			h.objects[path] = h.store.Objects["runs/"+runID+"/"+path]
 			result, err := manifests.DecodeReviewResult(h.objects[path])
 			if err != nil {
 				t.Fatal(err)

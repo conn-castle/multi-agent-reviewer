@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
@@ -30,7 +31,7 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 	}
 	size, sum := artifacts.HashBytes(body)
 	ref := &manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
-	store := &memStore{objects: map[string][]byte{"runs/" + input.RunID + "/" + StoredInputPath: body}}
+	store := &memStore{Store: artifactstest.Store{Objects: map[string][]byte{"runs/" + input.RunID + "/" + StoredInputPath: body}}}
 	compact := input
 	scheduled := input
 	scheduled.Settings = nil
@@ -89,7 +90,7 @@ func TestStoredInputHydratesAllInstancesAndRejectsIdentityOrContentChanges(t *te
 		t.Fatal("accepted mismatched PR")
 	}
 	compact.PullNumber = 7
-	store.objects["runs/"+input.RunID+"/"+StoredInputPath] = append(body, ' ')
+	store.Objects["runs/"+input.RunID+"/"+StoredInputPath] = append(body, ' ')
 	if err = compact.hydrate(context.Background(), store); err == nil {
 		t.Fatal("accepted altered immutable descriptor")
 	}
