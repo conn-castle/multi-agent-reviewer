@@ -104,10 +104,12 @@ test('canonical infrastructure has observed immutable repository subject and onl
     ArtifactDistribution: 'AWS::CloudFront::Distribution',
     ArtifactBucketPolicy: 'AWS::S3::BucketPolicy',
   });
-  const repos = Object.values(template.Resources).filter(r => r.Type === 'AWS::ECR::PublicRepository');
-  assert.deepEqual(repos.map(r => r.Properties.RepositoryName), repositories.map(t => `mar/${t}`));
-  assert.ok(repos.every(r => r.DeletionPolicy === 'Retain' && r.UpdateReplacePolicy === 'Retain'));
+  repositories.forEach((t, i) => assert.deepEqual(template.Resources[`Repository${i}`], {
+    Type: 'AWS::ECR::PublicRepository', DeletionPolicy: 'Retain', UpdateReplacePolicy: 'Retain',
+    Properties: { RepositoryName: `mar/${t}` },
+  }));
   const role = template.Resources.PublisherRole.Properties, trust = role.AssumeRolePolicyDocument.Statement[0];
+  assert.equal(role.RoleName, 'MarECRPublicPublisher');
   assert.equal(role.MaxSessionDuration, 3600);
   assert.equal(role.AssumeRolePolicyDocument.Statement.length, 1);
   assert.equal(trust.Effect, 'Allow');

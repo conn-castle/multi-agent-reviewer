@@ -15,8 +15,8 @@ export function vendorAccount(env = process.env) {
     throw new Error("MAR_VENDOR_ACCOUNT_ID must be a 12-digit AWS account ID");
   return account;
 }
-export const region = "us-east-1",
-  stackName = "mar-ecr-public-publisher";
+const region = "us-east-1";
+export const stackName = "mar-ecr-public-publisher";
 const repository = "conn-castle/multi-agent-reviewer";
 const hashPattern = /^[a-f0-9]{64}$/,
   versionPattern = /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/;
@@ -120,7 +120,7 @@ function privateWrite(file, value) {
   fs.writeFileSync(file, encode(value), { mode: 0o600 });
   fs.chmodSync(file, 0o600);
 }
-export function releaseContext(env) {
+function releaseContext(env) {
   need(
     matches(versionPattern, env.TAG ?? "") &&
       env.GITHUB_REF === `refs/tags/${env.TAG}` &&
@@ -184,7 +184,7 @@ export function validateArtifactDestination(value, account) {
 }
 // Bounded AWS CLI, with diagnostic codes only: never echo raw credential-bearing
 // stderr. Injection is at this transport boundary for offline orchestration tests.
-export function awsCLI(args, { profile } = {}) {
+export function awsCLI(args) {
   let completed = false;
   try {
     const raw = execFileSync(
@@ -200,7 +200,6 @@ export function awsCLI(args, { profile } = {}) {
         "--output",
         "json",
         "--no-cli-pager",
-        ...(profile ? ["--profile", profile] : []),
       ],
       {
         encoding: "utf8",
@@ -247,13 +246,12 @@ export function awsCLI(args, { profile } = {}) {
     );
   }
 }
-export function artifactPreflight(mode, env, profile, aws = awsCLI) {
+function artifactPreflight(mode, env, aws) {
   need(mode === "release", "Unknown publication mode");
   releaseContext(env);
-  need(!profile, "Tagged release must not select a profile");
   const account = vendorAccount(env);
   // An explicit region on every command wins over local AWS configuration.
-  const identity = aws(["sts", "get-caller-identity"], { profile });
+  const identity = aws(["sts", "get-caller-identity"]);
   need(
     identity.Account === account,
     "Publication requires the configured vendor account",
@@ -264,9 +262,7 @@ export function artifactPreflight(mode, env, profile, aws = awsCLI) {
     "Publication requires the exact tagged publisher role session",
   );
   const destination = validateArtifactDestination(
-    aws(["cloudformation", "describe-stacks", "--stack-name", stackName], {
-      profile,
-    }),
+    aws(["cloudformation", "describe-stacks", "--stack-name", stackName]),
     account,
   );
   return { identity, destination };
@@ -482,7 +478,7 @@ export function readPublic(url, expected, { get = https.get } = {}) {
 }
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function publishOne(item, destination, context) {
-  const { aws, profile, work, receipt, save, read, sleep } = context;
+  const { aws, work, receipt, save, read, sleep } = context;
   const sha = sha256(item.raw),
     bytes = item.raw.length,
     base64 = Buffer.from(sha, "hex").toString("base64");
@@ -508,30 +504,27 @@ async function publishOne(item, destination, context) {
   let put;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      put = aws(
-        [
-          "s3api",
-          "put-object",
-          ...common,
-          "--body",
-          local,
-          "--if-none-match",
-          "*",
-          "--server-side-encryption",
-          "AES256",
-          "--checksum-algorithm",
-          "SHA256",
-          "--checksum-sha256",
-          base64,
-          "--cache-control",
-          "public, max-age=31536000, immutable",
-          "--content-type",
-          item.name.endsWith(".json")
-            ? "application/json"
-            : "application/octet-stream",
-        ],
-        { profile },
-      );
+      put = aws([
+        "s3api",
+        "put-object",
+        ...common,
+        "--body",
+        local,
+        "--if-none-match",
+        "*",
+        "--server-side-encryption",
+        "AES256",
+        "--checksum-algorithm",
+        "SHA256",
+        "--checksum-sha256",
+        base64,
+        "--cache-control",
+        "public, max-age=31536000, immutable",
+        "--content-type",
+        item.name.endsWith(".json")
+          ? "application/json"
+          : "application/octet-stream",
+      ]);
       row.attempts.push("put-accepted");
       save();
       break;
@@ -574,19 +567,16 @@ async function publishOne(item, destination, context) {
     let got;
     try {
       // Range bounds disk use even for a hostile, larger existing object.
-      got = aws(
-        [
-          "s3api",
-          "get-object",
-          ...common,
-          "--range",
-          `bytes=0-${bytes}`,
-          "--checksum-mode",
-          "ENABLED",
-          output,
-        ],
-        { profile },
-      );
+      got = aws([
+        "s3api",
+        "get-object",
+        ...common,
+        "--range",
+        `bytes=0-${bytes}`,
+        "--checksum-mode",
+        "ENABLED",
+        output,
+      ]);
     } catch (error) {
       row.read_attempts ??= [];
       row.read_attempts.push(
@@ -687,12 +677,7 @@ export async function publishArtifacts(
     releaseContext(env);
     need(!profile, "Tagged release does not select a profile");
     const pkg = loadPackage(directory, env);
-    const { identity, destination } = artifactPreflight(
-      mode,
-      env,
-      profile,
-      aws,
-    );
+    const { identity, destination } = artifactPreflight(mode, env, aws);
     receipt.identity = identity;
     receipt.destination = destination;
     receipt.source = pkg.cohort;
@@ -700,7 +685,7 @@ export async function publishArtifacts(
     save();
     const work = path.join(attempt, "bytes");
     fs.mkdirSync(work, { mode: 0o700 });
-    const context = { aws, profile, work, receipt, save, read, sleep };
+    const context = { aws, work, receipt, save, read, sleep };
     const items = [
       {
         name: "cohort.json",
