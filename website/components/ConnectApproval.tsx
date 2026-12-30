@@ -1,6 +1,10 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ClientResponseError, readJSONResponse } from "../lib/client-response";
+import {
+  InstallationUseOptions,
+  NoncommercialConfirmation,
+} from "./InstallationUse";
 
 type Preview = {
   link_id: string;
@@ -162,41 +166,19 @@ export default function ConnectApproval({ email }: { email: string }) {
               {!preview.use && (
                 <fieldset>
                   <legend>How will you use this installation?</legend>
-                  <label className="checkbox">
-                    <input
-                      type="radio"
-                      name="installation-use"
-                      checked={use === "commercial"}
-                      onChange={() => {
-                        setUse("commercial");
-                        setConfirmed(false);
-                      }}
-                    />
-                    Commercial · $5 per licensed GitHub account / month after
-                    the trial
-                  </label>
-                  <label className="checkbox">
-                    <input
-                      type="radio"
-                      name="installation-use"
-                      checked={use === "noncommercial"}
-                      onChange={() => {
-                        setUse("noncommercial");
-                        setConfirmed(false);
-                      }}
-                    />
-                    Non-commercial · Free
-                  </label>
+                  <InstallationUseOptions
+                    use={use}
+                    trial="trial"
+                    onSelect={(value) => {
+                      setUse(value);
+                      setConfirmed(false);
+                    }}
+                  />
                   {use === "noncommercial" && (
-                    <label className="checkbox">
-                      <input
-                        type="checkbox"
-                        checked={confirmed}
-                        onChange={(event) => setConfirmed(event.target.checked)}
-                      />
-                      I confirm this installation will be used only for
-                      non-commercial purposes.
-                    </label>
+                    <NoncommercialConfirmation
+                      confirmed={confirmed}
+                      onChange={setConfirmed}
+                    />
                   )}
                 </fieldset>
               )}

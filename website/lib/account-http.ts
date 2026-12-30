@@ -106,12 +106,6 @@ function githubID(value: unknown): number {
   return value as number;
 }
 
-function publicWorkspace(
-  workspace: Awaited<ReturnType<AccountStore["workspace"]>>,
-) {
-  return workspace;
-}
-
 export async function handleAccount(
   request: Request,
   deps: AccountDependencies,
@@ -180,7 +174,7 @@ export async function handleAccount(
         workspace.account.id,
         request.headers.get("cookie"),
       );
-      return reply(200, publicWorkspace(workspace));
+      return reply(200, workspace);
     }
     operation = "validate";
     const value = await body(request);
@@ -259,6 +253,6 @@ export async function handleAccount(
       if (current.github.some((existing) => existing.id === id))
         await store.remove(current.account, id);
     }
-    return reply(200, publicWorkspace(await store.workspace(owner)));
+    return reply(200, await store.workspace(owner));
   });
 }

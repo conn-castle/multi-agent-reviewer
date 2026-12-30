@@ -49,3 +49,27 @@ export async function readJSONResponse(
   if (!valid(value)) throw new Error(recovery);
   return value;
 }
+
+/** Sends a GET, or a JSON POST when a value is given. */
+export function fetchJSON(path: string, value?: unknown) {
+  return fetch(path, {
+    ...(value === undefined
+      ? {}
+      : {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(value),
+        }),
+    cache: "no-store",
+    signal: AbortSignal.timeout(30_000),
+  });
+}
+
+export async function requestJSON(
+  path: string,
+  value: unknown,
+  recovery: string,
+  valid: (value: any) => boolean,
+) {
+  return readJSONResponse(await fetchJSON(path, value), recovery, valid);
+}

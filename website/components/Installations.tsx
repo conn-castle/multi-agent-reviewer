@@ -15,6 +15,10 @@ import InstallationProgress, {
   installationAction,
 } from "./InstallationProgress";
 import {
+  InstallationUseOptions,
+  NoncommercialConfirmation,
+} from "./InstallationUse";
+import {
   awsSetupConsoleURL,
   isInstallationSelection,
   type InstallationSelection,
@@ -911,43 +915,21 @@ export default function Installations({
             )}
             <fieldset disabled={busy}>
               <legend>License type</legend>
-              <label className="checkbox">
-                <input
-                  type="radio"
-                  name="installation-use"
-                  checked={use === "commercial"}
-                  onChange={() => {
-                    setUse("commercial");
-                    setConfirmed(false);
-                  }}
-                />
-                Commercial · $5 per licensed GitHub account / month after the
-                shared trial
-              </label>
-              <label className="checkbox">
-                <input
-                  type="radio"
-                  name="installation-use"
-                  checked={use === "noncommercial"}
-                  onChange={() => {
-                    setUse("noncommercial");
-                    setConfirmed(false);
-                  }}
-                />
-                Non-commercial · Free
-              </label>
+              <InstallationUseOptions
+                use={use}
+                trial="shared trial"
+                onSelect={(value) => {
+                  setUse(value);
+                  setConfirmed(false);
+                }}
+              />
             </fieldset>
             {use === "noncommercial" && (
-              <label className="checkbox">
-                <input
-                  type="checkbox"
-                  checked={confirmed}
-                  disabled={busy}
-                  onChange={(event) => setConfirmed(event.target.checked)}
-                />
-                I confirm this installation will be used only for non-commercial
-                purposes.
-              </label>
+              <NoncommercialConfirmation
+                confirmed={confirmed}
+                disabled={busy}
+                onChange={setConfirmed}
+              />
             )}
             {saveError && <p role="alert">{saveError}</p>}
             <div className="dialog-actions">

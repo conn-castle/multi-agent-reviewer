@@ -60,7 +60,7 @@ type QueryOptions = {
   limit?: number;
 };
 
-export function queryPage(
+function queryPage(
   client: DynamoDBClient,
   table: string,
   pk: string,
@@ -87,20 +87,26 @@ export async function queryItems<T>(
   client: DynamoDBClient,
   table: string,
   pk: string,
-  options: QueryOptions & { pageSize?: number },
+  {
+    limit = Infinity,
+    pageSize = Infinity,
+    ...query
+  }: QueryOptions & { pageSize?: number },
   decode: (item: Item) => T,
 ): Promise<T[]> {
   const records: T[] = [];
   let cursor: Item | undefined;
-  do {
+  while (records.length < limit) {
+    const size = Math.min(pageSize, limit - records.length);
     const page = await queryPage(client, table, pk, {
-      ...options,
-      limit: options.limit ? options.limit - records.length : options.pageSize,
+      ...query,
+      limit: size === Infinity ? undefined : size,
       cursor,
     });
     records.push(...(page.Items ?? []).map(decode));
     cursor = page.LastEvaluatedKey;
-  } while (cursor && (!options.limit || records.length < options.limit));
+    if (!cursor) break;
+  }
   return records;
 }
 

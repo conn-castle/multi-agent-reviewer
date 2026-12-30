@@ -6,7 +6,7 @@ import {
   readWorkspace,
   revisionUpdate,
 } from "./account-store.ts";
-import { getItem, queryPage, type Item } from "./dynamodb.ts";
+import { getItem, type Item } from "./dynamodb.ts";
 import { VersionedStore, type Lease, type Stored } from "./versioned-store.ts";
 import {
   AccountError,
@@ -15,7 +15,13 @@ import {
   type GitHubAccount,
 } from "./account.ts";
 import { licenseFailureDetails } from "./license-errors.ts";
-import type { AccountTrial } from "./licensing.ts";
+import {
+  projectAccountTrial,
+  type AccountTrial,
+  type BillingLicense,
+  type Trial,
+} from "./licensing.ts";
+import { projectBillingLicense } from "./stripe-projection.ts";
 import type {
   AccountBillingRecord,
   ActiveBillingEntry,
@@ -35,6 +41,20 @@ function billingBusy(): never {
     "Billing updates are currently in progress for this account. Retry shortly.",
     2,
   );
+}
+
+function retentionExpiry(fromMs: number): Item {
+  return {
+    expiresAt: { N: String(Math.ceil((fromMs + 90 * 86_400_000) / 1000)) },
+  };
+}
+
+function operationExpiry(op: BillingOperation): Item {
+  return op.status === "succeeded" ||
+    op.status === "failed" ||
+    op.status === "expired"
+    ? retentionExpiry(op.updatedAtMs)
+    : {};
 }
 
 export class StripeBillingStore extends VersionedStore {
@@ -71,10 +91,6 @@ export class StripeBillingStore extends VersionedStore {
     }
   }
 
-  assertLeaseHeld(lease: BillingLease) {
-    return this.checkLease(lease, 10_000, billingBusy);
-  }
-
   async getAccount(accountId: string): Promise<AccountRecord> {
     const item = await getItem(
       this.client,
@@ -94,17 +110,8 @@ export class StripeBillingStore extends VersionedStore {
   }
 
   async getTrial(accountId: string): Promise<AccountTrial> {
-    const trial = await this.getStored<{ started: string }>(
-      `trial/${accountId}`,
-    );
-    if (!trial) return { status: "trial_not_started" };
-    const endMs = Date.parse(trial.data.started) + 14 * 24 * 60 * 60 * 1000;
-    const endIso = new Date(endMs).toISOString();
-    return {
-      status: endMs > this.now() ? "trial_active" : "trial_expired",
-      trial_started_at: trial.data.started,
-      trial_ends_at: endIso,
-    };
+    const trial = await this.getStored<Trial>(`trial/${accountId}`);
+    return projectAccountTrial(trial?.data ?? null, this.now());
   }
 
   async getBilling(
@@ -113,6 +120,54 @@ export class StripeBillingStore extends VersionedStore {
     return this.getStored<AccountBillingRecord>(
       `account/${accountId}`,
       "billing",
+    );
+  }
+
+  /** Projects stored billing state without polling Stripe. */
+  async getBillingLicense(accountId: string): Promise<BillingLicense | null> {
+    const [billing, workspace] = await Promise.all([
+      this.getBilling(accountId),
+      this.getWorkspaceByAccountId(accountId),
+    ]);
+    return projectBillingLicense(
+      billing?.data ?? null,
+      workspace.github.map((item) => item.id),
+      this.now(),
+    );
+  }
+
+  /** Binds a Stripe ID to its account, or returns nothing if already bound. */
+  private async stripeIndexPuts(
+    kind: "customer" | "subscription",
+    stripeId: string,
+    accountId: string,
+  ): Promise<TransactWriteItem[]> {
+    const pk = `stripe-${kind}/${stripeId}`;
+    const existing = await this.getStored<{ accountId: string }>(pk);
+    if (!existing) return [this.versionedPut(pk, "value", { accountId }, null)];
+    if (existing.data.accountId !== accountId)
+      throw new Error(`Stripe ${kind} ID is already bound to another account.`);
+    return [];
+  }
+
+  private async activeBillingPut(
+    record: AccountBillingRecord,
+  ): Promise<TransactWriteItem> {
+    const existing = await this.getStored<ActiveBillingEntry>(
+      "billing-active",
+      record.accountId,
+    );
+    return this.versionedPut<ActiveBillingEntry>(
+      "billing-active",
+      record.accountId,
+      {
+        accountId: record.accountId,
+        stripeCustomerId: record.stripeCustomerId,
+        stripeSubscriptionId: record.stripeSubscriptionId,
+        lastReconciledAt: record.lastReconciledAt,
+        updatedAtMs: record.updatedAt,
+      },
+      existing,
     );
   }
 
@@ -136,65 +191,27 @@ export class StripeBillingStore extends VersionedStore {
     ];
 
     if (options?.ensureCustomerIndex && record.stripeCustomerId) {
-      const existingCustomer = await this.getStored<{ accountId: string }>(
-        `stripe-customer/${record.stripeCustomerId}`,
+      items.push(
+        ...(await this.stripeIndexPuts(
+          "customer",
+          record.stripeCustomerId,
+          record.accountId,
+        )),
       );
-      if (!existingCustomer) {
-        items.push(
-          this.versionedPut(
-            `stripe-customer/${record.stripeCustomerId}`,
-            "value",
-            { accountId: record.accountId },
-            null,
-          ),
-        );
-      } else if (existingCustomer.data.accountId !== record.accountId) {
-        throw new Error(
-          "Stripe customer ID is already bound to another account.",
-        );
-      }
     }
 
     if (options?.ensureSubscriptionIndex && record.stripeSubscriptionId) {
-      const existingSub = await this.getStored<{ accountId: string }>(
-        `stripe-subscription/${record.stripeSubscriptionId}`,
+      items.push(
+        ...(await this.stripeIndexPuts(
+          "subscription",
+          record.stripeSubscriptionId,
+          record.accountId,
+        )),
       );
-      if (!existingSub) {
-        items.push(
-          this.versionedPut(
-            `stripe-subscription/${record.stripeSubscriptionId}`,
-            "value",
-            { accountId: record.accountId },
-            null,
-          ),
-        );
-      } else if (existingSub.data.accountId !== record.accountId) {
-        throw new Error(
-          "Stripe subscription ID is already bound to another account.",
-        );
-      }
     }
 
     if (options?.updateActiveIndex !== false) {
-      const existingActive = await this.getStored<ActiveBillingEntry>(
-        "billing-active",
-        record.accountId,
-      );
-      const entry: ActiveBillingEntry = {
-        accountId: record.accountId,
-        stripeCustomerId: record.stripeCustomerId,
-        stripeSubscriptionId: record.stripeSubscriptionId,
-        lastReconciledAt: record.lastReconciledAt,
-        updatedAtMs: record.updatedAt,
-      };
-      items.push(
-        this.versionedPut(
-          "billing-active",
-          record.accountId,
-          entry,
-          existingActive,
-        ),
-      );
+      items.push(await this.activeBillingPut(record));
     }
 
     await this.transact(items, options?.lease);
@@ -273,17 +290,6 @@ export class StripeBillingStore extends VersionedStore {
     before: Stored<BillingOperation> | null = null,
     lease?: BillingLease,
   ): Promise<Stored<BillingOperation>> {
-    const terminal =
-      op.status === "succeeded" ||
-      op.status === "failed" ||
-      op.status === "expired";
-    const extra: Item = terminal
-      ? {
-          expiresAt: {
-            N: String(Math.ceil((op.updatedAtMs + 90 * 86_400_000) / 1000)),
-          },
-        }
-      : {};
     await this.transact(
       [
         this.versionedPut(
@@ -291,7 +297,7 @@ export class StripeBillingStore extends VersionedStore {
           op.operationId,
           op,
           before,
-          extra,
+          operationExpiry(op),
         ),
       ],
       lease,
@@ -302,16 +308,6 @@ export class StripeBillingStore extends VersionedStore {
       version: (before?.version ?? -1) + 1,
       data: op,
     };
-  }
-
-  async getPendingSeat(
-    accountId: string,
-    githubId: number,
-  ): Promise<Stored<PendingSeatRecord> | null> {
-    return this.getStored<PendingSeatRecord>(
-      `billing-pending-seat/${accountId}`,
-      String(githubId),
-    );
   }
 
   async listPendingSeats(
@@ -445,27 +441,13 @@ export class StripeBillingStore extends VersionedStore {
     ];
 
     if (params.operation) {
-      const terminal =
-        params.operation.status === "succeeded" ||
-        params.operation.status === "failed" ||
-        params.operation.status === "expired";
       items.push(
         this.versionedPut(
           `billing-op/${params.operation.accountId}`,
           params.operation.operationId,
           params.operation,
           params.beforeOperation ?? null,
-          terminal
-            ? {
-                expiresAt: {
-                  N: String(
-                    Math.ceil(
-                      (params.operation.updatedAtMs + 90 * 86_400_000) / 1000,
-                    ),
-                  ),
-                },
-              }
-            : {},
+          operationExpiry(params.operation),
         ),
       );
     }
@@ -522,46 +504,18 @@ export class StripeBillingStore extends VersionedStore {
     ];
 
     if (params.ensureSubscriptionIndex && params.billing.stripeSubscriptionId) {
-      const existingSub = await this.getStored<{ accountId: string }>(
-        `stripe-subscription/${params.billing.stripeSubscriptionId}`,
+      items.push(
+        ...(await this.stripeIndexPuts(
+          "subscription",
+          params.billing.stripeSubscriptionId,
+          params.billing.accountId,
+        )),
       );
-      if (!existingSub) {
-        items.push(
-          this.versionedPut(
-            `stripe-subscription/${params.billing.stripeSubscriptionId}`,
-            "value",
-            { accountId: params.billing.accountId },
-            null,
-          ),
-        );
-      } else if (existingSub.data.accountId !== params.billing.accountId) {
-        throw new Error(
-          "Stripe subscription ID is already bound to another account.",
-        );
-      }
     }
 
-    const existingActive = await this.getStored<ActiveBillingEntry>(
-      "billing-active",
-      params.billing.accountId,
-    );
-    items.push(
-      this.versionedPut(
-        "billing-active",
-        params.billing.accountId,
-        {
-          accountId: params.billing.accountId,
-          stripeCustomerId: params.billing.stripeCustomerId,
-          stripeSubscriptionId: params.billing.stripeSubscriptionId,
-          lastReconciledAt: params.billing.lastReconciledAt,
-          updatedAtMs: params.billing.updatedAt,
-        },
-        existingActive,
-      ),
-    );
+    items.push(await this.activeBillingPut(params.billing));
 
     const nowMs = this.now();
-    const terminalOpExpiry = Math.ceil((nowMs + 90 * 86_400_000) / 1000);
     let bumpedRevision = false;
     let currentAccount: AccountRecord | undefined;
 
@@ -596,7 +550,7 @@ export class StripeBillingStore extends VersionedStore {
               updatedAtMs: nowMs,
             },
             promo.operation,
-            { expiresAt: { N: String(terminalOpExpiry) } },
+            retentionExpiry(nowMs),
           ),
         );
       }
@@ -624,7 +578,7 @@ export class StripeBillingStore extends VersionedStore {
               updatedAtMs: nowMs,
             },
             voided.operation,
-            { expiresAt: { N: String(terminalOpExpiry) } },
+            retentionExpiry(nowMs),
           ),
         );
       }
@@ -671,7 +625,6 @@ export class StripeBillingStore extends VersionedStore {
     const pk = `stripe-event/${eventId}`;
     const existing = await this.getStored<WebhookEventRecord>(pk);
     const nowMs = this.now();
-    const expiresAt = Math.ceil((nowMs + 90 * 86_400_000) / 1000);
 
     if (existing) {
       if (existing.data.status === "processed") {
@@ -695,9 +648,13 @@ export class StripeBillingStore extends VersionedStore {
 
     try {
       await this.transact([
-        this.versionedPut(pk, "value", record, existing, {
-          expiresAt: { N: String(expiresAt) },
-        }),
+        this.versionedPut(
+          pk,
+          "value",
+          record,
+          existing,
+          retentionExpiry(nowMs),
+        ),
       ]);
       return {
         outcome: "acquired",
@@ -725,7 +682,6 @@ export class StripeBillingStore extends VersionedStore {
     status: "processed" | "failed",
   ): Promise<void> {
     const nowMs = this.now();
-    const expiresAt = Math.ceil((nowMs + 90 * 86_400_000) / 1000);
     await this.transact([
       this.versionedPut(
         before.pk,
@@ -736,31 +692,14 @@ export class StripeBillingStore extends VersionedStore {
           processedAtMs: nowMs,
         },
         before,
-        { expiresAt: { N: String(expiresAt) } },
+        retentionExpiry(nowMs),
       ),
     ]);
   }
 
-  async listActiveBilling(limit = 200): Promise<Stored<ActiveBillingEntry>[]> {
+  async listActiveBilling(
+    limit?: number,
+  ): Promise<Stored<ActiveBillingEntry>[]> {
     return this.listStored<ActiveBillingEntry>("billing-active", "", limit);
-  }
-
-  async listActiveBillingPage(options?: {
-    limit?: number;
-    cursor?: Item;
-  }): Promise<{
-    items: Stored<ActiveBillingEntry>[];
-    nextCursor?: Item;
-  }> {
-    const page = await queryPage(this.client, this.table, "billing-active", {
-      limit: options?.limit ?? 100,
-      cursor: options?.cursor,
-    });
-    return {
-      items: (page.Items ?? []).map((item) =>
-        this.decodeStored<ActiveBillingEntry>(item),
-      ),
-      nextCursor: page.LastEvaluatedKey,
-    };
   }
 }
