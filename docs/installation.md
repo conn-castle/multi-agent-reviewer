@@ -141,10 +141,12 @@ Review [multiagentreviewer.com](https://multiagentreviewer.com), the
 [Terms of Service](https://multiagentreviewer.com/terms), and the
 [Privacy Policy](https://multiagentreviewer.com/privacy) before deploying:
 
-- **Non-commercial use (free):** Personal, educational, open-source, or
-  non-profit projects with no commercial purpose. Eligibility is evaluated per
-  installation: any installation that reviews any commercial repository is
-  commercial use in its entirety.
+- **Non-commercial use (free):** Permitted non-commercial purposes under the
+  [PolyForm Noncommercial License 1.0.0](../LICENSE). For installations
+  connected to `multiagentreviewer.com`, use status is declared per
+  installation: any installation that reviews any commercial repository must be
+  declared commercial and licensed for commercial use under the
+  [Terms of Service](https://multiagentreviewer.com/terms).
 - **Commercial trial (14 days, no card required):** Commercial installations
   receive one 14-day free trial starting upon the first qualifying commercial
   review (shared earliest start date across linked commercial installations).
