@@ -603,14 +603,14 @@ func (c Controller) readAdmission(ctx context.Context, run string) (*cloudstage.
 		return nil, err
 	}
 	body, found, err := artifacts.ReadOptional(ctx, c.Store, c.Bucket, key, artifacts.MaxManifestBytes)
-	if found && err != nil {
+	if !found {
+		return nil, err
+	}
+	if err != nil {
 		// The record can be deleted between the probe and the read.
-		absent, absentErr := artifacts.Absent(ctx, c.Store, c.Bucket, key, err)
-		if absent || absentErr != nil {
+		if absent, absentErr := artifacts.Absent(ctx, c.Store, c.Bucket, key, err); absent || absentErr != nil {
 			return nil, absentErr
 		}
-	}
-	if err != nil || !found {
 		return nil, err
 	}
 	h, err := cloudstage.DecodeAdmissionRecord(body, run)

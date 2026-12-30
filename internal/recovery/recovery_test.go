@@ -1717,17 +1717,14 @@ func TestLicenseBlockedOfferHandleAndReusePreservation(t *testing.T) {
 	}
 }
 
-// deletedAfterProbe lists every key but holds no objects.
-type deletedAfterProbe struct{ *memory }
+type deletedAfterProbe struct{ memory }
 
-func (deletedAfterProbe) ExactObjectExists(context.Context, string, string) (bool, error) {
+func (*deletedAfterProbe) ExactObjectExists(context.Context, string, string) (bool, error) {
 	return true, nil
 }
 
-// An object deleted between its probe and its read means no admission record,
-// but it is never evidence that a license block was absent.
 func TestReadsOfRecordDeletedAfterProbe(t *testing.T) {
-	store := deletedAfterProbe{&memory{objects: map[string][]byte{}}}
+	store := &deletedAfterProbe{}
 	if h, err := (Controller{Store: store, Bucket: bucket}).readAdmission(t.Context(), runID); h != nil || err != nil {
 		t.Fatalf("admission=%v err=%v", h, err)
 	}

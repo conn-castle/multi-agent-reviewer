@@ -8,6 +8,8 @@ import (
 )
 
 var (
+	lowerHex    = regexp.MustCompile(`^[0-9a-f]*$`)
+	safeID      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 	githubOwner = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
 	uuidV4      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 )
@@ -26,34 +28,13 @@ func ValidGitHubLogin(login string) bool {
 // ValidUUIDv4 reports whether id is a lowercase, hyphenated version 4 UUID.
 func ValidUUIDv4(id string) bool { return uuidV4.MatchString(id) }
 
-// ValidLowerHex reports whether value is exactly length lowercase hexadecimal
-// digits.
+// ValidLowerHex reports whether value has exactly length lowercase hex digits.
 func ValidLowerHex(value string, length int) bool {
-	if len(value) != length {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		if c := value[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
+	return len(value) == length && lowerHex.MatchString(value)
 }
 
 // ValidCommit reports whether value is a full lowercase SHA-1 commit ID.
 func ValidCommit(value string) bool { return ValidLowerHex(value, 40) }
 
-// Safe reports whether an identifier from a remote party is bounded and plain
-// enough to copy into a log or timing record: 1 to 128 ASCII letters, digits,
-// hyphens or underscores.
-func Safe(value string) bool {
-	if len(value) == 0 || len(value) > 128 {
-		return false
-	}
-	for _, c := range value {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
-			return false
-		}
-	}
-	return true
-}
+// Safe permits bounded ASCII identifiers in logs and timing records.
+func Safe(value string) bool { return safeID.MatchString(value) }

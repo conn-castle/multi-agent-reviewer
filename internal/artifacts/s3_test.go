@@ -321,9 +321,6 @@ func TestServiceFailureNamesWrappedNetworkTransportWithoutRawText(t *testing.T) 
 	}
 }
 
-// A launch that got no response is joined with the failed save of its outcome
-// (internal/maintenance): the diagnosis keeps both the launch's transport and
-// the only service metadata in the tree.
 func TestServiceFailureKeepsFieldsOfJoinedFailures(t *testing.T) {
 	save := diagnosticAPIError{code: "AccessDenied", status: 403, request: "req-1"}
 	err := ServiceFailure(t.Context(), "StepFunctions", "StartExecution", "machine", errors.Join(syscall.ECONNRESET, save))

@@ -1024,7 +1024,10 @@ func (r Reconciler) probe(ctx context.Context, e Event, at time.Time) manifests.
 	})
 	p.LatencyMS = max(0, time.Since(started).Milliseconds())
 	if err != nil {
-		p.ErrorCode, p.HTTPStatus, p.RequestID = apiMetadata(err)
+		cause := logctx.CauseOf(err)
+		p.ErrorCode = diagnosticOrUnavailable(cause.ErrorCode, 128)
+		p.HTTPStatus = cause.HTTPStatus
+		p.RequestID = diagnosticOrUnavailable(cause.ServiceRequestID, 128)
 		if p.ErrorCode == "ImageNotFoundException" {
 			p.Status = "not_found"
 		}
@@ -1199,11 +1202,6 @@ func selection(run prepare.Manifest, provider string) (string, string, error) {
 	}
 	s := reviewsettings.DefaultReviewer(provider).Selection
 	return s.Model, s.Reasoning, nil
-}
-
-func apiMetadata(err error) (string, int, string) {
-	cause := logctx.CauseOf(err)
-	return diagnosticOrUnavailable(cause.ErrorCode, 128), cause.HTTPStatus, diagnosticOrUnavailable(cause.ServiceRequestID, 128)
 }
 
 func safe(value string, limit int) bool {

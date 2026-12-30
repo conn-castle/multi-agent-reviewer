@@ -252,9 +252,7 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 				identity.Message = reviewer.FailureMessage(err)
 			}
 			identity.DeadlineExceeded, identity.Cancelled = errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled)
-			// A stage failure can join several dependency failures, and each field
-			// here is the first in the whole tree. logctx.CauseOf reports only
-			// the first dependency failure, so it would drop some of them.
+			// Each field can come from a different joined failure.
 			var apiErr smithy.APIError
 			if errors.As(err, &apiErr) && identifier.Safe(apiErr.ErrorCode()) {
 				identity.ErrorCode = apiErr.ErrorCode()

@@ -4,10 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"io"
 	"os"
 	"syscall"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 )
 
 // OpenRegular opens path without following links and requires a regular file.

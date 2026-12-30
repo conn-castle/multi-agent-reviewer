@@ -105,6 +105,25 @@ func ReadExact(ctx context.Context, store Store, bucket, key string, maxBytes in
 	return size, sum, err
 }
 
+// ReadOptional reads a key unless a probe reports it missing. Only stores
+// without a probe can report absence through a not-found read error.
+// After a positive probe, found stays true even on read errors so callers
+// that tolerate concurrent deletion can check Absent.
+func ReadOptional(ctx context.Context, store Store, bucket, key string, limit int64) (body []byte, found bool, err error) {
+	found, probed, err := ProbeExists(ctx, store, bucket, key)
+	if err != nil || probed && !found {
+		return nil, false, err
+	}
+	var buf bytes.Buffer
+	if _, _, err = store.GetExact(ctx, bucket, key, &buf, limit); err != nil {
+		if !probed && IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, found, err
+	}
+	return buf.Bytes(), true, nil
+}
+
 // ValidBucket reports whether name is a usable S3 bucket identifier.
 func ValidBucket(name string) bool {
 	n := len(name)

@@ -28,7 +28,6 @@ const (
 	codexDeviceURL     = "https://auth.openai.com/codex/device"
 	hostedAuthDeadline = 15 * time.Minute
 	authWaitHangDelay  = 4 * time.Second
-	authTerminateGrace = 2 * time.Second
 )
 
 var (
@@ -246,10 +245,12 @@ func runDeviceAuth(ctx context.Context, provider, path string, args, env []strin
 	cmd.Dir = home
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: credential}
 	cmd.WaitDelay = authWaitHangDelay
-	reviewer.AttachProcessGroupCancel(cmd, authTerminateGrace, func(pid int) error {
-		logctx.StopRequested(ctx, "sign_in_ended", "native_process")
-		return syscall.Kill(-pid, syscall.SIGTERM)
-	}, func(pid int) error { return syscall.Kill(-pid, syscall.SIGKILL) })
+	reviewer.AttachProcessGroupCancel(cmd, func(pid int, sig syscall.Signal) error {
+		if sig == syscall.SIGTERM {
+			logctx.StopRequested(ctx, "sign_in_ended", "native_process")
+		}
+		return syscall.Kill(-pid, sig)
+	})
 	stdout := &authObserver{ctx: ctx, provider: provider, handoff: handoff}
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout

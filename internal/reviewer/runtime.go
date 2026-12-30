@@ -20,11 +20,9 @@ type projectedRuntime struct {
 	credentials []projectedCredential
 }
 
-// IsolatedInvocationRuntime creates a private native home holding the shared
-// credentials. The runtime is distinct even when a shared adapter executes
-// concurrent calls, and the caller retains it across continuation. The returned
-// function runs after execution: it saves a refresh written only to that home,
-// never an unchanged copy, and checks storage.
+// IsolatedInvocationRuntime allocates a distinct runtime even when a shared
+// adapter executes concurrent calls. The caller retains it across continuation.
+// After execution, checkAuth saves refreshed credentials and checks storage.
 func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work string, checkAuth func() error, err error) {
 	root, err := c.resolvedRuntime(provider)
 	if err != nil {

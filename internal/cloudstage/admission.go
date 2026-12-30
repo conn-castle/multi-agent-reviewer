@@ -539,7 +539,7 @@ func preAgentAuthor(ctx context.Context, store artifacts.Store, host Host, req P
 				h.Admission.Automatic != req.Automatic {
 				return nil, failure.New("admission handoff does not match recovery run")
 			}
-			if h.Author != nil && h.Author.Valid() {
+			if h.Author != nil {
 				return h.Author, nil
 			}
 		}
@@ -638,7 +638,7 @@ func syncLicenseStatus(ctx context.Context, store artifacts.Store, now time.Time
 		return putLicenseStatus(ctx, store, bucket, key, body)
 	}
 	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
-	if err == nil && !probed {
+	if !probed {
 		_, found, err = artifacts.ReadOptional(ctx, store, bucket, key, artifacts.MaxManifestBytes)
 	}
 	if err != nil || !found {

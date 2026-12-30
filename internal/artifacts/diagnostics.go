@@ -1,7 +1,6 @@
 package artifacts
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -128,9 +127,7 @@ func ServiceFailure(ctx context.Context, service, operation, key string, err err
 // newServiceFailure builds the allowlisted diagnosis without logging it, for
 // outcomes the caller handles as normal control flow (a conditional conflict).
 func newServiceFailure(service, operation, key string, err error) *storageError {
-	// err can join several failures, such as a launch and the save of its
-	// outcome. Each field is the first in the whole tree; logctx.CauseOf would
-	// keep only one failure's fields and transport.
+	// A failed launch and a failed save can contribute different fields.
 	code, request, transport := "unavailable", "unavailable", "service"
 	status := 0
 	var api smithy.APIError
@@ -290,27 +287,6 @@ func ProbeExists(ctx context.Context, store Store, bucket, key string) (found, p
 	}
 	found, err = probe.ExactObjectExists(ctx, bucket, key)
 	return found, true, err
-}
-
-// ReadOptional reads key, or reports found=false without an error when it does
-// not exist: the listing probe did not find it or, in a store without a probe,
-// the read was an authoritative not-found. Without a probe a 403 is an error.
-// A read that fails after the probe found the object is always an error, with
-// found=true, so a caller that accepts a concurrent deletion can resolve it
-// with Absent.
-func ReadOptional(ctx context.Context, store Store, bucket, key string, limit int64) (body []byte, found bool, err error) {
-	found, probed, err := ProbeExists(ctx, store, bucket, key)
-	if err != nil || probed && !found {
-		return nil, false, err
-	}
-	var buf bytes.Buffer
-	if _, _, err := store.GetExact(ctx, bucket, key, &buf, limit); err != nil {
-		if !probed && IsNotFound(err) {
-			return nil, false, nil
-		}
-		return nil, found, err
-	}
-	return buf.Bytes(), true, nil
 }
 
 // Absent reports whether readErr, returned by reading key, means the object

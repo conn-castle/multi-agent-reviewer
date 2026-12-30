@@ -102,10 +102,6 @@ func (s *ProcessSequence) FollowDispatchCaptures(root, runRelative string) func(
 	return s.followOptionalFiles(root, paths, true, progress)
 }
 
-// followOptionalFiles streams detached-child artifacts that may not exist if
-// launch fails. Root is the existing invocation scope; paths are relative, so
-// child-created artifact directories can be pinned lazily. The caller checks
-// required artifacts using launch evidence.
 func (s *ProcessSequence) followOptionalFiles(root string, paths []string, allowEmptyRecreation bool, progress *stageprogress.Progress) func() {
 	sources := make([]DiagnosticSource, len(paths))
 	for i, path := range paths {
