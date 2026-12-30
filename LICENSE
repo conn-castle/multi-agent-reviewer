@@ -1,88 +1,73 @@
-Multi-Agent Reviewer Source-Available License
+# PolyForm Noncommercial License 1.0.0
 
-Copyright (c) 2026 Conn Castle Studios
-https://conncastlestudios.com
-https://multiagentreviewer.com
+<https://polyformproject.org/licenses/noncommercial/1.0.0>
 
-This Multi-Agent Reviewer Source-Available License ("License") governs your
-access to and use of the Multi-Agent Reviewer software and accompanying
-documentation ("Software") provided by Conn Castle Studios ("Licensor"). By
-inspecting, copying, modifying, installing, or running the Software, you agree
-to the terms of this License.
+## Acceptance
 
-1. Definitions
+In order to get any license under these terms, you must agree to them as both strict obligations and conditions to all your licenses.
 
-- "Installation" means a single deployment of the Software (such as a single AWS
-  account installation).
-- "Non-Commercial Use" means use of the Software solely for personal,
-  educational, open-source, or non-profit projects with no commercial purpose.
-  Eligibility is evaluated per Installation: any Installation that reviews any
-  commercial repository is deemed Commercial Use in its entirety.
-- "Commercial Use" means any use of the Software other than Non-Commercial Use,
-  including evaluating or reviewing repositories for a business, organization,
-  paid product, client engagement, or revenue-generating or commercial-purpose
-  activity, regardless of revenue level (there is no revenue threshold or
-  pre-revenue exception).
+## Copyright License
 
-2. Permitted Non-Commercial Use (Free)
+The licensor grants you a copyright license for the software to do everything you might do with the software that would otherwise infringe the licensor's copyright in it for any permitted purpose.  However, you may only distribute the software according to [Distribution License](#distribution-license) and make changes or new works based on the software according to [Changes and New Works License](#changes-and-new-works-license).
 
-Subject to your compliance with this License, Licensor grants you a
-non-exclusive, worldwide, royalty-free, non-transferable, non-sublicensable
-license to inspect, copy, modify, and self-host the Software in your own AWS
-account (and run supported local development/qualification workflows) solely for
-Non-Commercial Use, provided that you retain all copyright notices, this License
-text, and all third-party attribution notices in `docs/redistribution/`.
+## Distribution License
 
-Source visibility does not grant open-source rights as defined by the Open
-Source Initiative; Commercial Use is governed exclusively by Section 3.
+The licensor grants you an additional copyright license to distribute copies of the software.  Your license to distribute covers distributing the software with changes and new works permitted by [Changes and New Works License](#changes-and-new-works-license).
 
-3. Commercial Use (Paid License or Trial Required)
+## Notices
 
-Commercial Use of the Software requires either:
-(a) an active 14-day commercial free trial, or
-(b) an active paid commercial license,
+You must ensure that anyone who gets a copy of any part of the software from you also gets a copy of these terms or the URL for them above, as well as copies of any plain-text lines beginning with `Required Notice:` that the licensor provided with the software.  For example:
 
-obtained through https://multiagentreviewer.com and governed by the Commercial
-Terms of Service at https://multiagentreviewer.com/terms. Commercial licenses are
-billed per GitHub account that authors commercial pull requests reviewed by the
-Software (whether human, agent, or automation account), counted once across
-repositories and linked AWS installations. Read-only viewers and genuine
-GitHub Dependabot pull requests do not require a paid seat.
+> Required Notice: Copyright Yoyodyne, Inc. (http://example.com)
 
-4. Restrictions
+## Changes and New Works License
 
-Except as expressly authorized in writing by Licensor, you may not:
-(a) redistribute, resell, sublicense, rent, lease, or offer the Software (or any
-    modified version of it) as a hosted, managed, or multi-tenant service for
-    third parties;
-(b) bypass, disable, tamper with, or circumvent license verification, trial
-    enforcement, or usage-accounting mechanisms of the Software; or
-(c) remove, obscure, or alter any copyright notice, this License, or any
-    third-party notices included in `docs/redistribution/`.
+The licensor grants you an additional copyright license to make changes and new works based on the software for any permitted purpose.
 
-5. Third-Party Components and Upstream AI Providers
+## Patent License
 
-Third-party open-source dependencies and bundled utilities documented under
-`docs/redistribution/` (including `/usr/share/doc/mar/third-party` in built
-images) remain subject to their own respective licenses.
+The licensor grants you a patent license for the software that covers patent claims the licensor can license, or becomes able to license, that you would infringe by using the software.
 
-Upstream AI provider CLIs and services (such as Codex, Claude, Antigravity,
-Grok, and Muse) are acquired separately inside your AWS account and remain
-subject to their respective provider licenses, subscriptions, usage limits, and
-terms of service. This License grants no rights to any third-party AI provider
-software or service.
+## Noncommercial Purposes
 
-6. Disclaimer of Warranty
+Any noncommercial purpose is a permitted purpose.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT.
+## Personal Uses
 
-7. Limitation of Liability
+Personal use for research, experiment, and testing for the benefit of public knowledge, personal study, private entertainment, hobby projects, amateur pursuits, or religious observance, without any anticipated commercial application, is use for a permitted purpose.
 
-TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL LICENSOR
-OR ITS CONTRIBUTORS BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY,
-CONSEQUENTIAL, OR PUNITIVE DAMAGES, OR ANY LOSS OF DATA, PROFITS, REVENUE, OR
-BUSINESS INTERRUPTION, ARISING OUT OF OR IN CONNECTION WITH THIS LICENSE OR THE
-USE OR INABILITY TO USE THE SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
-SUCH DAMAGES.
+## Noncommercial Organizations
+
+Use by any charitable organization, educational institution, public research organization, public safety or health organization, environmental protection organization, or government institution is use for a permitted purpose regardless of the source of funding or obligations resulting from the funding.
+
+## Fair Use
+
+You may have "fair use" rights for the software under the law. These terms do not limit them.
+
+## No Other Rights
+
+These terms do not allow you to sublicense or transfer any of your licenses to anyone else, or prevent the licensor from granting licenses to anyone else.  These terms do not imply any other licenses.
+
+## Patent Defense
+
+If you make any written claim that the software infringes or contributes to infringement of any patent, your patent license for the software granted under these terms ends immediately. If your company makes such a claim, your patent license ends immediately for work on behalf of your company.
+
+## Violations
+
+The first time you are notified in writing that you have violated any of these terms, or done anything with the software not covered by your licenses, your licenses can nonetheless continue if you come into full compliance with these terms, and take practical steps to correct past violations, within 32 days of receiving notice.  Otherwise, all your licenses end immediately.
+
+## No Liability
+
+***As far as the law allows, the software comes as is, without any warranty or condition, and the licensor will not be liable to you for any damages arising out of these terms or the use or nature of the software, under any kind of legal claim.***
+
+## Definitions
+
+The **licensor** is the individual or entity offering these terms, and the **software** is the software the licensor makes available under these terms.
+
+**You** refers to the individual or entity agreeing to these terms.
+
+**Your company** is any legal entity, sole proprietorship, or other kind of organization that you work for, plus all organizations that have control over, are under the control of, or are under common control with that organization.  **Control** means ownership of substantially all the assets of an entity, or the power to direct its management and policies by vote, contract, or otherwise.  Control can be direct or indirect.
+
+**Your licenses** are all the licenses granted to you for the software under these terms.
+
+**Use** means anything you do with the software requiring one of your licenses.
