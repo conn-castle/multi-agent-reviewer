@@ -114,17 +114,38 @@ export function createNotFoundHandlers(extraCodes = []) {
   return { isNotFound, ignoreSyncNotFound };
 }
 
-export function listStackResources(call, stackName) {
-  const resources = [];
-  let nextToken;
+const nextToken = ["--next-token", (page) => page.NextToken];
+const lowerCaseToken = ["--next-token", (page) => page.nextToken];
+const pagination = {
+  backup: nextToken,
+  cloudformation: nextToken,
+  ssm: nextToken,
+  rds: ["--marker", (page) => page.Marker],
+  iam: ["--marker", (page) => page.IsTruncated && page.Marker],
+  kms: ["--marker", (page) => page.Truncated && page.NextMarker],
+  dynamodb: ["--exclusive-start-table-name", (page) => page.LastEvaluatedTableName],
+  stepfunctions: lowerCaseToken,
+  codebuild: lowerCaseToken,
+  ecs: lowerCaseToken,
+};
+
+export function* awsPages(call, args) {
+  const [flag, next] = pagination[args[0]];
+  let token;
   do {
-    const args = ["cloudformation", "list-stack-resources", "--stack-name", stackName];
-    if (nextToken) args.push("--next-token", nextToken);
-    const out = call(args);
-    resources.push(...(out?.StackResourceSummaries ?? []));
-    nextToken = out?.NextToken;
-  } while (nextToken);
-  return resources;
+    const page = call(token ? [...args, flag, token] : [...args]);
+    yield page;
+    token = page && next(page);
+  } while (token);
+}
+
+export function* awsItems(call, args, field) {
+  for (const page of awsPages(call, args)) yield* page?.[field] ?? [];
+}
+
+export function listStackResources(call, stackName) {
+  const args = ["cloudformation", "list-stack-resources", "--stack-name", stackName];
+  return [...awsItems(call, args, "StackResourceSummaries")];
 }
 
 export async function waitUntil(checkFn, description, { sleep, signal, maxAttempts = 60, intervalMs = 5000 }) {

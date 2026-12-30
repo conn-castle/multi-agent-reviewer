@@ -169,8 +169,8 @@ function baseHarness(
   return { aws, calls };
 }
 
-function execute(aws, options) {
-  return uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
+function execute(aws, { region = "us-east-1", args = ["--execute", "--skip-final-snapshot"], ...options } = {}) {
+  return uninstall(parseCliArgs(["--region", region, ...args]), {
     aws,
     sleep: async () => {},
     log: () => {},
@@ -221,11 +221,7 @@ test("--plan never executes mutating AWS commands", async () => {
     ],
   });
   const logs = [];
-  const plan = await uninstall(parseCliArgs(["--region", "us-east-1"]), {
-    aws,
-    sleep: async () => {},
-    log: (m) => logs.push(m),
-  });
+  const plan = await execute(aws, { args: [], log: (m) => logs.push(m) });
   assert.equal(plan.mode, "full");
   assert.equal(plan.application.clusters[0], "mar-history-cluster");
   assert.ok(logs[0].includes('"action": "plan"'));
@@ -246,11 +242,7 @@ test("--cleanup-setup-only --execute removes setup resources while strictly pres
     "/multi-agent-reviewer/management/config",
   ];
   const { aws, calls } = baseHarness({ ssm, setupOnly: true });
-  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--cleanup-setup-only"]), {
-    aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  await execute(aws, { args: ["--execute", "--cleanup-setup-only"] });
 
   const joined = calls.map((a) => a.join(" "));
   assert.ok(joined.some((c) => c.startsWith("events disable-rule --name MultiAgentReviewerInstallationStatus")));
@@ -278,11 +270,7 @@ test("full --execute requires Aurora snapshot choice when DB cluster exists and 
   const noFlag = baseHarness({ ssm });
   await assert.rejects(
     () =>
-      uninstall(parseCliArgs(["--region", "us-east-1", "--execute"]), {
-        aws: noFlag.aws,
-        sleep: async () => {},
-        log: () => {},
-      }),
+      execute(noFlag.aws, { args: ["--execute"] }),
     /specify either --final-snapshot-id .* or --skip-final-snapshot/,
   );
 
@@ -333,11 +321,7 @@ test("full --execute fails loudly when COMPLIANCE Object Lock blocks S3 emptying
   const { aws } = baseHarness({ lockedBucket: true });
   await assert.rejects(
     () =>
-      uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--final-snapshot-id", "mar-final-1"]), {
-        aws,
-        sleep: async () => {},
-        log: () => {},
-      }),
+      execute(aws, { args: ["--execute", "--final-snapshot-id", "mar-final-1"] }),
     /COMPLIANCE Object Lock prevents deletion/,
   );
 });
@@ -389,11 +373,7 @@ test("full --execute skips mutations and polls to completion when Aurora cluster
     }
   });
 
-  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
-    aws,
-    sleep: async ms => { elapsed += ms; },
-    log: () => {},
-  });
+  await execute(aws, { sleep: async ms => { elapsed += ms; } });
 
   assert.ok(elapsed >= 11 * 60_000);
   assert.ok(clusterPolls >= 3);
@@ -511,11 +491,7 @@ test("full --execute with --final-snapshot-id fails clearly when cluster is dele
   const missingSnap = makeDeletingAws({ snapshotExists: false });
   await assert.rejects(
     () =>
-      uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--final-snapshot-id", "mar-final-1"]), {
-        aws: missingSnap.aws,
-        sleep: async () => {},
-        log: () => {},
-      }),
+      execute(missingSnap.aws, { args: ["--execute", "--final-snapshot-id", "mar-final-1"] }),
     /already in "deleting" state; cannot initiate final snapshot mar-final-1/,
   );
   assert.equal(
@@ -524,11 +500,7 @@ test("full --execute with --final-snapshot-id fails clearly when cluster is dele
   );
 
   const existingSnap = makeDeletingAws({ snapshotExists: true });
-  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--final-snapshot-id", "mar-final-1"]), {
-    aws: existingSnap.aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  await execute(existingSnap.aws, { args: ["--execute", "--final-snapshot-id", "mar-final-1"] });
   assert.ok(
     existingSnap.calls.some((a) => a.join(" ") === "cloudformation delete-stack --stack-name MultiAgentReviewer"),
   );
@@ -613,12 +585,7 @@ test("Defect 1: Step 3 waits for detaching ECS/Lambda ENIs even when clusters.le
     }
   });
 
-  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute"]), {
-    aws,
-    sleep: async () => {},
-    log: () => {},
-    maxWaitAttempts: 3,
-  });
+  await execute(aws, { args: ["--execute"], maxWaitAttempts: 3 });
 
   assert.equal(ecsPolls, 2);
   const eniIdx = calls.findIndex((a) => `${a[0]} ${a[1]}` === "ec2 describe-network-interfaces");
@@ -712,13 +679,7 @@ test("Defects 2 & 3: creates temporary partition-agnostic CFN deletion role when
   });
 
   const sleepCalls = [];
-  await uninstall(parseCliArgs(["--region", "us-gov-west-1", "--execute", "--skip-final-snapshot"]), {
-    aws,
-    sleep: async (ms) => {
-      sleepCalls.push(ms);
-    },
-    log: () => {},
-  });
+  await execute(aws, { region: "us-gov-west-1", sleep: async (ms) => { sleepCalls.push(ms); } });
 
   assert.ok(createdRoleName);
   assert.ok(createdRoleName.length <= 64);
@@ -771,20 +732,12 @@ test("Defects 2 & 3: explicit --role-arn skips temp role creation and --plan wit
   const customRoleArn = "arn:aws:iam::111122223333:role/CustomCfnDeleteRole";
 
   const planHarness = baseHarness({ stackRoleArns });
-  await uninstall(parseCliArgs(["--region", "us-east-1"]), {
-    aws: planHarness.aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  await execute(planHarness.aws, { args: [] });
   const mutatingInPlan = planHarness.calls.filter(([, op]) => /^(create|delete|put|modify|stop|detach)/.test(op));
   assert.deepEqual(mutatingInPlan, []);
 
   const execHarness = baseHarness({ stackRoleArns });
-  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot", "--role-arn", customRoleArn]), {
-    aws: execHarness.aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  await execute(execHarness.aws, { args: ["--execute", "--skip-final-snapshot", "--role-arn", customRoleArn] });
   assert.equal(execHarness.calls.some((a) => `${a[0]} ${a[1]}` === "iam create-role"), false);
   const deleteStackCalls = execHarness.calls.filter((a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack");
   assert.equal(deleteStackCalls.length, 4);
@@ -809,11 +762,7 @@ test("Defects 2 & 3: finally deletes temp role on mid-run error without masking 
   const logsPrimary = [];
   await assert.rejects(
     () =>
-      uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
-        aws: primary.aws,
-        sleep: async () => {},
-        log: (m) => logsPrimary.push(m),
-      }),
+      execute(primary.aws, { log: (m) => logsPrimary.push(m) }),
     /RDS boom/,
   );
   assert.ok(tempRolePrimary);
@@ -886,11 +835,7 @@ test("Defect 4: COMPLIANCE-locked bucket drains all unlocked pages/chunks, conti
 
   await assert.rejects(
     () =>
-      uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
-        aws,
-        sleep: async () => {},
-        log: (m) => logs.push(m),
-      }),
+      execute(aws, { log: (m) => logs.push(m) }),
     /COMPLIANCE Object Lock prevents deletion/,
   );
 
@@ -942,17 +887,28 @@ test("Defect 4: lock-free buckets with RoleARN stacks exit cleanly and delete bu
     stackRoleArns,
   });
   const logs = [];
-  await uninstall(parseCliArgs(["--region", "us-east-1", "--execute", "--skip-final-snapshot"]), {
-    aws,
-    sleep: async () => {},
-    log: (m) => logs.push(m),
-  });
+  await execute(aws, { log: (m) => logs.push(m) });
   assert.ok(
     calls.some((a) => `${a[0]} ${a[1]}` === "s3api delete-bucket" && a[a.indexOf("--bucket") + 1] === "mar-artifacts-bucket"),
   );
   const summary = JSON.parse(logs.find((l) => l.includes('"action": "executed"')));
   assert.deepEqual(summary.retainedLockedBuckets, []);
 });
+
+function stackState(StackName, StackStatus, fields) {
+  return { Stacks: [{ StackName, StackStatus, ...fields }] };
+}
+
+const failureAlarm = "AlarmFailureErrors7340BB18";
+const failureAlarmName = "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC";
+const replayAlarm = "AlarmReplayErrorsE5FF364B";
+
+function alarm(LogicalResourceId, ResourceStatus, PhysicalResourceId, ResourceStatusReason) {
+  const resource = { LogicalResourceId, ResourceStatus, ResourceType: "AWS::CloudWatch::Alarm" };
+  if (PhysicalResourceId) resource.PhysicalResourceId = PhysicalResourceId;
+  if (ResourceStatusReason) resource.ResourceStatusReason = ResourceStatusReason;
+  return resource;
+}
 
 test("starter-fix: tolerates initial ROLLBACK_FAILED and UPDATE_ROLLBACK_FAILED polls before DELETE_IN_PROGRESS and finishes cleanup", async () => {
   const stackRoleArns = {
@@ -982,7 +938,7 @@ test("starter-fix: tolerates initial ROLLBACK_FAILED and UPDATE_ROLLBACK_FAILED 
             { LogicalResourceId: "PreUpdateVault", ResourceType: "AWS::Backup::BackupVault", PhysicalResourceId: "mar-preupdate-vault", ResourceStatus: "CREATE_COMPLETE" },
             { LogicalResourceId: "RecoveryKey", ResourceType: "AWS::KMS::Key", PhysicalResourceId: "key-123", ResourceStatus: "CREATE_COMPLETE" },
             { LogicalResourceId: "PhaseWorker", ResourceType: "AWS::Lambda::Function", PhysicalResourceId: "MultiAgentReviewerLifecycle-PhaseWorker", ResourceStatus: "CREATE_COMPLETE" },
-            { LogicalResourceId: "AlarmFailureErrors7340BB18", ResourceType: "AWS::CloudWatch::Alarm", ResourceStatus: "CREATE_FAILED" },
+            alarm(failureAlarm, "CREATE_FAILED"),
           ],
         };
       }
@@ -993,33 +949,13 @@ test("starter-fix: tolerates initial ROLLBACK_FAILED and UPDATE_ROLLBACK_FAILED 
         return {};
       }
     }
-    if (cmd === "cloudformation describe-stacks") {
-      if (stackName === "MultiAgentReviewerLifecycle") {
-        if (!deleteRequested.has(stackName)) {
-          return { Stacks: [{ StackName: stackName, StackStatus: "ROLLBACK_FAILED", RoleARN: stackRoleArns[stackName] }] };
-        }
-        pollsAfterDelete[stackName]++;
-        if (pollsAfterDelete[stackName] <= 2) {
-          return { Stacks: [{ StackName: stackName, StackStatus: "ROLLBACK_FAILED", RoleARN: stackRoleArns[stackName] }] };
-        }
-        if (pollsAfterDelete[stackName] === 3) {
-          return { Stacks: [{ StackName: stackName, StackStatus: "DELETE_IN_PROGRESS", RoleARN: stackRoleArns[stackName] }] };
-        }
-        throw makeError(`Stack with id ${stackName} does not exist`, "ValidationError");
-      }
-      if (stackName === "MultiAgentReviewer") {
-        if (!deleteRequested.has(stackName)) {
-          return { Stacks: [{ StackName: stackName, StackStatus: "UPDATE_ROLLBACK_FAILED", RoleARN: stackRoleArns[stackName] }] };
-        }
-        pollsAfterDelete[stackName]++;
-        if (pollsAfterDelete[stackName] === 1) {
-          return { Stacks: [{ StackName: stackName, StackStatus: "UPDATE_ROLLBACK_FAILED", RoleARN: stackRoleArns[stackName] }] };
-        }
-        if (pollsAfterDelete[stackName] === 2) {
-          return { Stacks: [{ StackName: stackName, StackStatus: "DELETE_IN_PROGRESS", RoleARN: stackRoleArns[stackName] }] };
-        }
-        return { Stacks: [{ StackName: stackName, StackStatus: "DELETE_COMPLETE", RoleARN: stackRoleArns[stackName] }] };
-      }
+    if (cmd === "cloudformation describe-stacks" && Object.hasOwn(pollsAfterDelete, stackName)) {
+      const poll = deleteRequested.has(stackName) ? ++pollsAfterDelete[stackName] : 0;
+      const states = stackName === "MultiAgentReviewerLifecycle"
+        ? ["ROLLBACK_FAILED", "ROLLBACK_FAILED", "ROLLBACK_FAILED", "DELETE_IN_PROGRESS"]
+        : ["UPDATE_ROLLBACK_FAILED", "UPDATE_ROLLBACK_FAILED", "DELETE_IN_PROGRESS", "DELETE_COMPLETE"];
+      if (poll >= states.length) throw makeError(`Stack with id ${stackName} does not exist`, "ValidationError");
+      return stackState(stackName, states[poll], { RoleARN: stackRoleArns[stackName] });
     }
   });
 
@@ -1065,21 +1001,10 @@ test("starter-fix: ROLLBACK_FAILED transitioning to DELETE_FAILED (with or witho
         return {};
       }
       if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle") {
-        if (!deleted) {
-          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_FAILED", RoleARN: stackRoleArns.MultiAgentReviewerLifecycle }] };
-        }
+        if (!deleted) return stackState(stackName, "ROLLBACK_FAILED", { RoleARN: stackRoleArns[stackName] });
         lifecyclePolls++;
-        if (sawDeleting && lifecyclePolls === 1) {
-          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS", RoleARN: stackRoleArns.MultiAgentReviewerLifecycle }] };
-        }
-        return {
-          Stacks: [{
-            StackName: "MultiAgentReviewerLifecycle",
-            StackStatus: "DELETE_FAILED",
-            StackStatusReason: "Bucket is not empty",
-            RoleARN: stackRoleArns.MultiAgentReviewerLifecycle,
-          }],
-        };
+        if (sawDeleting && lifecyclePolls === 1) return stackState(stackName, "DELETE_IN_PROGRESS", { RoleARN: stackRoleArns[stackName] });
+        return stackState(stackName, "DELETE_FAILED", { StackStatusReason: "Bucket is not empty", RoleARN: stackRoleArns[stackName] });
       }
     });
 
@@ -1112,18 +1037,9 @@ test("starter-fix: stalled ROLLBACK_FAILED fails fast after preDeleteGraceAttemp
       return {};
     }
     if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle") {
-      if (!deleted) {
-        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_FAILED", RoleARN: stackRoleArns.MultiAgentReviewerLifecycle }] };
-      }
+      if (!deleted) return stackState(stackName, "ROLLBACK_FAILED", { RoleARN: stackRoleArns[stackName] });
       lifecyclePolls++;
-      return {
-        Stacks: [{
-          StackName: "MultiAgentReviewerLifecycle",
-          StackStatus: "ROLLBACK_FAILED",
-          StackStatusReason: "Stuck in rollback",
-          RoleARN: stackRoleArns.MultiAgentReviewerLifecycle,
-        }],
-      };
+      return stackState(stackName, "ROLLBACK_FAILED", { StackStatusReason: "Stuck in rollback", RoleARN: stackRoleArns[stackName] });
     }
   });
 
@@ -1149,60 +1065,19 @@ test("starter-fix: DELETE_FAILED retries --retain-resources once only for all-Cl
         if (deleteCount === 0) {
           return {
             StackResourceSummaries: [
-              {
-                LogicalResourceId: "AlarmFailureErrors7340BB18",
-                ResourceType: "AWS::CloudWatch::Alarm",
-                PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
-                ResourceStatus: "CREATE_COMPLETE",
-              },
-              {
-                LogicalResourceId: "AlarmReplayErrorsE5FF364B",
-                ResourceType: "AWS::CloudWatch::Alarm",
-                PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmReplayErrorsE5FF364B-XYZ",
-                ResourceStatus: "CREATE_COMPLETE",
-              },
-              {
-                LogicalResourceId: "AlarmAlreadyDeleted123",
-                ResourceType: "AWS::CloudWatch::Alarm",
-                PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmAlreadyDeleted123-OK",
-                ResourceStatus: "CREATE_COMPLETE",
-              },
-              {
-                LogicalResourceId: "AlarmNewlySkipped456",
-                ResourceType: "AWS::CloudWatch::Alarm",
-                PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmNewlySkipped456-SKP",
-                ResourceStatus: "CREATE_COMPLETE",
-              },
+              alarm(failureAlarm, "CREATE_COMPLETE", failureAlarmName),
+              alarm(replayAlarm, "CREATE_COMPLETE", "MultiAgentReviewerLifecycle-AlarmReplayErrorsE5FF364B-XYZ"),
+              alarm("AlarmAlreadyDeleted123", "CREATE_COMPLETE", "MultiAgentReviewerLifecycle-AlarmAlreadyDeleted123-OK"),
+              alarm("AlarmNewlySkipped456", "CREATE_COMPLETE", "MultiAgentReviewerLifecycle-AlarmNewlySkipped456-SKP"),
             ],
           };
         }
         return {
           StackResourceSummaries: [
-            {
-              LogicalResourceId: "AlarmFailureErrors7340BB18",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
-              ResourceStatus: "DELETE_FAILED",
-              ResourceStatusReason: "AccessDenied deleting alarm",
-            },
-            {
-              LogicalResourceId: "AlarmReplayErrorsE5FF364B",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              ResourceStatus: "DELETE_FAILED",
-              ResourceStatusReason: "AccessDenied deleting alarm",
-            },
-            {
-              LogicalResourceId: "AlarmAlreadyDeleted123",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmAlreadyDeleted123-OK",
-              ResourceStatus: "DELETE_COMPLETE",
-            },
-            {
-              LogicalResourceId: "AlarmNewlySkipped456",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmNewlySkipped456-SKP",
-              ResourceStatus: "DELETE_SKIPPED",
-            },
+            alarm(failureAlarm, "DELETE_FAILED", failureAlarmName, "AccessDenied deleting alarm"),
+            alarm(replayAlarm, "DELETE_FAILED", undefined, "AccessDenied deleting alarm"),
+            alarm("AlarmAlreadyDeleted123", "DELETE_COMPLETE", "MultiAgentReviewerLifecycle-AlarmAlreadyDeleted123-OK"),
+            alarm("AlarmNewlySkipped456", "DELETE_SKIPPED", "MultiAgentReviewerLifecycle-AlarmNewlySkipped456-SKP"),
           ],
         };
       }
@@ -1214,19 +1089,11 @@ test("starter-fix: DELETE_FAILED retries --retain-resources once only for all-Cl
         return {};
       }
       if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle") {
-        if (deleteCount === 0) {
-          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "CREATE_COMPLETE" }] };
-        }
-        if (deleteCount === 1) {
-          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
-        }
+        if (deleteCount === 0) return stackState(stackName, "CREATE_COMPLETE");
+        if (deleteCount === 1) return stackState(stackName, "DELETE_FAILED");
         pollAfterRetry++;
-        if (pollAfterRetry === 1) {
-          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
-        }
-        if (pollAfterRetry === 2) {
-          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS" }] };
-        }
+        if (pollAfterRetry === 1) return stackState(stackName, "DELETE_FAILED");
+        if (pollAfterRetry === 2) return stackState(stackName, "DELETE_IN_PROGRESS");
         throw makeError("Stack with id MultiAgentReviewerLifecycle does not exist", "ValidationError");
       }
     });
@@ -1257,13 +1124,7 @@ test("starter-fix: DELETE_FAILED retries --retain-resources once only for all-Cl
         if (!appDeleted) return;
         return {
           StackResourceSummaries: [
-            {
-              LogicalResourceId: "AlarmWebhookErrorsCC6079D6",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              PhysicalResourceId: "MultiAgentReviewer-AlarmWebhookErrors",
-              ResourceStatus: "DELETE_FAILED",
-              ResourceStatusReason: "Alarm failure",
-            },
+            alarm("AlarmWebhookErrorsCC6079D6", "DELETE_FAILED", "MultiAgentReviewer-AlarmWebhookErrors", "Alarm failure"),
             {
               LogicalResourceId: "Vpc",
               ResourceType: "AWS::EC2::VPC",
@@ -1279,7 +1140,7 @@ test("starter-fix: DELETE_FAILED retries --retain-resources once only for all-Cl
         return {};
       }
       if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewer" && appDeleted) {
-        return { Stacks: [{ StackName: "MultiAgentReviewer", StackStatus: "DELETE_FAILED" }] };
+        return stackState(stackName, "DELETE_FAILED");
       }
     });
 
@@ -1299,13 +1160,7 @@ test("starter-fix: DELETE_FAILED retries --retain-resources once only for all-Cl
       if (cmd === "cloudformation list-stack-resources" && stackName === "MultiAgentReviewerLifecycle") {
         return {
           StackResourceSummaries: [
-            {
-              LogicalResourceId: "AlarmFailureErrors7340BB18",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
-              ResourceStatus: "DELETE_FAILED",
-              ResourceStatusReason: "Still stuck",
-            },
+            alarm(failureAlarm, "DELETE_FAILED", failureAlarmName, "Still stuck"),
           ],
         };
       }
@@ -1315,10 +1170,8 @@ test("starter-fix: DELETE_FAILED retries --retain-resources once only for all-Cl
       }
       if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle" && deleteCount > 0) {
         if (deleteCount === 2) lifecycleRetryPolls++;
-        if (lifecycleRetryPolls === 1) {
-          return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS" }] };
-        }
-        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
+        if (lifecycleRetryPolls === 1) return stackState(stackName, "DELETE_IN_PROGRESS");
+        return stackState(stackName, "DELETE_FAILED");
       }
     });
 
@@ -1341,9 +1194,9 @@ test("starter-fix: IMPORT_ROLLBACK_FAILED, CREATE_FAILED, and stale ROLLBACK_IN_
         return {};
       }
       if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle") {
-        if (!deleted) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: status }] };
+        if (!deleted) return stackState(stackName, status);
         polls++;
-        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: status, StackStatusReason: "Stuck" }] };
+        return stackState(stackName, status, { StackStatusReason: "Stuck" });
       }
     });
 
@@ -1369,11 +1222,11 @@ test("starter-fix: IMPORT_ROLLBACK_FAILED, CREATE_FAILED, and stale ROLLBACK_IN_
         return {};
       }
       if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle") {
-        if (!snapshotDone) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_IN_PROGRESS" }] };
-        if (!deleted) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_FAILED" }] };
+        if (!snapshotDone) return stackState(stackName, "ROLLBACK_IN_PROGRESS");
+        if (!deleted) return stackState(stackName, "ROLLBACK_FAILED");
         polls++;
-        if (polls === 1) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "ROLLBACK_FAILED" }] };
-        if (polls === 2) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS" }] };
+        if (polls === 1) return stackState(stackName, "ROLLBACK_FAILED");
+        if (polls === 2) return stackState(stackName, "DELETE_IN_PROGRESS");
         throw makeError("Stack with id MultiAgentReviewerLifecycle does not exist", "ValidationError");
       }
     });
@@ -1390,12 +1243,7 @@ test("starter-fix: cleans up DELETE_SKIPPED alarms before delete-stack, aborts b
       if (cmd === "cloudformation list-stack-resources" && stackName === "MultiAgentReviewerLifecycle") {
         return {
           StackResourceSummaries: [
-            {
-              LogicalResourceId: "AlarmFailureErrors7340BB18",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              PhysicalResourceId: "MultiAgentReviewerLifecycle-SkippedAlarm-1",
-              ResourceStatus: "DELETE_SKIPPED",
-            },
+            alarm(failureAlarm, "DELETE_SKIPPED", "MultiAgentReviewerLifecycle-SkippedAlarm-1"),
             {
               LogicalResourceId: "Control",
               ResourceType: "AWS::DynamoDB::Table",
@@ -1433,17 +1281,12 @@ test("starter-fix: cleans up DELETE_SKIPPED alarms before delete-stack, aborts b
       if (cmd === "cloudformation list-stack-resources" && stackName === "MultiAgentReviewerLifecycle") {
         return {
           StackResourceSummaries: [
-            {
-              LogicalResourceId: "AlarmFailureErrors7340BB18",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              PhysicalResourceId: "MultiAgentReviewerLifecycle-SkippedAlarm-Vanished",
-              ResourceStatus: "DELETE_SKIPPED",
-            },
+            alarm(failureAlarm, "DELETE_SKIPPED", "MultiAgentReviewerLifecycle-SkippedAlarm-Vanished"),
           ],
         };
       }
       if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle" && snapshotDone) {
-        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_COMPLETE" }] };
+        return stackState(stackName, "DELETE_COMPLETE");
       }
     });
 
@@ -1468,12 +1311,7 @@ test("starter-fix: cleans up DELETE_SKIPPED alarms before delete-stack, aborts b
       if (cmd === "cloudformation list-stack-resources" && stackName === "MultiAgentReviewerLifecycle") {
         return {
           StackResourceSummaries: [
-            {
-              LogicalResourceId: "AlarmFailureErrors7340BB18",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
-              ResourceStatus: "DELETE_FAILED",
-            },
+            alarm(failureAlarm, "DELETE_FAILED", failureAlarmName),
           ],
         };
       }
@@ -1482,7 +1320,7 @@ test("starter-fix: cleans up DELETE_SKIPPED alarms before delete-stack, aborts b
         return {};
       }
       if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle" && deleted) {
-        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
+        return stackState(stackName, "DELETE_FAILED");
       }
     });
 
@@ -1500,12 +1338,7 @@ test("starter-fix: cleans up DELETE_SKIPPED alarms before delete-stack, aborts b
       if (cmd === "cloudformation list-stack-resources" && stackName === "MultiAgentReviewerLifecycle") {
         return {
           StackResourceSummaries: [
-            {
-              LogicalResourceId: "AlarmFailureErrors7340BB18",
-              ResourceType: "AWS::CloudWatch::Alarm",
-              PhysicalResourceId: "MultiAgentReviewerLifecycle-AlarmFailureErrors7340BB18-ABC",
-              ResourceStatus: "DELETE_FAILED",
-            },
+            alarm(failureAlarm, "DELETE_FAILED", failureAlarmName),
           ],
         };
       }
@@ -1514,9 +1347,9 @@ test("starter-fix: cleans up DELETE_SKIPPED alarms before delete-stack, aborts b
         return {};
       }
       if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle") {
-        if (deleteCount === 0) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "CREATE_COMPLETE" }] };
-        if (deleteCount === 1) return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_FAILED" }] };
-        return { Stacks: [{ StackName: "MultiAgentReviewerLifecycle", StackStatus: "DELETE_IN_PROGRESS" }] };
+        if (deleteCount === 0) return stackState(stackName, "CREATE_COMPLETE");
+        if (deleteCount === 1) return stackState(stackName, "DELETE_FAILED");
+        return stackState(stackName, "DELETE_IN_PROGRESS");
       }
     });
 
@@ -1527,76 +1360,92 @@ test("starter-fix: cleans up DELETE_SKIPPED alarms before delete-stack, aborts b
   }
 });
 
+const ownedVaultTags = {
+  "aws:cloudformation:stack-name": "MultiAgentReviewerLifecycle",
+  "aws:cloudformation:logical-id": "PreUpdateVault08CD257C",
+};
+
+function orphanHarness({ vaults = {}, keys = {}, ...options }) {
+  const vaultPrefix = "arn:aws:backup:us-east-1:111122223333:backup-vault:";
+  function vaultInfo(name) {
+    const key = vaults[name]?.key;
+    return {
+      BackupVaultName: name,
+      BackupVaultArn: vaultPrefix + name,
+      EncryptionKeyArn: key && `arn:aws:kms:us-east-1:111122223333:key/${key}`,
+    };
+  }
+  return baseHarness(options, (cmd, args) => {
+    const arg = (flag) => args[args.indexOf(flag) + 1];
+    if (cmd === "backup list-backup-vaults") {
+      const names = Object.keys(vaults).filter((name) => !vaults[name].hidden);
+      return { BackupVaultList: names.map(vaultInfo) };
+    }
+    if (cmd === "backup describe-backup-vault") {
+      const name = arg("--backup-vault-name");
+      if (vaults[name]?.describeError) throw vaults[name].describeError;
+      if (!vaults[name] && name.startsWith("mar-preupdate-")) {
+        throw makeError("Backup vault not found", "ResourceNotFoundException");
+      }
+      return vaultInfo(name);
+    }
+    if (cmd === "backup list-tags") {
+      const vault = vaults[arg("--resource-arn").slice(vaultPrefix.length)];
+      if (vault.tagError) throw vault.tagError;
+      return { Tags: vault.tags ?? {} };
+    }
+    if (cmd === "kms list-keys") {
+      const ids = Object.keys(keys).filter((id) => !keys[id].hidden);
+      return { Keys: ids.map((KeyId) => ({ KeyId })) };
+    }
+    if (cmd === "kms describe-key") {
+      const KeyId = arg("--key-id").split("/").pop();
+      const key = keys[KeyId] ?? {};
+      if (key.describeError) throw key.describeError;
+      return { KeyMetadata: { KeyId, KeyManager: key.manager ?? "CUSTOMER", KeyState: key.state ?? "Enabled" } };
+    }
+    if (cmd === "kms list-resource-tags") {
+      const key = keys[arg("--key-id")] ?? {};
+      if (key.tagError) throw key.tagError;
+      if (key.paginated && !args.includes("--marker")) {
+        return { Tags: [{ TagKey: "Name", TagValue: "page-1" }], Truncated: true, NextMarker: "tag-page-2" };
+      }
+      if (key.paginated) assert.equal(arg("--marker"), "tag-page-2");
+      return { Tags: Object.entries(key.tags ?? {}).map(([TagKey, TagValue]) => ({ TagKey, TagValue })) };
+    }
+  });
+}
+
 test("cleans orphaned legacy mar-preupdate-* vault + RecoveryKey and mar-preupd-* vaults after R_final retirement", async () => {
   const lifecycleStackId =
     "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/51af3dc0-c28b-11f0-b8e9-0affdf13ea79";
   const orphanVault = "mar-preupdate-51af3dc0-c28b-11f0-b8e9-0affdf13ea79";
-  const orphanVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${orphanVault}`;
   const unrelatedPrefixedVault = "mar-preupdate-manual-archive";
-  const unrelatedPrefixedVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${unrelatedPrefixedVault}`;
-  const unrelatedPrefixedKeyArn = "arn:aws:kms:us-east-1:111122223333:key/manual-archive-key";
   const v2Vault = "mar-preupd-51af3dc0-c28b-11f0-b8e9-0affdf13ea79";
-  const v2VaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${v2Vault}`;
   const orphanKeyId = "99999999-aaaa-bbbb-cccc-dddddddddddd";
-  const orphanKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${orphanKeyId}`;
   const taggedKeyId = "88888888-aaaa-bbbb-cccc-dddddddddddd";
-  const { aws, calls } = baseHarness({ lifecycleStackId, v2Vault, includePhaseWorker: true }, (cmd, args) => {
-    if (cmd === "backup list-backup-vaults") {
-      return {
-        BackupVaultList: [
-          { BackupVaultName: orphanVault, BackupVaultArn: orphanVaultArn, EncryptionKeyArn: orphanKeyArn },
-          { BackupVaultName: v2Vault, BackupVaultArn: v2VaultArn },
-          { BackupVaultName: unrelatedPrefixedVault, BackupVaultArn: unrelatedPrefixedVaultArn, EncryptionKeyArn: unrelatedPrefixedKeyArn },
-          { BackupVaultName: "unrelated-vault", BackupVaultArn: "arn:aws:backup:us-east-1:111122223333:backup-vault:unrelated-vault", EncryptionKeyArn: "arn:aws:kms:us-east-1:111122223333:key/keep-me" },
-        ],
-      };
-    }
-    if (cmd === "backup list-tags") {
-      const resourceArn = args[args.indexOf("--resource-arn") + 1];
-      if (resourceArn === orphanVaultArn) {
-        return {
-          Tags: {
-            "aws:cloudformation:stack-name": "MultiAgentReviewerLifecycle",
-            "aws:cloudformation:logical-id": "PreUpdateVault08CD257C",
-          },
-        };
-      }
-      return { Tags: { Application: "Other" } };
-    }
-    if (cmd === "backup describe-backup-vault") {
-      const vaultName = args[args.indexOf("--backup-vault-name") + 1];
-      if (vaultName === orphanVault) return { BackupVaultName: vaultName, EncryptionKeyArn: orphanKeyArn };
-      return { BackupVaultName: vaultName };
-    }
-    if (cmd === "kms list-keys") {
-      return { Keys: [{ KeyId: taggedKeyId }, { KeyId: "other-key" }] };
-    }
-    if (cmd === "kms list-resource-tags") {
-      const keyId = args[args.indexOf("--key-id") + 1];
-      if (keyId === orphanKeyId) {
-        return {
-          Tags: [
-            { TagKey: "aws:cloudformation:stack-name", TagValue: "MultiAgentReviewerLifecycle" },
-            { TagKey: "aws:cloudformation:logical-id", TagValue: "RecoveryKey1234ABCD" },
-          ],
-        };
-      }
-      if (keyId === taggedKeyId) {
-        return { Tags: [{ TagKey: "aws:cloudformation:stack-id", TagValue: lifecycleStackId }] };
-      }
-      return { Tags: [] };
-    }
-    if (cmd === "kms describe-key") {
-      const keyId = args[args.indexOf("--key-id") + 1];
-      return { KeyMetadata: { KeyId: keyId.split("/").pop(), KeyManager: "CUSTOMER", KeyState: "Enabled" } };
-    }
+  const { aws, calls } = orphanHarness({
+    lifecycleStackId, v2Vault, includePhaseWorker: true,
+    vaults: {
+      [orphanVault]: { key: orphanKeyId, tags: ownedVaultTags },
+      [v2Vault]: { tags: { Application: "Other" } },
+      [unrelatedPrefixedVault]: { key: "manual-archive-key", tags: { Application: "Other" } },
+      "unrelated-vault": { key: "keep-me" },
+    },
+    keys: {
+      [orphanKeyId]: {
+        hidden: true,
+        tags: {
+          "aws:cloudformation:stack-name": "MultiAgentReviewerLifecycle",
+          "aws:cloudformation:logical-id": "RecoveryKey1234ABCD",
+        },
+      },
+      [taggedKeyId]: { tags: { "aws:cloudformation:stack-id": lifecycleStackId } },
+      "other-key": {},
+    },
   });
 
-  const plan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
-    aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  const plan = await execute(aws, { args: ["--plan"] });
   assert.ok(plan.lifecycle.backupVaults.includes(v2Vault));
   assert.ok(plan.lifecycle.backupVaults.includes(orphanVault));
   assert.equal(plan.lifecycle.backupVaults.includes(unrelatedPrefixedVault), false);
@@ -1624,21 +1473,9 @@ test("handles zero-KMS fresh installs with kmsKeys: [] cleanly", async () => {
   const lifecycleStackId =
     "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/61af3dc0-c28b-11f0-b8e9-0affdf13ea79";
   const v2Vault = "mar-preupd-61af3dc0-c28b-11f0-b8e9-0affdf13ea79";
-  const { aws, calls } = baseHarness({ lifecycleStackId, v2Vault }, (cmd, args) => {
-    if (cmd === "backup describe-backup-vault") {
-      const vaultName = args[args.indexOf("--backup-vault-name") + 1];
-      if (vaultName.startsWith("mar-preupdate-")) {
-        throw makeError("Backup vault not found", "ResourceNotFoundException");
-      }
-      return { BackupVaultName: vaultName };
-    }
-  });
+  const { aws, calls } = orphanHarness({ lifecycleStackId, v2Vault });
 
-  const plan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
-    aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  const plan = await execute(aws, { args: ["--plan"] });
   assert.deepEqual(plan.lifecycle.backupVaults, [v2Vault]);
   assert.deepEqual(plan.lifecycle.kmsKeys, []);
   await execute(aws);
@@ -1652,7 +1489,6 @@ test("discoverLifecycleOrphans prefilters via describe-key before list-resource-
   const lifecycleStackId =
     "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/71af3dc0-c28b-11f0-b8e9-0affdf13ea79";
   const v2Vault = "mar-preupd-71af3dc0-c28b-11f0-b8e9-0affdf13ea79";
-  const awsBackupKeyArn = "arn:aws:kms:us-east-1:111122223333:key/aws-backup-key";
   const awsManagedKeyId = "aws-managed-key";
   const pendingDeletionKeyId = "pending-deletion-key";
   const describeDeniedKeyId = "describe-denied-key";
@@ -1661,75 +1497,20 @@ test("discoverLifecycleOrphans prefilters via describe-key before list-resource-
   const unrelatedCmkId = "unrelated-cmk";
   const orphanMarKeyId = "orphan-mar-cmk";
 
-  let failTagScan = false;
-  function respond(cmd, args) {
-    if (cmd === "backup list-backup-vaults") {
-      return {
-        BackupVaultList: [{ BackupVaultName: v2Vault, EncryptionKeyArn: awsBackupKeyArn }],
-      };
-    }
-    if (cmd === "backup describe-backup-vault") {
-      const vaultName = args[args.indexOf("--backup-vault-name") + 1];
-      if (vaultName.startsWith("mar-preupdate-")) {
-        throw makeError("Backup vault not found", "ResourceNotFoundException");
-      }
-      return { BackupVaultName: vaultName, EncryptionKeyArn: awsBackupKeyArn };
-    }
-    if (cmd === "kms list-keys") {
-      return {
-        Keys: [
-          { KeyId: awsManagedKeyId },
-          { KeyId: pendingDeletionKeyId },
-          { KeyId: describeDeniedKeyId },
-          { KeyId: invalidStateKeyId },
-          { KeyId: tagsDeniedKeyId },
-          { KeyId: unrelatedCmkId },
-          { KeyId: orphanMarKeyId },
-        ],
-      };
-    }
-    if (cmd === "kms describe-key") {
-      const keyRef = args[args.indexOf("--key-id") + 1];
-      const keyId = keyRef.split("/").pop();
-      if (keyId === "aws-backup-key" || keyId === awsManagedKeyId) {
-        return { KeyMetadata: { KeyId: keyId, KeyManager: "AWS", KeyState: "Enabled" } };
-      }
-      if (keyId === pendingDeletionKeyId) {
-        return { KeyMetadata: { KeyId: keyId, KeyManager: "CUSTOMER", KeyState: "PendingDeletion" } };
-      }
-      if (keyId === describeDeniedKeyId) {
-        throw makeError("User is not authorized to perform: kms:DescribeKey", "AccessDeniedException");
-      }
-      if (keyId === invalidStateKeyId) {
-        throw makeError("Key is pending import", "KMSInvalidStateException");
-      }
-      return { KeyMetadata: { KeyId: keyId, KeyManager: "CUSTOMER", KeyState: "Enabled" } };
-    }
-    if (cmd === "kms list-resource-tags") {
-      const keyId = args[args.indexOf("--key-id") + 1];
-      if (keyId === unrelatedCmkId && failTagScan) {
-        throw makeError("Internal KMS failure", "KMSInternalException");
-      }
-      if (keyId === tagsDeniedKeyId) {
-        throw makeError("User is not authorized to perform: kms:ListResourceTags", "AccessDeniedException");
-      }
-      if (keyId === orphanMarKeyId) {
-        const markerIdx = args.indexOf("--marker");
-        if (markerIdx < 0) {
-          return { Tags: [{ TagKey: "Name", TagValue: "page-1" }], Truncated: true, NextMarker: "tag-page-2" };
-        }
-        return { Tags: [{ TagKey: "aws:cloudformation:stack-id", TagValue: lifecycleStackId }], Truncated: false };
-      }
-      return { Tags: [] };
-    }
-  }
-  const { aws, calls } = baseHarness({ lifecycleStackId, v2Vault }, respond);
+  const keys = {
+    "aws-backup-key": { hidden: true, manager: "AWS" },
+    [awsManagedKeyId]: { manager: "AWS" },
+    [pendingDeletionKeyId]: { state: "PendingDeletion" },
+    [describeDeniedKeyId]: { describeError: makeError("User is not authorized to perform: kms:DescribeKey", "AccessDeniedException") },
+    [invalidStateKeyId]: { describeError: makeError("Key is pending import", "KMSInvalidStateException") },
+    [tagsDeniedKeyId]: { tagError: makeError("User is not authorized to perform: kms:ListResourceTags", "AccessDeniedException") },
+    [unrelatedCmkId]: {},
+    [orphanMarKeyId]: { paginated: true, tags: { "aws:cloudformation:stack-id": lifecycleStackId } },
+  };
+  const fixture = { lifecycleStackId, v2Vault, vaults: { [v2Vault]: { key: "aws-backup-key" } }, keys };
+  const { aws, calls } = orphanHarness(fixture);
 
-  const plan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
-    aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  const plan = await execute(aws, { args: ["--plan"] });
   assert.deepEqual(plan.lifecycle.kmsKeys, [orphanMarKeyId]);
 
   const tagQueriedKeys = calls
@@ -1759,14 +1540,10 @@ test("discoverLifecycleOrphans prefilters via describe-key before list-resource-
   assert.deepEqual(scheduledKeys, [orphanMarKeyId]);
 
   // Non-AccessDenied errors during KMS tag scan still fail loudly.
-  failTagScan = true;
-  const failing = baseHarness({ lifecycleStackId, v2Vault }, respond);
+  keys[unrelatedCmkId].tagError = makeError("Internal KMS failure", "KMSInternalException");
+  const failing = orphanHarness(fixture);
   await assert.rejects(
-    () => uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
-      aws: failing.aws,
-      sleep: async () => {},
-      log: () => {},
-    }),
+    () => execute(failing.aws, { args: ["--plan"] }),
     /Internal KMS failure/,
   );
 });
@@ -1776,126 +1553,33 @@ test("enforces strict ownership for untagged vaults/CMKs, allows user tags, igno
     "arn:aws:cloudformation:us-east-1:111122223333:stack/MultiAgentReviewerLifecycle/81af3dc0-c28b-11f0-b8e9-0affdf13ea79";
   const v2Vault = "mar-preupd-81af3dc0-c28b-11f0-b8e9-0affdf13ea79";
   const currentStackLegacyVault = "mar-preupdate-81af3dc0-c28b-11f0-b8e9-0affdf13ea79";
-  const currentStackLegacyVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${currentStackLegacyVault}`;
   const untaggedUuidVault = "mar-preupdate-99999999-1111-2222-3333-444444444444";
-  const untaggedUuidVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${untaggedUuidVault}`;
   const untaggedVaultKeyId = "aaaaaaaa-1111-2222-3333-444444444444";
-  const untaggedVaultKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${untaggedVaultKeyId}`;
   const nonUuidDeniedVault = "mar-preupd-manual";
-  const nonUuidDeniedVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${nonUuidDeniedVault}`;
   const blockedTagVault = "mar-preupdate-66666666-1111-2222-3333-444444444444";
-  const blockedTagVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${blockedTagVault}`;
   const deniedOwnedKeyVault = "mar-preupd-55555555-1111-2222-3333-444444444444";
-  const deniedOwnedKeyVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${deniedOwnedKeyVault}`;
   const deniedOwnedKeyId = "cccccccc-1111-2222-3333-444444444444";
-  const deniedOwnedKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${deniedOwnedKeyId}`;
   const deniedDescribeKeyVault = "mar-preupd-33333333-1111-2222-3333-444444444444";
-  const deniedDescribeKeyVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${deniedDescribeKeyVault}`;
   const deniedDescribeKeyId = "eeeeeeee-1111-2222-3333-444444444444";
-  const deniedDescribeKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${deniedDescribeKeyId}`;
   const otherAppVaultKeyId = "dddddddd-1111-2222-3333-444444444444";
-  const otherAppVaultKeyArn = `arn:aws:kms:us-east-1:111122223333:key/${otherAppVaultKeyId}`;
   const taggedOwnedVault = "mar-preupdate-44444444-1111-2222-3333-444444444444";
-  const taggedOwnedVaultArn = `arn:aws:backup:us-east-1:111122223333:backup-vault:${taggedOwnedVault}`;
 
-  let includeCurrentCandidateInList = true;
-  let blockVaultTags = false;
-  let blockOwnedKeyTags = false;
-  let blockOwnedKeyDescribe = false;
-
-  const { aws, calls } = baseHarness({ lifecycleStackId, v2Vault }, (cmd, args) => {
-    if (cmd === "backup list-backup-vaults") {
-      return {
-        BackupVaultList: [
-          ...(includeCurrentCandidateInList
-            ? [{ BackupVaultName: currentStackLegacyVault, BackupVaultArn: currentStackLegacyVaultArn, EncryptionKeyArn: untaggedVaultKeyArn }]
-            : []),
-          { BackupVaultName: untaggedUuidVault, BackupVaultArn: untaggedUuidVaultArn, EncryptionKeyArn: otherAppVaultKeyArn },
-          { BackupVaultName: nonUuidDeniedVault, BackupVaultArn: nonUuidDeniedVaultArn },
-          { BackupVaultName: taggedOwnedVault, BackupVaultArn: taggedOwnedVaultArn, EncryptionKeyArn: otherAppVaultKeyArn },
-          ...(blockVaultTags ? [{ BackupVaultName: blockedTagVault, BackupVaultArn: blockedTagVaultArn }] : []),
-          ...(blockOwnedKeyTags
-            ? [{ BackupVaultName: deniedOwnedKeyVault, BackupVaultArn: deniedOwnedKeyVaultArn, EncryptionKeyArn: deniedOwnedKeyArn }]
-            : []),
-          ...(blockOwnedKeyDescribe
-            ? [{ BackupVaultName: deniedDescribeKeyVault, BackupVaultArn: deniedDescribeKeyVaultArn, EncryptionKeyArn: deniedDescribeKeyArn }]
-            : []),
-        ],
-      };
-    }
-    if (cmd === "backup list-tags") {
-      const resourceArn = args[args.indexOf("--resource-arn") + 1];
-      if (resourceArn === currentStackLegacyVaultArn) return { Tags: { CostCenter: "123" } };
-      if (resourceArn === untaggedUuidVaultArn) return { Tags: {} };
-      if (resourceArn === nonUuidDeniedVaultArn || resourceArn === blockedTagVaultArn) {
-        throw makeError("Access denied listing backup tags", "AccessDeniedException");
-      }
-      if (resourceArn === taggedOwnedVaultArn) {
-        return {
-          Tags: {
-            "aws:cloudformation:stack-name": "MultiAgentReviewerLifecycle",
-            "aws:cloudformation:logical-id": "PreUpdateVault08CD257C",
-          },
-        };
-      }
-      if (resourceArn === deniedOwnedKeyVaultArn || resourceArn === deniedDescribeKeyVaultArn) {
-        return {
-          Tags: {
-            "aws:cloudformation:stack-name": "MultiAgentReviewerLifecycle",
-            "aws:cloudformation:logical-id": "PreUpdateVault08CD257C",
-          },
-        };
-      }
-      return { Tags: {} };
-    }
-    if (cmd === "backup describe-backup-vault") {
-      const vaultName = args[args.indexOf("--backup-vault-name") + 1];
-      if (!includeCurrentCandidateInList && vaultName === currentStackLegacyVault) {
-        throw makeError("Access denied describing candidate vault", "AccessDeniedException");
-      }
-      if (vaultName === currentStackLegacyVault) return { BackupVaultName: vaultName, EncryptionKeyArn: untaggedVaultKeyArn };
-      if (vaultName === taggedOwnedVault) return { BackupVaultName: vaultName, EncryptionKeyArn: otherAppVaultKeyArn };
-      if (vaultName === deniedOwnedKeyVault) return { BackupVaultName: vaultName, EncryptionKeyArn: deniedOwnedKeyArn };
-      if (vaultName === deniedDescribeKeyVault) return { BackupVaultName: vaultName, EncryptionKeyArn: deniedDescribeKeyArn };
-      return { BackupVaultName: vaultName };
-    }
-    if (cmd === "kms list-keys") {
-      return {
-        Keys: [
-          { KeyId: untaggedVaultKeyId },
-          { KeyId: otherAppVaultKeyId },
-          ...(blockOwnedKeyTags ? [{ KeyId: deniedOwnedKeyId }] : []),
-          ...(blockOwnedKeyDescribe ? [{ KeyId: deniedDescribeKeyId }] : []),
-        ],
-      };
-    }
-    if (cmd === "kms describe-key") {
-      const keyRef = args[args.indexOf("--key-id") + 1];
-      const keyId = keyRef.split("/").pop();
-      if (keyId === deniedDescribeKeyId) {
-        throw makeError("Access denied describing KMS key", "AccessDeniedException");
-      }
-      return { KeyMetadata: { KeyId: keyId, KeyManager: "CUSTOMER", KeyState: "Enabled" } };
-    }
-    if (cmd === "kms list-resource-tags") {
-      const keyId = args[args.indexOf("--key-id") + 1];
-      if (keyId === otherAppVaultKeyId) {
-        return { Tags: [{ TagKey: "Application", TagValue: "SharedBackupCMK" }] };
-      }
-      if (keyId === deniedOwnedKeyId) {
-        throw makeError("Access denied listing KMS resource tags", "AccessDeniedException");
-      }
-      return { Tags: [{ TagKey: "CostCenter", TagValue: "123" }] };
-    }
-  });
+  const tagError = makeError("Access denied listing backup tags", "AccessDeniedException");
+  const vaults = {
+    [currentStackLegacyVault]: { key: untaggedVaultKeyId, tags: { CostCenter: "123" } },
+    [untaggedUuidVault]: { key: otherAppVaultKeyId },
+    [nonUuidDeniedVault]: { tagError },
+    [taggedOwnedVault]: { key: otherAppVaultKeyId, tags: ownedVaultTags },
+  };
+  const keys = {
+    [untaggedVaultKeyId]: { tags: { CostCenter: "123" } },
+    [otherAppVaultKeyId]: { tags: { Application: "SharedBackupCMK" } },
+  };
+  const { aws, calls } = orphanHarness({ lifecycleStackId, v2Vault, vaults, keys });
 
   // Current stack's own vault with Org/user CostCenter tag IS cleaned; untagged foreign UUID vault & untagged CMKs are skipped cleanly into unverifiedOrphans;
   // AccessDenied on non-UUID mar-preupd-manual does not block; otherAppVaultKeyId is inspected only once across vaultKeySources and kms list-keys.
-  const plan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
-    aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  const plan = await execute(aws, { args: ["--plan"] });
   assert.ok(plan.lifecycle.backupVaults.includes(v2Vault));
   assert.ok(plan.lifecycle.backupVaults.includes(currentStackLegacyVault));
   assert.ok(plan.lifecycle.backupVaults.includes(taggedOwnedVault));
@@ -1911,25 +1595,21 @@ test("enforces strict ownership for untagged vaults/CMKs, allows user tags, igno
   assert.equal(otherKeyTagCalls.length, 1);
 
   // AccessDenied describing absent candidate vault (not in list-backup-vaults) is tolerated cleanly.
-  includeCurrentCandidateInList = false;
-  const absentCandidatePlan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
-    aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  vaults[currentStackLegacyVault] = {
+    hidden: true, describeError: makeError("Access denied describing candidate vault", "AccessDeniedException"),
+  };
+  const absentCandidatePlan = await execute(aws, { args: ["--plan"] });
   assert.deepEqual(absentCandidatePlan.lifecycle.blockedOrphans, []);
 
   // AccessDenied on UUID vault ListTags or owned vault CMK DescribeKey / ListResourceTags populates blockedOrphans
   // and fails --execute BEFORE deleting any CloudFormation stacks or Backup vaults (preserving discovery evidence).
-  blockVaultTags = true;
-  blockOwnedKeyTags = true;
-  blockOwnedKeyDescribe = true;
+  vaults[blockedTagVault] = { tagError };
+  vaults[deniedOwnedKeyVault] = { key: deniedOwnedKeyId, tags: ownedVaultTags };
+  vaults[deniedDescribeKeyVault] = { key: deniedDescribeKeyId, tags: ownedVaultTags };
+  keys[deniedOwnedKeyId] = { tagError: makeError("Access denied listing KMS resource tags", "AccessDeniedException") };
+  keys[deniedDescribeKeyId] = { describeError: makeError("Access denied describing KMS key", "AccessDeniedException") };
   calls.length = 0;
-  const blockedPlan = await uninstall(parseCliArgs(["--region", "us-east-1", "--plan"]), {
-    aws,
-    sleep: async () => {},
-    log: () => {},
-  });
+  const blockedPlan = await execute(aws, { args: ["--plan"] });
   assert.equal(blockedPlan.lifecycle.blockedOrphans.length, 3);
   assert.ok(blockedPlan.lifecycle.blockedOrphans.some((m) => m.includes(blockedTagVault)));
   assert.ok(blockedPlan.lifecycle.blockedOrphans.some((m) => m.includes(deniedOwnedKeyId)));
