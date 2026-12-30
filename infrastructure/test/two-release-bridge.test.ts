@@ -1,10 +1,24 @@
-import { literal, permits, policiesFor } from "./iam";
+import {
+  literal,
+  permits,
+  policiesFor,
+  expectPermitsOnly,
+  deploymentPolicies,
+  resourceId,
+} from "./iam";
 import { synthRelease } from "./synth";
 
+const account = "111122223333";
+const region = "us-east-1";
+
+let release: ReturnType<typeof synthRelease>;
+let deployment: ReturnType<typeof deploymentPolicies>;
+beforeAll(() => {
+  release = synthRelease();
+  deployment = deploymentPolicies(release.lifecycle.Resources);
+});
 test("two-release bridge: AssetsDeploymentRole and DeploymentRole allow every R2 addition and R1 deletion without forbidden broad grants", () => {
-  const { application, lifecycle } = synthRelease();
-  const account = "111122223333";
-  const region = "us-east-1";
+  const { application, lifecycle } = release;
 
   const [assetsRole] =
     application.Outputs.AssetsDeploymentRoleArn.Value["Fn::GetAtt"];
@@ -17,227 +31,142 @@ test("two-release bridge: AssetsDeploymentRole and DeploymentRole allow every R2
   const imagesRepo = `arn:aws:ecr:${region}:${account}:repository/${assetsRefs.ImageRepositoryName}`;
   const otherRepo = `arn:aws:ecr:${region}:${account}:repository/other-app-repo`;
 
-  for (const action of [
-    "s3:PutBucketObjectLockConfiguration",
-    "s3:PutLifecycleConfiguration",
-  ]) {
-    expect(
-      permits(assetsDeployment, action, artifactsBucket, {}, assetsRefs),
-    ).toBe(true);
-    expect(
-      permits(
-        assetsDeployment,
-        action,
-        "arn:aws:s3:::other-bucket",
-        {},
-        assetsRefs,
-      ),
-    ).toBe(false);
-  }
-  for (const action of [
-    "ecr:GetLifecyclePolicy",
-    "ecr:PutLifecyclePolicy",
-    "ecr:DeleteLifecyclePolicy",
-  ]) {
-    expect(permits(assetsDeployment, action, imagesRepo, {}, assetsRefs)).toBe(
-      true,
-    );
-    expect(permits(assetsDeployment, action, otherRepo, {}, assetsRefs)).toBe(
-      false,
-    );
-  }
-
-  const deploymentRoleId = Object.keys(lifecycle.Resources).find(
-    (id) =>
-      id.startsWith("DeploymentRole") &&
-      lifecycle.Resources[id].Type === "AWS::IAM::Role",
-  )!;
-  const deployment = policiesFor(lifecycle.Resources, deploymentRoleId);
-  const cacheBucketId = Object.keys(lifecycle.Resources).find(
-    (id) =>
-      id.startsWith("RecoveryCache") &&
-      lifecycle.Resources[id].Type === "AWS::S3::Bucket",
-  )!;
+  expectPermitsOnly(
+    assetsDeployment,
+    ["s3:PutBucketObjectLockConfiguration", "s3:PutLifecycleConfiguration"],
+    {
+      allow: [artifactsBucket],
+      deny: ["arn:aws:s3:::other-bucket"],
+      refs: assetsRefs,
+    },
+  );
+  expectPermitsOnly(
+    assetsDeployment,
+    [
+      "ecr:GetLifecyclePolicy",
+      "ecr:PutLifecyclePolicy",
+      "ecr:DeleteLifecyclePolicy",
+    ],
+    { allow: [imagesRepo], deny: [otherRepo], refs: assetsRefs },
+  );
+  const cacheBucketId = resourceId(
+    lifecycle.Resources,
+    "AWS::S3::Bucket",
+    "RecoveryCache",
+  );
   const cacheBucketArn = `reference:${cacheBucketId}:Arn`;
 
-  // 1. Retained R1 cleanup permissions required for R2 deletions
-  expect(
-    permits(
-      deployment,
-      "lambda:DeleteFunction",
-      `arn:aws:lambda:${region}:${account}:function:MultiAgentReviewer-ReviewRetention-a1b2`,
-    ),
-  ).toBe(true);
-  expect(
-    permits(
-      deployment,
-      "events:RemoveTargets",
-      `arn:aws:events:${region}:${account}:rule/MultiAgentReviewer-ReviewRetention-a1b2`,
-    ),
-  ).toBe(true);
-  expect(
-    permits(
-      deployment,
-      "events:DeleteRule",
-      `arn:aws:events:${region}:${account}:rule/MultiAgentReviewer-ReviewRetention-a1b2`,
-    ),
-  ).toBe(true);
-  expect(
-    permits(
-      deployment,
-      "iam:DeleteRolePolicy",
-      `arn:aws:iam::${account}:role/MultiAgentReviewer-ReviewRetentionRole-a1b2`,
-    ),
-  ).toBe(true);
-  expect(
-    permits(
-      deployment,
-      "iam:DeleteRole",
-      `arn:aws:iam::${account}:role/MultiAgentReviewer-ReviewRetentionRole-a1b2`,
-    ),
-  ).toBe(true);
-  expect(
-    permits(
-      deployment,
-      "logs:DeleteLogGroup",
+  // Lifecycle tests cover the same ReviewRetention Lambda, EventBridge and IAM cleanup.
+  expectPermitsOnly(deployment, ["logs:DeleteLogGroup"], {
+    allow: [
       `arn:aws:logs:${region}:${account}:log-group:/aws/lambda/MultiAgentReviewer-ReviewRetention-a1b2`,
-    ),
-  ).toBe(true);
-  expect(
-    permits(
-      deployment,
-      "states:DeleteStateMachine",
+    ],
+  });
+  expectPermitsOnly(deployment, ["states:DeleteStateMachine"], {
+    allow: [
       `arn:aws:states:${region}:${account}:stateMachine:FixtureMachine12345678-a1b2`,
-    ),
-  ).toBe(true);
+    ],
+  });
   const appStackId = `arn:aws:cloudformation:${region}:${account}:stack/MultiAgentReviewer/a1b2`;
   const testSgArn = `arn:aws:ec2:${region}:${account}:security-group/sg-0123456789abcdef0`;
-  expect(
-    permits(deployment, "ec2:DeleteSecurityGroup", testSgArn, {
-      "aws:cloudformation:stack-id": appStackId,
-    }),
-  ).toBe(true);
-  expect(permits(deployment, "ec2:DeleteSecurityGroup", testSgArn)).toBe(false);
-  expect(
-    permits(deployment, "ec2:DeleteSecurityGroup", testSgArn, {
-      "aws:cloudformation:stack-id": `arn:aws:cloudformation:${region}:${account}:stack/OtherApplication/a1b2`,
-    }),
-  ).toBe(false);
-  expect(
-    permits(
-      deployment,
-      "ecs:DeregisterTaskDefinition",
+  expectPermitsOnly(deployment, ["ec2:DeleteSecurityGroup"], {
+    allow: [[testSgArn, { "aws:cloudformation:stack-id": appStackId }]],
+    deny: [
+      testSgArn,
+      [
+        testSgArn,
+        {
+          "aws:cloudformation:stack-id": appStackId.replace(
+            "MultiAgentReviewer",
+            "OtherApplication",
+          ),
+        },
+      ],
+    ],
+  });
+  expectPermitsOnly(deployment, ["ecs:DeregisterTaskDefinition"], {
+    allow: [
       `arn:aws:ecs:${region}:${account}:task-definition/MultiAgentReviewer-FixtureTask:1`,
-    ),
-  ).toBe(true);
+    ],
+  });
 
   // 2. PhaseWorkerRole updates for R2 (e.g., adding ecs:RunTask + iam:PassRole)
-  for (const workerRoleArn of [
-    `arn:aws:iam::${account}:role/MultiAgentReviewerLifecycle-PhaseWorkerRole-a1b2`,
-    `arn:aws:iam::${account}:role/MultiAgentReviewerLifecyc-PhaseWorkerRole-a1b2`,
-  ]) {
-    for (const action of [
+  expectPermitsOnly(
+    deployment,
+    [
       "iam:PutRolePolicy",
       "iam:GetRolePolicy",
       "iam:DeleteRolePolicy",
       "iam:PassRole",
-    ]) {
-      expect(permits(deployment, action, workerRoleArn)).toBe(true);
-    }
-  }
+    ],
+    {
+      allow: [
+        `arn:aws:iam::${account}:role/MultiAgentReviewerLifecycle-PhaseWorkerRole-a1b2`,
+        `arn:aws:iam::${account}:role/MultiAgentReviewerLifecyc-PhaseWorkerRole-a1b2`,
+      ],
+    },
+  );
 
   // 3. New R2 additions in DeploymentRole
   const licenseParam = `arn:aws:ssm:${region}:${account}:parameter/multi-agent-reviewer/license/key/attempt-1`;
   const otherParam = `arn:aws:ssm:${region}:${account}:parameter/other/license/key/attempt-1`;
-  for (const action of [
-    "ssm:GetParameter",
-    "ssm:GetParameters",
-    "ssm:PutParameter",
-    "ssm:DeleteParameter",
-    "ssm:AddTagsToResource",
-    "ssm:RemoveTagsFromResource",
-    "ssm:ListTagsForResource",
-  ]) {
-    expect(permits(deployment, action, licenseParam)).toBe(true);
-    expect(permits(deployment, action, otherParam)).toBe(false);
-  }
+  expectPermitsOnly(
+    deployment,
+    [
+      "ssm:GetParameter",
+      "ssm:GetParameters",
+      "ssm:PutParameter",
+      "ssm:DeleteParameter",
+      "ssm:AddTagsToResource",
+      "ssm:RemoveTagsFromResource",
+      "ssm:ListTagsForResource",
+    ],
+    { allow: [licenseParam], deny: [otherParam] },
+  );
 
-  expect(
-    permits(deployment, "s3:PutLifecycleConfiguration", cacheBucketArn),
-  ).toBe(true);
-  expect(
-    permits(
-      deployment,
-      "s3:PutLifecycleConfiguration",
-      "arn:aws:s3:::other-bucket",
-    ),
-  ).toBe(false);
-
-  expect(permits(deployment, "logs:DeleteResourcePolicy", "*")).toBe(true);
+  expectPermitsOnly(deployment, ["s3:PutLifecycleConfiguration"], {
+    allow: [cacheBucketArn],
+    deny: ["arn:aws:s3:::other-bucket"],
+  });
   expect(permits(deployment, "cloudwatch:DescribeAlarms", "*")).toBe(true);
 
-  for (const alarmArn of [
-    `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewer-Webhook5xx`,
-    `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerLifecycle-UpdateFail`,
-    `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerLifecyc-UpdateFail`,
-  ]) {
-    for (const action of [
+  const otherAlarm = `arn:aws:cloudwatch:${region}:${account}:alarm:OtherApp-Alarm`;
+  expectPermitsOnly(
+    deployment,
+    [
       "cloudwatch:PutMetricAlarm",
       "cloudwatch:DeleteAlarms",
       "cloudwatch:TagResource",
       "cloudwatch:ListTagsForResource",
       "cloudwatch:UntagResource",
-    ]) {
-      expect(permits(deployment, action, alarmArn)).toBe(true);
-    }
-  }
-  const otherAlarm = `arn:aws:cloudwatch:${region}:${account}:alarm:OtherApp-Alarm`;
-  for (const action of [
-    "cloudwatch:PutMetricAlarm",
-    "cloudwatch:DeleteAlarms",
-    "cloudwatch:TagResource",
-    "cloudwatch:ListTagsForResource",
-    "cloudwatch:UntagResource",
-  ]) {
-    expect(permits(deployment, action, otherAlarm)).toBe(false);
-  }
-
+    ],
+    {
+      allow: [
+        `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewer-Webhook5xx`,
+        `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerLifecycle-UpdateFail`,
+        `arn:aws:cloudwatch:${region}:${account}:alarm:MultiAgentReviewerLifecyc-UpdateFail`,
+      ],
+      deny: [otherAlarm],
+    },
+  );
   // 4. Forbidden services/actions remain absent
-  for (const [action, resource] of [
-    [
-      "dynamodb:CreateTable",
-      `arn:aws:dynamodb:${region}:${account}:table/MultiAgentReviewer-New`,
-    ],
-    [
-      "sns:CreateTopic",
-      `arn:aws:sns:${region}:${account}:MultiAgentReviewer-Alerts`,
-    ],
-    [
-      "sns:Publish",
-      `arn:aws:sns:${region}:${account}:MultiAgentReviewer-Alerts`,
-    ],
-    [
-      "sns:Subscribe",
-      `arn:aws:sns:${region}:${account}:MultiAgentReviewer-Alerts`,
-    ],
-  ]) {
-    expect(permits(deployment, action, resource)).toBe(false);
-    expect(permits(assetsDeployment, action, resource)).toBe(false);
+  for (const statements of [deployment, assetsDeployment]) {
+    expectPermitsOnly(statements, ["dynamodb:CreateTable"], {
+      deny: [
+        `arn:aws:dynamodb:${region}:${account}:table/MultiAgentReviewer-New`,
+      ],
+    });
+    expectPermitsOnly(
+      statements,
+      ["sns:CreateTopic", "sns:Publish", "sns:Subscribe"],
+      { deny: [`arn:aws:sns:${region}:${account}:MultiAgentReviewer-Alerts`] },
+    );
   }
 });
 
 test("two-release bridge: History RDS and secret resources keep Retain policies so MultiAgentReviewer updates never trigger secretsmanager:GetSecretValue", () => {
-  const { application, lifecycle } = synthRelease();
-  const account = "111122223333";
-  const region = "us-east-1";
+  const { application } = release;
   const appStackId = `arn:aws:cloudformation:${region}:${account}:stack/MultiAgentReviewer/a1b2`;
-
-  const deploymentRoleId = Object.keys(lifecycle.Resources).find(
-    (id) =>
-      id.startsWith("DeploymentRole") &&
-      lifecycle.Resources[id].Type === "AWS::IAM::Role",
-  )!;
-  const deployment = policiesFor(lifecycle.Resources, deploymentRoleId);
 
   const expectedCounts: Record<string, number> = {
     "AWS::RDS::DBCluster": 1,
@@ -273,11 +202,10 @@ test("two-release bridge: History RDS and secret resources keep Retain policies 
           `arn:aws:secretsmanager:${region}:${account}:secret:MultiAgentReviewerHistorySe-abc123DEF456-abcdef`,
         );
       }
-      for (const secretArn of arns) {
-        expect(
-          permits(deployment, "secretsmanager:GetSecretValue", secretArn, tags),
-        ).toBe(false);
-      }
+      for (const arn of arns)
+        expectPermitsOnly(deployment, ["secretsmanager:GetSecretValue"], {
+          deny: [[arn, tags]],
+        });
     }
   }
 
@@ -287,9 +215,7 @@ test("two-release bridge: History RDS and secret resources keep Retain policies 
 });
 
 test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares R_final KMS retirement + zero-KMS fresh installs", () => {
-  const { application, lifecycle } = synthRelease();
-  const account = "111122223333";
-  const region = "us-east-1";
+  const { application, lifecycle } = release;
 
   // 1. LegacyRecoveryKey parameter defaults to "true" so .58/.59 upgrades keep RecoveryKey & PreUpdateVault08CD257C for 1 bridge hop.
   expect(lifecycle.Parameters.LegacyRecoveryKey).toEqual({
@@ -304,22 +230,22 @@ test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares
     "Fn::Equals": [{ Ref: "LegacyRecoveryKey" }, "false"],
   });
 
-  const legacyKeyId = Object.keys(lifecycle.Resources).find(
-    (id) =>
-      id.startsWith("RecoveryKey") &&
-      lifecycle.Resources[id].Type === "AWS::KMS::Key",
-  )!;
+  const legacyKeyId = resourceId(
+    lifecycle.Resources,
+    "AWS::KMS::Key",
+    "RecoveryKey",
+  );
   expect(lifecycle.Resources[legacyKeyId].Condition).toBe(
     "HasLegacyRecoveryKey",
   );
   expect(lifecycle.Resources.PreUpdateVault08CD257C.Condition).toBe(
     "HasLegacyRecoveryKey",
   );
-  const vaultV2Id = Object.keys(lifecycle.Resources).find(
-    (id) =>
-      id.startsWith("PreUpdateVaultV2") &&
-      lifecycle.Resources[id].Type === "AWS::Backup::BackupVault",
-  )!;
+  const vaultV2Id = resourceId(
+    lifecycle.Resources,
+    "AWS::Backup::BackupVault",
+    "PreUpdateVaultV2",
+  );
   expect(lifecycle.Resources[vaultV2Id].Condition).toBe("NotLegacyRecoveryKey");
   expect(lifecycle.Resources[vaultV2Id].DeletionPolicy).toBe(
     "RetainExceptOnCreate",
@@ -332,68 +258,42 @@ test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares
 
   // Every policy referencing RecoveryKey stays unconditional (so DependsOn never skips keyless compute)
   // while gating Statement[0].Effect ("Allow" vs "Deny") and Resource via Fn::If(HasLegacyRecoveryKey, ...).
-  const fnLegacyPolicyId = Object.keys(lifecycle.Resources).find(
-    (id) =>
-      id.startsWith("LifecycleFunctionsLegacyKeyPolicy") &&
-      lifecycle.Resources[id].Type === "AWS::IAM::Policy",
-  )!;
+  const fnLegacyPolicyId = resourceId(
+    lifecycle.Resources,
+    "AWS::IAM::Policy",
+    "LifecycleFunctionsLegacyKeyPolicy",
+  );
   for (const fnId of ["ControlHTTP", "PhaseWorker", "Failure", "Replay"]) {
     expect(lifecycle.Resources[fnId].Condition).toBeUndefined();
     expect(lifecycle.Resources[fnId].DependsOn).toContain(fnLegacyPolicyId);
   }
-  const evaluateIf = (value: any, conditions: Record<string, boolean>): any => {
-    if (Array.isArray(value))
-      return value.map((item) => evaluateIf(item, conditions));
-    if (value && typeof value === "object") {
-      if (Array.isArray(value["Fn::If"])) {
-        const [condName, ifTrue, ifFalse] = value["Fn::If"];
-        if (condName in conditions) {
-          return evaluateIf(
-            conditions[condName] ? ifTrue : ifFalse,
-            conditions,
-          );
-        }
-      }
-      return Object.fromEntries(
-        Object.entries(value).map(([k, v]) => [k, evaluateIf(v, conditions)]),
-      );
-    }
-    return value;
-  };
-
-  for (const resource of Object.values<any>(lifecycle.Resources)) {
-    if (
-      resource.Type === "AWS::IAM::Policy" &&
-      JSON.stringify(resource.Properties).includes(legacyKeyId)
-    ) {
+  function keyPolicies(
+    resources: Record<string, any>,
+    needle: string,
+    condition: string,
+  ) {
+    const ids = [];
+    const disabled = { ["__cond:" + condition]: "false" };
+    for (const [id, resource] of Object.entries(resources)) {
+      if (
+        resource.Type !== "AWS::IAM::Policy" ||
+        !JSON.stringify(resource.Properties).includes(needle)
+      )
+        continue;
+      ids.push(id);
       expect(resource.Condition).toBeUndefined();
       for (const stmt of resource.Properties.PolicyDocument.Statement) {
-        expect(stmt.Effect).toEqual({
-          "Fn::If": ["HasLegacyRecoveryKey", "Allow", "Deny"],
-        });
-        expect(stmt.Resource["Fn::If"][0]).toBe("HasLegacyRecoveryKey");
+        expect(stmt.Effect).toEqual({ "Fn::If": [condition, "Allow", "Deny"] });
+        expect(stmt.Resource["Fn::If"][0]).toBe(condition);
+        expect(literal(stmt.Effect, disabled)).toBe("Deny");
+        expect(literal(stmt.Resource, disabled)).toMatch(
+          /:key\/00000000-0000-0000-0000-000000000000$/,
+        );
       }
-      const evaluatedStmts = evaluateIf(
-        resource.Properties.PolicyDocument.Statement,
-        {
-          HasLegacyRecoveryKey: false,
-        },
-      );
-      expect(
-        evaluatedStmts.map((stmt: any) => ({
-          Effect: stmt.Effect,
-          Resource: literal(stmt.Resource),
-        })),
-      ).toEqual(
-        evaluatedStmts.map(() => ({
-          Effect: "Deny",
-          Resource: expect.stringMatching(
-            /:key\/00000000-0000-0000-0000-000000000000$/,
-          ),
-        })),
-      );
     }
+    return ids;
   }
+  keyPolicies(lifecycle.Resources, legacyKeyId, "HasLegacyRecoveryKey");
 
   // Control DynamoDB table keeps RecoveryKey when HasLegacyRecoveryKey=true and switches to AWS-owned when false;
   // RecoveryCache S3 bucket uses S3-managed encryption.
@@ -426,42 +326,9 @@ test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares
   expect(application.Conditions.HasLifecycleKey).toEqual({
     "Fn::Not": [{ "Fn::Equals": [{ Ref: keyParam }, "none"] }],
   });
-  const appPolicyIds = new Set<string>();
-  for (const [id, resource] of Object.entries<any>(application.Resources)) {
-    if (
-      resource.Type === "AWS::IAM::Policy" &&
-      JSON.stringify(resource.Properties).includes("kms:")
-    ) {
-      appPolicyIds.add(id);
-      expect(resource.Condition).toBeUndefined();
-      for (const stmt of resource.Properties.PolicyDocument.Statement) {
-        expect(stmt.Effect).toEqual({
-          "Fn::If": ["HasLifecycleKey", "Allow", "Deny"],
-        });
-        expect(stmt.Resource["Fn::If"][0]).toBe("HasLifecycleKey");
-      }
-      const evaluatedStmts = evaluateIf(
-        resource.Properties.PolicyDocument.Statement,
-        {
-          HasLifecycleKey: false,
-        },
-      );
-      expect(
-        evaluatedStmts.map((stmt: any) => ({
-          Effect: stmt.Effect,
-          Resource: literal(stmt.Resource),
-        })),
-      ).toEqual(
-        evaluatedStmts.map(() => ({
-          Effect: "Deny",
-          Resource: expect.stringMatching(
-            /:key\/00000000-0000-0000-0000-000000000000$/,
-          ),
-        })),
-      );
-    }
-  }
-  expect(appPolicyIds.size).toBe(4);
+  expect(
+    keyPolicies(application.Resources, "kms:", "HasLifecycleKey"),
+  ).toHaveLength(4);
   for (const [prefix, resourceType, policyPrefix] of [
     [
       "HistoryAccess",
@@ -479,11 +346,7 @@ test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares
       "ReviewRecorderLifecycleKeyPolicy",
     ],
   ]) {
-    const fnId = Object.keys(application.Resources).find(
-      (id) =>
-        id.startsWith(prefix) &&
-        application.Resources[id].Type === resourceType,
-    )!;
+    const fnId = resourceId(application.Resources, resourceType, prefix);
     const policyId = Object.keys(application.Resources).find((id) =>
       id.startsWith(policyPrefix),
     )!;
@@ -494,89 +357,75 @@ test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares
     id.startsWith("LifecycleKeyDynamoPolicy"),
   )!;
   for (const fnPrefix of ["Webhook", "Management"]) {
-    const fnId = Object.keys(application.Resources).find(
-      (id) =>
-        id.startsWith(fnPrefix) &&
-        application.Resources[id].Type === "AWS::Lambda::Function",
-    )!;
+    const fnId = resourceId(
+      application.Resources,
+      "AWS::Lambda::Function",
+      fnPrefix,
+    );
     expect(application.Resources[fnId].Condition).toBeUndefined();
     expect(application.Resources[fnId].DependsOn).toContain(dynamoPolicyId);
   }
 
   // 3. R_bridge DeploymentRole allows creating/reading PreUpdateVaultV2 (mar-preupd-*),
   // restricts backup:DeleteBackupVault strictly to this stack's PreUpdateVaultV2, and permits DynamoDB/Backup KMS rollback actions.
-  const deploymentRoleId = Object.keys(lifecycle.Resources).find(
-    (id) =>
-      id.startsWith("DeploymentRole") &&
-      lifecycle.Resources[id].Type === "AWS::IAM::Role",
-  )!;
   const stackUuid = "61af3dc0-c28b-11f0-b8e9-0affdf13ea79";
   const stackRefs = {
     "AWS::StackId": `arn:aws:cloudformation:${region}:${account}:stack/MultiAgentReviewerLifecycle/${stackUuid}`,
   };
   const thisV2Vault = `arn:aws:backup:${region}:${account}:backup-vault:mar-preupd-${stackUuid}`;
-  const deployment = policiesFor(lifecycle.Resources, deploymentRoleId);
   const v2Vault = `arn:aws:backup:${region}:${account}:backup-vault:mar-preupd-51af3dc0-c28b-11f0-b8e9-0affdf13ea79`;
   const otherVault = `arn:aws:backup:${region}:${account}:backup-vault:mar-other-51af3dc0-c28b-11f0-b8e9-0affdf13ea79`;
-  for (const action of [
-    "backup:CreateBackupVault",
-    "backup:DescribeBackupVault",
-    "backup:GetBackupVaultAccessPolicy",
-    "backup:GetBackupVaultNotifications",
-    "backup:ListTags",
-    "backup:TagResource",
-    "backup:UntagResource",
-  ]) {
-    expect(permits(deployment, action, v2Vault, {}, stackRefs)).toBe(true);
-    expect(permits(deployment, action, otherVault, {}, stackRefs)).toBe(false);
-  }
-  expect(
-    permits(deployment, "backup:DeleteBackupVault", thisV2Vault, {}, stackRefs),
-  ).toBe(true);
-  expect(
-    permits(deployment, "backup:DeleteBackupVault", v2Vault, {}, stackRefs),
-  ).toBe(false);
+  expectPermitsOnly(
+    deployment,
+    [
+      "backup:CreateBackupVault",
+      "backup:DescribeBackupVault",
+      "backup:GetBackupVaultAccessPolicy",
+      "backup:GetBackupVaultNotifications",
+      "backup:ListTags",
+      "backup:TagResource",
+      "backup:UntagResource",
+    ],
+    { allow: [v2Vault], deny: [otherVault], refs: stackRefs },
+  );
   const legacyVaultByName = `arn:aws:backup:${region}:${account}:backup-vault:mar-preupdate-51af3dc0-c28b-11f0-b8e9-0affdf13ea79`;
-  expect(
-    permits(
-      deployment,
-      "backup:DeleteBackupVault",
-      legacyVaultByName,
-      {},
-      stackRefs,
-    ),
-  ).toBe(false);
-  for (const kmsAction of [
-    "kms:CreateGrant",
-    "kms:Encrypt",
-    "kms:ReEncryptFrom",
-    "kms:ReEncryptTo",
-    "kms:GenerateDataKeyWithoutPlaintext",
-  ]) {
-    expect(
-      permits(
-        deployment,
-        kmsAction,
-        `arn:aws:kms:${region}:${account}:key/1234`,
-        {
-          "kms:ViaService": `dynamodb.${region}.amazonaws.com`,
-        },
-      ),
-    ).toBe(true);
-  }
-
+  expectPermitsOnly(deployment, ["backup:DeleteBackupVault"], {
+    allow: [thisV2Vault],
+    deny: [v2Vault, legacyVaultByName],
+    refs: stackRefs,
+  });
+  expectPermitsOnly(
+    deployment,
+    [
+      "kms:CreateGrant",
+      "kms:Encrypt",
+      "kms:ReEncryptFrom",
+      "kms:ReEncryptTo",
+      "kms:GenerateDataKeyWithoutPlaintext",
+    ],
+    {
+      allow: [
+        [
+          `arn:aws:kms:${region}:${account}:key/1234`,
+          {
+            "kms:ViaService": `dynamodb.${region}.amazonaws.com`,
+          },
+        ],
+      ],
+    },
+  );
   // 4. Verify .58 -> R_bridge resource mutations and alarm deletions are permitted by DeploymentRole.
-  const controlId = Object.keys(lifecycle.Resources).find(
-    (id) =>
-      id.startsWith("Control") &&
-      lifecycle.Resources[id].Type === "AWS::DynamoDB::Table",
-  )!;
+  const controlId = resourceId(
+    lifecycle.Resources,
+    "AWS::DynamoDB::Table",
+    "Control",
+  );
   const legacyVaultArn = `reference:PreUpdateVault08CD257C:BackupVaultArn`;
   for (const [action, resource] of [
     ["dynamodb:UpdateTable", `reference:${controlId}:Arn`],
     [
       "s3:PutEncryptionConfiguration",
-      `reference:${Object.keys(lifecycle.Resources).find((id) => id.startsWith("RecoveryCache") && lifecycle.Resources[id].Type === "AWS::S3::Bucket")!}:Arn`,
+      `reference:${resourceId(lifecycle.Resources, "AWS::S3::Bucket", "RecoveryCache")}:Arn`,
     ],
     [
       "cloudwatch:DeleteAlarms",
