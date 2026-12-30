@@ -5229,7 +5229,6 @@ test("deployed HostedOutputs decode through hosted.LoadOutputs", () => {
       /^arn:aws:states:us-east-1:333344445555:stateMachine:ReviewMachine/,
     ),
     clusterName: expect.stringMatching(/^Cluster/),
-    claudeSetupTokenParameter: "/multi-agent-reviewer/claude/setup-token",
     authHandoffPrefix: "/multi-agent-reviewer/auth-handoff",
   });
   // The update's pause and check steps read these from the same parameter.
