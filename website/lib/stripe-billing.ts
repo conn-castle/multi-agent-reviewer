@@ -143,7 +143,9 @@ function expandedInvoice(
   return value && typeof value === "object" ? value : null;
 }
 
-function invoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
+export function extractSubscriptionIdFromInvoice(
+  invoice: Stripe.Invoice,
+): string | null {
   const sub = invoice.parent?.subscription_details?.subscription;
   if (!sub) return null;
   return typeof sub === "string" ? sub : sub.id;
@@ -268,20 +270,6 @@ export class StripeBillingService {
     this.getAcquisition = deps.getAcquisition;
     this.onFirstPayment = deps.onFirstPayment;
     this.now = deps.now ?? Date.now;
-  }
-
-  async billingLicenseForAccount(
-    accountId: string,
-  ): Promise<BillingLicense | null> {
-    const [billing, workspace] = await Promise.all([
-      this.store.getBilling(accountId),
-      this.store.getWorkspaceByAccountId(accountId),
-    ]);
-    return projectBillingLicense(
-      billing?.data ?? null,
-      workspace.github.map((item) => item.id),
-      this.now(),
-    );
   }
 
   async getBillingSummary(account: AccountRecord): Promise<BillingSummary> {
@@ -2040,35 +2028,9 @@ export class StripeBillingService {
   async reconcileBillingAccounts(options?: {
     maxAgeMs?: number;
     limit?: number;
-    pageSize?: number;
   }): Promise<ReconcileSummary> {
     const maxAgeMs = options?.maxAgeMs ?? 15 * 60_000;
-    const maxEntries = options?.limit;
-    const pageSize = Math.max(1, options?.pageSize ?? 100);
-    const entries: Awaited<
-      ReturnType<StripeBillingStore["listActiveBillingPage"]>
-    >["items"] = [];
-    let cursor:
-      | Awaited<
-          ReturnType<StripeBillingStore["listActiveBillingPage"]>
-        >["nextCursor"]
-      | undefined;
-
-    do {
-      const remaining =
-        maxEntries !== undefined ? maxEntries - entries.length : pageSize;
-      if (remaining <= 0) break;
-      const page = await this.store.listActiveBillingPage({
-        limit: Math.min(pageSize, remaining),
-        cursor,
-      });
-      entries.push(...page.items);
-      cursor = page.nextCursor;
-    } while (
-      cursor &&
-      (maxEntries === undefined || entries.length < maxEntries)
-    );
-
+    const entries = await this.store.listActiveBilling(options?.limit);
     const nowMs = this.now();
 
     let checked = 0;
@@ -2171,10 +2133,4 @@ function selectCanonicalSubscription(
     const diff = priority(b.status) - priority(a.status);
     return diff !== 0 ? diff : b.created - a.created;
   })[0];
-}
-
-export function extractSubscriptionIdFromInvoice(
-  invoice: Stripe.Invoice,
-): string | null {
-  return invoiceSubscriptionId(invoice);
 }

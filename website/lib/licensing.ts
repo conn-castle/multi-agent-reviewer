@@ -65,12 +65,24 @@ type Registration = {
   keyId: string;
   status: "pending" | "active" | "retired" | "disconnected";
 };
-type Trial = { started: string };
+export type Trial = { started: string };
 export type AccountTrial = {
   status: "trial_not_started" | "trial_active" | "trial_expired";
   trial_started_at?: string;
   trial_ends_at?: string;
 };
+export function projectAccountTrial(
+  trial: Trial | undefined,
+  nowMs: number,
+): AccountTrial {
+  if (!trial) return { status: "trial_not_started" };
+  const endMs = Date.parse(trial.started) + 14 * 24 * 60 * 60 * 1000;
+  return {
+    status: endMs > nowMs ? "trial_active" : "trial_expired",
+    trial_started_at: trial.started,
+    trial_ends_at: new Date(endMs).toISOString(),
+  };
+}
 export type BillingLicense =
   | {
       status: "paid";
@@ -916,16 +928,7 @@ export class Licensing {
   }
   async accountTrial(account: string): Promise<AccountTrial> {
     const trial = await this.store.get<Trial>(`trial/${account}`);
-    if (!trial) return { status: "trial_not_started" };
-    const end = new Date(
-      Date.parse(trial.data.started) + 14 * 24 * 60 * 60 * 1000,
-    ).toISOString();
-    return {
-      status:
-        Date.parse(end) > this.deps.now() ? "trial_active" : "trial_expired",
-      trial_started_at: trial.data.started,
-      trial_ends_at: end,
-    };
+    return projectAccountTrial(trial?.data, this.deps.now());
   }
   async license(
     registration: Pick<Registration, "account" | "installation">,

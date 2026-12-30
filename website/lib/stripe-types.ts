@@ -67,7 +67,7 @@ export type ProrationQuote = {
   amountDueCents: number;
   subtotalCents: number;
   taxCents: number;
-  status: "open" | "consumed" | "expired" | "voided";
+  status: "open" | "consumed" | "expired";
   createdAtMs: number;
   expiresAtMs: number;
 };
@@ -75,13 +75,7 @@ export type ProrationQuote = {
 export type BillingOperation = {
   operationId: string;
   accountId: string;
-  kind:
-    | "checkout"
-    | "seat_add"
-    | "seat_remove"
-    | "cancel"
-    | "restore"
-    | "reconcile";
+  kind: "checkout" | "seat_add" | "seat_remove" | "cancel" | "restore";
   accountRevision: number;
   targetGitHubAccount?: GitHubAccount;
   targetQuantity?: number;
@@ -106,7 +100,7 @@ export type PendingSeatRecord = {
   stripeSubscriptionId: string;
   stripeInvoiceId: string | null;
   hostedInvoiceUrl: string | null;
-  status: "pending" | "requires_action" | "applied" | "voided";
+  status: "pending" | "requires_action";
   createdAtMs: number;
   updatedAtMs: number;
 };
