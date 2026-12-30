@@ -14,7 +14,7 @@ import {
   type InstallationFailure,
 } from "./installation-progress.ts";
 
-export const installationStages = [
+const installationStages = [
   "setup_started",
   "installing",
   "github_setup",

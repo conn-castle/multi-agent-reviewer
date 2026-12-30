@@ -22,7 +22,7 @@ import {
   type DownloadAuthorization,
 } from "./installation-downloads.ts";
 
-export type DownloadRenewal = {
+type DownloadRenewal = {
   id: string;
   installation: string;
   release: string;
