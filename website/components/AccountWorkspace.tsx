@@ -12,14 +12,10 @@ import BillingSection, {
 } from "./BillingSection";
 import type { AccountTrial } from "../lib/licensing";
 import type { BillingSummary } from "../lib/stripe-types";
-import { requestJSON } from "../lib/client-response";
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type FormEvent,
-} from "react";
+import AccountDialog from "./AccountDialog";
+import GitHubLookup, { GitHubProfile } from "./GitHubLookup";
+import { clientErrorMessage, requestJSON } from "../lib/client-response";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AccountWorkspace as Workspace,
   GitHubAccount,
@@ -53,9 +49,10 @@ function request(path = "", value?: unknown) {
   );
 }
 function message(error: unknown) {
-  return error instanceof Error && error.name !== "TimeoutError"
-    ? error.message
-    : "We couldn't confirm the change. Refresh the saved account before retrying.";
+  return clientErrorMessage(
+    error,
+    "We couldn't confirm the change. Refresh the saved account before retrying.",
+  );
 }
 export default function AccountWorkspace({
   name,
@@ -89,10 +86,8 @@ export default function AccountWorkspace({
   const [filter, setFilter] = useState("");
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [dialogError, setDialogError] = useState("");
-  const [login, setLogin] = useState("");
   const [profile, setProfile] = useState<GitHubAccount | null>(null);
   const [deleteConfirmed, setDeleteConfirmed] = useState(false);
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const refresh = useCallback(
     async ({ silent = false }: { silent?: boolean } = {}) => {
@@ -134,14 +129,9 @@ export default function AccountWorkspace({
     window.addEventListener("hashchange", navigate);
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
-  useEffect(() => {
-    if (dialog && !dialogRef.current?.open) dialogRef.current?.showModal();
-    else if (!dialog && dialogRef.current?.open) dialogRef.current?.close();
-  }, [dialog]);
   function open(next: DialogState) {
     setDialogError("");
     setProfile(null);
-    setLogin("");
     setDeleteConfirmed(false);
     setDialog(next);
   }
@@ -179,9 +169,7 @@ export default function AccountWorkspace({
       setBusy(false);
     }
   }
-  async function lookup(event: FormEvent) {
-    event.preventDefault();
-    if (busy) return;
+  async function lookup(login: string) {
     setBusy(true);
     setDialogError("");
     setProfile(null);
@@ -694,72 +682,41 @@ export default function AccountWorkspace({
           )}
         </>
       )}
-      <dialog
-        ref={dialogRef}
-        aria-labelledby="account-dialog-title"
-        onCancel={(event) => {
-          if (busy) event.preventDefault();
-          else setDialog(null);
-        }}
+      <AccountDialog
+        open={!!dialog}
+        titleId="account-dialog-title"
+        title={
+          dialog &&
+          (dialog.kind === "add"
+            ? "Add GitHub account"
+            : dialog.kind === "remove"
+              ? `Remove @${dialog.profile.login}?`
+              : "Delete MAR account?")
+        }
+        closeLabel="Close dialog"
+        busy={busy}
+        onDismiss={() => setDialog(null)}
       >
         {dialog && (
           <>
-            <div className="dialog-header">
-              <h2 id="account-dialog-title">
-                {dialog.kind === "add"
-                  ? "Add GitHub account"
-                  : dialog.kind === "remove"
-                    ? `Remove @${dialog.profile.login}?`
-                    : "Delete MAR account?"}
-              </h2>
-              <button
-                className="close"
-                aria-label="Close dialog"
-                disabled={busy}
-                onClick={() => setDialog(null)}
-              >
-                ×
-              </button>
-            </div>
             {dialog.kind === "add" && (
               <>
                 <p className="muted">
                   Look up a public GitHub profile, then confirm the account you
                   want to select.
                 </p>
-                <form className="lookup-form" onSubmit={lookup}>
-                  <label htmlFor="github-login">GitHub username</label>
-                  <input
-                    id="github-login"
-                    type="text"
-                    maxLength={40}
-                    value={login}
-                    required
-                    autoComplete="off"
-                    onChange={(event) => {
-                      setLogin(event.target.value);
-                      setProfile(null);
-                    }}
-                    disabled={busy}
-                  />
-                  <button disabled={busy}>
-                    {busy ? "Checking…" : "Look up account"}
-                  </button>
-                </form>
+                <GitHubLookup
+                  id="github-login"
+                  busy={busy}
+                  label="Look up account"
+                  onLookup={lookup}
+                  onEdit={() => setProfile(null)}
+                />
                 {profile && (
-                  <div className="profile">
-                    <span className="avatar" aria-hidden="true">
-                      {profile.login[0].toUpperCase()}
-                    </span>
-                    <div>
-                      <strong>{profile.name ?? profile.login}</strong>
-                      <p>
-                        @{profile.login}
-                        <br />
-                        {profile.email ?? "Email not public"}
-                      </p>
-                    </div>
-                  </div>
+                  <GitHubProfile login={profile.login} name={profile.name}>
+                    <br />
+                    {profile.email ?? "Email not public"}
+                  </GitHubProfile>
                 )}
                 <p className="dialog-note">
                   Selecting saves the account for a future subscription. It does
@@ -879,7 +836,7 @@ export default function AccountWorkspace({
             </div>
           </>
         )}
-      </dialog>
+      </AccountDialog>
     </AccountFrame>
   );
 }

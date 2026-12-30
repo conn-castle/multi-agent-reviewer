@@ -123,7 +123,7 @@ export function installationAttention(progress: Progress) {
   };
 }
 
-export type ProgressState = {
+type ProgressState = {
   progress: Progress | null;
   error: boolean;
   checked: boolean;

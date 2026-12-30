@@ -1202,6 +1202,8 @@ test("installation disconnect confirms, reconciles 503 failures, and updates sta
     disconnects.push(payload);
     if (failOnce) {
       failOnce = false;
+      // Force a native close like a non-cancelable Escape during the request.
+      await page.getByRole("dialog").evaluate((dialog) => dialog.close());
       return route.fulfill({ status: 503, json: { message: "Disconnect storage unavailable." } });
     }
     current = current.map((item) =>
@@ -1221,6 +1223,10 @@ test("installation disconnect confirms, reconciles 503 failures, and updates sta
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(dialog).toBeHidden();
   expect(disconnects).toHaveLength(0);
+
+  await disconnectBtn.click();
+  await dialog.evaluate((element) => element.close());
+  await expect(page.locator("#installation-disconnect-title")).toHaveCount(0);
 
   await disconnectBtn.click();
   await dialog.getByRole("button", { name: "Disconnect installation", exact: true }).click();
