@@ -1,11 +1,6 @@
+import { bundleModule } from "./bundle-fixture.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { test, type TestContext } from "node:test";
-import { build } from "esbuild";
+import { test } from "node:test";
 import { createElement, isValidElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Stripe from "stripe";
@@ -13,8 +8,6 @@ import {
   STRIPE_API_VERSION,
   type BillingSummary,
 } from "../lib/stripe-types.ts";
-
-const require = createRequire(import.meta.url);
 
 function billingSummary(
   overrides: Partial<BillingSummary> = {},
@@ -53,120 +46,62 @@ async function bundleBillingRoute(
     webhookSecret?: string;
   },
 ) {
-  const dir = mkdtempSync(join(tmpdir(), "mar-billing-route-"));
-  const outfile = join(dir, "route.mjs");
   const authReady = options.authReady ?? options.owner !== undefined;
   const owner = options.owner;
 
-  await build({
-    entryPoints: [fileURLToPath(new URL(`../${entry}`, import.meta.url))],
-    outfile,
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    jsx: "automatic",
-    plugins: [
-      {
-        name: "billing-route-fixtures",
-        setup(b) {
-          b.onResolve({ filter: /^@clerk\/nextjs\/server$/ }, () => ({
-            path: owner === undefined ? "clerk-unready" : "clerk-ready",
-            namespace: "fixture",
-          }));
-          b.onResolve({ filter: /^next\/headers$/ }, () => ({
-            path: "headers",
-            namespace: "fixture",
-          }));
-          b.onResolve({ filter: /\/account-store$/ }, () => ({
-            path: "account-store",
-            namespace: "fixture",
-          }));
-          b.onResolve({ filter: /\/stripe-aws$/ }, () => ({
-            path: "stripe-aws",
-            namespace: "fixture",
-          }));
-          b.onLoad({ filter: /.*/, namespace: "fixture" }, ({ path }) => {
-            if (path === "clerk-unready") {
-              return {
-                contents:
-                  'throw new Error("Clerk SDK loaded before auth was ready")',
-                loader: "js",
-              };
-            }
-            if (path === "clerk-ready") {
-              return {
-                contents: `export async function auth() { return { userId: ${JSON.stringify(owner ?? null)} }; }`,
-                loader: "js",
-              };
-            }
-            if (path === "headers") {
-              return {
-                contents: `export async function headers() { return new Headers(${JSON.stringify(
-                  authReady ? { "x-mar-authentication": "ready" } : {},
-                )}); }`,
-                loader: "js",
-              };
-            }
-            if (path === "account-store") {
-              return {
-                contents: `export function accountStore() {
-                  if (${owner === undefined}) throw new Error("Storage touched when unready");
-                  return {
-                    async ownerAccount(u) {
-                      return { id: "11111111-1111-4111-8111-111111111111", owner: u, revision: 3, createdAt: "2026-10-01T00:00:00.000Z" };
-                    }
-                  };
-                }`,
-                loader: "js",
-              };
-            }
-            if (path === "stripe-aws") {
-              return {
-                resolveDir: fileURLToPath(new URL("..", import.meta.url)),
-                contents: `import Stripe from "stripe";
-                import { AccountError } from "./lib/account.ts";
-                const stripe = new Stripe("sk_test_route", { apiVersion: ${JSON.stringify(STRIPE_API_VERSION)} });
-                export async function stripeBillingService() {
-                  return {
-                    async getBillingSummary(account) {
-                      return {
-                        ...${JSON.stringify(billingSummary({ selectedAccounts: [] }))},
-                        accountId: account.id,
-                        accountRevision: account.revision,
-                      };
-                    },
-                    async createCheckoutSession() {
-                      return { url: "https://checkout.stripe.test/session_1", session_id: "cs_1", operation_id: "op_1" };
-                    },
-                  };
-                }
-                export async function processStripeWebhookRequest(rawBody, signature) {
-                  try {
-                    const event = stripe.webhooks.constructEvent(rawBody, signature, ${JSON.stringify(options.webhookSecret ?? "whsec_route_test")});
-                    return { received: true, event_id: event.id };
-                  } catch {
-                    throw new AccountError(400, "invalid_signature", "Invalid Stripe webhook signature.");
-                  }
-                }`,
-                loader: "js",
-              };
-            }
-            return { contents: "", loader: "js" };
-          });
-          b.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
-            path: require.resolve(path),
-            external: true,
-          }));
-        },
-      },
+  return bundleModule(entry, [
+    [
+      /^@clerk\/nextjs\/server$/,
+      owner === undefined
+        ? 'throw new Error("Clerk SDK loaded before auth was ready")'
+        : `export async function auth() { return { userId: ${JSON.stringify(owner ?? null)} }; }`,
     ],
-  });
-
-  const mod = await import(pathToFileURL(outfile).href);
-  return {
-    mod,
-    cleanup: () => rmSync(dir, { recursive: true, force: true }),
-  };
+    [
+      /^next\/headers$/,
+      `export async function headers() { return new Headers(${JSON.stringify(
+        authReady ? { "x-mar-authentication": "ready" } : {},
+      )}); }`,
+    ],
+    [
+      /\/account-store$/,
+      `export function accountStore() {
+          if (${owner === undefined}) throw new Error("Storage touched when unready");
+          return {
+            async ownerAccount(u) {
+              return { id: "11111111-1111-4111-8111-111111111111", owner: u, revision: 3, createdAt: "2026-10-01T00:00:00.000Z" };
+            }
+          };
+        }`,
+    ],
+    [
+      /\/stripe-aws$/,
+      `import Stripe from "stripe";
+        import { AccountError } from "./lib/account.ts";
+        const stripe = new Stripe("sk_test_route", { apiVersion: ${JSON.stringify(STRIPE_API_VERSION)} });
+        export async function stripeBillingService() {
+          return {
+            async getBillingSummary(account) {
+              return {
+                ...${JSON.stringify(billingSummary({ selectedAccounts: [] }))},
+                accountId: account.id,
+                accountRevision: account.revision,
+              };
+            },
+            async createCheckoutSession() {
+              return { url: "https://checkout.stripe.test/session_1", session_id: "cs_1", operation_id: "op_1" };
+            },
+          };
+        }
+        export async function processStripeWebhookRequest(rawBody, signature) {
+          try {
+            const event = stripe.webhooks.constructEvent(rawBody, signature, ${JSON.stringify(options.webhookSecret ?? "whsec_route_test")});
+            return { received: true, event_id: event.id };
+          } catch {
+            throw new AccountError(400, "invalid_signature", "Invalid Stripe webhook signature.");
+          }
+        }`,
+    ],
+  ]);
 }
 
 test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401 signed-out, 403 CSRF, and input validation", async (t) => {
@@ -177,9 +112,8 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
     "app/api/account/billing/[[...action]]/route.ts",
     { owner: undefined, authReady: false },
   );
-  t.after(unready.cleanup);
 
-  const notFound = await unready.mod.GET(
+  const notFound = await unready.GET(
     new Request("https://multiagentreviewer.com/api/account/billing/unknown"),
   );
   assert.equal(notFound.status, 404);
@@ -187,13 +121,13 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
   assert.equal(notFoundBody.error, "not_found");
   assert.ok(notFoundBody.request_id);
 
-  const wrongMethod = await unready.mod.GET(
+  const wrongMethod = await unready.GET(
     new Request("https://multiagentreviewer.com/api/account/billing/checkout"),
   );
   assert.equal(wrongMethod.status, 405);
   assert.equal((await wrongMethod.json()).error, "method_not_allowed");
 
-  const unreadyRes = await unready.mod.GET(
+  const unreadyRes = await unready.GET(
     new Request("https://multiagentreviewer.com/api/account/billing"),
   );
   assert.equal(unreadyRes.status, 503);
@@ -206,8 +140,7 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
     "app/api/account/billing/[[...action]]/route.ts",
     { owner: null, authReady: true },
   );
-  t.after(signedOut.cleanup);
-  const res401 = await signedOut.mod.GET(
+  const res401 = await signedOut.GET(
     new Request("https://multiagentreviewer.com/api/account/billing"),
   );
   assert.equal(res401.status, 401);
@@ -221,15 +154,14 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
     "app/api/account/billing/[[...action]]/route.ts",
     { owner: "user_1", authReady: true },
   );
-  t.after(signedIn.cleanup);
 
-  const okGet = await signedIn.mod.GET(
+  const okGet = await signedIn.GET(
     new Request("https://multiagentreviewer.com/api/account/billing"),
   );
   assert.equal(okGet.status, 200);
   assert.equal(okGet.headers.get("cache-control"), "private, no-store");
 
-  const crossOrigin = await signedIn.mod.POST(
+  const crossOrigin = await signedIn.POST(
     new Request("https://multiagentreviewer.com/api/account/billing/checkout", {
       method: "POST",
       headers: {
@@ -242,7 +174,7 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
   assert.equal(crossOrigin.status, 403);
   assert.equal((await crossOrigin.json()).error, "origin");
 
-  const badType = await signedIn.mod.POST(
+  const badType = await signedIn.POST(
     new Request("https://multiagentreviewer.com/api/account/billing/checkout", {
       method: "POST",
       headers: {
@@ -254,7 +186,7 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
   );
   assert.equal(badType.status, 415);
 
-  const unknownField = await signedIn.mod.POST(
+  const unknownField = await signedIn.POST(
     new Request("https://multiagentreviewer.com/api/account/billing/checkout", {
       method: "POST",
       headers: {
@@ -267,7 +199,7 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
   assert.equal(unknownField.status, 400);
   assert.equal((await unknownField.json()).error, "invalid_request");
 
-  const okCheckout = await signedIn.mod.POST(
+  const okCheckout = await signedIn.POST(
     new Request("https://multiagentreviewer.com/api/account/billing/checkout", {
       method: "POST",
       headers: {
@@ -283,7 +215,7 @@ test("Account billing route enforces 404/405 before auth, 503 unready Clerk, 401
     "https://checkout.stripe.test/session_1",
   );
 
-  const unconfirmed = await signedIn.mod.POST(
+  const unconfirmed = await signedIn.POST(
     new Request(
       "https://multiagentreviewer.com/api/account/billing/seats/add",
       {
@@ -312,10 +244,9 @@ test("Webhook route verifies raw-body Stripe signature without Clerk, rejects fo
     authReady: false,
     webhookSecret: secret,
   });
-  t.after(webhook.cleanup);
 
   for (const method of ["GET", "PUT", "PATCH", "DELETE"] as const) {
-    const res405 = await webhook.mod[method](
+    const res405 = await webhook[method](
       new Request("https://multiagentreviewer.com/api/billing/webhook", {
         method,
       }),
@@ -327,7 +258,7 @@ test("Webhook route verifies raw-body Stripe signature without Clerk, rejects fo
     assert.ok(body405.request_id.length > 0);
   }
 
-  const missingSig = await webhook.mod.POST(
+  const missingSig = await webhook.POST(
     new Request("https://multiagentreviewer.com/api/billing/webhook", {
       method: "POST",
       body: "{}",
@@ -336,7 +267,7 @@ test("Webhook route verifies raw-body Stripe signature without Clerk, rejects fo
   assert.equal(missingSig.status, 400);
   assert.equal((await missingSig.json()).error, "invalid_signature");
 
-  const forged = await webhook.mod.POST(
+  const forged = await webhook.POST(
     new Request("https://multiagentreviewer.com/api/billing/webhook", {
       method: "POST",
       headers: { "stripe-signature": "t=123,v1=deadbeef" },
@@ -346,7 +277,7 @@ test("Webhook route verifies raw-body Stripe signature without Clerk, rejects fo
   assert.equal(forged.status, 400);
   assert.equal((await forged.json()).error, "invalid_signature");
 
-  const oversized = await webhook.mod.POST(
+  const oversized = await webhook.POST(
     new Request("https://multiagentreviewer.com/api/billing/webhook", {
       method: "POST",
       headers: { "stripe-signature": "t=123,v1=abc" },
@@ -369,7 +300,7 @@ test("Webhook route verifies raw-body Stripe signature without Clerk, rejects fo
     payload,
     secret,
   });
-  const ok = await webhook.mod.POST(
+  const ok = await webhook.POST(
     new Request("https://multiagentreviewer.com/api/billing/webhook", {
       method: "POST",
       headers: { "stripe-signature": sig },
@@ -384,34 +315,8 @@ test("Webhook route verifies raw-body Stripe signature without Clerk, rejects fo
   });
 });
 
-test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction, 3DS pending, recovery, paused, expired, and stale states", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "mar-billing-ui-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const outfile = join(dir, "billing-section.mjs");
-  await build({
-    entryPoints: [
-      fileURLToPath(
-        new URL("../components/BillingSection.tsx", import.meta.url),
-      ),
-    ],
-    outfile,
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    jsx: "automatic",
-    plugins: [
-      {
-        name: "external-bare",
-        setup(b) {
-          b.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
-            path: require.resolve(path),
-            external: true,
-          }));
-        },
-      },
-    ],
-  });
-  const BillingSectionMod = await import(pathToFileURL(outfile).href);
+test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction, 3DS pending, recovery, paused, expired, and stale states", async () => {
+  const BillingSectionMod = await bundleModule("components/BillingSection.tsx");
   const BillingSection = BillingSectionMod.default;
   const { reconcilePendingActionUrl } = BillingSectionMod;
 
@@ -593,75 +498,47 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
 });
 
 async function componentHarness(
-  t: TestContext,
-  component: "BillingSection" | "AccountWorkspace",
+  component: "BillingSection" | "AccountWorkspace" | "AccountDialog",
 ) {
-  const dir = mkdtempSync(join(tmpdir(), "mar-billing-hooks-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const outfile = join(dir, component + ".mjs");
-
-  await build({
-    stdin: {
-      resolveDir: fileURLToPath(new URL("../components", import.meta.url)),
-      contents: `export { default } from "./${component}.tsx";
+  return bundleModule(
+    {
+      contents: `export { default } from "./components/${component}.tsx";
                  export { beginRender, runEffects } from "react";`,
     },
-    outfile,
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    jsx: "automatic",
-    plugins: [
-      {
-        name: "billing-hooks",
-        setup(b) {
-          b.onResolve({ filter: /^@clerk\/nextjs$/ }, () => ({
-            path: "clerk-mock",
-            namespace: "fixture",
-          }));
-          b.onResolve({ filter: /^react$/ }, () => ({
-            path: "react-harness",
-            namespace: "fixture",
-          }));
-          b.onLoad({ filter: /^clerk-mock$/, namespace: "fixture" }, () => ({
-            contents: `export function SignOutButton({ children }) { return children; }`,
-            loader: "js",
-          }));
-          b.onLoad({ filter: /^react-harness$/, namespace: "fixture" }, () => ({
-            contents: `
-              const states = [];
-              let cursor, effectQueue;
-              export function beginRender() {
-                cursor = 0;
-                effectQueue = [];
-              }
-              export function runEffects() { for (const fn of effectQueue) fn(); }
-              export function useState(init) {
-                const idx = cursor++;
-                if (!(idx in states)) {
-                  states[idx] = typeof init === "function" ? init() : init;
-                }
-                const setState = (val) => {
-                  states[idx] = typeof val === "function" ? val(states[idx]) : val;
-                };
-                return [states[idx], setState];
-              }
-              export function useCallback(fn) { return fn; }
-              export function useEffect(fn) { effectQueue.push(fn); }
-              export function useRef(init) { return { current: init }; }
-            `,
-            loader: "js",
-          }));
-          b.onResolve({ filter: /^[^./]/ }, ({ path }) => ({
-            path: require.resolve(path),
-            external: true,
-          }));
-        },
-      },
+    [
+      [
+        /^@clerk\/nextjs$/,
+        `export function SignOutButton({ children }) { return children; }`,
+      ],
+      [
+        /^react$/,
+        `
+          const states = [];
+          let cursor, effectQueue, ref;
+          export function beginRender(override) {
+            cursor = 0;
+            effectQueue = [];
+            ref = override;
+          }
+          export function runEffects() { for (const fn of effectQueue) fn(); }
+          export function useState(init) {
+            const idx = cursor++;
+            if (!(idx in states)) {
+              states[idx] = typeof init === "function" ? init() : init;
+            }
+            const setState = (val) => {
+              states[idx] = typeof val === "function" ? val(states[idx]) : val;
+            };
+            return [states[idx], setState];
+          }
+          export function useCallback(fn) { return fn; }
+          export function useEffect(fn) { effectQueue.push(fn); }
+          export const useLayoutEffect = useEffect;
+          export function useRef(init) { return ref ?? { current: init }; }
+        `,
+      ],
     ],
-  });
-
-  return import(pathToFileURL(outfile).href);
+  );
 }
 
 type TestElement = ReactElement<Record<string, unknown>>;
@@ -681,10 +558,8 @@ function collectElements(
 }
 
 test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid and user clicks Refresh billing status", async (t) => {
-  const { default: BillingSection, beginRender } = await componentHarness(
-    t,
-    "BillingSection",
-  );
+  const { default: BillingSection, beginRender } =
+    await componentHarness("BillingSection");
   const baseSummary = billingSummary({
     licenseStatus: "paid",
     billingLicense: {
@@ -839,12 +714,39 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
   );
 });
 
+test("AccountDialog synchronizes the native dialog only when needed", async () => {
+  const {
+    default: AccountDialog,
+    beginRender,
+    runEffects,
+  } = await componentHarness("AccountDialog");
+  for (const [open, nativeOpen, isConnected, expected] of [
+    [true, true, true, []],
+    [false, false, true, []],
+    [true, false, true, ["show"]],
+    [false, true, true, ["close"]],
+    [true, false, false, []],
+  ] as const) {
+    const calls: string[] = [];
+    const current = {
+      open: nativeOpen,
+      isConnected,
+      showModal: () => calls.push("show"),
+      close: () => calls.push("close"),
+    };
+    beginRender({ current });
+    AccountDialog({ open, onDismiss: () => calls.push("dismiss") });
+    runEffects();
+    assert.deepEqual(calls, expected);
+  }
+});
+
 test("AccountWorkspace mounts BillingSection in the billing view", async (t) => {
   const {
     default: AccountWorkspace,
     beginRender,
     runEffects,
-  } = await componentHarness(t, "AccountWorkspace");
+  } = await componentHarness("AccountWorkspace");
   const originalWindow = (globalThis as { window?: unknown }).window;
   (globalThis as { window: unknown }).window = {
     location: { hash: "#billing", search: "" },

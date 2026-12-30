@@ -7,6 +7,7 @@ import {
 import { GetCallerIdentityCommand, STSClient } from "@aws-sdk/client-sts";
 import {
   authenticatedPublicProfile,
+  credentialErrorDetails,
   githubOAuthClientID,
   ProfileError,
   validGitHubOAuthSecret,
@@ -35,7 +36,7 @@ export class CredentialReadinessError extends Error {
 const fail = (code: string, message: string): never => {
   throw new CredentialReadinessError(code, message);
 };
-export function githubCredentialConfig(env: Environment = process.env) {
+function githubCredentialConfig(env: Environment = process.env) {
   const account = env.MAR_AWS_ACCOUNT_ID;
   const region = env.MAR_AWS_REGION;
   const parameter = env.MAR_GITHUB_OAUTH_SECRET_PARAMETER;
@@ -101,40 +102,26 @@ function awsFailure(
   error: unknown,
   operation: "identity" | "read" | "write",
 ): never {
-  const detail = error as {
-    name?: unknown;
-    code?: unknown;
-    $metadata?: { httpStatusCode?: number; requestId?: unknown };
-  } | null;
-  const name = typeof detail?.name === "string" ? detail.name : "";
-  const errorType =
-    /^[a-z][a-z\d]{0,99}$/i.test(name) && !validGitHubOAuthSecret(name)
-      ? name
-      : "UnknownError";
-  const requestId = detail?.$metadata?.requestId;
-  const diagnostics = {
-    errorType,
-    requestId:
-      typeof requestId === "string" &&
-      /^[a-z\d_-]{1,100}$/i.test(requestId) &&
-      !validGitHubOAuthSecret(requestId)
-        ? requestId
-        : undefined,
-  };
+  const { diagnostics, transient } = credentialErrorDetails(error);
+  const { errorType } = diagnostics;
   const raise = (code: string, message: string, retryAfter?: number): never => {
     throw new CredentialReadinessError(code, message, retryAfter, diagnostics);
   };
-  if (name === "ParameterNotFound")
+  if (errorType === "ParameterNotFound")
     return raise(
       "parameter_missing",
       "The configured OAuth SecureString is missing. Provision the same-app secret through credentials:provision before deploying.",
     );
-  if (name === "ParameterAlreadyExists")
+  if (errorType === "ParameterAlreadyExists")
     return raise(
       "parameter_conflict",
       "The OAuth parameter was created concurrently. Nothing was overwritten; rerun to verify or resolve the conflict.",
     );
-  if (["AccessDenied", "AccessDeniedException", "InvalidKeyId"].includes(name))
+  if (
+    ["AccessDenied", "AccessDeniedException", "InvalidKeyId"].includes(
+      errorType,
+    )
+  )
     return raise(
       "aws_access_denied",
       `AWS denied credential ${operation}. Verify the intended identity and its exact SSM/default-key permissions; correct access before retrying.`,
@@ -147,7 +134,7 @@ function awsFailure(
       "ExpiredTokenException",
       "InvalidClientTokenId",
       "UnrecognizedClientException",
-    ].includes(name)
+    ].includes(errorType)
   )
     return raise(
       "aws_identity_unavailable",
@@ -163,39 +150,12 @@ function awsFailure(
       "KMSDisabledException",
       "KMSInvalidStateException",
       "InvalidStateException",
-    ].includes(name)
+    ].includes(errorType)
   )
     return raise(
       "aws_configuration",
       `AWS credential ${operation} failed with ${errorType}. Investigate parameter/key configuration, limits and concurrent updates before retrying; deployment remains blocked.`,
     );
-  const status = detail?.$metadata?.httpStatusCode;
-  const transient =
-    [
-      "Throttling",
-      "ThrottlingException",
-      "TooManyRequestsException",
-      "RequestLimitExceeded",
-      "InternalServerError",
-      "InternalFailure",
-      "ServiceUnavailable",
-      "ServiceUnavailableException",
-      "TimeoutError",
-      "AbortError",
-      "RequestTimeout",
-      "RequestTimeoutException",
-      "NetworkingError",
-    ].includes(name) ||
-    [
-      "ECONNRESET",
-      "ECONNREFUSED",
-      "ETIMEDOUT",
-      "EAI_AGAIN",
-      "ENETUNREACH",
-      "EHOSTUNREACH",
-    ].includes(typeof detail?.code === "string" ? detail.code : "") ||
-    status === 429 ||
-    (typeof status === "number" && status >= 500 && status <= 599);
   if (transient)
     return raise(
       "aws_unavailable",

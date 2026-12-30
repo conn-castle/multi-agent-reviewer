@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 
 export default function AccountDialog(props: {
   open: boolean;
@@ -16,11 +16,12 @@ export default function AccountDialog(props: {
   const ref = useRef<HTMLDialogElement>(null);
   function syncDialog() {
     const dialog = ref.current;
-    if (!dialog || dialog.open === open) return;
+    if (!dialog?.isConnected || dialog.open === open) return;
     if (open) dialog.showModal();
     else dialog.close();
   }
-  useEffect(syncDialog, [open]);
+  // A request can finish before the browser delivers a queued close event.
+  useLayoutEffect(syncDialog, [open, busy]);
 
   const heading = <h2 id={props.titleId}>{props.title}</h2>;
   return (
@@ -33,7 +34,11 @@ export default function AccountDialog(props: {
         if (!busy) onDismiss();
       }}
       // Repeated Escape can force a native close even when cancellation is blocked.
-      onClose={syncDialog}
+      onClose={(event) => {
+        if (!open || event.currentTarget.open) return;
+        if (busy) syncDialog();
+        else onDismiss();
+      }}
       onClick={(event) => {
         if (
           !props.dismissOnBackdrop ||

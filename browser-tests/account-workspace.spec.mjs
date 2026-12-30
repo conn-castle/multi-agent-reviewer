@@ -1225,6 +1225,10 @@ test("installation disconnect confirms, reconciles 503 failures, and updates sta
   expect(disconnects).toHaveLength(0);
 
   await disconnectBtn.click();
+  await dialog.evaluate((element) => element.close());
+  await expect(page.locator("#installation-disconnect-title")).toHaveCount(0);
+
+  await disconnectBtn.click();
   await dialog.getByRole("button", { name: "Disconnect installation", exact: true }).click();
   await expect(dialog.getByRole("alert")).toContainText("Disconnect storage unavailable.");
   await expect(dialog.getByRole("alert")).toContainText("its status is still Connected");
