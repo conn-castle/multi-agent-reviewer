@@ -24,8 +24,11 @@ import {
   DEPLOYMENT_PARAMETER,
   NORMALIZE_RESULT,
   PREPARE_RESULT,
+  PROVIDERS,
   PUBLISH_EXACT_OBJECTS,
   REVIEW_RESULT,
+  type Provider,
+  type ProviderAccessPoints,
   StageTask,
   capitalize,
   createLifecycleSQL,
@@ -43,19 +46,13 @@ interface ManagementProps {
   publishSg: ec2.ISecurityGroup;
   bucket: s3.IBucket;
   authFs: efs.FileSystem;
-  accessPoints: Record<
-    "codex" | "antigravity" | "grok" | "muse",
-    efs.AccessPoint
-  >;
+  accessPoints: ProviderAccessPoints;
   aurora: rds.DatabaseCluster;
   githubKey: ssm.IStringParameter;
   claudeToken: ssm.IStringParameter;
   repository: ecr.IRepository;
   cluster: ecs.Cluster;
-  providerImages: Record<
-    "codex" | "claude" | "antigravity" | "grok" | "muse",
-    ecs.ContainerImage
-  >;
+  providerImages: Record<Provider, ecs.ContainerImage>;
   trustedImage: ecs.ContainerImage;
   authTasks: Record<string, StageTask>;
   reporting: lambda.Function;
@@ -101,7 +98,7 @@ export function createManagement(
   // A durable execution owns native login after the browser request ends.
   // Each workflow can run only its provider's authentication task.
   const connectionMachines: Record<string, sfn.StateMachine> = {};
-  for (const provider of ["codex", "claude", "antigravity", "grok", "muse"]) {
+  for (const provider of PROVIDERS) {
     const connectionRole = new iam.Role(
       scope,
       `${capitalize(provider)}ConnectionRole`,
@@ -678,15 +675,14 @@ export function createManagement(
   management.addToRolePolicy(
     new iam.PolicyStatement({
       actions: ["ssm:GetParameter", "ssm:DeleteParameter"],
-      resources: ["codex", "claude", "antigravity", "grok", "muse"].flatMap(
-        (provider) =>
-          ["checkpoint", "response", "result"].map((name) =>
-            scope.formatArn({
-              service: "ssm",
-              resource: "parameter",
-              resourceName: `multi-agent-reviewer/auth-handoff/ui-${provider}/*/${name}`,
-            }),
-          ),
+      resources: PROVIDERS.flatMap((provider) =>
+        ["checkpoint", "response", "result"].map((name) =>
+          scope.formatArn({
+            service: "ssm",
+            resource: "parameter",
+            resourceName: `multi-agent-reviewer/auth-handoff/ui-${provider}/*/${name}`,
+          }),
+        ),
       ),
     }),
   );
@@ -753,13 +749,7 @@ export function createManagement(
     },
   };
   const catalogTasks: StageTask[] = [];
-  for (const provider of [
-    "codex",
-    "claude",
-    "antigravity",
-    "grok",
-    "muse",
-  ] as const) {
+  for (const provider of PROVIDERS) {
     const task = providerStage(
       scope,
       `${capitalize(provider)}CatalogTask`,

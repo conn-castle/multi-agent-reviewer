@@ -16,7 +16,7 @@ import { createNetwork } from "./network";
 import { applicationLogLevel, applyPlatformLogging } from "./platform-logging";
 import { parseFunctionUrlConcurrencyCap } from "./release";
 import { createArtifactsPolicy, createStorage } from "./storage";
-import { createTasks } from "./tasks";
+import { PROVIDERS, createTasks } from "./tasks";
 import { createStopOnlyRulesAndRecorder, createWorkflow } from "./workflow";
 
 export const DROPPED_CAPABILITIES = [
@@ -56,14 +56,7 @@ interface ReviewerStackProps extends cdk.StackProps {
   functionUrlConcurrencyCap?: number;
 }
 
-export const IMAGE_TARGETS = [
-  "trusted",
-  "codex",
-  "claude",
-  "antigravity",
-  "grok",
-  "muse",
-] as const;
+export const IMAGE_TARGETS = ["trusted", ...PROVIDERS] as const;
 export type ImageTarget = (typeof IMAGE_TARGETS)[number];
 
 function requirePositiveInteger(name: string, value: number): number {

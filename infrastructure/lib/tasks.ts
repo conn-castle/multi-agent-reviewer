@@ -13,6 +13,19 @@ import { Construct } from "constructs";
 import { conditionalKeyPolicy } from "./iam";
 import type { ImageTarget } from "./stack";
 
+export const PROVIDERS = [
+  "codex",
+  "claude",
+  "antigravity",
+  "grok",
+  "muse",
+] as const;
+export type Provider = (typeof PROVIDERS)[number];
+export type ProviderAccessPoints = Record<
+  Exclude<Provider, "claude">,
+  efs.AccessPoint
+>;
+
 export interface StageTask {
   completionBroker?: string;
   definition: ecs.FargateTaskDefinition;
@@ -124,10 +137,7 @@ interface TasksProps {
   publishSg: ec2.ISecurityGroup;
   bucket: s3.IBucket;
   authFs: efs.FileSystem;
-  accessPoints: Record<
-    "codex" | "antigravity" | "grok" | "muse",
-    efs.AccessPoint
-  >;
+  accessPoints: ProviderAccessPoints;
   aurora: rds.DatabaseCluster;
   githubKey: ssm.IStringParameter;
   claudeToken: ssm.IStringParameter;
@@ -143,10 +153,7 @@ interface TaskResources {
   cluster: ecs.Cluster;
   taskImages: Map<ecs.TaskDefinition, ImageTarget>;
   trustedImage: ecs.ContainerImage;
-  providerImages: Record<
-    "codex" | "claude" | "antigravity" | "grok" | "muse",
-    ecs.ContainerImage
-  >;
+  providerImages: Record<Provider, ecs.ContainerImage>;
   prepareTask: StageTask;
   reviewTasks: Record<string, StageTask>;
   normalizationTasks: Record<string, StageTask>;
@@ -184,13 +191,9 @@ export function createTasks(
     },
   });
   const trustedImage = image("trusted");
-  const providerImages = {
-    codex: image("codex"),
-    claude: image("claude"),
-    antigravity: image("antigravity"),
-    grok: image("grok"),
-    muse: image("muse"),
-  };
+  const providerImages = Object.fromEntries(
+    PROVIDERS.map((provider) => [provider, image(provider)]),
+  ) as Record<Provider, ecs.ContainerImage>;
 
   const prepareTask = trustedStage(
     scope,
@@ -217,13 +220,7 @@ export function createTasks(
   const reviewReads = PREPARED_RUN_OBJECTS;
 
   const reviewTasks: Record<string, StageTask> = {};
-  for (const provider of [
-    "codex",
-    "claude",
-    "antigravity",
-    "grok",
-    "muse",
-  ] as const) {
+  for (const provider of PROVIDERS) {
     reviewTasks[provider] = providerStage(
       scope,
       `${capitalize(provider)}ReviewTask`,
@@ -240,11 +237,7 @@ export function createTasks(
         ),
         authFs: props.authFs,
         accessPoint:
-          provider === "claude"
-            ? undefined
-            : props.accessPoints[
-                provider as "codex" | "antigravity" | "grok" | "muse"
-              ],
+          provider === "claude" ? undefined : props.accessPoints[provider],
         claudeToken: provider === "claude" ? props.claudeToken : undefined,
       },
       props.droppedCapabilities,
@@ -266,13 +259,7 @@ export function createTasks(
   ];
   const normalizationTasks: Record<string, StageTask> = {};
   const consolidationTasks: Record<string, StageTask> = {};
-  for (const agent of [
-    "codex",
-    "claude",
-    "antigravity",
-    "grok",
-    "muse",
-  ] as const) {
+  for (const agent of PROVIDERS) {
     for (const [stage, reads, writes, targets] of [
       ["extract", normalizationReads, NORMALIZE_WRITES, normalizationTasks],
       ["normalize", consolidationReads, CONSOLIDATE_WRITES, consolidationTasks],
@@ -350,10 +337,7 @@ export function createTasks(
       SNAPSHOT_OBJECT,
     ]);
     const fixtureReviewTasks = Object.fromEntries(
-      ["codex", "claude", "antigravity", "grok", "muse"].map((provider) => [
-        provider,
-        fixtureReviewTask,
-      ]),
+      PROVIDERS.map((provider) => [provider, fixtureReviewTask]),
     );
     for (const task of Object.values(fixtureReviewTasks)) {
       task.expectedImage = props.repository.repositoryUriForDigest(
@@ -455,13 +439,7 @@ export function createTasks(
 
   // Each provider mounts its shared credentials; all native session state is task-local.
   const authTasks: Record<string, StageTask> = {};
-  for (const provider of [
-    "codex",
-    "claude",
-    "antigravity",
-    "grok",
-    "muse",
-  ] as const) {
+  for (const provider of PROVIDERS) {
     authTasks[provider] = providerStage(
       scope,
       `${capitalize(provider)}AuthTask`,

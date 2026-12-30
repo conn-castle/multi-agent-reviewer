@@ -25,6 +25,10 @@ import {
   providerKey,
   relativeTime,
   type Workspace,
+  type Reviewer as ReviewerConfig,
+  type Stage as StageConfig,
+  type ReviewConfig,
+  type ConfigOverrides,
   type ReviewSummary,
   type ReviewList,
   type ReviewDetailData,
@@ -2293,23 +2297,6 @@ function ConnectionPill({
   );
 }
 
-type ReviewerConfig = {
-  id: string;
-  label: string;
-  provider: string;
-  model: string;
-  reasoning: string;
-  enabled: boolean;
-  intensity?: string;
-};
-type StageConfig = { provider: string; model: string; reasoning: string };
-type ReviewConfig = {
-  reviewers: ReviewerConfig[];
-  normalize: StageConfig;
-  combine: StageConfig;
-  followups: number;
-};
-type ConfigOverrides = Partial<ReviewConfig>;
 type ConfigBlock = keyof ReviewConfig;
 function requiredConnections(config: ReviewConfig) {
   return config.reviewers.some((r) => r.enabled)
