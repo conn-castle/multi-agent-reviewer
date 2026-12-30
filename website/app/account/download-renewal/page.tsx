@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { redirect } from "next/navigation";
 import { requestAuthenticationReady } from "../../../lib/request-authentication";
 import AuthUnavailable from "../../../components/AuthUnavailable";
 import DownloadRenewalApproval from "../../../components/DownloadRenewalApproval";
@@ -30,8 +31,8 @@ export default async function Page({
       </section>
     );
   if (!session.userId)
-    return session.redirectToSignIn({
-      returnBackUrl: `/account/download-renewal?id=${id}`,
-    });
+    redirect(
+      `/sign-in?${new URLSearchParams({ redirect_url: `/account/download-renewal?id=${id}` })}`,
+    );
   return <DownloadRenewalApproval id={id} />;
 }

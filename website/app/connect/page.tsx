@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { redirect } from "next/navigation";
 import { requestAuthenticationReady } from "../../lib/request-authentication";
 import AuthUnavailable from "../../components/AuthUnavailable";
 import ConnectApproval from "../../components/ConnectApproval";
@@ -20,9 +21,9 @@ export default async function ConnectPage({
   const session = await auth();
   const { code } = await searchParams;
   if (!session.userId)
-    return session.redirectToSignIn({
-      returnBackUrl: `/connect${code && /^[a-f\d]{32}$/.test(code) ? `?code=${code}` : ""}`,
-    });
+    redirect(
+      `/sign-in?${new URLSearchParams({ redirect_url: `/connect${code && /^[a-f\d]{32}$/.test(code) ? `?code=${code}` : ""}` })}`,
+    );
   const user = await currentUser();
   if (!user)
     throw new Error("The authenticated MAR account could not be loaded.");

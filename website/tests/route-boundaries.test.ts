@@ -36,7 +36,7 @@ async function boundary(
     ],
     [
       /^next\/navigation$/,
-      'export function usePathname(){return "/"}; export function redirect(){throw new Error("Unexpected redirect")}',
+      'export function usePathname(){return "/"}; export function redirect(url){throw new Error("Redirect to " + url)}',
     ],
     [
       /^next\/headers$/,
@@ -221,6 +221,37 @@ test("installer requests run through real Clerk middleware and signed-out visito
       if (!(key in original)) delete process.env[key];
     Object.assign(process.env, original);
   }
+});
+
+test("signed-out protected pages redirect to MAR's own sign-in without a Clerk sign-in URL", async (t) => {
+  const configured = process.env.NEXT_PUBLIC_CLERK_SIGN_IN_URL;
+  delete process.env.NEXT_PUBLIC_CLERK_SIGN_IN_URL;
+  t.after(() => {
+    if (configured !== undefined)
+      process.env.NEXT_PUBLIC_CLERK_SIGN_IN_URL = configured;
+  });
+  const code = "0123456789abcdef".repeat(2);
+  const id = "3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b";
+  const connect = await boundary("app/connect/page.tsx", null);
+  const renewal = await boundary("app/account/download-renewal/page.tsx", null);
+  for (const [page, query, location] of [
+    [connect, {}, "/sign-in?redirect_url=%2Fconnect"],
+    [connect, { code }, `/sign-in?redirect_url=%2Fconnect%3Fcode%3D${code}`],
+    [
+      connect,
+      { code: "https://evil.example" },
+      "/sign-in?redirect_url=%2Fconnect",
+    ],
+    [
+      renewal,
+      { id },
+      `/sign-in?redirect_url=%2Faccount%2Fdownload-renewal%3Fid%3D${id}`,
+    ],
+  ] as const)
+    await assert.rejects(
+      page.default({ searchParams: Promise.resolve(query) }),
+      { message: `Redirect to ${location}` },
+    );
 });
 
 test("each request's proxy decision governs server auth, even after a later request recovers", async (t) => {
