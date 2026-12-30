@@ -144,8 +144,9 @@ Review [multiagentreviewer.com](https://multiagentreviewer.com), the
 - **Non-commercial use (free):** Permitted non-commercial purposes under the
   [PolyForm Noncommercial License 1.0.0](../LICENSE). For installations
   connected to `multiagentreviewer.com`, use status is declared per
-  installation: any installation that reviews any commercial repository must be
-  declared commercial and licensed for commercial use under the
+  installation: any installation that reviews any repository outside the
+  non-commercial purposes permitted by the PolyForm Noncommercial License 1.0.0
+  must be declared commercial and licensed for commercial use under the
   [Terms of Service](https://multiagentreviewer.com/terms).
 - **Commercial trial (14 days, no card required):** Commercial installations
   receive one 14-day free trial starting upon the first qualifying commercial

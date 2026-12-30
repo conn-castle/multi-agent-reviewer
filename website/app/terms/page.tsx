@@ -15,8 +15,8 @@ export default function Terms() {
       <h1>Terms of Service</h1>
       <p className="lead">
         These Terms of Service govern your use of the Multi-Agent Reviewer
-        website, commercial trials, paid licenses, and self-hosted software
-        provided by Conn Castle Studios.
+        website, commercial trials, paid licenses, and commercial use of the
+        self-hosted software provided by Conn Castle Studios.
       </p>
       <p className="legal-meta">
         Effective date: December 30, 2026 · Conn Castle Studios
@@ -103,9 +103,10 @@ export default function Terms() {
             <strong>Hosted Service and Commercial License:</strong> By creating
             a MAR account, connecting an installation to{" "}
             <a href="https://multiagentreviewer.com">multiagentreviewer.com</a>,
-            or starting a commercial trial or paid subscription, you agree to
-            these Terms of Service. If you accept on behalf of an organization,
-            you represent that you have authority to bind that organization.
+            starting a commercial trial or paid subscription, or installing or
+            using the software for Commercial Use, you agree to these Terms of
+            Service. If you accept on behalf of an organization, you represent
+            that you have authority to bind that organization.
           </li>
         </ul>
       </section>
@@ -131,18 +132,26 @@ export default function Terms() {
             repositories for a business, paid product, client engagement, or
             commercial-purpose activity regardless of revenue level (there is no
             revenue threshold or pre-revenue exception). Subject to your
-            compliance with these Terms and an active commercial trial or paid
-            subscription, Licensor grants you a non-exclusive, worldwide,
-            non-transferable, non-sublicensable Commercial License to deploy and
-            run MAR in your own AWS account(s) for your internal pull request
-            reviews.
+            compliance with these Terms, Licensor grants you a non-exclusive,
+            worldwide, non-transferable, non-sublicensable Commercial License to
+            inspect, copy, modify, and self-host MAR in your own AWS account(s)
+            (and run supported local development and qualification workflows)
+            for your organization’s pull request reviews, including client
+            engagement repositories: (a) to install and configure MAR prior to
+            starting your 14-day commercial trial; (b) to perform commercial
+            pull request reviews during an active commercial trial or paid
+            subscription; and (c) after a trial or subscription lapses, to
+            finish in-progress reviews and retain access to your AWS dashboard
+            and review history.
           </li>
           <li>
             <strong>Connected installation declaration:</strong> For
             installations connected to <code>multiagentreviewer.com</code>, use
             status is declared per Installation: any Installation that reviews
-            any commercial repository must be declared commercial and requires a
-            Commercial License covering every commercial PR author it reviews.
+            any repository outside the non-commercial purposes permitted by the
+            PolyForm Noncommercial License 1.0.0 must be declared commercial and
+            requires a Commercial License covering every commercial PR author it
+            reviews.
           </li>
           <li>
             <strong>Seat counting:</strong> Commercial licenses are billed per
@@ -173,15 +182,18 @@ export default function Terms() {
             trial enforcement, or usage-accounting mechanisms for commercial
             use.
           </li>
+          <li>
+            Remove, obscure, or alter copyright notices, <code>LICENSE</code>,{" "}
+            <code>NOTICE</code>, or third-party attribution notices in{" "}
+            <code>docs/redistribution/</code>.
+          </li>
         </ul>
         <p>
           When using the <code>multiagentreviewer.com</code> website, installer,
           or licensing API (for either commercial or non-commercial
           installations), you may not misrepresent commercial use as
           non-commercial, spoof installation credentials, or abuse or disrupt
-          the service. Retain all copyright notices, <code>LICENSE</code>, and
-          third-party attribution notices in <code>docs/redistribution/</code>{" "}
-          as required by their respective licenses.
+          the service.
         </p>
       </section>
 
