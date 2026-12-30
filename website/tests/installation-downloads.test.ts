@@ -1,3 +1,4 @@
+import { installationRelease } from "./installation-fixture.ts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { createServer } from "node:http";
@@ -10,7 +11,6 @@ import {
   validRelease,
   type DownloadAuthorization,
   type DownloadDependencies,
-  type InstallationRelease,
   type ReleaseArtifact,
 } from "../lib/installation-downloads.ts";
 
@@ -19,28 +19,7 @@ function fixture() {
     owner: string | null = "clerk-owner";
   const grants = new Map<string, DownloadAuthorization>(),
     signed: (string | undefined)[] = [];
-  const release: InstallationRelease = {
-    installer_interface: 5,
-    version: "v1.2.3",
-    release_id: "a".repeat(64),
-    template_url:
-      "https://downloads.s3.us-east-1.amazonaws.com/bootstrap/v1.2.3/starter.json",
-    qualified: true,
-    artifacts: {
-      worker: {
-        key: "releases/v1.2.3/worker",
-        version: "immutable-worker",
-        sha256: "b".repeat(64),
-        bytes: 100,
-      },
-      release: {
-        key: "releases/v1.2.3/release.json",
-        version: "immutable-release",
-        sha256: "c".repeat(64),
-        bytes: 1000,
-      },
-    },
-  };
+  const release = installationRelease();
   const deps: DownloadDependencies = {
     owner: async () => owner,
     account: async () => ({

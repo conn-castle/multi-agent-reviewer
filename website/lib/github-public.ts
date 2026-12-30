@@ -8,6 +8,57 @@ export const githubOAuthClientID = "Ov23li0TX4SVLsZcnvo7";
 export const validGitHubOAuthSecret = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f\d]{40}$/i.test(value);
 
+export function credentialErrorDetails(error: unknown) {
+  const detail = error as {
+    name?: unknown;
+    code?: unknown;
+    $metadata?: { httpStatusCode?: number; requestId?: unknown };
+  } | null;
+  const name = typeof detail?.name === "string" ? detail.name : "";
+  const errorType =
+    /^[a-z][a-z\d]{0,99}$/i.test(name) && !validGitHubOAuthSecret(name)
+      ? name
+      : "UnknownError";
+  const requestId = detail?.$metadata?.requestId;
+  const diagnostics = {
+    errorType,
+    requestId:
+      typeof requestId === "string" &&
+      /^[a-z\d_-]{1,100}$/i.test(requestId) &&
+      !validGitHubOAuthSecret(requestId)
+        ? requestId
+        : undefined,
+  };
+  const status = detail?.$metadata?.httpStatusCode;
+  const transient =
+    [
+      "Throttling",
+      "ThrottlingException",
+      "TooManyRequestsException",
+      "RequestLimitExceeded",
+      "InternalServerError",
+      "InternalFailure",
+      "ServiceUnavailable",
+      "ServiceUnavailableException",
+      "TimeoutError",
+      "AbortError",
+      "RequestTimeout",
+      "RequestTimeoutException",
+      "NetworkingError",
+    ].includes(name) ||
+    [
+      "ECONNRESET",
+      "ECONNREFUSED",
+      "ETIMEDOUT",
+      "EAI_AGAIN",
+      "ENETUNREACH",
+      "EHOSTUNREACH",
+    ].includes(typeof detail?.code === "string" ? detail.code : "") ||
+    status === 429 ||
+    (typeof status === "number" && status >= 500 && status <= 599);
+  return { diagnostics, transient };
+}
+
 export class ProfileError extends AccountError {
   readonly requestId = randomUUID();
   readonly retryAfter: number | undefined;
@@ -21,7 +72,7 @@ export class ProfileError extends AccountError {
     this.retryAfter = retryAfter;
   }
 }
-export type PublicProfile = {
+type PublicProfile = {
   id: number;
   login: string;
   type: string;
@@ -57,13 +108,7 @@ export async function profileCredentials() {
   } catch (error) {
     // Concurrent callers share a read, but each error needs its own request ID.
     if (error instanceof ProfileError) throw configuration();
-    const detail = error as {
-      name?: string;
-      code?: string;
-      $metadata?: { httpStatusCode?: number; requestId?: string };
-    };
-    const name = detail?.name ?? "UnknownError";
-    const status = detail?.$metadata?.httpStatusCode;
+    const { diagnostics, transient } = credentialErrorDetails(error);
     const configured = [
       "AccessDeniedException",
       "AccessDenied",
@@ -71,42 +116,18 @@ export async function profileCredentials() {
       "ValidationException",
       "InvalidKeyId",
       "CredentialsProviderError",
-    ].includes(name);
-    const transient =
-      !configured &&
-      ([
-        "ThrottlingException",
-        "Throttling",
-        "TooManyRequestsException",
-        "InternalServerError",
-        "ServiceUnavailable",
-        "TimeoutError",
-        "RequestTimeout",
-        "NetworkingError",
-      ].includes(name) ||
-        [
-          "ECONNRESET",
-          "ECONNREFUSED",
-          "ETIMEDOUT",
-          "EAI_AGAIN",
-          "ENETUNREACH",
-        ].includes(detail?.code ?? "") ||
-        status === 429 ||
-        (typeof status === "number" && status >= 500));
+    ].includes(diagnostics.errorType);
+    const retryable = !configured && transient;
     console.error(
       JSON.stringify({
         event: "github_credential_read_failed",
         operation: "SSM.GetParameter",
-        error_type: /^[a-z\d_-]{1,100}$/i.test(name) ? name : "UnknownError",
-        request_id: /^[a-z\d_-]{1,100}$/i.test(
-          detail?.$metadata?.requestId ?? "",
-        )
-          ? detail.$metadata!.requestId
-          : undefined,
-        retryable: transient,
+        error_type: diagnostics.errorType,
+        request_id: diagnostics.requestId,
+        retryable,
       }),
     );
-    if (transient)
+    if (retryable)
       throw new ProfileError(
         503,
         "github_unavailable",

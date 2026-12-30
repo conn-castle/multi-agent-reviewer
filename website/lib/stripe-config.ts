@@ -63,7 +63,7 @@ function secretLoader(
   };
 }
 
-export const loadStripeSecretKey = secretLoader(
+const loadStripeSecretKey = secretLoader(
   "stripe_secret",
   "Stripe billing secret",
   "MAR_STRIPE_SECRET_KEY",
@@ -102,7 +102,7 @@ export function stripePortalConfigurationId(): string | undefined {
   return value;
 }
 
-export function createStripeSdkClient(secretKey: string): Stripe {
+function createStripeSdkClient(secretKey: string): Stripe {
   if (cachedClient && cachedClient.key === secretKey) {
     return cachedClient.client;
   }

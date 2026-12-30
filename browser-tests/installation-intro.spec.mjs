@@ -14,12 +14,19 @@ serveComponent({
 
 const id="c39b4041-1eb8-4811-9654-23ebd3e24a43";
 const selection={administrator:{id:123,login:"fixture"},awsAccountId:"012345678901",region:"us-east-1"};
+
+function mockInstallations(page, getInstallations) {
+  return page.route("**/api/account/installations", async (route) =>
+    route.fulfill({ json: { installations: await getInstallations() } }),
+  );
+}
+
 async function api(page){
  const state={saved:false,removed:false,starts:[],reads:0,progress:null,removeStatus:200,installerInterface:5};
  const installation=()=>({id,label:"",status:state.removed?"removed":"unlinked",use:"noncommercial",revision:0,created_at:"2026-10-21T12:00:00Z",aws_stage:state.progress?.stage??null,aws_reported:Boolean(state.progress),selection,cleanup_available:!state.removed});
  await page.route("**/api/account",r=>r.fulfill({json:{account:{id:"account",revision:0}}}));
  await page.route("**/api/account/install/administrator",r=>r.fulfill({json:{id:123,login:"fixture"}}));
- await page.route("**/api/account/installations",r=>r.fulfill({json:{installations:state.saved&&!state.removed?[installation()]:[]}}));
+ await mockInstallations(page, () => state.saved && !state.removed ? [installation()] : []);
  await page.route(`**/api/account/installations/${id}/progress`,r=>{state.reads++;return r.fulfill({json:{progress:state.progress,server_time:new Date().toISOString()}})});
  await page.route(`**/api/account/installations/${id}/cleanup`,r=>r.fulfill({json:installation()}));
  await page.route("**/api/account/installations/remove",r=>{
@@ -394,11 +401,37 @@ test("unsupported installer response keeps AWS unopened and refuses old archive 
  expect(awsRequests).toBe(0);
  await expect(page.getByRole("heading",{name:"Approve MAR in your AWS account.",exact:true})).toBeVisible();
 });
+
+function savedInstallation(overrides) {
+  return {
+    id,
+    label: "AWS installation",
+    status: "connected",
+    use: "commercial",
+    revision: 1,
+    created_at: "2026-10-21T12:00:00Z",
+    aws_stage: "aws_complete",
+    selection,
+    cleanup_available: false,
+    ...overrides,
+  };
+}
+
+function dashboardDetails(dashboard) {
+  return {
+    github_account: { id: 42, login: "installed-org", type: "Organization" },
+    dashboard_url: dashboard,
+  };
+}
+
 for (const direct of [false, true]) {
   test(direct ? "old installation continuation links redirect to the reported dashboard" : "unreported dashboard recovery opens the application Outputs tab", async ({ page }) => {
     await api(page);
     const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
-    await page.route("**/api/account/installations", route => route.fulfill({ json: { installations: [{ id, label: "AWS installation", status: "connected", use: "noncommercial", revision: 1, created_at: "2026-10-21T12:00:00Z", aws_stage: "aws_complete", selection, cleanup_available: false, ...(direct ? { details: { github_account: { id: 42, login: "installed-org", type: "Organization" }, dashboard_url: dashboard } } : {}) }] } }));
+    await mockInstallations(page, () => [savedInstallation({
+      use: "noncommercial",
+      details: direct ? dashboardDetails(dashboard) : undefined,
+    })]);
     await page.route(dashboard, route => route.fulfill({ contentType: "text/html", body: "<h1>Installed workspace</h1>" }));
     await page.goto(origin + `/install?installation=${id}&step=continue`);
     if (direct) {
@@ -427,30 +460,13 @@ for (const status of ["connected", "disconnected"]) {
   test(`repair and recovery link for ${status} installation shows dashboard and uninstall removal guidance without crashing`, async ({ page }) => {
     await api(page);
     const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
-    await page.route("**/api/account/installations", (route) =>
-      route.fulfill({
-        json: {
-          installations: [
-            {
-              id,
-              label: "AWS installation",
-              status,
-              use: "commercial",
-              revision: 1,
-              created_at: "2026-10-21T12:00:00Z",
-              aws_stage: "aws_complete",
-              selection,
-              cleanup_available: false,
-              details: {
-                github_account: { id: 42, login: "installed-org", type: "Organization" },
-                dashboard_url: dashboard,
-                lifecycle_url: "https://update123.lambda-url.us-east-1.on.aws/",
-              },
-            },
-          ],
-        },
-      }),
-    );
+    await mockInstallations(page, () => [savedInstallation({
+      status,
+      details: {
+        ...dashboardDetails(dashboard),
+        lifecycle_url: "https://update123.lambda-url.us-east-1.on.aws/",
+      },
+    })]);
     await page.goto(origin + `/install?installation=${id}`);
     await expect(page).toHaveURL(origin + `/install?installation=${id}`);
     for (const [name, href] of [
@@ -472,29 +488,9 @@ for (const status of ["connected", "disconnected"]) {
 test("continue link for disconnected installation does not auto-redirect to deleted dashboard and offers removal guidance", async ({ page }) => {
   await api(page);
   const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
-  await page.route("**/api/account/installations", (route) =>
-    route.fulfill({
-      json: {
-        installations: [
-          {
-            id,
-            label: "AWS installation",
-            status: "disconnected",
-            use: "commercial",
-            revision: 1,
-            created_at: "2026-10-21T12:00:00Z",
-            aws_stage: "aws_complete",
-            selection,
-            cleanup_available: false,
-            details: {
-              github_account: { id: 42, login: "installed-org", type: "Organization" },
-              dashboard_url: dashboard,
-            },
-          },
-        ],
-      },
-    }),
-  );
+  await mockInstallations(page, () => [
+    savedInstallation({ status: "disconnected", details: dashboardDetails(dashboard) }),
+  ]);
   await page.goto(origin + `/install?installation=${id}&step=continue`);
   await expect(page).toHaveURL(origin + `/install?installation=${id}&step=continue`);
   await expect(page.getByRole("heading", { name: "Manage or remove this installation.", exact: true })).toBeVisible();
@@ -505,29 +501,9 @@ test("continue link for disconnected installation does not auto-redirect to dele
 test("continue link for connection_incomplete installation with dashboard_url shows repair copy instead of dashboard link recovery", async ({ page }) => {
   await api(page);
   const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
-  await page.route("**/api/account/installations", (route) =>
-    route.fulfill({
-      json: {
-        installations: [
-          {
-            id,
-            label: "AWS installation",
-            status: "connection_incomplete",
-            use: "commercial",
-            revision: 1,
-            created_at: "2026-10-21T12:00:00Z",
-            aws_stage: "aws_complete",
-            selection,
-            cleanup_available: false,
-            details: {
-              github_account: { id: 42, login: "installed-org", type: "Organization" },
-              dashboard_url: dashboard,
-            },
-          },
-        ],
-      },
-    }),
-  );
+  await mockInstallations(page, () => [
+    savedInstallation({ status: "connection_incomplete", details: dashboardDetails(dashboard) }),
+  ]);
   await page.goto(origin + `/install?installation=${id}&step=continue`);
   await expect(page.getByRole("heading", { name: "Repair or remove this installation.", exact: true })).toBeVisible();
   await expect(page.getByText(/Open the existing AWS dashboard if MAR is still deployed, or disconnect and remove this saved entry/)).toBeVisible();
@@ -540,33 +516,11 @@ test("cleanup-available unfinished installation offers Clean up setup instead of
   await api(page);
   const dashboard = "https://workspace123.lambda-url.us-east-1.on.aws/";
   let withDashboard = false;
-  await page.route("**/api/account/installations", (route) =>
-    route.fulfill({
-      json: {
-        installations: [
-          {
-            id,
-            label: "AWS installation",
-            status: "connection_incomplete",
-            use: "commercial",
-            revision: 1,
-            created_at: "2026-10-21T12:00:00Z",
-            aws_stage: "aws_complete",
-            selection,
-            cleanup_available: true,
-            ...(withDashboard
-              ? {
-                  details: {
-                    github_account: { id: 42, login: "installed-org", type: "Organization" },
-                    dashboard_url: dashboard,
-                  },
-                }
-              : {}),
-          },
-        ],
-      },
-    }),
-  );
+  await mockInstallations(page, () => [savedInstallation({
+    status: "connection_incomplete",
+    cleanup_available: true,
+    details: withDashboard ? dashboardDetails(dashboard) : undefined,
+  })]);
   await page.goto(origin + `/install?installation=${id}&step=continue`);
   await expect(page.getByRole("heading", { name: "Recover your dashboard link.", exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Clean up setup", exact: true })).toHaveAttribute("href", `/install?installation=${id}&step=cleanup`);
@@ -592,36 +546,15 @@ test("aws_complete resolves reported dashboard_url in a fresh tab and queues Ref
     releaseHeldLookup = resolve;
   });
   const now = new Date().toISOString();
-  await page.route("**/api/account/installations", async (route) => {
+  await mockInstallations(page, async () => {
     const requestNumber = ++installationsRequests;
     const isInitialDashboardLookup = requestNumber === 2;
     if (isInitialDashboardLookup) await heldLookup;
     const includeDashboard = !isInitialDashboardLookup && reportedDashboard;
-    return route.fulfill({
-      json: {
-        installations: [
-          {
-            id,
-            label: "AWS installation",
-            status: "unlinked",
-            use: "commercial",
-            revision: 1,
-            created_at: "2026-10-21T12:00:00Z",
-            aws_stage: "aws_complete",
-            selection,
-            cleanup_available: false,
-            ...(includeDashboard
-              ? {
-                  details: {
-                    github_account: { id: 42, login: "installed-org", type: "Organization" },
-                    dashboard_url: dashboard,
-                  },
-                }
-              : {}),
-          },
-        ],
-      },
-    });
+    return [savedInstallation({
+      status: "unlinked",
+      details: includeDashboard ? dashboardDetails(dashboard) : undefined,
+    })];
   });
   await page.route(`**/api/account/installations/${id}/progress`, (route) =>
     route.fulfill({
