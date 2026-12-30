@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { DynamoDBClient, GetItemCommand } from "@aws-sdk/client-dynamodb";
+import { getItem } from "../lib/dynamodb.ts";
 import { DynamoAccountStore } from "../lib/account-store.ts";
 import { change } from "../lib/license-store.ts";
 import { type ProviderKey, type Installation } from "../lib/licensing.ts";
@@ -231,8 +232,13 @@ test(
     const read = async (key: string) =>
       (await machine(request("/api/license", undefined, key))).json();
     try {
-      const free = await launch("noncommercial"),
-        commercial = await launch("commercial", undefined, true);
+      const free = await launch("noncommercial");
+      // The two launch clock reads straddle a whole second.
+      const boundary = (Math.floor(now / 1000) + 1) * 1000;
+      let clock = boundary - 1;
+      downloadDeps.now = () => clock++;
+      const commercial = await launch("commercial", undefined, true);
+      downloadDeps.now = Date.now;
       assert.notEqual(free.installation_id, commercial.installation_id);
       const initialProfile = (digest: string, admin = 77) =>
         handleInstallationDownload(
@@ -371,43 +377,32 @@ test(
           region: "us-east-1",
         },
       );
-      const grant = await client.send(
-        new GetItemCommand({
-          TableName: table,
-          Key: {
-            pk: {
-              S:
-                "installation-download/" +
-                createHash("sha256").update(commercial.token).digest("hex"),
-            },
-            sk: { S: "grant" },
-          },
-          ConsistentRead: true,
-        }),
-      );
+      const readGrant = (hash: string) =>
+        getItem(client, table, `installation-download/${hash}`, "grant");
+      const hash = createHash("sha256").update(commercial.token).digest("hex");
+      const grant = (await readGrant(hash))!;
+      const saved = JSON.parse(grant.data.S!);
       assert.equal(
-        "selection" in JSON.parse(grant.Item!.data.S!),
+        "selection" in saved,
         false,
         "display metadata stays on the canonical installation, not download grants",
       );
-      const saved = JSON.parse(grant.Item!.data.S!);
+      assert.equal(saved.requestedAt, new Date(boundary - 1).toISOString());
       assert.equal(saved.requestedAt, commercial.created_at);
-      assert.equal(
-        saved.expiresAt,
-        Math.floor(Date.parse(saved.requestedAt) / 1000) + 8 * 3600,
-      );
-      assert.equal(grant.Item!.expiresAt.N, String(saved.expiresAt));
-      assert.equal(grant.Item!.version, undefined);
+      assert.equal(saved.expiresAt, boundary / 1000 + 8 * 3600);
+      assert.equal(grant.expiresAt.N, String(saved.expiresAt));
+      assert.equal(grant.version, undefined);
       // A destination reserved after the launch lookup cancels the whole write.
+      const rejectedHash = "f".repeat(64);
       await assert.rejects(
-        downloadDeps.save("f".repeat(64), {
+        downloadDeps.save(rejectedHash, {
           ...saved,
           installation: crypto.randomUUID(),
           selection: commercial.selection,
         }),
         InstallationExistsError,
       );
-      assert.equal(await downloadDeps.load("f".repeat(64)), null);
+      assert.equal(await readGrant(rejectedHash), undefined);
       const raw = await client.send(
         new GetItemCommand({
           TableName: table,

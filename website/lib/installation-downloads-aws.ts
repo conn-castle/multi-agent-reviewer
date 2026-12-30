@@ -191,7 +191,8 @@ export function installationDownloads(): DownloadDependencies {
     installation(id) {
       return store.get(`installation/${id}`);
     },
-    async save(hash, { selection, ...grant }, existing) {
+    async save(hash, grant, existing) {
+      const { selection } = grant;
       const awsAccount = selection?.awsAccountId;
       const statusKey = statusCredentialChange(hash, grant);
       const renewalKey = renewalVerifierChange(hash, grant);

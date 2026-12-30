@@ -46,7 +46,8 @@ export function downloadGrant(
   installation: string,
   use: AccountUse,
   release: InstallationRelease,
-  now: number,
+  requestedMs: number,
+  expiryBaseMs = requestedMs,
 ): DownloadAuthorization {
   return {
     account: account.id,
@@ -54,8 +55,8 @@ export function downloadGrant(
     installation,
     use,
     release,
-    requestedAt: new Date(now).toISOString(),
-    expiresAt: Math.floor(now / 1000) + 8 * 3600,
+    requestedAt: new Date(requestedMs).toISOString(),
+    expiresAt: Math.floor(expiryBaseMs / 1000) + 8 * 3600,
   };
 }
 export type DownloadDependencies = {
@@ -344,11 +345,13 @@ export async function handleInstallationDownload(
       if (existing) selection = existing.data.selection;
       const token = randomBytes(32).toString("base64url");
       const installation = existing?.data.id ?? randomUUID();
+      // Launch takes a fresh clock reading for expiry. Renewal uses one for both.
       const grant = downloadGrant(
         account,
         installation,
         value.use as AccountUse,
         release,
+        deps.now(),
         deps.now(),
       );
       await deps.save(

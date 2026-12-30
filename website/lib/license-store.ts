@@ -34,7 +34,7 @@ function busy(): never {
 
 export function downloadChanges(
   hash: string,
-  grant: DownloadAuthorization,
+  { selection: _selection, ...grant }: DownloadAuthorization,
   ledgerSuffix: string,
 ) {
   const { account, installation, release, requestedAt } = grant;
