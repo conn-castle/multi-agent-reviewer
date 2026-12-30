@@ -246,9 +246,7 @@ export function awsCLI(args) {
     );
   }
 }
-function artifactPreflight(mode, env, aws) {
-  need(mode === "release", "Unknown publication mode");
-  releaseContext(env);
+function artifactPreflight(env, aws) {
   const account = vendorAccount(env);
   // An explicit region on every command wins over local AWS configuration.
   const identity = aws(["sts", "get-caller-identity"]);
@@ -373,7 +371,7 @@ export function prepareArtifactPackage({
   });
   return cohort;
 }
-function loadPackage(directory, env) {
+function loadPackage(directory, source) {
   const files = Object.fromEntries(
     Object.entries(releaseFiles).map(([name, limit]) => [
       name,
@@ -410,10 +408,9 @@ function loadPackage(directory, env) {
         pin(cohort.files[name], raw),
       "Original package cohort file pin differs",
     );
-  const c = releaseContext(env);
   for (const k of ["repository", "version", "revision", "run_id"])
     need(
-      cohort[k] === c[k],
+      cohort[k] === source[k],
       "Original package source differs from tagged workflow",
     );
   return {
@@ -504,27 +501,29 @@ async function publishOne(item, destination, context) {
   let put;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      put = aws([
-        "s3api",
-        "put-object",
-        ...common,
-        "--body",
-        local,
-        "--if-none-match",
-        "*",
-        "--server-side-encryption",
-        "AES256",
-        "--checksum-algorithm",
-        "SHA256",
-        "--checksum-sha256",
-        base64,
-        "--cache-control",
-        "public, max-age=31536000, immutable",
-        "--content-type",
-        item.name.endsWith(".json")
-          ? "application/json"
-          : "application/octet-stream",
-      ]);
+      put = aws(
+        [
+          "s3api",
+          "put-object",
+          ...common,
+          "--body",
+          local,
+          "--if-none-match",
+          "*",
+          "--server-side-encryption",
+          "AES256",
+          "--checksum-algorithm",
+          "SHA256",
+          "--checksum-sha256",
+          base64,
+          "--cache-control",
+          "public, max-age=31536000, immutable",
+          "--content-type",
+          item.name.endsWith(".json")
+            ? "application/json"
+            : "application/octet-stream",
+        ],
+      );
       row.attempts.push("put-accepted");
       save();
       break;
@@ -567,16 +566,18 @@ async function publishOne(item, destination, context) {
     let got;
     try {
       // Range bounds disk use even for a hostile, larger existing object.
-      got = aws([
-        "s3api",
-        "get-object",
-        ...common,
-        "--range",
-        `bytes=0-${bytes}`,
-        "--checksum-mode",
-        "ENABLED",
-        output,
-      ]);
+      got = aws(
+        [
+          "s3api",
+          "get-object",
+          ...common,
+          "--range",
+          `bytes=0-${bytes}`,
+          "--checksum-mode",
+          "ENABLED",
+          output,
+        ],
+      );
     } catch (error) {
       row.read_attempts ??= [];
       row.read_attempts.push(
@@ -674,10 +675,10 @@ export async function publishArtifacts(
   try {
     // All local byte/schema/source checks precede STS/DescribeStacks; all
     // identity/output checks precede any object call.
-    releaseContext(env);
+    const source = releaseContext(env);
     need(!profile, "Tagged release does not select a profile");
-    const pkg = loadPackage(directory, env);
-    const { identity, destination } = artifactPreflight(mode, env, aws);
+    const pkg = loadPackage(directory, source);
+    const { identity, destination } = artifactPreflight(env, aws);
     receipt.identity = identity;
     receipt.destination = destination;
     receipt.source = pkg.cohort;
