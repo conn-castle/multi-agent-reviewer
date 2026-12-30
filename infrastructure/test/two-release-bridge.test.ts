@@ -6,19 +6,17 @@ import {
   deploymentPolicies,
   resourceId,
 } from "./iam";
-import { synthRelease } from "./synth";
+import { release } from "./synth";
 
 const account = "111122223333";
 const region = "us-east-1";
 
-let release: ReturnType<typeof synthRelease>;
 let deployment: ReturnType<typeof deploymentPolicies>;
 beforeAll(() => {
-  release = synthRelease();
-  deployment = deploymentPolicies(release.lifecycle.Resources);
+  deployment = deploymentPolicies(release().lifecycle.Resources);
 });
 test("two-release bridge: AssetsDeploymentRole and DeploymentRole allow every R2 addition and R1 deletion without forbidden broad grants", () => {
-  const { application, lifecycle } = release;
+  const { application, lifecycle } = release();
 
   const [assetsRole] =
     application.Outputs.AssetsDeploymentRoleArn.Value["Fn::GetAtt"];
@@ -56,7 +54,8 @@ test("two-release bridge: AssetsDeploymentRole and DeploymentRole allow every R2
   );
   const cacheBucketArn = `reference:${cacheBucketId}:Arn`;
 
-  // Lifecycle tests cover the same ReviewRetention Lambda, EventBridge and IAM cleanup.
+  // lifecycle.test.ts covers ReviewRetention Lambda, EventBridge and IAM cleanup
+  // and the logs:DeleteResourcePolicy permission for legacy resource policies.
   expectPermitsOnly(deployment, ["logs:DeleteLogGroup"], {
     allow: [
       `arn:aws:logs:${region}:${account}:log-group:/aws/lambda/MultiAgentReviewer-ReviewRetention-a1b2`,
@@ -165,7 +164,7 @@ test("two-release bridge: AssetsDeploymentRole and DeploymentRole allow every R2
 });
 
 test("two-release bridge: History RDS and secret resources keep Retain policies so MultiAgentReviewer updates never trigger secretsmanager:GetSecretValue", () => {
-  const { application } = release;
+  const { application } = release();
   const appStackId = `arn:aws:cloudformation:${region}:${account}:stack/MultiAgentReviewer/a1b2`;
 
   const expectedCounts: Record<string, number> = {
@@ -215,7 +214,7 @@ test("two-release bridge: History RDS and secret resources keep Retain policies 
 });
 
 test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares R_final KMS retirement + zero-KMS fresh installs", () => {
-  const { application, lifecycle } = release;
+  const { application, lifecycle } = release();
 
   // 1. LegacyRecoveryKey parameter defaults to "true" so .58/.59 upgrades keep RecoveryKey & PreUpdateVault08CD257C for 1 bridge hop.
   expect(lifecycle.Parameters.LegacyRecoveryKey).toEqual({
@@ -293,7 +292,9 @@ test("two-release bridge: R_bridge preserves .58/.59 upgrade safety and prepares
     }
     return ids;
   }
-  keyPolicies(lifecycle.Resources, legacyKeyId, "HasLegacyRecoveryKey");
+  expect(
+    keyPolicies(lifecycle.Resources, legacyKeyId, "HasLegacyRecoveryKey"),
+  ).toContain(fnLegacyPolicyId);
 
   // Control DynamoDB table keeps RecoveryKey when HasLegacyRecoveryKey=true and switches to AWS-owned when false;
   // RecoveryCache S3 bucket uses S3-managed encryption.

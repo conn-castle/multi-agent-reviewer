@@ -3125,7 +3125,9 @@ test("fixture uncommitted outcome reaches the provider_reconciliation_failed ter
     );
     const terminal = await afterGate(joined);
     if (uncommitted) {
-      expect(results[3]).toMatchObject({
+      expect(
+        results.find((result) => result.provider === "grok"),
+      ).toMatchObject({
         reconciliation: "unreconciled",
         unreconciled_error: "reconciliationFailure",
       });
@@ -4883,7 +4885,14 @@ test("deployed HostedOutputs decode through hosted.LoadOutputs", () => {
   });
   expect(decoded.lifecycleReplayFunction).toMatch(/:function:Management/);
   expect(decoded.lifecycleStatusFunction).toMatch(/:function:ReviewStatus/);
-  expect(Object.keys(decoded.auth).sort()).toEqual([...PROVIDERS].sort());
+  // Pin the Go reviewsettings.Providers contract independently of CDK.
+  expect(Object.keys(decoded.auth).sort()).toEqual([
+    "antigravity",
+    "claude",
+    "codex",
+    "grok",
+    "muse",
+  ]);
   for (const [provider, task] of Object.entries(decoded.auth) as Array<
     [string, Record<string, any>]
   >) {
