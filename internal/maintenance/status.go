@@ -42,24 +42,33 @@ func ValidStatusGroup(group string) bool {
 	return true
 }
 
+// StatusRecord decodes a single-record status delivery from the main queue or
+// its configured DLQ. reject names why a delivery is unusable; an accepted
+// record carries the main queue ARN used by saved envelopes and receipts.
+// fromDLQ reports the original source even when the record is rejected.
+func StatusRecord(raw []byte, queue, dlq string) (m events.SQSMessage, fromDLQ bool, reject string) {
+	var batch events.SQSEvent
+	if json.Unmarshal(raw, &batch) != nil || len(batch.Records) != 1 {
+		return m, false, "expected_one_sqs_record"
+	}
+	m = batch.Records[0]
+	fromDLQ = dlq != "" && m.EventSource == "aws:sqs" && m.EventSourceARN == dlq
+	if queue == "" || m.EventSource != "aws:sqs" || (!fromDLQ && m.EventSourceARN != queue) || m.MessageId == "" || !ValidStatusGroup(m.Attributes["MessageGroupId"]) {
+		return m, fromDLQ, "source_or_group_invalid"
+	}
+	m.EventSourceARN = queue
+	return m, fromDLQ, ""
+}
+
 // DeferStatus acknowledges SQS only after its exact private envelope has been
 // retained in encrypted control storage without TTL. DLQ deliveries use the same
 // durable route, so maintenance can outlast either queue's retention period.
 func (s Store) DeferStatus(ctx context.Context, raw []byte) (bool, error) {
-	queue, dlq := os.Getenv("MAR_STATUS_QUEUE_ARN"), os.Getenv("MAR_STATUS_DLQ_ARN")
-	if queue == "" {
+	m, _, reject := StatusRecord(raw, os.Getenv("MAR_STATUS_QUEUE_ARN"), os.Getenv("MAR_STATUS_DLQ_ARN"))
+	if reject != "" {
 		return false, nil
 	}
-	var batch events.SQSEvent
-	if json.Unmarshal(raw, &batch) != nil || len(batch.Records) != 1 {
-		return false, nil
-	}
-	m := &batch.Records[0]
-	if m.EventSource != "aws:sqs" || (m.EventSourceARN != queue && m.EventSourceARN != dlq) || m.MessageId == "" || !ValidStatusGroup(m.Attributes["MessageGroupId"]) {
-		return false, nil
-	}
-	m.EventSourceARN = queue
-	canonical, _ := json.Marshal(batch)
+	canonical, _ := json.Marshal(events.SQSEvent{Records: []events.SQSMessage{m}})
 	sum := sha256.Sum256(canonical)
 	key := Key("status/" + fmt.Sprintf("%020s", m.Attributes["SentTimestamp"]) + "/" + hex.EncodeToString(sum[:]))
 	key["data"] = S(string(canonical))
@@ -70,10 +79,6 @@ func (s Store) DeferStatus(ctx context.Context, raw []byte) (bool, error) {
 var ErrStatusUnavailable = errors.New("queued status could not be retained; delivery remains unacknowledged")
 
 func statusDLQ(raw []byte) bool {
-	arn := os.Getenv("MAR_STATUS_DLQ_ARN")
-	if arn == "" {
-		return false
-	}
-	var batch events.SQSEvent
-	return json.Unmarshal(raw, &batch) == nil && len(batch.Records) == 1 && batch.Records[0].EventSource == "aws:sqs" && batch.Records[0].EventSourceARN == arn
+	_, fromDLQ, _ := StatusRecord(raw, os.Getenv("MAR_STATUS_QUEUE_ARN"), os.Getenv("MAR_STATUS_DLQ_ARN"))
+	return fromDLQ
 }

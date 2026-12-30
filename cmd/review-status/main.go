@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-lambda-go/lambda/messages"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -212,7 +211,9 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 	if !ok || env("MAR_STATUS_QUEUE_ARN") == "" {
 		return nil, &startupError{Reason: "status_queue_configuration_invalid"}
 	}
-	worker := statusqueue.Worker{Store: &artifacts.S3{Client: c.S3}, Bucket: env("MAR_BUCKET"), QueueARN: env("MAR_STATUS_QUEUE_ARN"), Callbacks: callbacks, Resolve: report.resolve, Report: report.handle,
+	worker := statusqueue.Worker{Store: &artifacts.S3{Client: c.S3}, Bucket: env("MAR_BUCKET"),
+		QueueARN: env("MAR_STATUS_QUEUE_ARN"), DLQARN: env("MAR_STATUS_DLQ_ARN"),
+		Callbacks: callbacks, Resolve: report.resolve, Report: report.handle,
 		Classify: func(err error) string {
 			var typed messages.InvokeResponse_Error
 			if errors.As(err, &typed) {
@@ -220,14 +221,7 @@ func newHandler(mode string, env func(string) string, c awsClients) (any, error)
 			}
 			return "ReportFailed.unclassified"
 		}}
-	return func(ctx context.Context, raw json.RawMessage) error {
-		var batch events.SQSEvent
-		if env("MAR_STATUS_DLQ_ARN") != "" && json.Unmarshal(raw, &batch) == nil && len(batch.Records) == 1 && batch.Records[0].EventSource == "aws:sqs" && batch.Records[0].EventSourceARN == env("MAR_STATUS_DLQ_ARN") {
-			batch.Records[0].EventSourceARN = env("MAR_STATUS_QUEUE_ARN")
-			raw, _ = json.Marshal(batch)
-		}
-		return worker.Handle(ctx, raw)
-	}, nil
+	return worker.Handle, nil
 }
 
 func licenseEvaluator(licConn *management.LicenseConnection) func(context.Context, cloudstage.LicenseCheckRequest) (cloudstage.LicenseCheckResult, error) {

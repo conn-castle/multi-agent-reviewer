@@ -280,6 +280,8 @@ func TestPoisonAndDirectEventsAreAcknowledgedWithoutEffects(t *testing.T) {
 	wrongGroup := batch
 	wrongGroup.Records = append([]events.SQSMessage(nil), batch.Records...)
 	wrongGroup.Records[0].Attributes = map[string]string{"MessageGroupId": "other"}
+	w.DLQARN = queueARN + "-dlq" // A direct DLQ source does not excuse a foreign group.
+	wrongGroup.Records[0].EventSourceARN = w.DLQARN
 	group, _ := json.Marshal(wrongGroup)
 	wrongSource := batch
 	wrongSource.Records = append([]events.SQSMessage(nil), batch.Records...)
