@@ -80,7 +80,9 @@ class Controls(unittest.TestCase):
             module = types.ModuleType(name)
             if name == "progress":
                 branding = base.parent.parent / "branding" / "assets"
-                shared = (branding / "journey.css").read_text() + "\n" + (base.parent.parent / "githubonboarding" / "setup.css").read_text()
+                shared = "\n".join(path.read_text() for path in (
+                    branding / "journey.css", branding / "wizard.css", base.parent.parent / "githubonboarding" / "setup.css",
+                ))
                 module.JOURNEY_CSS = re.sub(r"@font-face\s*\{[^}]*\}", "", shared)
                 module.JOURNEY_LOGO = "data:image/svg+xml;base64," + base64.b64encode((branding / "logo.svg").read_bytes()).decode()
             exec(compile((base/"app-logging.py").read_text()+"\n"+(base/"control.py").read_text()+"\n"+(base/(name+".py")).read_text(),name,"exec"),module.__dict__)

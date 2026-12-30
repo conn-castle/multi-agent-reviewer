@@ -1,3 +1,5 @@
+@import "../../../internal/branding/assets/wizard.css";
+
 /* Browser installation follows the existing marketing/setup typography. */
 .setup.installation-setup {
   max-width: 1140px;
@@ -315,8 +317,6 @@
   padding: 0;
   white-space: normal;
 }
-/* The installation wizard. The private AWS setup pages
-   (internal/githubonboarding/setup.css) mirror these styles. */
 .install-wizard {
   max-width: 1010px;
   margin: auto;
@@ -331,92 +331,6 @@
 .journey h1:focus {
   outline: none;
 }
-.journey-overline {
-  font: 600 12px/1.5 var(--sans);
-  color: var(--coral);
-  text-transform: uppercase;
-  letter-spacing: 0.09em;
-  margin: 0 0 10px;
-}
-.journey-intro {
-  color: var(--muted);
-  font-size: 18px;
-  margin: 0 0 24px;
-}
-.install-wizard-context {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 16px;
-  padding: 18px 22px;
-  margin: 0 0 26px;
-  background: var(--soft);
-  border-radius: 10px;
-}
-.install-wizard-context dt {
-  font-size: 13px;
-  color: var(--muted);
-  margin-bottom: 4px;
-}
-.install-wizard-context dd {
-  margin: 0;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.install-wizard-panel {
-  padding: 28px 32px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: #fffefa;
-}
-.journey-milestones {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 22px;
-  list-style: none;
-  padding: 0 0 26px;
-  margin: 0;
-  border-bottom: 1px solid var(--line);
-}
-.journey-milestones li {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  color: var(--muted);
-  font-size: 16px;
-  line-height: 1.35;
-}
-.journey-milestones li.active {
-  color: var(--ink);
-  font-weight: 600;
-}
-.journey-milestones small {
-  display: block;
-  font-size: 12px;
-  color: var(--muted);
-  font-weight: 400;
-  margin-top: 4px;
-}
-.journey-step-number {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 34px;
-  height: 34px;
-  border: 1px solid var(--line);
-  border-radius: 50%;
-  background: var(--paper);
-  font-size: 15px;
-}
-.journey-milestones li.active .journey-step-number {
-  border-color: var(--coral);
-  background: var(--coral);
-  color: #fff;
-}
-.journey-milestones li.done .journey-step-number {
-  border-color: #cbd5be;
-  background: #edf1e6;
-  color: var(--green);
-}
 /* The installation guide marks a stopped step like the account details do. */
 .install-wizard .journey-milestones li.blocked .journey-step-number {
   color: #795119;
@@ -427,38 +341,8 @@
 .install-wizard .journey-milestones li.blocked small {
   color: #795119;
 }
-.journey-current {
-  padding-top: 28px;
-}
-.journey-step-label {
-  font-size: 13px;
-  color: var(--coral);
-  font-weight: 600;
-  margin: 0 0 9px;
-}
-.journey-current h2 {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font: 400 clamp(26px, 3vw, 33px)/1.2 var(--serif);
-  letter-spacing: -0.3px;
-  margin: 0 0 14px;
-}
-.journey-description {
-  font-size: 18px;
-  line-height: 1.6;
-  color: var(--muted);
-  max-width: 760px;
-  margin: 0 0 22px;
-}
-.journey-guidance {
-  margin: 0;
-  border-block: 1px solid var(--line);
-}
 .journey-guidance > div {
-  display: grid;
-  grid-template-columns: 160px minmax(0, 1fr);
-  gap: 20px;
+  --guidance-width: 160px;
   padding: 14px 0 14px 14px;
   border-left: 3px solid transparent;
 }
@@ -468,14 +352,10 @@
 .journey-guidance > div.journey-guidance-next {
   border-left-color: #9cb893;
 }
-.journey-guidance > div + div {
-  border-top: 1px solid var(--line);
-}
 .journey-guidance dt {
   font-size: 13px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--muted);
   font-weight: 650;
   padding-top: 3px;
 }
@@ -485,48 +365,10 @@
 .journey-guidance dd {
   display: block;
   font-size: 16px;
-  line-height: 1.55;
-  margin: 0;
-}
-.journey-spinner {
-  width: 19px;
-  height: 19px;
-  flex: none;
-  border: 2px solid #dfd4c1;
-  border-top-color: var(--coral);
-  border-radius: 50%;
-  animation: installation-spin 1s linear infinite;
-}
-.journey-check {
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  flex: none;
-  color: var(--green);
-  font: 600 24px var(--sans);
-}
-.journey-actions {
-  display: flex;
-  gap: 16px;
-  align-items: center;
-  flex-wrap: wrap;
-  margin: 24px 0 0;
-}
-.journey-actions p {
-  font-size: 14px;
-  color: var(--muted);
-  margin: 0;
-  max-width: 380px;
 }
 .journey .button {
   line-height: 1;
   min-height: 48px;
-}
-.journey .quiet-note {
-  font-size: 14px;
-  max-width: 760px;
-  margin: 16px 0 0;
 }
 .journey .notice,
 .journey .journey-notice {
@@ -541,20 +383,6 @@
 }
 .journey .journey-notice .journey-actions {
   margin: 0;
-}
-.journey-help {
-  border-top: 1px solid var(--line);
-  padding-top: 20px;
-  margin-top: 26px;
-  font-size: 14px;
-  color: var(--muted);
-}
-.journey-help summary {
-  cursor: pointer;
-  color: var(--ink);
-}
-.journey-help p {
-  margin: 14px 0 0;
 }
 .install-guide-steps {
   margin: 22px 0 0;
@@ -572,52 +400,8 @@
   margin-top: 18px;
 }
 @media (max-width: 700px) {
-  .install-wizard-context {
+  .journey-context {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .install-wizard-panel {
-    padding: 22px;
-  }
-  .journey-milestones {
-    gap: 10px;
-  }
-  .journey-milestones li {
-    align-items: flex-start;
-    flex-direction: column;
-    font-size: 14px;
-    gap: 8px;
-  }
-  .journey-step-number {
-    width: 29px;
-    height: 29px;
-  }
-  .journey-guidance > div {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 7px;
-  }
-  .journey-guidance dd {
-    font-size: 16px;
-  }
-  .journey-description {
-    font-size: 17px;
-  }
-  .journey-actions {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .journey-actions .button {
-    width: 100%;
-  }
-  .journey-current h2 {
-    align-items: flex-start;
-  }
-  .journey-spinner {
-    margin-top: 6px;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .journey-spinner {
-    animation: none;
   }
 }
 .journey .installation-refresh {

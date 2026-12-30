@@ -53,7 +53,7 @@ test.beforeAll(async () => {
   let licenseStarted = false;
   server = createServer((request, response) => {
     const path = new URL(request.url, 'http://localhost').pathname;
-    if (path === '/assets/journey.css') { response.writeHead(200, {'Content-Type':'text/css'}); response.end(readFileSync(join(root,'internal/branding/assets/journey.css'))); return; }
+    if (path === '/assets/journey.css' || path === '/assets/wizard.css') { response.writeHead(200, {'Content-Type':'text/css'}); response.end(readFileSync(join(root,'internal/branding',path))); return; }
 
     const asset = assets[path];
     if (asset) {

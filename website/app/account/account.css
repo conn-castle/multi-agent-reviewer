@@ -1,4 +1,5 @@
 @import "../../../internal/branding/assets/notice.css";
+@import "../../../internal/branding/assets/wizard.css";
 .account-workspace * {
   box-sizing: border-box;
 }
@@ -2351,30 +2352,6 @@
 }
 
 /* Shared installation progress indicators across account details and /install. */
-.journey-wait {
-  margin: 25px 0 0;
-}
-.journey-wait-label {
-  display: flex;
-  gap: 10px;
-  justify-content: space-between;
-  font-size: 14px;
-  margin-bottom: 9px;
-  color: var(--muted);
-}
-.journey-bar {
-  height: 7px;
-  border-radius: 6px;
-  background: #e6e7dc;
-  overflow: hidden;
-}
-.journey-bar span {
-  display: block;
-  height: 100%;
-  background: var(--coral);
-  border-radius: inherit;
-  transition: width 1s linear;
-}
 .journey-bar.indeterminate {
   position: relative;
 }
@@ -2415,11 +2392,6 @@
   vertical-align: middle;
   animation: installation-spin 1s linear infinite;
 }
-@keyframes installation-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 .installation-refresh {
   display: flex;
   align-items: center;
@@ -2431,19 +2403,10 @@
 .installation-refresh .quiet-note {
   margin: 0;
 }
-@media (max-width: 700px) {
-  .journey-wait-label {
-    flex-direction: column;
-    gap: 4px;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   .installation-spinner,
   .journey-bar.indeterminate span {
     animation: none;
-  }
-  .journey-bar span {
-    transition: none;
   }
 }
 

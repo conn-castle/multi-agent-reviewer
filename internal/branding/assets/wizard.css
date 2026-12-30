@@ -1,0 +1,303 @@
+/* The AWS pages use short class names. Keep their scope at zero
+   specificity so page-specific rules still take precedence. */
+.journey-context {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 16px;
+  padding: 18px 22px;
+  margin: 0 0 26px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+.journey-context dt {
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.journey-context dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+:where(.aws-wizard) .overline,
+.journey-overline {
+  font: 600 12px/1.5 var(--sans);
+  color: var(--coral);
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  margin: 0 0 10px;
+}
+:where(.aws-wizard) .intro,
+.journey-intro {
+  color: var(--muted);
+  font-size: 18px;
+  margin: 0 0 24px;
+}
+:where(.aws-wizard) .panel,
+.install-wizard-panel {
+  padding: 28px 32px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fffefa;
+}
+:where(.aws-wizard) .milestones,
+.journey-milestones {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px;
+  list-style: none;
+  padding: 0 0 26px;
+  margin: 0;
+  border-bottom: 1px solid var(--line);
+}
+:where(.aws-wizard) .milestones li,
+.journey-milestones li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1.35;
+}
+:where(.aws-wizard) .milestones li.active,
+.journey-milestones li.active {
+  color: var(--ink);
+  font-weight: 600;
+}
+:where(.aws-wizard) .milestones small,
+.journey-milestones small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+  margin-top: 4px;
+}
+:where(.aws-wizard) .step-number,
+.journey-step-number {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--paper);
+  font-size: 15px;
+}
+:where(.aws-wizard) .milestones li.active .step-number,
+.journey-milestones li.active .journey-step-number {
+  border-color: var(--coral);
+  background: var(--coral);
+  color: #fff;
+}
+:where(.aws-wizard) .milestones li.done .step-number,
+.journey-milestones li.done .journey-step-number {
+  border-color: #cbd5be;
+  background: #edf1e6;
+  color: var(--green);
+}
+:where(.aws-wizard) .current,
+.journey-current {
+  padding-top: 28px;
+}
+:where(.aws-wizard) .step-label,
+.journey-step-label {
+  font-size: 13px;
+  color: var(--coral);
+  font-weight: 600;
+  margin: 0 0 9px;
+}
+:where(.aws-wizard) .current h2,
+.journey-current h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font: 400 clamp(26px, 3vw, 33px)/1.2 var(--serif);
+  letter-spacing: -0.3px;
+  margin: 0 0 14px;
+}
+:where(.aws-wizard) .description,
+.journey-description {
+  font-size: 18px;
+  line-height: 1.6;
+  color: var(--muted);
+  max-width: 760px;
+  margin: 0 0 22px;
+}
+:where(.aws-wizard) .guidance,
+.journey-guidance {
+  margin: 0;
+  border-block: 1px solid var(--line);
+}
+:where(.aws-wizard) .guidance > div,
+.journey-guidance > div {
+  display: grid;
+  grid-template-columns: var(--guidance-width, 150px) minmax(0, 1fr);
+  gap: 20px;
+}
+:where(.aws-wizard) .guidance > div + div,
+.journey-guidance > div + div {
+  border-top: 1px solid var(--line);
+}
+:where(.aws-wizard) .guidance dt,
+.journey-guidance dt {
+  color: var(--muted);
+}
+:where(.aws-wizard) .guidance dd,
+.journey-guidance dd {
+  line-height: 1.55;
+  margin: 0;
+}
+:where(.aws-wizard) .spinner,
+.journey-spinner {
+  width: 19px;
+  height: 19px;
+  flex: none;
+  border: 2px solid #dfd4c1;
+  border-top-color: var(--coral);
+  border-radius: 50%;
+  animation: installation-spin 1s linear infinite;
+}
+:where(.aws-wizard) .check,
+.journey-check {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  color: var(--green);
+  font: 600 24px var(--sans);
+}
+:where(.aws-wizard) .actions,
+.journey-actions {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 24px 0 0;
+}
+:where(.aws-wizard) .actions p,
+.journey-actions p {
+  font-size: 14px;
+  color: var(--muted);
+  margin: 0;
+  max-width: 380px;
+}
+:where(.aws-wizard) .quiet-note,
+.install-wizard.journey .quiet-note {
+  font-size: 14px;
+  color: var(--muted);
+  max-width: 760px;
+  margin: 16px 0 0;
+}
+:where(.aws-wizard) details,
+.journey-help {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+  margin-top: 26px;
+  font-size: 14px;
+  color: var(--muted);
+}
+:where(.aws-wizard) summary,
+.journey-help summary {
+  cursor: pointer;
+  color: var(--ink);
+}
+:where(.aws-wizard) details p,
+.journey-help p {
+  margin: 14px 0 0;
+}
+@media (max-width: 700px) {
+  :where(.aws-wizard) .panel,
+  .install-wizard-panel {
+    padding: 22px;
+  }
+  :where(.aws-wizard) .milestones,
+  .journey-milestones {
+    gap: 10px;
+  }
+  :where(.aws-wizard) .milestones li,
+  .journey-milestones li {
+    align-items: flex-start;
+    flex-direction: column;
+    font-size: 14px;
+    gap: 8px;
+  }
+  :where(.aws-wizard) .step-number,
+  .journey-step-number {
+    width: 29px;
+    height: 29px;
+  }
+  :where(.aws-wizard) .guidance > div,
+  .journey-guidance > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+  }
+  :where(.aws-wizard) .description,
+  .journey-description {
+    font-size: 17px;
+  }
+  :where(.aws-wizard) .actions,
+  .journey-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  :where(.aws-wizard) .actions .button,
+  .journey-actions .button {
+    width: 100%;
+  }
+  :where(.aws-wizard) .current h2,
+  .journey-current h2 {
+    align-items: flex-start;
+  }
+  :where(.aws-wizard) .spinner,
+  .journey-spinner {
+    margin-top: 6px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :where(.aws-wizard) .spinner,
+  .journey-spinner {
+    animation: none;
+  }
+}
+@keyframes installation-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.journey-wait {
+  margin: 25px 0 0;
+}
+.journey-wait-label {
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+  font-size: 14px;
+  margin-bottom: 9px;
+  color: var(--muted);
+}
+.journey-bar {
+  height: 7px;
+  border-radius: 6px;
+  background: #e6e7dc;
+  overflow: hidden;
+}
+.journey-bar span {
+  display: block;
+  height: 100%;
+  background: var(--coral);
+  border-radius: inherit;
+  transition: width 1s linear;
+}
+@media (max-width: 700px) {
+  .journey-wait-label {
+    flex-direction: column;
+    gap: 4px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .journey-bar span {
+    transition: none;
+  }
+}

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 export const website = join(import.meta.dirname, '../website');
 const { build } = createRequire(join(website, 'package.json'))('esbuild');
-export const accountStyles = ['app/globals.css', 'app/account/account.css'];
+export const accountStyles = ['app/globals.css', '../internal/branding/assets/wizard.css', 'app/account/account.css'];
 
 export async function componentFixture({ source, jsx, styles = [], plugins, frame = false }) {
   const bundle = await build({
