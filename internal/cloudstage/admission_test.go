@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
@@ -27,6 +28,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 type admissionStore struct {
@@ -35,13 +37,11 @@ type admissionStore struct {
 }
 
 func (s *admissionStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
-	if _, ok := s.objects[key]; ok {
-		if s.conflict != nil {
-			return s.conflict
-		}
-		return artifacts.ErrAlreadyExists
+	err := s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
+	if errors.Is(err, artifacts.ErrAlreadyExists) && s.conflict != nil {
+		return s.conflict
 	}
-	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, kind)
+	return err
 }
 
 type admissionProgress struct {
@@ -103,13 +103,13 @@ func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
 	}
 	// A conditional conflict is only reusable when the retained bytes match.
 	key := artifacts.RunPrefix(req.RunID) + "/admission.json"
-	original := store.objects[key]
-	store.objects[key] = []byte("conflicting-writer")
+	original := store.Objects[key]
+	store.Objects[key] = []byte("conflicting-writer")
 	logs.Reset()
 	if _, err := Admit(ctx, raw, host); err == nil {
 		t.Fatal("conditional conflict accepted different handoff bytes")
 	}
-	store.objects[key] = original
+	store.Objects[key] = original
 	for _, mutate := range []func(*PrepareRequest){func(r *PrepareRequest) { r.PullNumber++ }, func(r *PrepareRequest) { r.Automatic = false }, func(r *PrepareRequest) { r.Repository = "acme/other" }, func(r *PrepareRequest) { r.Admission = nil }} {
 		changed := req
 		mutate(&changed)
@@ -117,7 +117,7 @@ func TestAdmissionHandoffReusesSavedDecision(t *testing.T) {
 			t.Fatal("accepted a missing or mismatched handoff")
 		}
 	}
-	store.objects[artifacts.RunPrefix(req.RunID)+"/admission.json"] = []byte("tampered")
+	store.Objects[artifacts.RunPrefix(req.RunID)+"/admission.json"] = []byte("tampered")
 	if _, err := loadAdmission(ctx, store, req); err == nil {
 		t.Fatal("accepted corrupt handoff")
 	}
@@ -154,10 +154,10 @@ func TestAdmissionSkipsAreDurableAndCannotPrepare(t *testing.T) {
 				}
 			}
 			key := artifacts.RunPrefix(req.RunID) + "/" + AdmissionPath
-			if len(s.objects) != 1 {
-				t.Fatalf("skipped admission wrote keys %v", slices.Sorted(maps.Keys(s.objects)))
+			if len(s.Objects) != 1 {
+				t.Fatalf("skipped admission wrote keys %v", slices.Sorted(maps.Keys(s.Objects)))
 			}
-			record, err := DecodeAdmissionRecord(s.objects[key], req.RunID)
+			record, err := DecodeAdmissionRecord(s.Objects[key], req.RunID)
 			if err != nil || record.Schema != AdmissionSchema || record.Admission.Rejection != tc.reason ||
 				record.Admission.Head != p.saved.Head || !reflect.DeepEqual(record.Admission.Checkpoint, checkpoint) {
 				t.Fatalf("invalid policy in admission: %+v, %v", record, err)
@@ -297,8 +297,8 @@ func TestAdmissionFailureDoesNotInventHandoff(t *testing.T) {
 	raw, _ := json.Marshal(req)
 	s := &admissionStore{}
 	_, err := Admit(context.Background(), raw, Host{Store: s, Mint: func(context.Context, string, string, bool) (string, error) { return "", want }})
-	if !errors.Is(err, want) || len(s.objects) != 0 {
-		t.Fatal(err, s.objects)
+	if !errors.Is(err, want) || len(s.Objects) != 0 {
+		t.Fatal(err, s.Objects)
 	}
 }
 
@@ -310,11 +310,9 @@ type integrityStore struct {
 }
 
 func (s *integrityStore) GetVerified(ctx context.Context, _, key string, dest io.Writer, size int64, sum string) error {
-	s.mu.Lock()
-	data, ok := s.objects[key]
-	s.mu.Unlock()
+	data, ok := s.Lookup(key)
 	if !ok {
-		return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, stageServiceError{code: "NoSuchKey", status: 404})
+		return artifacts.ServiceFailure(ctx, "S3", "GetObject", key, testevidence.APIError{Code: "NoSuchKey", Status: 404, RequestID: "request-456"})
 	}
 	if _, err := dest.Write(data); err != nil {
 		return err
@@ -378,7 +376,7 @@ func TestAdmissionRejectsInconsistentStoredDecision(t *testing.T) {
 		t.Fatal("inconsistent stored decision was accepted")
 	}
 	assertAdmissionFailure(t, records(), "validate_handoff", "stored admission decision is inconsistent")
-	if _, ok := store.objects[artifacts.RunPrefix(req.RunID)+"/"+AdmissionPath]; ok {
+	if _, ok := store.Objects[artifacts.RunPrefix(req.RunID)+"/"+AdmissionPath]; ok {
 		t.Fatal("inconsistent decision wrote a handoff")
 	}
 }
@@ -398,7 +396,7 @@ func TestAdmissionExistingHandoffDistinguishesConflictingAndUnreadableRecords(t 
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := &failStore{memStore: memStore{objects: tc.objects}, err: artifacts.ErrConditionalConflict}
+			store := &failStore{memStore: memStore{Store: artifactstest.Store{Objects: tc.objects}}, err: artifacts.ErrConditionalConflict}
 			if _, err := Admit(t.Context(), raw, admissionHost(store, &admissionProgress{})); err == nil {
 				t.Fatal("unverified handoff accepted")
 			}
@@ -431,7 +429,7 @@ func TestAdmissionWriteLogsSafeDiagnosis(t *testing.T) {
 			}
 			var cause error = errors.New("PRIVATE_ADMISSION_ERROR")
 			if tc.code != "" {
-				cause = stageServiceError{code: tc.code, status: tc.status}
+				cause = testevidence.APIError{Code: tc.code, Status: tc.status, RequestID: "request-456"}
 			}
 			writeErr := cause
 			if tc.serviceLog {
@@ -455,7 +453,7 @@ func TestAdmissionWriteLogsSafeDiagnosis(t *testing.T) {
 			if tc.serviceLog {
 				onlyRecord(t, rows, "service_failure")
 			}
-			if strings.Contains(fmt.Sprint(rows), "PRIVATE_ADMISSION_ERROR") || strings.Contains(fmt.Sprint(rows), "redacted") {
+			if strings.Contains(fmt.Sprint(rows), "PRIVATE_ADMISSION_ERROR") || strings.Contains(fmt.Sprint(rows), "PRIVATE_SDK_TEXT") {
 				t.Fatalf("raw error leaked: %v", rows)
 			}
 		})

@@ -13,11 +13,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestLocalCeilingLogDoesNotClaimOriginalHour(t *testing.T) {
@@ -112,8 +112,8 @@ func TestExecutionContextRetainsParentBoundAndCause(t *testing.T) {
 func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	want := errors.New("installation is unavailable")
 	called := false
-	store := &memStore{objects: map[string][]byte{}}
-	raw := storeAdmission(t, store.objects, nil)
+	store := newMemStore()
+	raw := storeAdmission(t, store.Objects, nil)
 	records := captureStageLogs(t)
 	out, err := Prepare(context.Background(), raw, Host{Store: store, Mint: func(ctx context.Context, owner, repo string, publication bool) (string, error) {
 		called = true
@@ -134,7 +134,7 @@ func TestPrepareBoundsWorkAndReturnsMintFailure(t *testing.T) {
 	if record := onlyRecord(t, records(), "stage_failure"); record["phase"] != "acquire_github_credentials" || record["message"] != "this step failed; check the MAR logs for details" {
 		t.Fatalf("failure detail=%v", record)
 	}
-	if len(store.objects) != 1 {
+	if len(store.Objects) != 1 {
 		t.Fatal("failed Prepare wrote artifacts")
 	}
 }
@@ -166,7 +166,7 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 			if tc.storedInput {
 				raw = []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","stored_input":{"size_bytes":100,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`)
 			}
-			mem := &memStore{objects: map[string][]byte{}}
+			mem := newMemStore()
 			out, err := Prepare(context.Background(), raw, Host{Store: mem, Mint: func(context.Context, string, string, bool) (string, error) { return "PRIVATE_TOKEN", nil }})
 			if err == nil || out.Classification == "success" {
 				t.Fatalf("false success: %+v %v", out, err)
@@ -179,7 +179,7 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 			if record["level"] != "ERROR" || record["run_id"] != "abcdefghijklmnop" || record["phase"] != tc.phase || record["message"] == "" {
 				t.Fatalf("uncorrelated stage failure: %v", record)
 			}
-			if len(mem.objects) != 0 || strings.Contains(logs.String(), "PRIVATE_") {
+			if len(mem.Objects) != 0 || strings.Contains(logs.String(), "PRIVATE_") {
 				t.Fatalf("startup failure leaked data or wrote evidence: %s", logs.String())
 			}
 		})
@@ -190,18 +190,6 @@ type failStore struct {
 	memStore
 	err error
 }
-
-type stageServiceError struct {
-	code   string
-	status int
-}
-
-func (e stageServiceError) Error() string                 { return "redacted" }
-func (e stageServiceError) ErrorCode() string             { return e.code }
-func (e stageServiceError) ErrorMessage() string          { return "redacted" }
-func (e stageServiceError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
-func (e stageServiceError) HTTPStatusCode() int           { return e.status }
-func (e stageServiceError) ServiceRequestID() string      { return "request-456" }
 
 type exactFailureStore struct {
 	*memStore
@@ -277,7 +265,7 @@ func TestCreatePrepareWorkDirRejectsExistingDirectory(t *testing.T) {
 
 func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 	useTaskWorkRoot(t)
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	manifest := stage.NewProviderManifest("abcdefghijklmnop", "codex", "codexattempt0001", "gpt-5.6-luna", "low", stringsRepeat("a", 64), 1, time.Now().UTC())
 	manifest.Outcome = "failed"
 	manifest.Classification = string(reviewer.AuthenticationRequired)
@@ -289,7 +277,7 @@ func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 	records := captureStageLogs(t)
 	out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
 	if err != nil || out.Status != StatusNoop {
-		t.Fatalf("outcome=%+v err=%v objects=%d", out, err, len(store.objects))
+		t.Fatalf("outcome=%+v err=%v objects=%d", out, err, len(store.Objects))
 	}
 	// Each reviewer's own failure is a Warning because its siblings can still
 	// group. When none succeeded the review failed as a whole: this is the one
@@ -297,7 +285,7 @@ func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 	if record := onlyRecord(t, records(), "consolidate_completion"); record["level"] != "ERROR" || record["outcome"] != "skipped" || record["committed"] != false || record["run_id"] != "abcdefghijklmnop" {
 		t.Fatalf("normalization_completion=%v", record)
 	}
-	for key := range store.objects {
+	for key := range store.Objects {
 		if !strings.Contains(key, "/review/") {
 			t.Fatalf("skipped normalization wrote a result: %s", key)
 		}
@@ -310,7 +298,7 @@ func TestConsolidateMissingCompletionFailsWithoutWriting(t *testing.T) {
 	prior := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	defer slog.SetDefault(prior)
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})
 	if err == nil || out.Status != "normalize_failed" || out.Stage != "normalize" {
@@ -323,8 +311,8 @@ func TestConsolidateMissingCompletionFailsWithoutWriting(t *testing.T) {
 	if record["level"] != "ERROR" || record["committed"] != false || record["normalization_attempt_id"] != "aggregatenorm000" || record["classification"] == "" {
 		t.Fatalf("uncommitted normalization_completion=%v", record)
 	}
-	if len(store.objects) != 0 {
-		t.Fatalf("uncommitted Consolidate wrote %d objects", len(store.objects))
+	if len(store.Objects) != 0 {
+		t.Fatalf("uncommitted Consolidate wrote %d objects", len(store.Objects))
 	}
 }
 
@@ -336,10 +324,10 @@ func TestConsolidatePreservesMissingDeniedAndCorruptProviderDiagnostics(t *testi
 		store artifacts.Store
 		want  string
 	}{
-		{name: "missing", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", stageServiceError{code: "NoSuchKey", status: 404})}, want: "a reviewer's saved result is missing"},
-		{name: "denied", store: &exactFailureStore{memStore: &memStore{objects: map[string][]byte{}}, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", stageServiceError{code: "AccessDenied", status: 403})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
+		{name: "missing", store: &exactFailureStore{memStore: newMemStore(), err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", testevidence.APIError{Code: "NoSuchKey", Status: 404, RequestID: "request-456"})}, want: "a reviewer's saved result is missing"},
+		{name: "denied", store: &exactFailureStore{memStore: newMemStore(), err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"})}, want: "code=AccessDenied http_status=403 request_id=request-456"},
 		{name: "corrupt", store: func() artifacts.Store {
-			s := &memStore{objects: map[string][]byte{}}
+			s := newMemStore()
 			put(s, "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz", []byte("not-json"))
 			return s
 		}(), want: "MAR could not verify the reviewers' saved results"},

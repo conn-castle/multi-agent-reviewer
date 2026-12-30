@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 )
@@ -89,7 +90,7 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 					for _, mode := range modes {
 						t.Run(mode, func(t *testing.T) {
 							fallback := mode == "fallback"
-							store := &memStore{objects: map[string][]byte{key: body}}
+							store := &memStore{Store: artifactstest.Store{Objects: map[string][]byte{key: body}}}
 							host := host
 							host.Store = store
 							var publishStore *publishResultStore
@@ -110,7 +111,7 @@ func TestStagesLogRecoveryGenerationFromVerifiedStoredInput(t *testing.T) {
 								}
 							}
 							if tc.name == "prepare" {
-								if len(store.objects) != 1 {
+								if len(store.Objects) != 1 {
 									t.Fatal("failed Prepare retained artifacts")
 								}
 								return

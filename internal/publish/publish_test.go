@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
@@ -174,7 +174,7 @@ func TestPublishOmitsClassificationWhenAllProvidersFailed(t *testing.T) {
 
 	req := fx.request(false)
 	grokPath := manifests.ReviewResultPath(reviewer.Grok, reviewer.Grok, grokID)
-	graw := fx.store.objects[fx.key(grokPath)]
+	graw := fx.store.Objects[fx.key(grokPath)]
 	gsize, gsum := artifacts.HashBytes(graw)
 	req.ProviderAttempts = append(req.ProviderAttempts, ProviderAttemptRef{
 		Provider: reviewer.Grok,
@@ -265,7 +265,7 @@ func TestPublishPersistsReviewerKeysForRepeatedInstances(t *testing.T) {
 }
 
 func TestGetBytesRejectsOversizedIdentitiesBeforeDownload(t *testing.T) {
-	store := &countingStore{memStore: memStore{objects: map[string][]byte{}}}
+	store := &countingStore{memStore: memStore{Objects: map[string][]byte{}}}
 	outIdent := manifests.ObjectIdentity{Path: "normalized-output", SizeBytes: findings.OutputLimitBytes + 1, SHA256: strings.Repeat("b", 64)}
 	if _, err := getBytes(context.Background(), store, "mar-dev-bucket", "abcdefghijklmnop", outIdent, findings.OutputLimitBytes); err == nil {
 		t.Fatal("oversized normalized output identity was accepted")
@@ -376,7 +376,7 @@ func TestExistingPublicationStillRecordsAttempts(t *testing.T) {
 
 func TestVerifyFailureDoesNotWrite(t *testing.T) {
 	fx := newFixture(t)
-	fx.store.objects[fx.key(artifacts.PrepareResultPath)] = []byte("{")
+	fx.store.Objects[fx.key(artifacts.PrepareResultPath)] = []byte("{")
 	db := NewMemoryDB()
 	pub := &FakePublisher{Login: "publisher"}
 	if _, err := Run(context.Background(), fx.request(true), Deps{Store: fx.store, DB: db, Publisher: pub, AuthenticatePublisher: fx.unexpectedAuthentication}); err == nil {
@@ -402,7 +402,7 @@ func TestImpossibleStageCombinationIsRejected(t *testing.T) {
 func TestMissingProviderManifestFailsPublishStage(t *testing.T) {
 	fx := newFixture(t)
 	req := fx.request(true)
-	delete(fx.store.objects, fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)))
+	delete(fx.store.Objects, fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)))
 	if _, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}}); err == nil || !strings.Contains(err.Error(), "provider completion manifest could not be verified") {
 		t.Fatalf("err=%v", err)
 	}
@@ -418,7 +418,7 @@ func TestProviderManifestStorageDiagnosisAndCorruptionRemainDistinct(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newFixture(t)
-			store := &providerReadFailureStore{memStore: fx.store, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)), publisherServiceError{code: tc.code, status: tc.status})}
+			store := &providerReadFailureStore{memStore: fx.store, err: artifacts.ServiceFailure(context.Background(), "S3", "GetObject", fx.key(manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)), testevidence.APIError{Code: tc.code, Status: tc.status, RequestID: "request-789"})}
 			_, err := Run(context.Background(), fx.request(true), Deps{Store: store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}})
 			if err == nil || !strings.Contains(err.Error(), "code="+tc.code) || !strings.Contains(err.Error(), "request_id=request-789") {
 				t.Fatalf("diagnosis was erased: %v", err)
@@ -430,7 +430,7 @@ func TestProviderManifestStorageDiagnosisAndCorruptionRemainDistinct(t *testing.
 		req := fx.request(true)
 		corrupt := []byte("not-json")
 		path := manifests.ReviewResultPath(reviewer.Codex, fx.provider.ReviewerKey(), fx.providerID)
-		fx.store.objects[fx.key(path)] = corrupt
+		fx.store.Objects[fx.key(path)] = corrupt
 		req.ProviderAttempts[0].Attempt.SizeBytes, req.ProviderAttempts[0].Attempt.SHA256 = artifacts.HashBytes(corrupt)
 		_, err := Run(context.Background(), req, Deps{Store: fx.store, DB: NewMemoryDB(), Publisher: &FakePublisher{Login: "publisher"}})
 		if err == nil || !strings.Contains(err.Error(), "review result is invalid") || strings.Contains(err.Error(), "missing") {
@@ -631,7 +631,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	fx := &fixture{
 		t:          t,
-		store:      &memStore{objects: map[string][]byte{}},
+		store:      &memStore{Objects: map[string][]byte{}},
 		runID:      "abcdefghijklmnop",
 		providerID: "codexattempt0001",
 		normID:     "aggregatenorm000",
@@ -904,7 +904,7 @@ func (fx *fixture) request(withNorm bool) Request {
 	}
 	rsize, rsum := artifacts.HashBytes(runRaw)
 	providerPath := manifests.ReviewResultPath(fx.provider.Provider, fx.provider.ReviewerKey(), fx.provider.ProviderAttemptID)
-	praw := fx.store.objects[fx.key(providerPath)]
+	praw := fx.store.Objects[fx.key(providerPath)]
 	psize, psum := artifacts.HashBytes(praw)
 	req := Request{
 		Bucket:      "mar-dev-bucket",
@@ -917,12 +917,12 @@ func (fx *fixture) request(withNorm bool) Request {
 	}
 	for _, failed := range fx.failed {
 		path := manifests.ReviewResultPath(failed.Provider, failed.ReviewerKey(), failed.ProviderAttemptID)
-		fsize, fsum := artifacts.HashBytes(fx.store.objects[fx.key(path)])
+		fsize, fsum := artifacts.HashBytes(fx.store.Objects[fx.key(path)])
 		req.ProviderAttempts = append(req.ProviderAttempts, ProviderAttemptRef{Provider: failed.Provider, ReviewerID: failed.ReviewerID, Attempt: manifests.ObjectIdentity{Path: path, SizeBytes: fsize, SHA256: fsum}})
 	}
 	if withNorm {
 		npath := manifests.ConsolidateResultPath(fx.norm.ConsolidationAttemptID)
-		nraw := fx.store.objects[fx.key(npath)]
+		nraw := fx.store.Objects[fx.key(npath)]
 		nsize, nsum := artifacts.HashBytes(nraw)
 		id := manifests.ObjectIdentity{Path: npath, SizeBytes: nsize, SHA256: nsum}
 		req.ConsolidationAttempt = &id
@@ -939,7 +939,7 @@ func (fx *fixture) key(rel string) string {
 }
 
 func (fx *fixture) putBytes(rel string, body []byte) {
-	fx.store.objects[fx.key(rel)] = append([]byte(nil), body...)
+	fx.store.Objects[fx.key(rel)] = append([]byte(nil), body...)
 }
 
 func (fx *fixture) replaceConsolidated(body []byte) {
@@ -959,21 +959,7 @@ func (c *countingStore) GetVerified(ctx context.Context, bucket, key string, des
 	return c.memStore.GetVerified(ctx, bucket, key, dest, size, sha256hex)
 }
 
-type memStore struct {
-	objects map[string][]byte
-}
-
-type publisherServiceError struct {
-	code   string
-	status int
-}
-
-func (e publisherServiceError) Error() string                 { return "redacted" }
-func (e publisherServiceError) ErrorCode() string             { return e.code }
-func (e publisherServiceError) ErrorMessage() string          { return "redacted" }
-func (e publisherServiceError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
-func (e publisherServiceError) HTTPStatusCode() int           { return e.status }
-func (e publisherServiceError) ServiceRequestID() string      { return "request-789" }
+type memStore = artifactstest.Store
 
 type providerReadFailureStore struct {
 	*memStore
@@ -985,48 +971,6 @@ func (s *providerReadFailureStore) GetExact(ctx context.Context, bucket, key str
 		return 0, "", s.err
 	}
 	return s.memStore.GetExact(ctx, bucket, key, dest, max)
-}
-
-func (m *memStore) HeadBucket(context.Context, string) error { return nil }
-
-func (m *memStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha256hex, _ string) error {
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return err
-	}
-	if int64(len(data)) != size || sumOf(data) != sha256hex {
-		return io.ErrUnexpectedEOF
-	}
-	m.objects[key] = data
-	return nil
-}
-
-func (m *memStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sha256hex string) error {
-	data, ok := m.objects[key]
-	if !ok {
-		return io.ErrUnexpectedEOF
-	}
-	if _, err := dest.Write(data); err != nil {
-		return err
-	}
-	if int64(len(data)) != size || sumOf(data) != sha256hex {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
-}
-
-func (m *memStore) GetExact(_ context.Context, _, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
-	data, ok := m.objects[key]
-	if !ok {
-		return 0, "", publisherServiceError{code: "NoSuchKey", status: 404}
-	}
-	if maxBytes > 0 && int64(len(data)) > maxBytes {
-		return 0, "", io.ErrUnexpectedEOF
-	}
-	if _, err := dest.Write(data); err != nil {
-		return 0, "", err
-	}
-	return int64(len(data)), sumOf(data), nil
 }
 
 func sumOf(body []byte) string {

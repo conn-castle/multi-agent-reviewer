@@ -131,16 +131,16 @@ func hostedReviews(t *testing.T) func(bound func(context.Context) context.Contex
 	t.Helper()
 	base, raw, host := hostedReviewRun(t, nil)
 	snapshot := map[string][]byte{}
-	for key, body := range base.objects {
+	for key, body := range base.Objects {
 		snapshot[key] = body
 	}
 	configure := host.ReviewerConfig
 	return func(bound func(context.Context) context.Context) hostedReview {
 		t.Helper()
 		var r hostedReview
-		store := &memStore{objects: map[string][]byte{}}
+		store := newMemStore()
 		for key, body := range snapshot {
-			store.objects[key] = body
+			store.Objects[key] = body
 		}
 		useTaskWorkRoot(t)
 		restoreWritable(t, taskWorkRoot)

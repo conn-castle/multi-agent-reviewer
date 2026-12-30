@@ -120,7 +120,7 @@ func TestFixtureReviewCommitsOneResultWithTiming(t *testing.T) {
 	const prefix = "runs/abcdefghijklmnop/review/"
 	const key = prefix + "codex/codex/codexattempt0001/result.json.gz"
 	var keys []string
-	for k := range store.objects {
+	for k := range store.Objects {
 		if strings.HasPrefix(k, prefix) {
 			keys = append(keys, k)
 		}

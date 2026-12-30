@@ -30,7 +30,7 @@ type deniedMissStore struct{ *memStore }
 
 func (s deniedMissStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
 	size, sum, err := s.memStore.GetExact(ctx, bucket, key, dest, max)
-	if errors.As(err, new(notFound)) && !probeAllowed(key) {
+	if artifacts.IsNotFound(err) && !probeAllowed(key) {
 		return 0, "", accessDenied{}
 	}
 	return size, sum, err
@@ -53,9 +53,7 @@ func (s *conditionedListStore) GetExact(ctx context.Context, bucket, key string,
 }
 
 func (s *conditionedListStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.objects[key]
+	_, ok := s.Lookup(key)
 	if !ok && s.listDenied && !probeAllowed(key) {
 		return false, accessDenied{}
 	}
@@ -107,7 +105,7 @@ func TestConditionedListingStillIdentifiesMissingProviderCompletion(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			base := newMemStore()
 			ids := seedRun(t, base, nativeFixture{reviewer.Codex, codexReview})
-			delete(base.objects, base.key(manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, ids[0].AttemptID)))
+			delete(base.Objects, base.key(manifests.ReviewResultPath(reviewer.Codex, reviewer.Codex, ids[0].AttemptID)))
 			_, err := LoadProviderAttempts(context.Background(), tc.wrap(base), testBucket, testRun, ids)
 			want := "MAR could not read a reviewer's saved result"
 			if tc.absent {

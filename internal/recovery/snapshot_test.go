@@ -151,15 +151,15 @@ func TestSignedResumeSnapshotAvailabilityThroughFIFO(t *testing.T) {
 				f.controller.Authorize = func(context.Context, int64) (bool, error) { return true, nil }
 			}
 			if tc.missing {
-				delete(f.s.objects, key)
+				delete(f.s.Objects, key)
 			}
 			store.readErr, store.probeErr = tc.read, tc.probe
-			lineage, objects := f.pr.r, maps.Clone(f.s.objects)
+			lineage, objects := f.pr.r, maps.Clone(f.s.Objects)
 			receipts := len(f.pr.receipts)
 			if tc.patchFails {
 				gh.patchStatus = http.StatusUnprocessableEntity
 				click(delivery)
-				if len(f.pr.receipts) != receipts || gh.patches != 1 || f.pr.r != lineage || f.ex.starts != 0 || !reflect.DeepEqual(f.s.objects, objects) {
+				if len(f.pr.receipts) != receipts || gh.patches != 1 || f.pr.r != lineage || f.ex.starts != 0 || !reflect.DeepEqual(f.s.Objects, objects) {
 					t.Fatal("rejected Check patch spent the delivery or wrote recovery state")
 				}
 				gh.patchStatus = 0
@@ -169,7 +169,7 @@ func TestSignedResumeSnapshotAvailabilityThroughFIFO(t *testing.T) {
 				if f.ex.starts != 1 || f.pr.r.Generation != 1 || gh.patches != 0 {
 					t.Fatalf("unexpired recovery: starts=%d, lineage=%+v, patches=%d", f.ex.starts, f.pr.r, gh.patches)
 				}
-				delete(f.s.objects, key)
+				delete(f.s.Objects, key)
 				store.readErr = denied
 				click("running-recovery")
 				if f.ex.starts != 1 || gh.patches != 0 || store.probes != 0 {
@@ -177,14 +177,14 @@ func TestSignedResumeSnapshotAvailabilityThroughFIFO(t *testing.T) {
 				}
 				return
 			}
-			if f.ex.starts != 0 || f.pr.r != lineage || !reflect.DeepEqual(f.s.objects, objects) || store.probes != tc.wantProbes {
+			if f.ex.starts != 0 || f.pr.r != lineage || !reflect.DeepEqual(f.s.Objects, objects) || store.probes != tc.wantProbes {
 				t.Fatalf("failure changed recovery or probed incorrectly: starts=%d lineage=%+v probes=%d", f.ex.starts, f.pr.r, store.probes)
 			}
 			check := gh.checks[0]
 			if tc.wantNotice {
 				patches := gh.patches
 				click(delivery) // Same GitHub delivery in a new FIFO envelope.
-				if gh.patches != patches || len(f.pr.receipts) != receipts+1 || f.ex.starts != 0 || f.pr.r != lineage || !reflect.DeepEqual(f.s.objects, objects) {
+				if gh.patches != patches || len(f.pr.receipts) != receipts+1 || f.ex.starts != 0 || f.pr.r != lineage || !reflect.DeepEqual(f.s.Objects, objects) {
 					t.Fatal("replaying delivered expiry changed the Check or recovery state")
 				}
 				if !reflect.DeepEqual(check["output"], map[string]any{"title": "Usage limit", "summary": "Prior output\n\n" + snapshotNotice, "text": "Prior details"}) ||
@@ -224,7 +224,7 @@ func TestAgedExecutionStillClearsExpiredSnapshotAction(t *testing.T) {
 			if f.ex.starts != starts || gh.patches != 0 || f.pr.r != lineage {
 				t.Fatal("missing workflow history allowed a recovery or altered the Check")
 			}
-			delete(f.s.objects, key)
+			delete(f.s.Objects, key)
 			click("expired-snapshot")
 			click("expired-snapshot")
 			if f.ex.starts != starts || f.pr.r != lineage || gh.patches != 1 ||
@@ -263,7 +263,7 @@ func TestClaimedResumeUsesSnapshotProbeAndIgnoresCheckProse(t *testing.T) {
 func TestResumeAtGitHubSummaryLimitClearsActionAndConsumesDelivery(t *testing.T) {
 	f := newFixture(t)
 	key := f.snapshotKey(t)
-	delete(f.s.objects, key)
+	delete(f.s.Objects, key)
 	gh, click := snapshotCheckFIFO(t, f)
 	gh.normalizePatch = true
 	out := gh.checks[0]["output"].(map[string]any)
@@ -292,7 +292,7 @@ func TestResumeAtGitHubSummaryLimitClearsActionAndConsumesDelivery(t *testing.T)
 func TestSnapshotExpiryDuringOfferAndStageInput(t *testing.T) {
 	f := newFixture(t)
 	key := f.snapshotKey(t)
-	delete(f.s.objects, key)
+	delete(f.s.Objects, key)
 	store := &snapshotFault{memory: f.s, key: key, readErr: &smithy.GenericAPIError{Code: "NoSuchKey"}}
 	f.controller.Store = store
 	if ok, err := f.controller.Offer(t.Context(), f.request, originalARN); ok || !errors.Is(err, stage.ErrSnapshotUnavailable) || err.Error() != snapshotNotice {

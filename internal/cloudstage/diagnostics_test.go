@@ -10,12 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aws/smithy-go"
-
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestFixturePublicationNeverReportsRealPublication(t *testing.T) {
@@ -226,21 +225,12 @@ func TestStageFailureCarriesBranchIdentity(t *testing.T) {
 	}
 }
 
-type deniedRequest string
-
-func (e deniedRequest) Error() string                 { return "redacted" }
-func (e deniedRequest) ErrorCode() string             { return "AccessDenied" }
-func (e deniedRequest) ErrorMessage() string          { return "redacted" }
-func (e deniedRequest) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
-func (e deniedRequest) HTTPStatusCode() int           { return 403 }
-func (e deniedRequest) ServiceRequestID() string      { return string(e) }
-
 func TestDeclaredSecondaryDoesNotRelabelPrimary(t *testing.T) {
 	typed := func() error {
 		return &reviewer.Error{Classification: reviewer.LaunchFailed, Phase: "output", Message: "private output directory could not be created"}
 	}
 	evidence := func() error {
-		return artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/evidence", deniedRequest("evidence-request"))
+		return artifacts.ServiceFailure(context.Background(), "S3", "PutObject", "runs/abcdefghijklmnop/evidence", testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "evidence-request"})
 	}
 	for name, runErr := range map[string]error{
 		"deadline secondary":       reviewer.WithSecondary(typed(), context.DeadlineExceeded),

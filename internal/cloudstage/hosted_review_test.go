@@ -88,7 +88,7 @@ func hostedSnapshotFor(t *testing.T, provider, attempt string) *memStore {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	size, sum := artifacts.HashBytes(raw)
 	result = prepare.Result{Manifest: manifest, ManifestBytes: raw, ManifestSize: size, ManifestSHA256: sum}
 	if err := stage.UploadRun(t.Context(), store, "mar-dev-bucket", result, work); err != nil {
@@ -135,7 +135,7 @@ func storedReviewResult(t *testing.T, store *memStore, run, provider, attempt st
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := manifests.DecodeReviewResult(store.objects[key])
+	result, err := manifests.DecodeReviewResult(store.Objects[key])
 	if err != nil {
 		t.Fatalf("%s: %v", key, err)
 	}
@@ -240,7 +240,7 @@ func TestHostedReviewSealsOnlyFullPartsBesideResult(t *testing.T) {
 	var stderr int
 	for _, part := range result.Capture.Parts {
 		key := step + "output/" + agentoutput.PartName(part.Sequence)
-		decoded, info, err := agentoutput.DecodeSealedPart(store.objects[key])
+		decoded, info, err := agentoutput.DecodeSealedPart(store.Objects[key])
 		if err != nil || info != part || info.Bytes != 4<<20 || decoded.Identity != result.Capture.Identity {
 			t.Fatalf("part %s: %+v %v", key, info, err)
 		}
@@ -267,7 +267,7 @@ func TestHostedReviewSealsOnlyFullPartsBesideResult(t *testing.T) {
 
 func reviewObjectKeys(store *memStore) []string {
 	var keys []string
-	for k := range store.objects {
+	for k := range store.Objects {
 		if strings.HasPrefix(k, "runs/abcdefghijklmnop/review/") {
 			keys = append(keys, k)
 		}
@@ -287,6 +287,10 @@ func (s cancelOnReviewPart) PutImmutable(ctx context.Context, bucket, key string
 		return err
 	}
 	err := s.memStore.PutImmutable(ctx, bucket, key, data, size, sum, typ)
+	// A retry of the same sealed part must still exercise the stop notification.
+	if errors.Is(err, artifacts.ErrAlreadyExists) && strings.HasSuffix(key, "/output/000001.gz") {
+		err = s.GetVerified(ctx, bucket, key, io.Discard, size, sum)
+	}
 	if err == nil && strings.HasSuffix(key, "/output/000001.gz") {
 		select {
 		case s.stopped <- time.Now():
@@ -329,7 +333,7 @@ func TestCancelOnReviewPartAllowsRepeatedWrites(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	stopped := make(chan time.Time, 1)
-	store := cancelOnReviewPart{&memStore{objects: map[string][]byte{}}, cancel, stopped}
+	store := cancelOnReviewPart{newMemStore(), cancel, stopped}
 	data := "part"
 	size, sum := artifacts.HashBytes([]byte(data))
 	write := func() error {

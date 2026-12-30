@@ -3,9 +3,7 @@ package cloudstage
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +21,7 @@ import (
 	"time"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
@@ -38,63 +37,14 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-type memStore struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-}
+type memStore = artifactstest.ProbedStore
 
-func (m *memStore) HeadBucket(context.Context, string) error { return nil }
-
-func (m *memStore) PutImmutable(_ context.Context, _, key string, body io.Reader, size int64, sha256hex, _ string) error {
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return err
-	}
-	if int64(len(data)) != size {
-		return fmt.Errorf("S3 upload of %s failed", key)
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.objects == nil {
-		m.objects = map[string][]byte{}
-	}
-	m.objects[key] = data
-	return nil
-}
-
-func (m *memStore) GetVerified(_ context.Context, _, key string, dest io.Writer, size int64, sha256hex string) error {
-	m.mu.Lock()
-	data := m.objects[key]
-	m.mu.Unlock()
-	if _, err := dest.Write(data); err != nil {
-		return err
-	}
-	sum := sha256.Sum256(data)
-	if int64(len(data)) != size || hex.EncodeToString(sum[:]) != sha256hex {
-		return fmt.Errorf("S3 object %s failed checksum or size verification", key)
-	}
-	return nil
-}
-
-func (m *memStore) GetExact(_ context.Context, _, key string, dest io.Writer, maxBytes int64) (int64, string, error) {
-	m.mu.Lock()
-	data, ok := m.objects[key]
-	m.mu.Unlock()
-	if !ok {
-		return 0, "", stageServiceError{code: "NoSuchKey", status: 404}
-	}
-	if maxBytes > 0 && int64(len(data)) > maxBytes {
-		return 0, "", fmt.Errorf("S3 object %s exceeded the download limit", key)
-	}
-	if _, err := dest.Write(data); err != nil {
-		return 0, "", err
-	}
-	sum := sha256.Sum256(data)
-	return int64(len(data)), hex.EncodeToString(sum[:]), nil
+func newMemStore() *memStore {
+	return artifactstest.NewProbedStore()
 }
 
 func TestRequestFromExactKeysDerivesIdentities(t *testing.T) {
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	runID := "abcdefghijklmnop"
 	attempt := "codexattempt0001"
 	runBody := []byte(`{"schema_version":"run-manifest.v2","run_id":"abcdefghijklmnop","repository":{"owner":"acme","name":"widget","id":1},"pull_request":3,"base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","merge_base_commit":"cccccccccccccccccccccccccccccccccccccccc","selected_reviewers":["codex"],"prepared_at":"2026-09-04T00:00:00Z","artifacts":[{"path":"checkout.tar.gz","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"path":"diff.patch","size_bytes":1,"sha256":"18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4"}]}` + "\n")
@@ -138,7 +88,7 @@ func TestRequestFromExactKeysDerivesIdentities(t *testing.T) {
 }
 
 func TestRequestFromExactKeysMissingManifestIsInfrastructureFailure(t *testing.T) {
-	_, err := RequestFromExactKeys(context.Background(), &memStore{objects: map[string][]byte{}}, PublishRequest{
+	_, err := RequestFromExactKeys(context.Background(), newMemStore(), PublishRequest{
 		RunID:                  "abcdefghijklmnop",
 		Bucket:                 "mar-dev-bucket",
 		ConsolidationAttemptID: "aggregatenorm000",
@@ -150,7 +100,7 @@ func TestRequestFromExactKeysMissingManifestIsInfrastructureFailure(t *testing.T
 }
 
 func TestRequestFromExactKeysRequiresCommittedConsolidationWhenAProviderSucceeded(t *testing.T) {
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	runID := "abcdefghijklmnop"
 	attempt := "codexattempt0001"
 	runBody := []byte(`{"schema_version":"run-manifest.v2","run_id":"abcdefghijklmnop","repository":{"owner":"acme","name":"widget","id":1},"pull_request":3,"base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","merge_base_commit":"cccccccccccccccccccccccccccccccccccccccc","selected_reviewers":["codex"],"prepared_at":"2026-09-04T00:00:00Z","artifacts":[{"path":"checkout.tar.gz","size_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"path":"diff.patch","size_bytes":1,"sha256":"18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4"}]}` + "\n")
@@ -208,7 +158,7 @@ func TestPublicationArtifactFailureRetainsServiceCauseAndIdentity(t *testing.T) 
 	for _, path := range []string{req.ProviderAttempts[0].Attempt.Path, req.ConsolidationAttempt.Path} {
 		t.Run(path, func(t *testing.T) {
 			key := "runs/" + req.RunID + "/" + path
-			cause := artifacts.ServiceFailure(context.Background(), "S3", "GetObject", key, stageServiceError{code: "AccessDenied", status: 403})
+			cause := artifacts.ServiceFailure(context.Background(), "S3", "GetObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"})
 			var logs bytes.Buffer
 			prior := slog.Default()
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
@@ -268,7 +218,7 @@ func TestAuthenticatePublisher(t *testing.T) {
 
 func failedProviderPublish(t *testing.T) *memStore {
 	t.Helper()
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	runID := "abcdefghijklmnop"
 	attempt := "codexattempt0001"
 	runBody := testRunBody()
@@ -281,7 +231,7 @@ func failedProviderPublish(t *testing.T) *memStore {
 
 func consolidationPublish(t *testing.T) (*memStore, publish.Request) {
 	t.Helper()
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	runID := "abcdefghijklmnop"
 	attempt := "codexattempt0001"
 	normID := "aggregatenorm000"
@@ -365,8 +315,7 @@ func testProviderAttempt(runBody []byte, attempt, outcome, classification string
 }
 
 func put(store *memStore, key string, body []byte) {
-	_, sum := artifacts.HashBytes(body)
-	_ = store.PutImmutable(context.Background(), "mar-dev-bucket", key, bytes.NewReader(body), int64(len(body)), sum, "application/json")
+	store.Objects[key] = bytes.Clone(body)
 }
 
 func mustSum(body []byte) string {
@@ -506,6 +455,7 @@ func TestPublicationOutcomeReportsAcceptedReviewAsPublished(t *testing.T) {
 // answering from the in-memory objects or failing with probeErr. reads counts
 // GetExact calls per key.
 type probingStore struct {
+	mu sync.Mutex
 	*memStore
 	probeErr        error
 	prepareProbeErr error
@@ -520,9 +470,7 @@ func (s *probingStore) ExactObjectExists(_ context.Context, _, key string) (bool
 	if s.probeErr != nil && !strings.HasSuffix(key, "/"+artifacts.PrepareResultPath) {
 		return false, s.probeErr
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.objects[key]
+	_, ok := s.Lookup(key)
 	return ok, nil
 }
 
@@ -540,20 +488,6 @@ func (s *probingStore) GetExact(ctx context.Context, bucket, key string, dest io
 	return s.memStore.GetExact(ctx, bucket, key, dest, max)
 }
 
-// notFoundStore answers a read of an absent key with an S3 NoSuchKey and has
-// no probe, like a store whose role may list the bucket.
-type notFoundStore struct{ *memStore }
-
-func (s notFoundStore) GetExact(ctx context.Context, bucket, key string, dest io.Writer, max int64) (int64, string, error) {
-	s.mu.Lock()
-	_, ok := s.objects[key]
-	s.mu.Unlock()
-	if !ok {
-		return 0, "", stageServiceError{code: "NoSuchKey", status: 404}
-	}
-	return s.memStore.GetExact(ctx, bucket, key, dest, max)
-}
-
 func publishRequestFor(normID string) PublishRequest {
 	return PublishRequest{RunID: "abcdefghijklmnop", Bucket: "mar-dev-bucket", ConsolidationAttemptID: normID,
 		Providers: []ProviderWork{{Provider: reviewer.Codex, ProviderAttemptID: "codexattempt0001"}}}
@@ -564,7 +498,7 @@ func publishRequestFor(normID string) PublishRequest {
 func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 	normKey := "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz"
 	providerKey := "runs/abcdefghijklmnop/review/codex/codex/codexattempt0001/result.json.gz"
-	denied := artifacts.ServiceFailure(context.Background(), "S3", "ListObjectsV2", normKey, stageServiceError{code: "AccessDenied", status: 403})
+	denied := artifacts.ServiceFailure(context.Background(), "S3", "ListObjectsV2", normKey, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"})
 	for _, tc := range []struct {
 		name, remove, message string
 		probeErr              error
@@ -578,11 +512,11 @@ func TestCompletionManifestAbsenceIsNotCommitted(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mem, _ := consolidationPublish(t)
-			delete(mem.objects, tc.remove)
+			delete(mem.Objects, tc.remove)
 			probing := &probingStore{memStore: mem, probeErr: tc.probeErr}
 			var store artifacts.Store = probing
 			if tc.noProbe {
-				store = notFoundStore{mem}
+				store = &mem.Store
 			}
 			var logs bytes.Buffer
 			prior := slog.Default()
@@ -678,7 +612,7 @@ func TestPublishPreRunFailuresNamePhase(t *testing.T) {
 		{name: "uncommitted normalization", raw: valid, phase: "resolve_finalization_artifacts", message: "Consolidate did not save its result",
 			store: func(t *testing.T) artifacts.Store {
 				mem, _ := consolidationPublish(t)
-				delete(mem.objects, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz")
+				delete(mem.Objects, "runs/abcdefghijklmnop/consolidate/aggregatenorm000/result.json.gz")
 				return &probingStore{memStore: mem}
 			}},
 		{name: "database secret missing", raw: valid, phase: "database_credentials", message: "database secret is not configured",
@@ -733,7 +667,7 @@ func uniqueFailedProviderRun(t *testing.T) (*memStore, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	runBody := bytes.ReplaceAll(testRunBody(), []byte("abcdefghijklmnop"), []byte(runID))
 	provider := testProviderAttempt(runBody, "codexattempt0001", "failed", string(reviewer.NativeFailed), nil)
 	provider.RunID = runID
@@ -798,10 +732,7 @@ type publishResultStore struct {
 func (s *publishResultStore) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, contentType string) error {
 	s.writes = append(s.writes, key)
 	if s.refuse {
-		return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, stageServiceError{code: "AccessDenied", status: 403})
-	}
-	if exists, _ := s.ExactObjectExists(ctx, bucket, key); exists {
-		return artifacts.ErrAlreadyExists
+		return artifacts.ServiceFailure(ctx, "S3", "PutObject", key, testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-456"})
 	}
 	return s.memStore.PutImmutable(ctx, bucket, key, body, size, sum, contentType)
 }
@@ -920,7 +851,7 @@ esac
 			if store.prepareReads != 2 || store.consolidateReads != 2 {
 				t.Fatalf("Prepare reads=%d Consolidate reads=%d", store.prepareReads, store.consolidateReads)
 			}
-			first := slices.Clone(mem.objects[key])
+			first := slices.Clone(mem.Objects[key])
 			if loseResult {
 				lost := onlyRecord(t, decodeLogRecords(t, logs.Bytes()), "publish_result_storage_failed")
 				if lost["key"] != key || lost["run_id"] != runID || lost["outcome"] != "published" || lost["fixture"] != false ||
@@ -945,7 +876,7 @@ esac
 			}
 			if err != nil || out.Status != StatusRecorded || out.Publication != "published" || out.DiagnosticsIncomplete ||
 				!slices.Equal(store.writes, []string{key}) || store.resultReads != wantReads ||
-				(!loseResult && !bytes.Equal(first, mem.objects[key])) {
+				(!loseResult && !bytes.Equal(first, mem.Objects[key])) {
 				t.Fatalf("retry outcome=%+v writes=%v reads=%d err=%v", out, store.writes, store.resultReads, err)
 			}
 			logbudgettest.Check(t, logbudget.PublishStage, logs.Bytes())
@@ -1235,13 +1166,6 @@ func TestPublishRecordsPublishedFixtureReview(t *testing.T) {
 	if lost["fixture"] != true || lost["github_review_id"] != nil || lost["fixture_review_id"] != fmt.Sprint(result.GitHubReviewID) {
 		t.Fatalf("fixture result loss record=%v", lost)
 	}
-}
-
-func (m *memStore) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.objects[key]
-	return ok, nil
 }
 
 // A Publish task whose review may no longer write (its registration was

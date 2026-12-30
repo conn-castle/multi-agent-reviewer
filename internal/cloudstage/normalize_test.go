@@ -84,7 +84,7 @@ func fixtureRunWithID(t *testing.T, runID string, providers ...string) (*memStor
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	if err := stage.UploadRun(t.Context(), store, "mar-dev-bucket", result, work); err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func normalizeRequest(p ProviderWork) NormalizeRequest {
 
 func normalizationManifest(t *testing.T, store *memStore, key string) (manifests.NormalizationAttempt, bool) {
 	t.Helper()
-	raw, ok := store.objects["runs/"+fixtureRunID+"/"+manifests.NormalizeResultPath(key, fixtureNorm)]
+	raw, ok := store.Objects["runs/"+fixtureRunID+"/"+manifests.NormalizeResultPath(key, fixtureNorm)]
 	if !ok {
 		return manifests.NormalizationAttempt{Agent: "codex"}, false
 	}
@@ -132,7 +132,7 @@ func consolidationManifest(t *testing.T, store *memStore) manifests.Consolidatio
 
 func storedConsolidate(t *testing.T, store *memStore) manifests.ConsolidateResult {
 	t.Helper()
-	m, err := testevidence.ReadGzip[manifests.ConsolidateResult](store.objects["runs/"+fixtureRunID+"/"+manifests.ConsolidateResultPath(fixtureNorm)])
+	m, err := testevidence.ReadGzip[manifests.ConsolidateResult](store.Objects["runs/"+fixtureRunID+"/"+manifests.ConsolidateResultPath(fixtureNorm)])
 	if err != nil {
 		t.Fatalf("normalization manifest is invalid: %v", err)
 	}
@@ -308,10 +308,10 @@ func TestConsolidateFailsWhenSuccessfulNativeLacksNormalization(t *testing.T) {
 func TestNormalizeCommitsFailedManifestForUnverifiableSource(t *testing.T) {
 	for name, corrupt := range map[string]func(*memStore, ProviderWork){
 		"corrupt embedded native source": func(store *memStore, p ProviderWork) {
-			store.objects["runs/"+fixtureRunID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)] = []byte("replaced native review\n")
+			store.Objects["runs/"+fixtureRunID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)] = []byte("replaced native review\n")
 		},
 		"missing provider completion": func(store *memStore, p ProviderWork) {
-			delete(store.objects, "runs/"+fixtureRunID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID))
+			delete(store.Objects, "runs/"+fixtureRunID+"/"+manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/taskproof"
 )
 
@@ -292,7 +293,7 @@ func TestEarlyCompletionRecoveryUsesRetainedStoppedDespiteLiveMissing(t *testing
 			tasks.describe = func(*ecs.DescribeTasksInput) (*ecs.DescribeTasksOutput, error) {
 				return &ecs.DescribeTasksOutput{Failures: []et.Failure{{Arn: aws.String(retainedTask), Reason: aws.String("MISSING")}}}, nil
 			}
-			store := &memory{objects: map[string][]byte{}}
+			store := artifactstest.NewProbedStore()
 			switch kind {
 			case "full report", "full report without code", "full report with unknown code", "invalid full report", "active inventory":
 				report := taskproof.StopReport{SchemaVersion: taskproof.StopReportSchema, Cluster: "cluster", Task: retainedTask, Group: originalARN,
@@ -316,7 +317,7 @@ func TestEarlyCompletionRecoveryUsesRetainedStoppedDespiteLiveMissing(t *testing
 				if err != nil {
 					t.Fatal(err)
 				}
-				store.objects[taskproof.ReportKey(retainedTask)] = body
+				store.Objects[taskproof.ReportKey(retainedTask)] = body
 			case "pending recorder with live stop":
 				tasks.describe = func(*ecs.DescribeTasksInput) (*ecs.DescribeTasksOutput, error) {
 					return &ecs.DescribeTasksOutput{Tasks: []et.Task{{TaskArn: aws.String(retainedTask), LastStatus: aws.String("STOPPED")}}}, nil
@@ -383,7 +384,7 @@ func TestStoppedRefusesFullReportServiceFailure(t *testing.T) {
 				return &ecs.DescribeTasksOutput{Failures: []et.Failure{{Arn: aws.String(retainedTask), Reason: aws.String("MISSING")}}}, nil
 			}
 			store := &stopProofServiceFailure{
-				memory: &memory{objects: map[string][]byte{}},
+				memory: artifactstest.NewProbedStore(),
 				err:    &smithy.GenericAPIError{Code: "SlowDown"}, failRead: tc.failRead,
 			}
 			err := Stopped(t.Context(), ex, tasks, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: "mar-dev-bucket"})
@@ -418,7 +419,7 @@ func (noECSTasks) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...fun
 }
 
 func TestStoppedAllowNoECSRequiresExplicitOptIn(t *testing.T) {
-	store := &memory{objects: map[string][]byte{}}
+	store := artifactstest.NewProbedStore()
 	if err := Stopped(t.Context(), noECSExecutions{}, noECSTasks{}, "cluster", originalARN, runID, StopEvidence{Store: store, Bucket: bucket}); err == nil {
 		t.Fatal("Stopped succeeded with zero ECS tasks when AllowNoECS=false")
 	}

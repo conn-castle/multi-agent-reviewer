@@ -66,7 +66,7 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 			case "claim_oversized":
 				raw = []byte(strings.Repeat("x", 1025))
 			}
-			store.objects[key] = raw
+			store.Objects[key] = raw
 			// Callback transport failure may redeliver, but must never replay
 			// a report or overwrite the original immutable evidence.
 			cb.sendError = errors.New("temporary callback failure")
@@ -77,7 +77,7 @@ func TestInvalidImmutableEvidenceFailsCallbackWithoutHoldingGroup(t *testing.T) 
 			if err := w.Handle(context.Background(), message(e)); err != nil {
 				t.Fatalf("permanent evidence failure held group: %v", err)
 			}
-			if cb.kind != "ReportFailed.invalid_evidence" || *calls != 0 || len(store.objects) != 1 || string(store.objects[key]) != string(raw) {
+			if cb.kind != "ReportFailed.invalid_evidence" || *calls != 0 || len(store.Objects) != 1 || string(store.Objects[key]) != string(raw) {
 				t.Fatalf("evidence overwritten or effects repeated: kind=%s calls=%d", cb.kind, *calls)
 			}
 			diagnostics := 0
@@ -152,7 +152,7 @@ func TestExistingClaimPreservesDeadlineFailureClassification(t *testing.T) {
 		e.Deadline = tc.deadline
 		claim, _ := json.Marshal(map[string]any{"version": Version, "MessageID": messageID, "Digest": payloadDigest(e)})
 		key := strings.TrimSuffix(ReceiptKey(queueARN, messageID, ""), "result.json") + "claim.json"
-		store.objects[key] = claim
+		store.Objects[key] = claim
 		if err := w.Handle(context.Background(), message(e)); err != nil || cb.kind != tc.want || *calls != 0 {
 			t.Fatalf("deadline classification lost: err=%v kind=%s reports=%d", err, cb.kind, *calls)
 		}

@@ -147,7 +147,7 @@ func TestPublishRejectsWarningsNotLinkedToVerifiedFindings(t *testing.T) {
 			fx.warnings.Warnings = []manifests.FidelityWarningRecord{valid(fx)}
 			fx.putManifests()
 			path := manifests.ConsolidateResultPath(fx.normID)
-			result, err := testevidence.ReadGzip[manifests.ConsolidateResult](fx.store.objects[fx.key(path)])
+			result, err := testevidence.ReadGzip[manifests.ConsolidateResult](fx.store.Objects[fx.key(path)])
 			if err != nil {
 				t.Fatalf("valid Consolidate fixture: %v", err)
 			}
@@ -174,7 +174,7 @@ func TestPublishRejectsTamperedNormalizeMembers(t *testing.T) {
 		t.Run(tc.member, func(t *testing.T) {
 			fx := newFixture(t)
 			link := fx.norm.Input.Providers[0].Normalization
-			result, err := testevidence.ReadGzip[manifests.NormalizeResult](fx.store.objects[fx.key(link.Path)])
+			result, err := testevidence.ReadGzip[manifests.NormalizeResult](fx.store.Objects[fx.key(link.Path)])
 			if err != nil {
 				t.Fatalf("valid Normalize fixture: %v", err)
 			}
@@ -234,10 +234,10 @@ func TestPublishRejectsMismatchedNormalizationLinkage(t *testing.T) {
 
 		link := fx.norm.Input.Providers[0].Normalization
 		otherPath := link.Path
-		raw := fx.store.objects[fx.key(otherPath)]
+		raw := fx.store.Objects[fx.key(otherPath)]
 		expectedPath := manifests.NormalizeResultPath(fx.provider.ReviewerKey(), fx.normID)
 		fx.putBytes(expectedPath, raw)
-		delete(fx.store.objects, fx.key(otherPath))
+		delete(fx.store.Objects, fx.key(otherPath))
 		// The linked size and digest still match the bytes at the expected key.
 		link.Path = expectedPath
 		fx.putConsolidation()
@@ -321,9 +321,9 @@ func TestPublishVerifiesEveryMandatoryNormalizationArtifact(t *testing.T) {
 			fx := newFixture(t)
 			key := fx.key(manifests.NormalizeResultPath(reviewer.Codex, fx.normID))
 			if tc.body == nil {
-				delete(fx.store.objects, key)
+				delete(fx.store.Objects, key)
 			} else {
-				fx.store.objects[key] = tc.body
+				fx.store.Objects[key] = tc.body
 			}
 			requireRejected(t, fx, "normalization manifest could not be verified")
 		})

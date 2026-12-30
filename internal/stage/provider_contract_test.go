@@ -448,7 +448,7 @@ func TestLoadReviewResultRejectsCorruptionAndOversize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.objects[next] = []byte("not gzip")
+	store.Objects[next] = []byte("not gzip")
 	if _, err := load(); !errors.Is(err, ErrInvalidProviderCommit) {
 		t.Fatalf("corrupt read: %v", err)
 	}
@@ -463,11 +463,11 @@ func TestLoadReviewResultRejectsCorruptionAndOversize(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store.objects[next] = zipped.Bytes()
+	store.Objects[next] = zipped.Bytes()
 	if _, err := load(); err == nil || !strings.Contains(err.Error(), "expanded object exceeds size limit") {
 		t.Fatalf("oversize read: %v", err)
 	}
-	delete(store.objects, next)
+	delete(store.Objects, next)
 	if _, err := load(); !errors.Is(err, ErrMissing) {
 		t.Fatalf("missing read: %v", err)
 	}
@@ -499,7 +499,7 @@ func TestLoadProviderManifestStopsBeforePayloadAndHashesTheObject(t *testing.T) 
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store.objects[key] = obj.Bytes()
+	store.Objects[key] = obj.Bytes()
 	size, sum := artifacts.HashBytes(obj.Bytes())
 	summary, err := LoadProviderManifest(t.Context(), store, commit.Bucket, commit.Manifest.RunID, id)
 	if err != nil || summary.Manifest.Outcome != "success" || summary.ManifestPath != path ||
@@ -540,7 +540,7 @@ func TestReviewCommitsNativeOutputWhenDiagnosticsAreInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := manifests.DecodeReviewResult(store.objects[key])
+	result, err := manifests.DecodeReviewResult(store.Objects[key])
 	if err != nil || !bytes.Equal(result.NativeOutput, native) || result.Measurements.TaskUnavailable != "review_measurements_invalid" ||
 		result.Capture == nil || result.Capture.Metadata.Complete || result.Capture.Metadata.Gap != "review capture validation failed" {
 		t.Fatalf("invalid diagnostic fallback: %+v, err=%v", result, err)
@@ -747,7 +747,7 @@ func TestSealedReviewResultStreamsInOfflineDiagnostics(t *testing.T) {
 	id := seedRun(t, store, nativeFixture{provider: reviewer.Codex})[0]
 	path := manifests.ReviewResultPath(id.Provider, id.Provider, id.AttemptID)
 	key := store.key(path)
-	review, err := manifests.DecodeReviewResult(store.objects[key])
+	review, err := manifests.DecodeReviewResult(store.Objects[key])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,12 +773,12 @@ func TestSealedReviewResultStreamsInOfflineDiagnostics(t *testing.T) {
 		t.Fatalf("expected the fixture process to fail: %v", err)
 	}
 	review.Capture = &capture
-	store.objects[key], err = manifests.EncodeReviewResult(review)
+	store.Objects[key], err = manifests.EncodeReviewResult(review)
 	if err != nil {
 		t.Fatal(err)
 	}
 	download := t.TempDir()
-	for name, body := range store.objects {
+	for name, body := range store.Objects {
 		file := filepath.Join(download, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 			t.Fatal(err)

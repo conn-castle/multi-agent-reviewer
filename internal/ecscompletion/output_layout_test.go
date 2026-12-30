@@ -24,7 +24,7 @@ func TestBrokerRejectsCorruptReviewBeforeCallback(t *testing.T) {
 		t.Run(defect, func(t *testing.T) {
 			broker, request, api, store, _ := brokerFixture(t)
 			key := "runs/" + run + "/" + manifests.ReviewResultPath("codex", "codex", attempt)
-			result, err := manifests.DecodeReviewResult(store.objects[key])
+			result, err := manifests.DecodeReviewResult(store.Objects[key])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -36,7 +36,7 @@ func TestBrokerRejectsCorruptReviewBeforeCallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store.objects[key] = raw
+			store.Objects[key] = raw
 			switch defect {
 			case "gzip trailer":
 				raw[len(raw)-8] ^= 0xff
@@ -67,7 +67,7 @@ func TestBrokerRejectsCorruptReviewBeforeCallback(t *testing.T) {
 				if err := writer.Close(); err != nil {
 					t.Fatal(err)
 				}
-				store.objects[key] = modified.Bytes()
+				store.Objects[key] = modified.Bytes()
 
 			}
 			ctx := t.Context()
@@ -119,8 +119,8 @@ func TestBrokerRejectsCorruptFindingsBeforeCallback(t *testing.T) {
 					run.Artifacts[i].SizeBytes, run.Artifacts[i].SHA256 = artifacts.HashBytes(diff)
 				}
 			}
-			store.objects[runKey+artifacts.PrepareResultPath] = testevidence.Preparation(t, mustFindingsJSON(t, run), diff)
-			delete(store.objects, runKey+manifests.ReviewResultPath(provider.Provider, provider.ReviewerKey(), provider.ProviderAttemptID))
+			store.Objects[runKey+artifacts.PrepareResultPath] = testevidence.Preparation(t, mustFindingsJSON(t, run), diff)
+			delete(store.Objects, runKey+manifests.ReviewResultPath(provider.Provider, provider.ReviewerKey(), provider.ProviderAttemptID))
 			host := cloudstage.Host{Store: store, Schemas: func() (findings.OperationSchemas, error) {
 				return findings.LoadOperationSchemas(filepath.Join("..", "..", "schemas"))
 			}}
@@ -163,7 +163,7 @@ func TestBrokerRejectsCorruptFindingsBeforeCallback(t *testing.T) {
 
 			// Change an embedded member without changing its manifest pin.
 			// Recompute the callback digest for the corrupted object.
-			original := store.objects[runKey+path]
+			original := store.Objects[runKey+path]
 			var encodedResult bytes.Buffer
 			z := gzip.NewWriter(&encodedResult)
 			if mode == "extract" {
@@ -189,7 +189,7 @@ func TestBrokerRejectsCorruptFindingsBeforeCallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			raw := encodedResult.Bytes()
-			store.objects[runKey+path] = raw
+			store.Objects[runKey+path] = raw
 			if mode == "extract" {
 				if _, err := manifests.ReadNormalizeManifest(bytes.NewReader(raw)); err != nil {
 					t.Fatal(err)
@@ -198,7 +198,7 @@ func TestBrokerRejectsCorruptFindingsBeforeCallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			ref := func(path string) manifests.ObjectIdentity {
-				size, sum := artifacts.HashBytes(store.objects[runKey+path])
+				size, sum := artifacts.HashBytes(store.Objects[runKey+path])
 				return manifests.ObjectIdentity{Path: path, SizeBytes: size, SHA256: sum}
 			}
 			request.ResultSHA256, _ = cloudstage.CompletionResultDigest([]manifests.ObjectIdentity{

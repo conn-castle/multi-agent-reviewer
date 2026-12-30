@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -15,17 +14,17 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 // fakeS3 is the SDK surface beneath the production artifacts.S3 store, so these
 // tests exercise the store's own error shaping, not a test double of it.
 type fakeS3 struct {
-	objects map[string][]byte
+	objects testevidence.S3Objects
 	putErr  map[string]error
 	// putRace commits these bytes as a concurrent writer would, then answers
 	// the conditional write with PreconditionFailed.
@@ -51,15 +50,10 @@ func (f *fakeS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*
 	if raced, ok := f.putRace[key]; ok {
 		f.objects[key] = raced
 	}
-	if _, exists := f.objects[key]; exists {
-		return nil, testAPIError{code: "PreconditionFailed", status: 412}
+	if aws.ToString(in.IfNoneMatch) != "*" {
+		return nil, fmt.Errorf("expected conditional write for %s", key)
 	}
-	body, err := io.ReadAll(in.Body)
-	if err != nil {
-		return nil, err
-	}
-	f.objects[key] = body
-	return &s3.PutObjectOutput{}, nil
+	return f.objects.PutObject(in)
 }
 
 func (f *fakeS3) GetObject(ctx context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
@@ -71,26 +65,11 @@ func (f *fakeS3) GetObject(ctx context.Context, in *s3.GetObjectInput, _ ...func
 	if err := f.getErr[key]; err != nil {
 		return nil, err
 	}
-	body, ok := f.objects[key]
-	if !ok {
-		return nil, testAPIError{code: "NoSuchKey", status: 404}
-	}
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(body)), ContentLength: aws.Int64(int64(len(body)))}, nil
+	return f.objects.GetObject(in)
 }
 
 func (f *fakeS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
-	var keys []string
-	for key := range f.objects {
-		if strings.HasPrefix(key, aws.ToString(in.Prefix)) {
-			keys = append(keys, key)
-		}
-	}
-	sort.Strings(keys)
-	out := &s3.ListObjectsV2Output{}
-	if len(keys) > 0 {
-		out.Contents = []s3types.Object{{Key: aws.String(keys[0])}}
-	}
-	return out, nil
+	return f.objects.ListObjectsV2(in)
 }
 
 // stallingStore returns the bare context error from GetExact, the shape of a
@@ -137,7 +116,7 @@ func TestHandleRawRecordsWorkCutOffByTheHandlerDeadline(t *testing.T) {
 		service map[string]any
 	}{
 		{name: "production store read hangs", store: func(m *memoryStore, e Event) (artifacts.Store, func() string) {
-			client := newFakeS3(m.objects)
+			client := newFakeS3(m.Objects)
 			client.stall = "runs/" + e.RunID + "/" + artifacts.PrepareResultPath
 			return &artifacts.S3{Client: client}, func() string { return diagnosticIn(t, client.objects) }
 		}, service: map[string]any{"aws_service": "S3", "aws_operation": "GetObject", "transport": "timeout"}},
@@ -212,7 +191,7 @@ func TestHandleRawClassifiesUnsettledManifestRaces(t *testing.T) {
 		{name: "winner readback fails", phase: "provider_manifest_persistence", code: "conflict_verification_failed", serviceCode: "ServiceUnavailable", transient: true,
 			setup: func(c *fakeS3, key string) {
 				c.putRace[key] = []byte("{}")
-				c.getErr[key] = testAPIError{code: "ServiceUnavailable", status: 503}
+				c.getErr[key] = testevidence.APIError{Code: "ServiceUnavailable", Status: 503, RequestID: "request-123"}
 			}},
 		{name: "winner content differs", phase: "provider_manifest_validation", code: "conflicting_existing_manifest",
 			setup: func(c *fakeS3, key string) { c.putRace[key] = []byte("{}") }},
@@ -220,7 +199,7 @@ func TestHandleRawClassifiesUnsettledManifestRaces(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			memory, event := fixture(t)
 			event.LaunchAttempt = maxLaunchTry
-			client := newFakeS3(memory.objects)
+			client := newFakeS3(memory.Objects)
 			key, _ := artifacts.RunKey(event.RunID, manifests.ReviewResultPath(event.Provider, manifests.ReviewerKey(event.Provider, event.ReviewerID), event.ProviderAttemptID))
 			tc.setup(client, key)
 			r := Reconciler{Store: &artifacts.S3{Client: client}, ECR: fakeECR{notFound: true}}
@@ -250,8 +229,8 @@ func TestHandleRawFailuresRemainErrors(t *testing.T) {
 		name string
 		err  error
 	}{
-		{name: "transient", err: testAPIError{code: "SlowDown", status: 503}},
-		{name: "deterministic", err: testAPIError{code: "AccessDenied", status: 403}},
+		{name: "transient", err: testevidence.APIError{Code: "SlowDown", Status: 503, RequestID: "request-123"}},
+		{name: "deterministic", err: testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, event := fixture(t)
@@ -272,12 +251,12 @@ func TestServiceFailuresRemainErrors(t *testing.T) {
 		name string
 		err  error
 	}{
-		{name: "transient", err: testAPIError{code: "SlowDown", status: 503}},
-		{name: "denial", err: testAPIError{code: "AccessDenied", status: 403}},
+		{name: "transient", err: testevidence.APIError{Code: "SlowDown", Status: 503, RequestID: "request-123"}},
+		{name: "denial", err: testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			memory, event := fixture(t)
-			client := newFakeS3(memory.objects)
+			client := newFakeS3(memory.Objects)
 			key := "runs/" + event.RunID + "/" + artifacts.PrepareResultPath
 			client.getErr[key] = tc.err
 			logs := captureReconcileLogs(t)
@@ -328,7 +307,7 @@ func TestHandleRawClassifiesLaunchEvidenceRaces(t *testing.T) {
 	}
 	evidenceKey, _ := artifacts.RunKey(seedEvent.RunID, "review/antigravity/antigravity/"+seedEvent.ProviderAttemptID+"/evidence/launch/0.json")
 	var evidence map[string]any
-	if err := json.Unmarshal(seed.objects[evidenceKey], &evidence); err != nil {
+	if err := json.Unmarshal(seed.Objects[evidenceKey], &evidence); err != nil {
 		t.Fatal(err)
 	}
 	evidence["execution_arn"] = "arn:aws:states:us-east-1:123456789012:execution:review:other"
@@ -339,7 +318,7 @@ func TestHandleRawClassifiesLaunchEvidenceRaces(t *testing.T) {
 	}{
 		{name: "winner unreadable", code: "conflict_verification_failed", detail: "launch evidence conflict could not be verified", setup: func(c *fakeS3) {
 			c.putRace[evidenceKey] = conflicting
-			c.getErr[evidenceKey] = testAPIError{code: "AccessDenied", status: 403}
+			c.getErr[evidenceKey] = testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"}
 		}},
 		{name: "winner for another execution", code: "conflicting_existing_evidence", detail: "existing launch evidence conflicts with the terminal task", setup: func(c *fakeS3) {
 			c.putRace[evidenceKey] = conflicting
@@ -347,7 +326,7 @@ func TestHandleRawClassifiesLaunchEvidenceRaces(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			memory, event := fixture(t)
-			client := newFakeS3(memory.objects)
+			client := newFakeS3(memory.Objects)
 			tc.setup(client)
 			logs := captureReconcileLogs(t)
 			_, err := invokeLambda(context.Background(), Reconciler{Store: &artifacts.S3{Client: client}, ECR: fakeECR{}}, event)
@@ -366,7 +345,7 @@ func TestHandleRawClassifiesLaunchEvidenceRaces(t *testing.T) {
 func TestHandleRawRejectsOversizedRequest(t *testing.T) {
 	logs := captureReconcileLogs(t)
 	raw := json.RawMessage(`{"run_id":"` + strings.Repeat("a", artifacts.MaxManifestBytes) + `"}`)
-	_, err := (Reconciler{Store: &memoryStore{objects: map[string][]byte{}, getErr: map[string]error{}}, ECR: fakeECR{}}).HandleRaw(context.Background(), raw)
+	_, err := (Reconciler{Store: &memoryStore{}, ECR: fakeECR{}}).HandleRaw(context.Background(), raw)
 	if err == nil || err.Error() != "launch reconciliation request exceeds the size limit" {
 		t.Fatalf("oversized request: %v", err)
 	}
@@ -376,9 +355,9 @@ func TestHandleRawRejectsOversizedRequest(t *testing.T) {
 // A service_failure logged by the store joins the reconciliation it served.
 func TestServiceFailureRecordsCarryReconciliationCorrelation(t *testing.T) {
 	memory, event := fixture(t)
-	client := newFakeS3(memory.objects)
+	client := newFakeS3(memory.Objects)
 	evidenceKey, _ := artifacts.RunKey(event.RunID, "review/antigravity/antigravity/"+event.ProviderAttemptID+"/evidence/launch/0.json")
-	client.putErr[evidenceKey] = testAPIError{code: "AccessDenied", status: 403}
+	client.putErr[evidenceKey] = testevidence.APIError{Code: "AccessDenied", Status: 403, RequestID: "request-123"}
 	logs := captureReconcileLogs(t)
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "lambda-request-7"})
 	if _, err := invokeLambda(ctx, Reconciler{Store: &artifacts.S3{Client: client}, ECR: fakeECR{}}, event); err == nil {

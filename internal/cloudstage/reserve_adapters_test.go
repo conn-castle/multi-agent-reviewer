@@ -49,9 +49,9 @@ func recordedReviews(t *testing.T, provider string) func(bound func(context.Cont
 	return func(bound func(context.Context) context.Context, runner reviewer.Runner, fake bool) (adapterReview, map[string]any, string) {
 		t.Helper()
 		var r adapterReview
-		store := &memStore{objects: map[string][]byte{}}
-		for key, body := range base.objects {
-			store.objects[key] = body
+		store := newMemStore()
+		for key, body := range base.Objects {
+			store.Objects[key] = body
 		}
 		useTaskWorkRoot(t)
 		restoreWritable(t, taskWorkRoot)

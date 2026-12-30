@@ -191,9 +191,8 @@ func TestSignedResumeRecoversOnceThroughPublication(t *testing.T) {
 			return stage.LoadProviderManifest(ctx, f.s, bucket, run, id)
 		},
 		Read: func(ctx context.Context, key string) ([]byte, error) {
-			f.s.mu.Lock()
-			defer f.s.mu.Unlock()
-			return f.s.objects[key], nil
+			body, _ := f.s.Lookup(key)
+			return body, nil
 		},
 		Published: f.controller.Published, Recovery: f.pr.Recovery, OfferResume: f.controller.Offer,
 		RecordRecoveryCheck: func(_ context.Context, run string, generation, check int64) error {
@@ -326,9 +325,8 @@ func TestTerminalReportDefeatsGitHubListLagWhenOfferingResume(t *testing.T) {
 			return stage.LoadProviderManifest(ctx, f.s, bucket, run, id)
 		},
 		Read: func(ctx context.Context, key string) ([]byte, error) {
-			f.s.mu.Lock()
-			defer f.s.mu.Unlock()
-			return f.s.objects[key], nil
+			body, _ := f.s.Lookup(key)
+			return body, nil
 		},
 		Published:   f.controller.Published,
 		Recovery:    f.pr.Recovery,

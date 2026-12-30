@@ -18,7 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/smithy-go"
-	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -37,43 +37,22 @@ const queueARN = "arn:aws:sqs:us-east-1:123456789012:MultiAgentReviewer-ReviewSt
 const messageID = "059f36b4-87a3-44ab-83d2-661975830a7d"
 
 type memory struct {
-	objects                                map[string][]byte
+	artifactstest.Store
 	ambiguousClaim, crashReceipt, denyRead bool
 	readErr                                error
 }
 
-func (m *memory) HeadBucket(context.Context, string) error { return nil }
-func (m *memory) PutImmutable(_ context.Context, _, key string, in io.Reader, _ int64, _, _ string) error {
-	if m.crashReceipt && strings.HasSuffix(key, "result.json") {
+func (s *memory) PutImmutable(ctx context.Context, bucket, key string, body io.Reader, size int64, sum, kind string) error {
+	if s.crashReceipt && strings.HasSuffix(key, "result.json") {
 		return errors.New("write unavailable")
 	}
-	if _, ok := m.objects[key]; ok {
-		return artifacts.ErrAlreadyExists
+	if err := s.Store.PutImmutable(ctx, bucket, key, body, size, sum, kind); err != nil {
+		return err
 	}
-	raw, _ := io.ReadAll(in)
-	m.objects[key] = raw
-	if m.ambiguousClaim && strings.HasSuffix(key, "claim.json") {
+	if s.ambiguousClaim && strings.HasSuffix(key, "claim.json") {
 		return errors.New("ambiguous put")
 	}
 	return nil
-}
-func (m *memory) GetVerified(_ context.Context, _, key string, out io.Writer, size int64, sum string) error {
-	raw := m.objects[key]
-	n, hash := artifacts.HashBytes(raw)
-	if n != size || hash != sum {
-		return artifacts.ErrIntegrity
-	}
-	_, err := out.Write(raw)
-	return err
-}
-func (m *memory) GetExact(_ context.Context, _, key string, out io.Writer, bound int64) (int64, string, error) {
-	raw := m.objects[key]
-	if int64(len(raw)) > bound {
-		return 0, "", artifacts.ErrSizeLimit
-	}
-	_, err := out.Write(raw)
-	n, sum := artifacts.HashBytes(raw)
-	return n, sum, err
 }
 func (m *memory) ExactObjectExists(_ context.Context, _, key string) (bool, error) {
 	if m.denyRead {
@@ -82,7 +61,7 @@ func (m *memory) ExactObjectExists(_ context.Context, _, key string) (bool, erro
 	if m.readErr != nil {
 		return false, m.readErr
 	}
-	_, ok := m.objects[key]
+	_, ok := m.Lookup(key)
 	return ok, nil
 }
 
@@ -117,7 +96,7 @@ func message(e Envelope) json.RawMessage {
 	return raw
 }
 func setup() (Worker, *memory, *callbacks, *int) {
-	store := &memory{objects: map[string][]byte{}}
+	store := &memory{Store: artifactstest.Store{Objects: map[string][]byte{}}}
 	cb := &callbacks{store: store}
 	calls := new(int)
 	w := Worker{Store: store, Bucket: "test-artifacts", QueueARN: queueARN, Callbacks: cb, Report: func(ctx context.Context, e reviewstatus.Event) (reviewstatus.Result, error) {
@@ -153,8 +132,8 @@ func TestFinishedDeliveryReplaysOnlyCallbackAfterLostAcknowledgment(t *testing.T
 	if err := deliver(t, w, raw); err == nil {
 		t.Fatal("unconfirmed callback acknowledged")
 	}
-	if *calls != 1 || len(store.objects) != 2 {
-		t.Fatalf("calls=%d evidence=%d", *calls, len(store.objects))
+	if *calls != 1 || len(store.Objects) != 2 {
+		t.Fatalf("calls=%d evidence=%d", *calls, len(store.Objects))
 	}
 	first := bytes.Clone(logs.Bytes())
 	logs.Reset()
@@ -165,7 +144,7 @@ func TestFinishedDeliveryReplaysOnlyCallbackAfterLostAcknowledgment(t *testing.T
 	if *calls != 1 || cb.success != 2 || strings.Contains(cb.output, "Payload") {
 		t.Fatalf("replayed report or wrapped Result: %d %s", *calls, cb.output)
 	}
-	for _, raw := range store.objects {
+	for _, raw := range store.Objects {
 		if bytes.Contains(raw, []byte(e.TaskToken)) {
 			t.Fatal("token retained")
 		}
@@ -178,8 +157,8 @@ func TestFinishedDeliveryReplaysOnlyCallbackAfterLostAcknowledgment(t *testing.T
 func TestStatusQueueDeliveryLogBudget(t *testing.T) {
 	logs := captureQueueLogs(t)
 	w, store, cb, calls := setup()
-	if err := deliver(t, w, message(envelope())); err != nil || *calls != 1 || cb.success != 1 || len(store.objects) != 2 {
-		t.Fatalf("queue delivery: reports=%d callbacks=%d receipts=%d error=%v", *calls, cb.success, len(store.objects), err)
+	if err := deliver(t, w, message(envelope())); err != nil || *calls != 1 || cb.success != 1 || len(store.Objects) != 2 {
+		t.Fatalf("queue delivery: reports=%d callbacks=%d receipts=%d error=%v", *calls, cb.success, len(store.Objects), err)
 	}
 	logbudgettest.Check(t, logbudget.Queue, logs.Bytes())
 }
@@ -288,7 +267,7 @@ func TestExpiredCallbackNeverStartsOrClaims(t *testing.T) {
 		if err := w.Handle(context.Background(), message(envelope())); err != nil {
 			t.Fatal(err)
 		}
-		if *calls != 0 || len(store.objects) != 0 {
+		if *calls != 0 || len(store.Objects) != 0 {
 			t.Fatal("expired token caused writes")
 		}
 	}
@@ -315,7 +294,7 @@ func TestPoisonAndDirectEventsAreAcknowledgedWithoutEffects(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if *calls != 0 || len(store.objects) != 0 {
+	if *calls != 0 || len(store.Objects) != 0 {
 		t.Fatal("poison caused report")
 	}
 }
@@ -337,8 +316,8 @@ func TestPublicationProbeCannotEnterReportingQueue(t *testing.T) {
 			if kind == "workflow" {
 				wantFailure = 1 // Reject the waiting token through the normal poison callback.
 			}
-			if *calls != 0 || cb.success != 0 || cb.failure != wantFailure || len(store.objects) != 0 {
-				t.Fatalf("%s probe reached report or callback: calls=%d callbacks=%d/%d evidence=%d", kind, *calls, cb.success, cb.failure, len(store.objects))
+			if *calls != 0 || cb.success != 0 || cb.failure != wantFailure || len(store.Objects) != 0 {
+				t.Fatalf("%s probe reached report or callback: calls=%d callbacks=%d/%d evidence=%d", kind, *calls, cb.success, cb.failure, len(store.Objects))
 			}
 		})
 	}
@@ -348,7 +327,7 @@ func TestResumeControllerPrecedesClaimAndCanReenter(t *testing.T) {
 	attempts := 0
 	w.Resolve = func(context.Context, reviewstatus.Event) (reviewstatus.Event, bool, error) {
 		attempts++
-		if len(store.objects) != 0 {
+		if len(store.Objects) != 0 {
 			t.Fatal("controller called after claim")
 		}
 		if attempts == 1 {
@@ -364,13 +343,13 @@ func TestResumeControllerPrecedesClaimAndCanReenter(t *testing.T) {
 	if err := w.Handle(context.Background(), raw); err != nil {
 		t.Fatal("incomplete Resume would stall the shared group", err)
 	}
-	if len(store.objects) != 0 || *calls != 0 {
+	if len(store.Objects) != 0 || *calls != 0 {
 		t.Fatal("failed Resume claimed or spent reporting")
 	}
 	if err := w.Handle(context.Background(), raw); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.objects) != 0 || *calls != 0 {
+	if len(store.Objects) != 0 || *calls != 0 {
 		t.Fatal("pre-root ignored click claimed")
 	}
 	if err := w.Handle(context.Background(), raw); err != nil {
@@ -416,7 +395,7 @@ func TestRejectedResumeIdentityIsAcknowledgedWithoutClaimOrBusinessSpend(t *test
 			t.Fatal(err)
 		}
 	}
-	if *calls != 0 || resolves != 2 || len(store.objects) != 0 {
+	if *calls != 0 || resolves != 2 || len(store.Objects) != 0 {
 		t.Fatal("rejected Resume claimed or suppressed business reentry")
 	}
 }
@@ -450,7 +429,7 @@ func TestPrivateTransportTextNeverReachesLogsOrReceipt(t *testing.T) {
 		if strings.Contains(logs.String(), private) {
 			t.Fatal("private transport text logged")
 		}
-		for _, raw := range store.objects {
+		for _, raw := range store.Objects {
 			if bytes.Contains(raw, []byte(private)) {
 				t.Fatal("private transport text retained")
 			}
@@ -491,7 +470,7 @@ func TestRejectedWorkflowEnvelopeFailsItsCallbackWithoutClaim(t *testing.T) {
 			if err := w.Handle(context.Background(), message(e)); err != nil {
 				t.Fatal(err)
 			}
-			if cb.failure != 1 || cb.kind != "ReportFailed.invalid_request" || *calls != 0 || len(store.objects) != 0 {
+			if cb.failure != 1 || cb.kind != "ReportFailed.invalid_request" || *calls != 0 || len(store.Objects) != 0 {
 				t.Fatal("rejected workflow did not fail promptly without effects")
 			}
 		})
@@ -622,8 +601,8 @@ func TestSendScopesMessageGroupIDAndWorkerAcceptsScopedAndLegacyGroups(t *testin
 			Body:           string(body),
 			Attributes:     map[string]string{"MessageGroupId": badGrp, "SentTimestamp": "1"},
 		}}})
-		if err := w.Handle(context.Background(), raw); err != nil || *calls != 0 || len(store.objects) != 0 {
-			t.Fatalf("bad group %q caused side effects: calls=%d objects=%d err=%v", badGrp, *calls, len(store.objects), err)
+		if err := w.Handle(context.Background(), raw); err != nil || *calls != 0 || len(store.Objects) != 0 {
+			t.Fatalf("bad group %q caused side effects: calls=%d objects=%d err=%v", badGrp, *calls, len(store.Objects), err)
 		}
 	}
 }

@@ -28,7 +28,7 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 			t.Run(agent+"/"+tc.name, func(t *testing.T) {
 				store, providers := fixtureRun(t, reviewer.Codex)
 				reviewBranch(t, store, providers[0], "success")
-				delete(store.objects, "runs/"+fixtureRunID+"/"+tc.path)
+				delete(store.Objects, "runs/"+fixtureRunID+"/"+tc.path)
 				records := captureStageLogs(t)
 				out, err := runStage(t, Consolidate, store, ConsolidateRequest{RunID: fixtureRunID, Bucket: "mar-dev-bucket", Agent: agent, ConsolidationAttemptID: fixtureNorm, Providers: providers, Fixture: true})
 				wantAgent := agent
@@ -47,7 +47,7 @@ func TestConsolidateEarlyManifestFailuresKeepScheduledAgentAndDiagnostics(t *tes
 				if failed["message"] != out.Message || failed["run_id"] != fixtureRunID {
 					t.Fatalf("returned diagnosis differs from failure log: %v", failed)
 				}
-				for key := range store.objects {
+				for key := range store.Objects {
 					if strings.Contains(key, "/consolidate/") {
 						t.Fatalf("unverified selection wrote a Consolidate artifact: %s", key)
 					}

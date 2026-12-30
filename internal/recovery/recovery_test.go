@@ -25,6 +25,7 @@ import (
 	st "github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
+	"github.com/conn-castle/multi-agent-reviewer/internal/artifactstest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
@@ -45,66 +46,8 @@ const bucket = "resume-test-bucket"
 const runID = "resumetest000001"
 const originalARN = "arn:aws:states:us-east-1:123456789012:execution:review:" + runID
 
-type missing struct{}
+type memory = artifactstest.ProbedStore
 
-func (missing) Error() string       { return "missing" }
-func (missing) HTTPStatusCode() int { return 404 }
-
-type memory struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-}
-
-func (s *memory) HeadBucket(context.Context, string) error { return nil }
-func (s *memory) PutImmutable(_ context.Context, _, k string, r io.Reader, n int64, h, _ string) error {
-	b, e := io.ReadAll(r)
-	if e != nil {
-		return e
-	}
-	nn, hh := artifacts.HashBytes(b)
-	if n != nn || h != hh {
-		return artifacts.ErrIntegrity
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.objects[k]; ok {
-		return artifacts.ErrAlreadyExists
-	}
-	s.objects[k] = b
-	return nil
-}
-func (s *memory) GetExact(_ context.Context, _, k string, w io.Writer, max int64) (int64, string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	b, ok := s.objects[k]
-	if !ok {
-		return 0, "", missing{}
-	}
-	if int64(len(b)) > max {
-		return 0, "", errors.New("too large")
-	}
-	n, h := artifacts.HashBytes(b)
-	_, e := w.Write(b)
-	return n, h, e
-}
-func (s *memory) GetVerified(ctx context.Context, b, k string, w io.Writer, n int64, h string) error {
-	var buf bytes.Buffer
-	nn, hh, e := s.GetExact(ctx, b, k, &buf, n)
-	if e != nil {
-		return e
-	}
-	if nn != n || hh != h {
-		return artifacts.ErrIntegrity
-	}
-	_, e = w.Write(buf.Bytes())
-	return e
-}
-func (s *memory) ExactObjectExists(_ context.Context, _, k string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.objects[k]
-	return ok, nil
-}
 func put(t *testing.T, s *memory, p string, b []byte) {
 	t.Helper()
 	n, h := artifacts.HashBytes(b)
@@ -243,7 +186,7 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	ctx := context.Background()
-	f := &fixture{s: &memory{objects: map[string][]byte{}}, native: map[string]int{}, tasks: &tasks{}}
+	f := &fixture{s: artifactstest.NewProbedStore(), native: map[string]int{}, tasks: &tasks{}}
 	settings := reviewsettings.Defaults()
 	settings.Instances = []reviewsettings.Instance{}
 	var work []cloudstage.ProviderWork
@@ -487,9 +430,9 @@ func TestOfferIneligibleWhileRunningOrTerminalNonSuccess(t *testing.T) {
 
 func TestOfferTreatsMissingEvidenceAsIneligible(t *testing.T) {
 	f := newFixture(t)
-	for k := range f.s.objects {
+	for k := range f.s.Objects {
 		if strings.Contains(k, "/review/") && strings.HasSuffix(k, "/"+manifests.ReviewResultFile) {
-			delete(f.s.objects, k)
+			delete(f.s.Objects, k)
 			break
 		}
 	}
@@ -502,10 +445,10 @@ func TestOfferTreatsMissingEvidenceAsIneligible(t *testing.T) {
 func TestOfferTreatsMissingConsolidationRecordAsIneligible(t *testing.T) {
 	f := newFixture(t)
 	key := "runs/" + runID + "/" + manifests.ConsolidateResultPath(f.request.ConsolidationAttemptID)
-	if _, ok := f.s.objects[key]; !ok {
+	if _, ok := f.s.Objects[key]; !ok {
 		t.Fatalf("Consolidate record absent: %s", key)
 	}
-	delete(f.s.objects, key)
+	delete(f.s.Objects, key)
 	_, inspectErr := Inspect(context.Background(), f.s, f.request)
 	if !errors.Is(inspectErr, stage.ErrMissing) {
 		t.Fatalf("inspect err=%v", inspectErr)
@@ -558,7 +501,7 @@ func (f *fixture) snapshotKey(t *testing.T) string {
 func testResumePR31Corpus(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	original := append([]byte(nil), f.s.objects["runs/"+runID+"/execution-input.json"]...)
+	original := append([]byte(nil), f.s.Objects["runs/"+runID+"/execution-input.json"]...)
 	arn, e := f.controller.Handle(ctx, f.action)
 	if e != nil {
 		t.Fatal(e)
@@ -611,11 +554,11 @@ func testResumePR31Corpus(t *testing.T) {
 	if _, e = publish.Run(ctx, finalReq, deps); e != nil || pub.calls != 1 {
 		t.Fatalf("repeat publication: %v calls=%d", e, pub.calls)
 	}
-	if !bytes.Equal(original, f.s.objects["runs/"+runID+"/execution-input.json"]) {
+	if !bytes.Equal(original, f.s.Objects["runs/"+runID+"/execution-input.json"]) {
 		t.Fatal("original input overwritten")
 	}
 	normalizes := 0
-	for k := range f.s.objects {
+	for k := range f.s.Objects {
 		if strings.Contains(k, "/normalize/") && strings.Contains(k, req.ConsolidationAttemptID) && strings.HasSuffix(k, "/result.json.gz") {
 			normalizes++
 		}
@@ -696,7 +639,7 @@ func TestRecoveryAuthorizationAndInvalidEvidence(t *testing.T) {
 				f.controller.Authorize = func(context.Context, int64) (bool, error) { return false, nil }
 			case "corrupt":
 				k := "runs/" + runID + "/" + manifests.ReviewResultPath(f.request.Providers[0].Provider, f.request.Providers[0].ReviewerKey(), f.request.Providers[0].ProviderAttemptID)
-				f.s.objects[k] = []byte("corrupt")
+				f.s.Objects[k] = []byte("corrupt")
 			case "active-task":
 				f.tasks.active = true
 			case "wrong-check":
@@ -765,7 +708,7 @@ func (f *fixture) manualReviews() *[]lifecycle.Intent {
 func TestRerunOfFailedCheck(t *testing.T) {
 	const consolidated = "runs/" + runID + "/consolidate/normaloriginal01/result.json.gz"
 	failed := func(f *fixture) { f.ex.status[originalARN] = st.ExecutionStatusFailed }
-	expired := func(f *fixture) { delete(f.s.objects, f.snapshotKey(t)) }
+	expired := func(f *fixture) { delete(f.s.Objects, f.snapshotKey(t)) }
 	agedOut := func(f *fixture) { delete(f.ex.input, originalARN) }
 	canary := func(f *fixture) { f.controller.CanaryMachine, f.controller.Machine = f.controller.Machine, "live" }
 	attempt := func(f *fixture) {
@@ -792,7 +735,7 @@ func TestRerunOfFailedCheck(t *testing.T) {
 		wantErr          string
 	}{
 		{"execution failed", "failure", false, failed, true, ""},
-		{"ineligible", "timed_out", false, func(f *fixture) { delete(f.s.objects, consolidated) }, true, ""},
+		{"ineligible", "timed_out", false, func(f *fixture) { delete(f.s.Objects, consolidated) }, true, ""},
 		{"snapshot expired", "action_required", false, expired, true, ""},
 		{"snapshot expired with root", "action_required", true, expired, true, ""},
 		{"recovery failed", "failure", true, attempt, true, ""},
@@ -805,12 +748,12 @@ func TestRerunOfFailedCheck(t *testing.T) {
 		{"running", "failure", false, func(f *fixture) { f.ex.status[originalARN] = st.ExecutionStatusRunning }, false, "not registered yet"},
 		{"unreadable", "failure", false, unreadable, false, "could not be read from S3"},
 		{"unreadable with root", "failure", true, unreadable, false, "could not be read from S3"},
-		{"corrupt", "failure", false, func(f *fixture) { f.s.objects[consolidated] = []byte("corrupt") }, false, "could not be verified"},
+		{"corrupt", "failure", false, func(f *fixture) { f.s.Objects[consolidated] = []byte("corrupt") }, false, "could not be verified"},
 		{"unauthorized", "failure", false, func(f *fixture) {
 			failed(f)
 			f.controller.Authorize = func(context.Context, int64) (bool, error) { return false, nil }
 		}, false, ""},
-		{"success", "success", false, func(f *fixture) { delete(f.s.objects, consolidated) }, false, ""},
+		{"success", "success", false, func(f *fixture) { delete(f.s.Objects, consolidated) }, false, ""},
 		{"wrong head", "failure", false, func(f *fixture) { failed(f); f.action.Head = strings.Repeat("c", 40) }, false, "differs"},
 		{"wrong repository", "failure", false, func(f *fixture) { failed(f); f.action.RepositoryID++ }, false, "differs"},
 	} {
@@ -885,7 +828,7 @@ func TestSkippedLimitCheckRefusals(t *testing.T) {
 		"GitHub Check is not skipped":     func(f *fixture, _ *action) { f.conclusion = "failure" },
 		"GitHub Check is another skip":    func(f *fixture, _ *action) { f.title = "Not reviewed — no changes" },
 		"GitHub Check is another attempt": func(_ *fixture, a *action) { a.Generation, a.CheckID = 1, 8 },
-		"run was not capped":              func(f *fixture, _ *action) { delete(f.s.objects, "runs/"+runID+"/"+cloudstage.AdmissionPath) },
+		"run was not capped":              func(f *fixture, _ *action) { delete(f.s.Objects, "runs/"+runID+"/"+cloudstage.AdmissionPath) },
 		"manual submission unconfigured":  func(f *fixture, _ *action) { f.controller.StartManualReview = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -911,12 +854,12 @@ func TestIneligibleRerunDoesNotFailReporter(t *testing.T) {
 		f := newFixture(t)
 		p := f.request.Providers[5]
 		k := "runs/" + runID + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
-		result, err := manifests.DecodeReviewResult(f.s.objects[k])
+		result, err := manifests.DecodeReviewResult(f.s.Objects[k])
 		if err != nil {
 			t.Fatal(err)
 		}
 		result.Manifest.Classification = string(reviewer.AuthenticationRequired)
-		f.s.objects[k], err = manifests.EncodeReviewResult(result)
+		f.s.Objects[k], err = manifests.EncodeReviewResult(result)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1282,7 +1225,7 @@ func interruptedInput(t *testing.T, f *fixture) string {
 		t.Fatalf("interruption: arn=%q err=%v root=%+v starts=%d", arn, err, f.pr.r, f.ex.starts)
 	}
 	key := "runs/" + runID + "/" + cloudstage.RecoveryInputPath(1)
-	if _, ok := f.s.objects[key]; !ok {
+	if _, ok := f.s.Objects[key]; !ok {
 		t.Fatal("interrupted write absent")
 	}
 	return key
@@ -1301,7 +1244,7 @@ func TestHandleReusesInterruptedRecoveryInput(t *testing.T) {
 			f := newFixture(t)
 			key := interruptedInput(t, f)
 			var previous cloudstage.PrepareRequest
-			if err := json.Unmarshal(f.s.objects[key], &previous); err != nil {
+			if err := json.Unmarshal(f.s.Objects[key], &previous); err != nil {
 				t.Fatal(err)
 			}
 			// An insignificant formatting change must affect the claimed identity.
@@ -1309,8 +1252,8 @@ func TestHandleReusesInterruptedRecoveryInput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, oldHash := artifacts.HashBytes(f.s.objects[key])
-			f.s.objects[key] = body
+			_, oldHash := artifacts.HashBytes(f.s.Objects[key])
+			f.s.Objects[key] = body
 			size, sum := artifacts.HashBytes(body)
 			if sum == oldHash {
 				t.Fatal("input bytes unchanged")
@@ -1320,7 +1263,7 @@ func TestHandleReusesInterruptedRecoveryInput(t *testing.T) {
 			}
 			if mode == "wrapped conditional conflict" {
 				f.controller.Store = storeScript{Store: f.s, put: func(ctx context.Context, b, k string, r io.Reader, n int64, h, content string) error {
-					if _, ok := f.s.objects[k]; ok {
+					if _, ok := f.s.Objects[k]; ok {
 						return fmt.Errorf("%w: %w", artifacts.ErrConditionalConflict, errors.New("409"))
 					}
 					return f.s.PutImmutable(ctx, b, k, r, n, h, content)
@@ -1358,7 +1301,7 @@ func TestHandleRejectsConflictingRecoveryInput(t *testing.T) {
 			switch mode {
 			case "generation", "run":
 				var req cloudstage.PrepareRequest
-				if err := json.Unmarshal(f.s.objects[key], &req); err != nil {
+				if err := json.Unmarshal(f.s.Objects[key], &req); err != nil {
 					t.Fatal(err)
 				}
 				if mode == "generation" {
@@ -1366,9 +1309,9 @@ func TestHandleRejectsConflictingRecoveryInput(t *testing.T) {
 				} else {
 					req.RunID = "anotherrun000001"
 				}
-				f.s.objects[key] = encoded(req)
+				f.s.Objects[key] = encoded(req)
 			case "undecodable":
-				f.s.objects[key] = []byte("{")
+				f.s.Objects[key] = []byte("{")
 			case "read error":
 				f.controller.Store = storeScript{Store: f.s, get: func(ctx context.Context, b, k string, w io.Writer, max int64) (int64, string, error) {
 					if k == key {
@@ -1568,12 +1511,12 @@ func TestOfferRejectsReviewFromAnotherSelection(t *testing.T) {
 	f := newFixture(t)
 	p := f.request.Providers[2]
 	key := "runs/" + runID + "/" + manifests.ReviewResultPath(p.Provider, p.ReviewerKey(), p.ProviderAttemptID)
-	result, err := manifests.DecodeReviewResult(f.s.objects[key])
+	result, err := manifests.DecodeReviewResult(f.s.Objects[key])
 	if err != nil {
 		t.Fatal(err)
 	}
 	result.Manifest.ReviewIntensity = "high"
-	if f.s.objects[key], err = manifests.EncodeReviewResult(result); err != nil {
+	if f.s.Objects[key], err = manifests.EncodeReviewResult(result); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := f.controller.Offer(t.Context(), f.request, originalARN); ok || err == nil || !strings.Contains(err.Error(), "native model differs from frozen selection") {
@@ -1594,17 +1537,17 @@ func TestInspectRejectsCorruptResultPayloads(t *testing.T) {
 			}
 			key := "runs/" + runID + "/" + rel
 			if step == "normalize" {
-				delete(f.s.objects, key)
+				delete(f.s.Objects, key)
 				f.normalizeFixture(t, p, f.request.ConsolidationAttemptID, false)
 			}
 			if _, err := Inspect(t.Context(), f.s, f.request); err != nil {
 				t.Fatalf("intact result was ineligible: %v", err)
 			}
-			raw := f.s.objects[key]
+			raw := f.s.Objects[key]
 			if len(raw) < 8 {
 				t.Fatalf("missing %s fixture", key)
 			}
-			f.s.objects[key] = raw[:len(raw)-8]
+			f.s.Objects[key] = raw[:len(raw)-8]
 			if _, err := Inspect(t.Context(), f.s, f.request); err == nil {
 				t.Fatalf("Resume accepted %s with a truncated gzip trailer", key)
 			}
@@ -1617,9 +1560,9 @@ func TestLicenseBlockedOfferHandleAndReusePreservation(t *testing.T) {
 
 	// Gen 0 blocked after Prepare (no review tasks completed): Offer=true and Handle creates gen 1 with ReuseNative=false.
 	f := newFixture(t)
-	for k := range f.s.objects {
+	for k := range f.s.Objects {
 		if strings.Contains(k, "/review/") || strings.Contains(k, "/normalize/") || strings.Contains(k, "/group/") {
-			delete(f.s.objects, k)
+			delete(f.s.Objects, k)
 		}
 	}
 	block0, err := json.Marshal(cloudstage.LicenseBlock{
@@ -1634,7 +1577,7 @@ func TestLicenseBlockedOfferHandleAndReusePreservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.s.objects["runs/"+runID+"/"+cloudstage.LicenseBlockPath(0)] = block0
+	f.s.Objects["runs/"+runID+"/"+cloudstage.LicenseBlockPath(0)] = block0
 
 	ok, err := f.controller.Offer(ctx, f.request, originalARN)
 	if err != nil || !ok {
@@ -1680,7 +1623,7 @@ func TestLicenseBlockedOfferHandleAndReusePreservation(t *testing.T) {
 		AuthorLogin:   "alice",
 		RecordedAt:    "2026-11-28T12:05:00Z",
 	})
-	f2.s.objects["runs/"+runID+"/"+cloudstage.LicenseBlockPath(1)] = block1
+	f2.s.Objects["runs/"+runID+"/"+cloudstage.LicenseBlockPath(1)] = block1
 	f2.pr.r.LatestCheckID = 8
 	ok, err = f2.controller.Offer(ctx, gen1Req2, gen1ExecutionARN)
 	if err != nil || !ok {

@@ -110,8 +110,8 @@ func TestConsolidationRetryProbeBindsAggregateBeforeAnyModelStarted(t *testing.T
 					if h.requests != 0 || strings.Contains(logs.String(), "PRIVATE_DIAGNOSTIC") {
 						t.Fatal("probe contacted GitHub or exposed private cause")
 					}
-					if len(h.store.objects) != 0 {
-						t.Fatalf("retry probe wrote objects: %v", h.store.objects)
+					if len(h.store.Objects) != 0 {
+						t.Fatalf("retry probe wrote objects: %v", h.store.Objects)
 					}
 				})
 			}

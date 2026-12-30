@@ -51,7 +51,7 @@ func TestConfiguredRunRetainsReviewerAndSeparateFindingsSelection(t *testing.T) 
 	if err = prepare.ValidateStandaloneManifest(result.Manifest); err != nil {
 		t.Fatal(err)
 	}
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	raw, _ := json.Marshal(result.Manifest)
 	result.ManifestBytes = raw
 	result.ManifestSize, result.ManifestSHA256 = artifacts.HashBytes(raw)
@@ -80,7 +80,7 @@ func TestConfiguredRunRetainsReviewerAndSeparateFindingsSelection(t *testing.T) 
 	if err != nil || out.Status != StatusRecorded || out.Classification != "success" {
 		t.Fatal(out, err)
 	}
-	commit, err := manifests.ReadConsolidateResult(bytes.NewReader(store.objects["runs/"+run+"/"+manifests.ConsolidateResultPath(norm)]), nil)
+	commit, err := manifests.ReadConsolidateResult(bytes.NewReader(store.Objects["runs/"+run+"/"+manifests.ConsolidateResultPath(norm)]), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

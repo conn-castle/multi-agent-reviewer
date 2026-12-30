@@ -24,6 +24,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 func TestLoadRunRejectsInvalidPrepareResults(t *testing.T) {
@@ -268,7 +269,7 @@ func TestManifestOnlyReadClassifiesOpenFailures(t *testing.T) {
 		size  int64
 		class reviewer.Classification
 	}{
-		{"service unavailable", s3APIError{code: "ServiceUnavailable", status: 503}, 0, reviewer.ArtifactTransfer},
+		{"service unavailable", testevidence.APIError{Code: "ServiceUnavailable", Status: 503, RequestID: "req-1"}, 0, reviewer.ArtifactTransfer},
 		{"object exceeds compressed limit", artifacts.ErrSizeLimit, MaxPrepareResultBytes + 1, reviewer.InvalidOutput},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -318,12 +319,12 @@ func TestLoadRunManifestClosesNearLimitResultWithoutReadingDiff(t *testing.T) {
 	}
 	size, hash := artifacts.HashBytes(raw)
 	result := prepare.Result{Manifest: seed.Manifest, ManifestBytes: raw, ManifestSize: size, ManifestSHA256: hash}
-	delete(store.objects, store.key(artifacts.PrepareResultPath))
+	delete(store.Objects, store.key(artifacts.PrepareResultPath))
 	if err := UploadRun(t.Context(), store, "mar-dev-bucket", result, work); err != nil {
 		t.Fatal(err)
 	}
 	key := store.key(artifacts.PrepareResultPath)
-	archived := store.objects[key]
+	archived := store.Objects[key]
 	const maxPrefix = 64 << 10
 	if len(archived) < 4<<20 {
 		t.Fatalf("test result too compressible: %d bytes", len(archived))

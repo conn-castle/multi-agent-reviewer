@@ -114,15 +114,15 @@ func TestBranchNormalizationResultIsDerivedFromArtifacts(t *testing.T) {
 			if strings.Contains(logs.String(), "PRIVATE_CAUSE_DETAIL") || (tc.want != manifests.NormalizationRecorded) != strings.Contains(logs.String(), `"msg":"review_normalize_branch"`) {
 				t.Fatalf("unsafe or missing branch log: %s", logs.String())
 			}
-			raw, recorded := h.store.objects[normalizationKey("codex")]
+			raw, recorded := h.store.Objects[normalizationKey("codex")]
 			if tc.name == "launch failure" {
-				raw = h.store.objects["runs/"+runID+"/"+manifests.NormalizeResultPath("codex", normID)]
+				raw = h.store.Objects["runs/"+runID+"/"+manifests.NormalizeResultPath("codex", normID)]
 				doc, err := manifests.ReadNormalizeResult(bytes.NewReader(raw))
 				m := doc.Manifest
 				if err != nil || m.RecordedBy != "orchestration" || m.Classification != string(reviewer.LaunchFailed) {
 					t.Fatalf("launch failure not recorded: %v %s", err, raw)
 				}
-				evidence := h.store.objects["runs/"+runID+"/"+m.LaunchEvidence.Path]
+				evidence := h.store.Objects["runs/"+runID+"/"+m.LaunchEvidence.Path]
 				if err := manifests.VerifyNormalizationLaunchEvidence(evidence, m); err != nil {
 					t.Fatal(err)
 				}
@@ -174,7 +174,7 @@ func TestBranchNormalizationRetriesOnlyProvenPrestartPull(t *testing.T) {
 	if result.NormalizationRetry == nil || !*result.NormalizationRetry || result.Branch != nil {
 		t.Fatalf("pre-start retry verdict = %+v", result)
 	}
-	if _, recorded := h.store.objects[normalizationKey("codex")]; recorded {
+	if _, recorded := h.store.Objects[normalizationKey("codex")]; recorded {
 		t.Fatal("retry probe recorded a terminal Normalize failure")
 	}
 	if h.requests != 0 {
@@ -238,7 +238,7 @@ func TestBranchNormalizationReportFailsClosed(t *testing.T) {
 			if err == nil || result.Branch != nil {
 				t.Fatalf("must fail without a branch result: %+v %v", result, err)
 			}
-			if _, ok := h.store.objects[normalizationKey("codex")]; ok {
+			if _, ok := h.store.Objects[normalizationKey("codex")]; ok {
 				t.Fatal("failed report wrote an Normalize record")
 			}
 			if h.requests != 0 {
@@ -374,7 +374,7 @@ func TestCheckNormalizationProgressAndInvalidRecords(t *testing.T) {
 		h.prepared()
 		h.provider(0, "success")
 		h.normalization(0, nil)
-		h.store.objects[normalizationKey("codex")] = []byte("[]\n\n")
+		h.store.Objects[normalizationKey("codex")] = []byte("[]\n\n")
 		h.execution.description.Status = types.ExecutionStatusFailed
 		c := h.report(t)
 		if c.Conclusion != "failure" || !strings.Contains(c.Output.Summary, "**codex Normalize:** the saved result is damaged") {

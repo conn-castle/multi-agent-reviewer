@@ -176,7 +176,7 @@ func TestECSPrepareFallbackReportsProvenSnapshotExpiry(t *testing.T) {
 			commit, _ := h.store.get(artifacts.RunPrefix(runID) + "/" + artifacts.PrepareResultPath)
 			h.objects[artifacts.PrepareResultPath] = commit
 			if tc.missing {
-				delete(h.store.objects, snapshotKey)
+				delete(h.store.Objects, snapshotKey)
 			}
 			h.r.Evidence = snapshotReportingStore{h.store, tc.probeErr}
 			h.execution.description.Status = types.ExecutionStatusFailed

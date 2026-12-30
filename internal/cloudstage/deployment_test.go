@@ -13,7 +13,7 @@ import (
 
 func TestDeploymentReferenceRejectsTamperedSnapshotBeforeHydration(t *testing.T) {
 	ctx := context.Background()
-	store := &memStore{objects: map[string][]byte{}}
+	store := newMemStore()
 	snapshot := deployment.Snapshot{
 		SchemaVersion: 1, ImageRepository: "123456789012.dkr.ecr.us-east-1.amazonaws.com/reviewer",
 		Images:    map[string]string{"trusted": "sha256:" + strings.Repeat("a", 64)},
@@ -45,7 +45,7 @@ func TestDeploymentReferenceRejectsTamperedSnapshotBeforeHydration(t *testing.T)
 		t.Fatal(err)
 	}
 	key, _ := artifacts.RunKey(input.RunID, StoredInputPath)
-	store.objects[key] = body
+	store.Objects[key] = body
 	size, sum := artifacts.HashBytes(body)
 	inputRef := &manifests.FixedObjectIdentity{SizeBytes: size, SHA256: sum}
 	loaded, err := loadStoredInput(ctx, store, input.RunID, input.Bucket, inputRef)
@@ -56,11 +56,11 @@ func TestDeploymentReferenceRejectsTamperedSnapshotBeforeHydration(t *testing.T)
 	snapshot.Workflow.ProviderConcurrency = 1
 	tampered, _ := json.Marshal(snapshot)
 	deploymentKey, _ := deployment.Key(*ref)
-	store.objects[deploymentKey] = tampered
+	store.Objects[deploymentKey] = tampered
 	if _, err := loadStoredInput(ctx, store, input.RunID, input.Bucket, inputRef); err == nil || !strings.Contains(err.Error(), "deployment snapshot could not be verified") {
 		t.Fatalf("accepted tampered deployment: %v", err)
 	}
-	delete(store.objects, deploymentKey)
+	delete(store.Objects, deploymentKey)
 	if _, err := loadStoredInput(ctx, store, input.RunID, input.Bucket, inputRef); err == nil {
 		t.Fatal("accepted missing deployment")
 	}
