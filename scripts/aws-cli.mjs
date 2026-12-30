@@ -116,21 +116,33 @@ export function createNotFoundHandlers(extraCodes = []) {
 
 const nextToken = ["--next-token", (page) => page.NextToken];
 const lowerCaseToken = ["--next-token", (page) => page.nextToken];
+const rdsMarker = ["--marker", (page) => page.Marker];
+const iamMarker = ["--marker", (page) => page.IsTruncated && page.Marker];
+const kmsMarker = ["--marker", (page) => page.Truncated && page.NextMarker];
 const pagination = {
-  backup: nextToken,
-  cloudformation: nextToken,
-  ssm: nextToken,
-  rds: ["--marker", (page) => page.Marker],
-  iam: ["--marker", (page) => page.IsTruncated && page.Marker],
-  kms: ["--marker", (page) => page.Truncated && page.NextMarker],
-  dynamodb: ["--exclusive-start-table-name", (page) => page.LastEvaluatedTableName],
-  stepfunctions: lowerCaseToken,
-  codebuild: lowerCaseToken,
-  ecs: lowerCaseToken,
+  "backup list-backup-vaults": nextToken,
+  "backup list-recovery-points-by-backup-vault": nextToken,
+  "backup list-tags": nextToken,
+  "cloudformation list-stack-resources": nextToken,
+  "codebuild list-builds-for-project": lowerCaseToken,
+  "dynamodb list-tables": ["--exclusive-start-table-name", (page) => page.LastEvaluatedTableName],
+  "ecs list-tasks": lowerCaseToken,
+  "iam list-attached-role-policies": iamMarker,
+  "iam list-role-policies": iamMarker,
+  "kms list-keys": kmsMarker,
+  "kms list-resource-tags": kmsMarker,
+  "rds describe-db-cluster-snapshots": rdsMarker,
+  "rds describe-db-clusters": rdsMarker,
+  "rds describe-db-instances": rdsMarker,
+  "ssm get-parameters-by-path": nextToken,
+  "stepfunctions list-executions": lowerCaseToken,
 };
 
 export function* awsPages(call, args) {
-  const [flag, next] = pagination[args[0]];
+  const command = `${args[0]} ${args[1]}`;
+  const config = pagination[command];
+  if (!config) throw new Error(`Pagination is not configured for aws ${command}`);
+  const [flag, next] = config;
   let token;
   do {
     const page = call(token ? [...args, flag, token] : [...args]);

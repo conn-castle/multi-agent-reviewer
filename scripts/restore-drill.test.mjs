@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { awsPages } from "./aws-cli.mjs";
 import { parseCliArgs, runRestoreDrill } from "./restore-drill.mjs";
 
 function runDrill(fake, args, options) {
@@ -16,8 +17,8 @@ function runDrill(fake, args, options) {
   });
 }
 
-function writeReceipt(file, drillId, { backupArn, ...fields } = {}) {
-  const receipt = { account: "333344445555", region: "us-east-1", drillId, resources: {}, ...fields };
+function writeReceipt(file, drillId, { backupArn, resources, ...fields } = {}) {
+  const receipt = { account: "333344445555", region: "us-east-1", drillId, resources: { ...resources }, ...fields };
   if (backupArn) {
     receipt.dynamodbRestoreInitiated = true;
     receipt.source = { dynamodbBackupArn: backupArn };
@@ -389,6 +390,12 @@ function makeFakeAws(initial = {}) {
   return { aws, calls, clusters, instances, tables };
 }
 
+test("pagination rejects unsupported commands before calling AWS", () => {
+  for (const args of [["dynamodb", "scan"], ["s3api", "list-object-versions"]]) {
+    assert.throws(() => awsPages(assert.fail, args).next(), new RegExp(`Pagination.*${args.join(" ")}`));
+  }
+});
+
 test("parseCliArgs validates required flags, modes, and RDS-safe --drill-id rules", () => {
   assert.throws(() => parseCliArgs(["--latest-snapshot"]), /--region is required/);
   assert.throws(() => parseCliArgs(["--region", "us-east-1"]), /Specify --snapshot-id/);
@@ -693,11 +700,11 @@ test("--cleanup uses exact drill-ID matching, honors receipt scope, re-describes
     const stateFile = join(dir, "alpha.json");
     writeReceipt(stateFile, "alpha", {
       status: "running", pid: 999999, backupArn,
-      resources: {
+      resources: Object.freeze({
         clusterId: "mar-restore-drill-alpha",
         writerId: "mar-restore-drill-alpha-writer",
         tableId: "tid-alpha",
-      },
+      }),
     });
 
     const fake = makeFakeAws({
