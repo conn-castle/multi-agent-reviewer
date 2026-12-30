@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"strings"
@@ -26,7 +27,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
-	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 )
 
 type memory = artifactstest.ProbedStore

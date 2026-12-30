@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"io"
 	"path"
 	"strings"
@@ -14,7 +15,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 // accessDenied is S3's answer to a read of an absent key when the caller's

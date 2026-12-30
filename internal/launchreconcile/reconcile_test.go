@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
+	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"io"
 	"log/slog"
 	"os"
@@ -31,9 +34,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
-	"github.com/conn-castle/multi-agent-reviewer/internal/stage"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
-	"github.com/conn-castle/multi-agent-reviewer/internal/testevidence"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 

@@ -2,12 +2,12 @@ package launchreconcile
 
 import (
 	"context"
+	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 	"strings"
 	"testing"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
-	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 func TestReconcilePreservesPreInputFailureWithoutInventingSnapshotIdentity(t *testing.T) {
