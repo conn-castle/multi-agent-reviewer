@@ -18,7 +18,7 @@ serveComponent({
   source: `import AccountWorkspace from './components/AccountWorkspace'; const params=new URLSearchParams(location.search);
       const initial=params.has('preloaded') ? ${JSON.stringify({ workspace, trial: { status: "trial_not_started" }, installations: [] })} : params.has('preloaded-error') ? {error:'Saved account storage is unavailable.'} : undefined;`,
   jsx: `<AccountWorkspace name="Dashboard Tester" email="tester@example.invalid" initial={initial} />`,
-  styles: ["../internal/branding/assets/notice.css", ...accountStyles],
+  styles: accountStyles,
   page(path, html) {
     if (path === "/account") return html;
     if (path === "/") return { contentType: "text/html", body: "<h1>Sign-out action requested</h1>" };

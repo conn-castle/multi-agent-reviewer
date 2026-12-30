@@ -81,6 +81,9 @@ test.beforeAll(async () => {
   styles = readFileSync(join(dir, "setup.css"));
   server = createServer((request, response) => {
     const brandAssets = {
+      "/assets/journey.css": ["journey.css", "text/css"],
+      "/assets/progress.css": ["progress.css", "text/css"],
+      "/assets/wizard.css": ["wizard.css", "text/css"],
       "/assets/logo.svg": ["logo.svg", "image/svg+xml"],
       "/assets/github-app-logo.png": ["github-app-logo.png", "image/png"],
       "/favicon.svg": ["logo.svg", "image/svg+xml"],
@@ -94,7 +97,6 @@ test.beforeAll(async () => {
       response.end(readFileSync(join(root, "internal/branding/assets", asset[0])));
       return;
     }
-    if (request.url === "/assets/journey.css") {response.writeHead(200, {"Content-Type":"text/css"});response.end(readFileSync(join(root,"internal/branding/assets/journey.css")));return;}
 
     if (request.url === "/setup/status.js") {
       response.writeHead(200, { "Content-Type": "text/javascript" });

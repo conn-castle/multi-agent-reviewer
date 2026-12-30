@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { buildSync } from "esbuild";
 
 const websiteRoot = fileURLToPath(new URL("../", import.meta.url));
 const readWebsite = (rel: string) =>
@@ -132,20 +133,29 @@ test("public assets use WebP, WOFF2, valid favicons/OG image, and deduplicated i
   assert.equal(og.readUInt32BE(16), 1200);
   assert.equal(og.readUInt32BE(20), 630);
 
-  const globalsCss = readWebsite("app/globals.css");
+  const bundleCss = (entry: string) =>
+    buildSync({
+      absWorkingDir: websiteRoot,
+      entryPoints: [entry],
+      bundle: true,
+      external: ["*.woff2", "*.webp"],
+      write: false,
+    }).outputFiles[0].text;
+  const globalsCss = bundleCss("app/globals.css");
   assert.match(globalsCss, /editorial-art\.webp/);
   assert.doesNotMatch(globalsCss, /editorial-art\.png|\.(?:ttf|otf)/);
   assert.doesNotMatch(globalsCss, /\.install-wizard|\.journey-milestones/);
 
-  const accountCss = readWebsite("app/account/account.css");
+  const accountCss = bundleCss("app/account/account.css");
   assert.match(accountCss, /\.account-workspace \.workspace-footer/);
-  assert.match(accountCss, /\.journey-wait/);
+  assert.match(accountCss, /\.journey-wait-label/);
+  assert.match(accountCss, /\.journey-bar span/);
   assert.match(accountCss, /\.installation-spinner/);
-  assert.doesNotMatch(accountCss, /\.install-wizard/);
+  assert.doesNotMatch(accountCss, /\.install-wizard|\.journey-milestones/);
 
-  const installCss = readWebsite("app/install/install.css");
+  const installCss = bundleCss("app/install/install.css");
   assert.match(installCss, /\.install-wizard/);
-  assert.match(installCss, /\.journey-milestones/);
+  assert.match(installCss, /\.journey-milestones small/);
 
   const comingSoon = readWebsite("lib/coming-soon.ts");
   assert.match(comingSoon, /inter-variable\.woff2/);
