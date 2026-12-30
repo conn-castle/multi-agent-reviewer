@@ -130,17 +130,3 @@ func validObjectKey(key string) error {
 	}
 	return nil
 }
-
-func validSHA256Hex(value string) bool {
-	if len(value) != 64 {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
-			continue
-		}
-		return false
-	}
-	return true
-}

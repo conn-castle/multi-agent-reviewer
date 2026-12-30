@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/smithy-go"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 	"github.com/conn-castle/multi-agent-reviewer/internal/stageprogress"
@@ -251,16 +252,19 @@ func StartRequest(ctx context.Context, identity Event) func(Event, error) {
 				identity.Message = reviewer.FailureMessage(err)
 			}
 			identity.DeadlineExceeded, identity.Cancelled = errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled)
+			// A stage failure can join several dependency failures, and each field
+			// here is the first in the whole tree. logctx.CauseOf reports only
+			// the first dependency failure, so it would drop some of them.
 			var apiErr smithy.APIError
-			if errors.As(err, &apiErr) && safeIdentifier(apiErr.ErrorCode()) {
+			if errors.As(err, &apiErr) && identifier.Safe(apiErr.ErrorCode()) {
 				identity.ErrorCode = apiErr.ErrorCode()
 			}
 			var sqlErr interface{ SQLState() string }
-			if errors.As(err, &sqlErr) && safeIdentifier(sqlErr.SQLState()) {
+			if errors.As(err, &sqlErr) && identifier.Safe(sqlErr.SQLState()) {
 				identity.ErrorCode = sqlErr.SQLState()
 			}
 			var request interface{ ServiceRequestID() string }
-			if errors.As(err, &request) && safeIdentifier(request.ServiceRequestID()) {
+			if errors.As(err, &request) && identifier.Safe(request.ServiceRequestID()) {
 				identity.RequestID = request.ServiceRequestID()
 			}
 			var status interface{ HTTPStatusCode() int }
@@ -321,15 +325,3 @@ func (diagnosticBudgetExhausted) Error() string {
 }
 
 var errDiagnosticBudgetExhausted error = diagnosticBudgetExhausted{}
-
-func safeIdentifier(s string) bool {
-	if len(s) == 0 || len(s) > 128 {
-		return false
-	}
-	for _, c := range s {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
-			return false
-		}
-	}
-	return true
-}

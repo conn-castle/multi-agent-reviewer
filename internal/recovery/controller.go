@@ -598,8 +598,19 @@ func resumeExecution(machine, run string, generation int64) string {
 
 // readAdmission decodes the run's admission record; nil means none exists.
 func (c Controller) readAdmission(ctx context.Context, run string) (*cloudstage.AdmissionHandoff, error) {
-	body, err := c.readAdmissionArtifact(ctx, run)
-	if err != nil || body == nil {
+	key, err := artifacts.RunKey(run, cloudstage.AdmissionPath)
+	if err != nil {
+		return nil, err
+	}
+	body, found, err := artifacts.ReadOptional(ctx, c.Store, c.Bucket, key, artifacts.MaxManifestBytes)
+	if found && err != nil {
+		// The record can be deleted between the probe and the read.
+		absent, absentErr := artifacts.Absent(ctx, c.Store, c.Bucket, key, err)
+		if absent || absentErr != nil {
+			return nil, absentErr
+		}
+	}
+	if err != nil || !found {
 		return nil, err
 	}
 	h, err := cloudstage.DecodeAdmissionRecord(body, run)
@@ -607,24 +618,6 @@ func (c Controller) readAdmission(ctx context.Context, run string) (*cloudstage.
 		return nil, err
 	}
 	return &h, nil
-}
-
-func (c Controller) readAdmissionArtifact(ctx context.Context, run string) ([]byte, error) {
-	key, err := artifacts.RunKey(run, cloudstage.AdmissionPath)
-	if err != nil {
-		return nil, err
-	}
-	if found, probed, err := artifacts.ProbeExists(ctx, c.Store, c.Bucket, key); err != nil || probed && !found {
-		return nil, err
-	}
-	var body bytes.Buffer
-	if _, _, err := c.Store.GetExact(ctx, c.Bucket, key, &body, artifacts.MaxManifestBytes); err != nil {
-		if absent, absentErr := artifacts.Absent(ctx, c.Store, c.Bucket, key, err); absent || absentErr != nil {
-			return nil, absentErr
-		}
-		return nil, err
-	}
-	return append([]byte{}, body.Bytes()...), nil
 }
 
 func attemptID(run string, generation int64, label string) string {

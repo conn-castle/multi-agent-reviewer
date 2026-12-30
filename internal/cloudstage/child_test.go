@@ -270,8 +270,8 @@ func TestStageReviewerConfigUsesIsolatedDurableAuthWithoutConsumingIt(t *testing
 	if after.Mode() != before.Mode() {
 		t.Fatalf("original auth mode changed from %s to %s", before.Mode(), after.Mode())
 	}
-	projected := filepath.Join(root, "runtime-auth")
-	if err := reviewer.ProjectCredentials(reviewer.Codex, mount, projected, true); err != nil {
+	_, projected, _, _, err := (reviewer.Config{AuthSource: cfg.AuthSource, Runtime: filepath.Join(root, "runtime")}).IsolatedInvocationRuntime(reviewer.Codex)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(projected, "history.jsonl")); !os.IsNotExist(err) {

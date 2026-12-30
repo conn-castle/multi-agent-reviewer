@@ -2,7 +2,6 @@
 package taskproof
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -62,22 +61,14 @@ func Confirm(ctx context.Context, store artifacts.Store, bucket, cluster, task, 
 }
 
 func readStopProof(ctx context.Context, store artifacts.Store, bucket, key string) ([]byte, error) {
-	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
-	if err != nil || probed && !found {
+	body, found, err := artifacts.ReadOptional(ctx, store, bucket, key, MaxStopReportBytes)
+	if err != nil || !found {
 		return nil, err
 	}
-	var body bytes.Buffer
-	_, _, err = store.GetExact(ctx, bucket, key, &body, MaxStopReportBytes)
-	if !probed && artifacts.IsNotFound(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if body.Len() == 0 {
+	if len(body) == 0 {
 		return nil, errors.New("retained ECS STOPPED evidence empty")
 	}
-	return body.Bytes(), nil
+	return body, nil
 }
 
 func ReportKey(task string) string {

@@ -101,7 +101,7 @@ func TestDispatchCaptureRecreationPolicy(t *testing.T) {
 			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
 			var stop func()
 			if change == "arbitrary optional" {
-				stop = sequence.FollowOptionalFiles(root, []string{"provider.stdout"})
+				stop = sequence.followOptionalFiles(root, []string{"provider.stdout"}, false, nil)
 			} else {
 				stop = sequence.FollowDispatchCaptures(root, ".")
 			}
@@ -154,7 +154,7 @@ func TestSequenceSupplementaryGapPreservesPrimaryOutcome(t *testing.T) {
 			path := filepath.Join(root, "capture")
 			must(os.WriteFile(path, []byte("before\n"), 0600))
 			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
-			stop := sequence.FollowOptionalFiles(root, []string{"capture"})
+			stop := sequence.followOptionalFiles(root, []string{"capture"}, false, nil)
 			must(os.Rename(path, path+".old"))
 			must(os.WriteFile(path, []byte("after\n"), 0600))
 			stop()
@@ -300,8 +300,8 @@ func TestDiagnosticBudgetsAcrossFollowers(t *testing.T) {
 			}
 			paths = append(paths, name)
 		}
-		first := sequence.FollowOptionalFiles(root, paths[:20])
-		second := sequence.FollowOptionalFiles(root, paths[20:])
+		first := sequence.followOptionalFiles(root, paths[:20], false, nil)
+		second := sequence.followOptionalFiles(root, paths[20:], false, nil)
 		second()
 		first()
 		if err := sequence.Finish(nil); err != nil {
@@ -333,7 +333,7 @@ func TestDiagnosticBudgetsAcrossFollowers(t *testing.T) {
 			if err := os.Truncate(path, 17<<20); err != nil {
 				t.Fatal(err)
 			}
-			sequence.FollowOptionalFiles(root, []string{name})()
+			sequence.followOptionalFiles(root, []string{name}, false, nil)()
 		}
 		if err := sequence.Finish(nil); err != nil {
 			t.Fatal(err)
@@ -415,7 +415,7 @@ func TestDiagnosticSourceLimit(t *testing.T) {
 		paths = append(paths, name)
 	}
 	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
-	sequence.FollowOptionalFiles(root, paths)()
+	sequence.followOptionalFiles(root, paths, false, nil)()
 	if err := sequence.Finish(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +439,7 @@ func TestDiagnosticInvalidDeclarationsPreserveSiblings(t *testing.T) {
 		t.Fatal(err)
 	}
 	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
-	sequence.FollowOptionalFiles(root, []string{filepath.Join(root, "valid"), "../valid", "child/../valid", "valid"})()
+	sequence.followOptionalFiles(root, []string{filepath.Join(root, "valid"), "../valid", "child/../valid", "valid"}, false, nil)()
 	if err := sequence.Finish(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +524,7 @@ func TestDiagnosticDrainIdentityFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
-	stop := sequence.FollowOptionalFiles(root, []string{"capture"})
+	stop := sequence.followOptionalFiles(root, []string{"capture"}, false, nil)
 	defer stop()
 	if err := os.Link(path, path+".alias"); err != nil {
 		t.Fatal(err)
@@ -549,7 +549,7 @@ func TestDiagnosticNeverSeenMissingDirectory(t *testing.T) {
 			root, dir := t.TempDir(), t.TempDir()
 			if optional {
 				sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
-				sequence.FollowOptionalFiles(root, []string{"never-seen/capture"})()
+				sequence.followOptionalFiles(root, []string{"never-seen/capture"}, false, nil)()
 				if err := sequence.Finish(nil); err != nil {
 					t.Fatal(err)
 				}
@@ -583,7 +583,7 @@ func TestDiagnosticDisabledScopeStillDrains(t *testing.T) {
 		t.Fatal(err)
 	}
 	sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output"}}).NewProcessSequence(context.Background())
-	stop := sequence.FollowOptionalFiles(root, []string{"logs/capture"})
+	stop := sequence.followOptionalFiles(root, []string{"logs/capture"}, false, nil)
 	defer stop()
 	if err := os.Rename(logs, logs+".old"); err != nil {
 		t.Fatal(err)

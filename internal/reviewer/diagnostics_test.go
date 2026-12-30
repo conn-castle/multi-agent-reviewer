@@ -130,7 +130,7 @@ func TestOptionalDiagnosticScopeAppearsDuringProcessSequence(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "child"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	stop := sequence.FollowOptionalFiles(root, []string{"child/logs/provider.stdout"})
+	stop := sequence.followOptionalFiles(root, []string{"child/logs/provider.stdout"}, false, nil)
 	defer stop()
 	result, err = sequence.Run(context.Background(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", `mkdir "$1/child/logs"; printf 'detached child lifecycle\n' > "$1/child/logs/provider.stdout"`, "sh", root}})
 	result.Zero()

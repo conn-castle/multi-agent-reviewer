@@ -11,6 +11,7 @@ import (
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
@@ -18,7 +19,7 @@ import (
 // An empty, successful diff is the only evidence accepted for a silent skip.
 func NoChanges(ctx context.Context, client *http.Client, apiURL, token, repository, previous, head string) (_ bool, retErr error) {
 	owner, name, err := ParseRepository(repository)
-	if err != nil || !validCommit(previous) || !validCommit(head) || previous == head {
+	if err != nil || !identifier.ValidCommit(previous) || !identifier.ValidCommit(head) || previous == head {
 		return false, failure.New("invalid review comparison")
 	}
 	if apiURL == "" {

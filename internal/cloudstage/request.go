@@ -12,6 +12,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/deployment"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
 	"github.com/conn-castle/multi-agent-reviewer/internal/publish"
@@ -385,7 +386,7 @@ func validateAuth(req AuthRequest) error {
 	if !artifacts.ValidID(req.AttemptID) {
 		return failure.New("attempt identity is invalid")
 	}
-	if !validHandoffID(req.HandoffID) {
+	if !identifier.ValidLowerHex(req.HandoffID, 32) {
 		return failure.New("handoff id is invalid")
 	}
 	if !validHandoffParameter(req.CheckpointParameter) {
@@ -470,20 +471,6 @@ func requireFixtureMode(fixture, skipGitHub bool, productOutcome string) error {
 		return failure.New("product outcome requires fixture mode")
 	}
 	return nil
-}
-
-func validHandoffID(value string) bool {
-	if len(value) != 32 {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func validParameterName(name string) bool {

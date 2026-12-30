@@ -10,6 +10,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/findings"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubapp"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
@@ -117,7 +118,7 @@ func ValidateStandaloneManifest(got Manifest) error {
 	if got.PullRequest < 1 {
 		return failure.New("run manifest pull request is invalid")
 	}
-	if !validCommit(got.BaseCommit) || !validCommit(got.HeadCommit) || !validCommit(got.MergeBaseCommit) {
+	if !identifier.ValidCommit(got.BaseCommit) || !identifier.ValidCommit(got.HeadCommit) || !identifier.ValidCommit(got.MergeBaseCommit) {
 		return failure.New("run manifest commits are invalid")
 	}
 	if _, err := time.Parse(time.RFC3339, got.PreparedAt); err != nil {

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -151,7 +150,7 @@ func rejectAuthRequest(ctx context.Context, err error) (Outcome, error) {
 	err = authClass("", reviewer.InvalidRequest, "request", message, err)
 	out := authFailedOutcome("", err)
 	slog.ErrorContext(ctx, "provider_auth_failed", "reason", "invalid_request", "status", out.Status,
-		"classification", out.Classification, "phase", out.Phase, "message", out.Message, "error_types", artifacts.CauseTypes(err))
+		"classification", out.Classification, "phase", out.Phase, "message", out.Message, "error_types", logctx.CauseTypes(err))
 	return out, err
 }
 
@@ -195,7 +194,7 @@ func authFailure(provider string, err error) error {
 // authFailureAttrs are the allowlisted AWS metadata and Go error types of a
 // failure. SDK error text and native output are never logged.
 func authFailureAttrs(err error) []any {
-	attrs := []any{"error_types", artifacts.CauseTypes(err)}
+	attrs := []any{"error_types", logctx.CauseTypes(err)}
 	if detail, ok := artifacts.ServiceDetails(err); ok {
 		attrs = append(attrs, detail.LogAttr())
 	}
@@ -247,7 +246,10 @@ func runDeviceAuth(ctx context.Context, provider, path string, args, env []strin
 	cmd.Dir = home
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: credential}
 	cmd.WaitDelay = authWaitHangDelay
-	attachAuthProcessGroupCancel(ctx, cmd)
+	reviewer.AttachProcessGroupCancel(cmd, authTerminateGrace, func(pid int) error {
+		logctx.StopRequested(ctx, "sign_in_ended", "native_process")
+		return syscall.Kill(-pid, syscall.SIGTERM)
+	}, func(pid int) error { return syscall.Kill(-pid, syscall.SIGKILL) })
 	stdout := &authObserver{ctx: ctx, provider: provider, handoff: handoff}
 	cmd.Stdout = stdout
 	cmd.Stderr = stdout
@@ -336,43 +338,6 @@ func authCommand(provider, home, auth string) (string, []string, []string, error
 		), nil
 	default:
 		return "", nil, nil, reviewerClass(provider, reviewer.InvalidRequest, "auth", "provider is invalid")
-	}
-}
-
-func attachAuthProcessGroupCancel(ctx context.Context, cmd *exec.Cmd) {
-	var once sync.Once
-	var cancelErr error
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		pid := cmd.Process.Pid
-		once.Do(func() {
-			logctx.StopRequested(ctx, "sign_in_ended", "native_process")
-			cancelErr = syscall.Kill(-pid, syscall.SIGTERM)
-			if errors.Is(cancelErr, syscall.ESRCH) {
-				cancelErr = nil
-				return
-			}
-			deadline := time.NewTimer(authTerminateGrace)
-			defer deadline.Stop()
-			poll := time.NewTicker(25 * time.Millisecond)
-			defer poll.Stop()
-			for {
-				select {
-				case <-poll.C:
-					if err := syscall.Kill(-pid, 0); errors.Is(err, syscall.ESRCH) {
-						return
-					}
-				case <-deadline.C:
-					if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) && cancelErr == nil {
-						cancelErr = err
-					}
-					return
-				}
-			}
-		})
-		return cancelErr
 	}
 }
 

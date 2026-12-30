@@ -25,3 +25,35 @@ func ValidGitHubLogin(login string) bool {
 
 // ValidUUIDv4 reports whether id is a lowercase, hyphenated version 4 UUID.
 func ValidUUIDv4(id string) bool { return uuidV4.MatchString(id) }
+
+// ValidLowerHex reports whether value is exactly length lowercase hexadecimal
+// digits.
+func ValidLowerHex(value string, length int) bool {
+	if len(value) != length {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidCommit reports whether value is a full lowercase SHA-1 commit ID.
+func ValidCommit(value string) bool { return ValidLowerHex(value, 40) }
+
+// Safe reports whether an identifier from a remote party is bounded and plain
+// enough to copy into a log or timing record: 1 to 128 ASCII letters, digits,
+// hyphens or underscores.
+func Safe(value string) bool {
+	if len(value) == 0 || len(value) > 128 {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}

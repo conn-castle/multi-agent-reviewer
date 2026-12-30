@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewsettings"
 )
 
@@ -50,7 +51,7 @@ func validateRequest(provider string, req ReviewRequest) error {
 		return classified(provider, "request", InvalidRequest, "head commit is required")
 	case req.BaseCommit == req.HeadCommit:
 		return classified(provider, "request", InvalidRequest, "base and head commits must differ")
-	case !validCommitID(req.BaseCommit) || !validCommitID(req.HeadCommit):
+	case !identifier.ValidCommit(req.BaseCommit) || !identifier.ValidCommit(req.HeadCommit):
 		return classified(provider, "request", InvalidRequest, "commits must be 40-character lowercase hex SHA-1 IDs")
 	}
 
@@ -91,20 +92,6 @@ func checkoutHead(dir string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-func validCommitID(value string) bool {
-	if len(value) != 40 {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func reviewInstruction(req ReviewRequest) string {

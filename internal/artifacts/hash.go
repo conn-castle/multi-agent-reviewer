@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"io"
 	"os"
 	"syscall"
@@ -29,7 +30,7 @@ func OpenRegular(path string) (*os.File, os.FileInfo, error) {
 
 // ValidSHA256 reports whether value is a lowercase SHA-256 hex digest.
 func ValidSHA256(value string) bool {
-	return validSHA256Hex(value)
+	return identifier.ValidLowerHex(value, 64)
 }
 
 // HashRegularFile streams SHA-256 from one opened regular file. The copied

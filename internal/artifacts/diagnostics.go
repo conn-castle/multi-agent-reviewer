@@ -1,13 +1,12 @@
 package artifacts
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"strings"
-	"syscall"
 
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
@@ -127,76 +126,18 @@ func ServiceFailure(ctx context.Context, service, operation, key string, err err
 // newServiceFailure builds the allowlisted diagnosis without logging it, for
 // outcomes the caller handles as normal control flow (a conditional conflict).
 func newServiceFailure(service, operation, key string, err error) *storageError {
-	code, request, transport := "unavailable", "unavailable", "service"
-	status := 0
-	var api smithy.APIError
-	if errors.As(err, &api) {
-		code = safeServiceToken(api.ErrorCode())
+	cause := logctx.CauseOf(err)
+	code, request, status := safeServiceToken(cause.ErrorCode), safeServiceToken(cause.ServiceRequestID), cause.HTTPStatus
+	transport := cause.Transport
+	if transport == "" {
+		transport = "service"
 	}
-	var id interface{ ServiceRequestID() string }
-	if errors.As(err, &id) {
-		request = safeServiceToken(id.ServiceRequestID())
-	}
-	var httpStatus interface{ HTTPStatusCode() int }
-	if errors.As(err, &httpStatus) {
-		status = httpStatus.HTTPStatusCode()
-	}
-	if errors.Is(err, context.Canceled) {
-		transport = "cancelled"
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		transport = "timeout"
-	}
-	if transport == "service" {
-		var dns *net.DNSError
-		var network net.Error
-		switch {
-		case errors.As(err, &dns):
-			transport = "dns"
-		case errors.Is(err, syscall.ECONNRESET):
-			transport = "connection_reset"
-		case errors.Is(err, syscall.ECONNREFUSED):
-			transport = "connection_refused"
-		case errors.Is(err, syscall.EPIPE):
-			transport = "broken_pipe"
-		case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
-			transport = "network_unreachable"
-		case errors.As(err, &network) && network.Timeout():
-			transport = "timeout"
-		}
-	}
-	causes := CauseTypes(err)
+	causes := cause.ErrorTypes
 	message := fmt.Sprintf("%s %s %s failed: code=%s http_status=%d request_id=%s transport=%s cause_types=%s", service, operation, key, code, status, request, transport, strings.Join(causes, ","))
 	return &storageError{message: message, cause: err, causes: causes, diagnostic: ServiceDiagnostic{
 		Service: service, Operation: operation, Code: code, HTTPStatus: status,
 		RequestID: request, Transport: transport,
 	}}
-}
-
-// CauseTypes names at most eight dynamic types in err's chain, depth first and
-// including joined causes, never their text, so unauthored failures stay
-// diagnosable without logging external error text.
-func CauseTypes(err error) []string {
-	var types []string
-	var walk func(error)
-	walk = func(err error) {
-		for err != nil && len(types) < 8 {
-			types = append(types, fmt.Sprintf("%T", err))
-			switch u := err.(type) {
-			case interface{ Unwrap() []error }:
-				for _, child := range u.Unwrap() {
-					walk(child)
-				}
-				return
-			case interface{ Unwrap() error }:
-				err = u.Unwrap()
-			default:
-				return
-			}
-		}
-	}
-	walk(err)
-	return types
 }
 
 // contextFailure reports a read that ended because ctx expired as a storage
@@ -312,6 +253,27 @@ func ProbeExists(ctx context.Context, store Store, bucket, key string) (found, p
 	}
 	found, err = probe.ExactObjectExists(ctx, bucket, key)
 	return found, true, err
+}
+
+// ReadOptional reads key, or reports found=false without an error when it does
+// not exist: the listing probe did not find it or, in a store without a probe,
+// the read was an authoritative not-found. Without a probe a 403 is an error.
+// A read that fails after the probe found the object is always an error, with
+// found=true, so a caller that accepts a concurrent deletion can resolve it
+// with Absent.
+func ReadOptional(ctx context.Context, store Store, bucket, key string, limit int64) (body []byte, found bool, err error) {
+	found, probed, err := ProbeExists(ctx, store, bucket, key)
+	if err != nil || probed && !found {
+		return nil, false, err
+	}
+	var buf bytes.Buffer
+	if _, _, err := store.GetExact(ctx, bucket, key, &buf, limit); err != nil {
+		if !probed && IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, found, err
+	}
+	return buf.Bytes(), true, nil
 }
 
 // Absent reports whether readErr, returned by reading key, means the object

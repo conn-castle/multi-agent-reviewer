@@ -3,7 +3,6 @@ package cloudstage
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/artifacts"
 	"github.com/conn-castle/multi-agent-reviewer/internal/failure"
 	"github.com/conn-castle/multi-agent-reviewer/internal/githubcli"
+	"github.com/conn-castle/multi-agent-reviewer/internal/identifier"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/manifests"
 	"github.com/conn-castle/multi-agent-reviewer/internal/prepare"
@@ -307,18 +307,10 @@ func existingObjectFailure(what string, err error) error {
 
 func validateHandoff(h AdmissionHandoff, req PrepareRequest, accepted bool) error {
 	a := h.Admission
-	if h.Schema != AdmissionSchema || h.InputSHA256 != admissionInputHash(req) || h.RepositoryID < 1 || (h.Author != nil && !h.Author.Valid()) || a.RunID != req.RunID || a.Automatic != req.Automatic || a.Followups < 0 || !validCommit(a.Head) || !validCommit(a.Base) || a.Head == a.Base || (accepted && (a.Rejection != "" || a.Ordinal < 1)) {
+	if h.Schema != AdmissionSchema || h.InputSHA256 != admissionInputHash(req) || h.RepositoryID < 1 || (h.Author != nil && !h.Author.Valid()) || a.RunID != req.RunID || a.Automatic != req.Automatic || a.Followups < 0 || !identifier.ValidCommit(a.Head) || !identifier.ValidCommit(a.Base) || a.Head == a.Base || (accepted && (a.Rejection != "" || a.Ordinal < 1)) {
 		return failure.New("admission handoff does not match preparation")
 	}
 	return nil
-}
-
-func validCommit(value string) bool {
-	if len(value) != 40 {
-		return false
-	}
-	_, err := hex.DecodeString(value)
-	return err == nil
 }
 
 // DecodeAdmissionRecord verifies the admission facts used by status and recovery.
@@ -330,13 +322,13 @@ func DecodeAdmissionRecord(raw []byte, runID string) (AdmissionHandoff, error) {
 	a := h.Admission
 	if h.Schema != AdmissionSchema ||
 		!artifacts.ValidSHA256(h.InputSHA256) || h.RepositoryID < 1 || a.RunID != runID ||
-		a.Ordinal < 0 || a.Followups < 0 || !validCommit(a.Head) || !validCommit(a.Base) || a.Head == a.Base {
+		a.Ordinal < 0 || a.Followups < 0 || !identifier.ValidCommit(a.Head) || !identifier.ValidCommit(a.Base) || a.Head == a.Base {
 		return h, failure.New("admission record identity is invalid")
 	}
 	if h.Author != nil && !h.Author.Valid() {
 		return h, failure.New("admission record author is invalid")
 	}
-	if a.Checkpoint != nil && (a.Checkpoint.Ordinal < 1 || !validCommit(a.Checkpoint.Head) || !validCommit(a.Checkpoint.Base)) {
+	if a.Checkpoint != nil && (a.Checkpoint.Ordinal < 1 || !identifier.ValidCommit(a.Checkpoint.Head) || !identifier.ValidCommit(a.Checkpoint.Base)) {
 		return h, failure.New("admission record checkpoint is invalid")
 	}
 	switch a.Rejection {
@@ -533,30 +525,22 @@ func preAgentAuthor(ctx context.Context, store artifacts.Store, host Host, req P
 		if err != nil {
 			return nil, err
 		}
-		found, probed, err := artifacts.ProbeExists(ctx, store, req.Bucket, key)
+		body, found, err := artifacts.ReadOptional(ctx, store, req.Bucket, key, artifacts.MaxManifestBytes)
 		if err != nil {
 			return nil, err
 		}
-		if !probed || found {
-			var body bytes.Buffer
-			_, _, err := store.GetExact(ctx, req.Bucket, key, &body, artifacts.MaxManifestBytes)
+		if found {
+			h, err := DecodeAdmissionRecord(body, req.RunID)
 			if err != nil {
-				if probed || !artifacts.IsNotFound(err) {
-					return nil, err
-				}
-			} else {
-				h, err := DecodeAdmissionRecord(body.Bytes(), req.RunID)
-				if err != nil {
-					return nil, err
-				}
-				if h.Admission.Rejection != "" || h.RepositoryID != manifest.Repository.ID ||
-					h.Admission.Head != manifest.HeadCommit || h.Admission.Base != manifest.BaseCommit ||
-					h.Admission.Automatic != req.Automatic {
-					return nil, failure.New("admission handoff does not match recovery run")
-				}
-				if h.Author != nil && h.Author.Valid() {
-					return h.Author, nil
-				}
+				return nil, err
+			}
+			if h.Admission.Rejection != "" || h.RepositoryID != manifest.Repository.ID ||
+				h.Admission.Head != manifest.HeadCommit || h.Admission.Base != manifest.BaseCommit ||
+				h.Admission.Automatic != req.Automatic {
+				return nil, failure.New("admission handoff does not match recovery run")
+			}
+			if h.Author != nil && h.Author.Valid() {
+				return h.Author, nil
 			}
 		}
 	}
@@ -654,20 +638,11 @@ func syncLicenseStatus(ctx context.Context, store artifacts.Store, now time.Time
 		return putLicenseStatus(ctx, store, bucket, key, body)
 	}
 	found, probed, err := artifacts.ProbeExists(ctx, store, bucket, key)
-	if err != nil {
+	if err == nil && !probed {
+		_, found, err = artifacts.ReadOptional(ctx, store, bucket, key, artifacts.MaxManifestBytes)
+	}
+	if err != nil || !found {
 		return err
-	}
-	if probed && !found {
-		return nil
-	}
-	if !probed {
-		var existing bytes.Buffer
-		if _, _, getErr := store.GetExact(ctx, bucket, key, &existing, artifacts.MaxManifestBytes); getErr != nil {
-			if artifacts.IsNotFound(getErr) {
-				return nil
-			}
-			return getErr
-		}
 	}
 	stName := eval.Status
 	if stName == "" {

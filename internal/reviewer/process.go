@@ -254,8 +254,14 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		signalled = true
 		return syscall.Kill(pid, sig)
 	}
-	attachProcessGroupCancel(cmd, diagnostics, func(pid int) error {
-		return stop(-pid, syscall.SIGTERM, logctx.StopReason(ctx))
+	AttachProcessGroupCancel(cmd, terminateGrace, func(pid int) error {
+		err := stop(-pid, syscall.SIGTERM, logctx.StopReason(ctx))
+		signalDiagnostic(diagnostics, pid, syscall.SIGTERM, err)
+		return err
+	}, func(pid int) error {
+		err := syscall.Kill(-pid, syscall.SIGKILL)
+		signalDiagnostic(diagnostics, pid, syscall.SIGKILL, err)
+		return err
 	})
 
 	finishFiles := capture.followDiagnostics(spec.DiagnosticSources)
@@ -376,7 +382,11 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 	return result, &Error{Classification: NativeFailed, Phase: "process", Message: "MAR lost track of the provider's tool before it finished", Cause: waitErr}
 }
 
-func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics, terminate func(int) error) {
+// AttachProcessGroupCancel makes cancelling cmd stop its whole process group
+// once: terminate asks the group to stop, and kill runs if any member is still
+// there after grace. Both receive the group leader's PID and return the signal
+// error; a group that has already gone is not a failure.
+func AttachProcessGroupCancel(cmd *exec.Cmd, grace time.Duration, terminate, kill func(pid int) error) {
 	var once sync.Once
 	var cancelErr error
 	cmd.Cancel = func() error {
@@ -386,12 +396,11 @@ func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics, te
 		pid := cmd.Process.Pid
 		once.Do(func() {
 			cancelErr = terminate(pid)
-			signalDiagnostic(diagnostics, pid, syscall.SIGTERM, cancelErr)
 			if errors.Is(cancelErr, syscall.ESRCH) {
 				cancelErr = nil
 				return
 			}
-			deadline := time.NewTimer(terminateGrace)
+			deadline := time.NewTimer(grace)
 			defer deadline.Stop()
 			poll := time.NewTicker(25 * time.Millisecond)
 			defer poll.Stop()
@@ -402,9 +411,7 @@ func attachProcessGroupCancel(cmd *exec.Cmd, diagnostics *processDiagnostics, te
 						return
 					}
 				case <-deadline.C:
-					err := syscall.Kill(-pid, syscall.SIGKILL)
-					signalDiagnostic(diagnostics, pid, syscall.SIGKILL, err)
-					if err != nil && !errors.Is(err, syscall.ESRCH) && cancelErr == nil {
+					if err := kill(pid); err != nil && !errors.Is(err, syscall.ESRCH) && cancelErr == nil {
 						cancelErr = err
 					}
 					return
