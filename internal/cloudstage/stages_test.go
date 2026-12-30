@@ -149,7 +149,7 @@ func TestPrepareStartupFailuresHavePhaseEvidence(t *testing.T) {
 		{name: "missing execution input", phase: "load_execution_input", storedInput: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs := logctxtest.Capture(t, "cloudstage")
+			logs := captureRawStageLogs(t)
 			t.Setenv("GH_TOKEN", "")
 			t.Setenv("ECS_CONTAINER_METADATA_URI_V4", "")
 			if tc.badMetadata {
@@ -262,7 +262,7 @@ func TestConsolidateAllFailedSkipsNativeWork(t *testing.T) {
 
 func TestConsolidateMissingCompletionFailsWithoutWriting(t *testing.T) {
 	useTaskWorkRoot(t)
-	logs := logctxtest.Capture(t, "cloudstage")
+	logs := captureRawStageLogs(t)
 	store := newMemStore()
 	raw := []byte(`{"run_id":"abcdefghijklmnop","bucket":"mar-dev-bucket","normalization_attempt_id":"aggregatenorm000","providers":[{"provider":"codex","provider_attempt_id":"codexattempt0001"}]}`)
 	out, err := Consolidate(context.Background(), raw, Host{Store: store, Schemas: repoSchemas})

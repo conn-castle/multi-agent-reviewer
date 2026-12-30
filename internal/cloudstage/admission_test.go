@@ -196,7 +196,7 @@ func TestInvalidAdmissionInputCannotBecomeLogCorrelation(t *testing.T) {
 func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "accepted", true: "timeout"}[fail], func(t *testing.T) {
-			logs := logctxtest.Capture(t, "admission")
+			logs := logbudgettest.Capture(t, "admission")
 			raw, _ := json.Marshal(admissionRequest())
 			host := Host{Store: newMemStore(), Progress: &admissionProgress{}, Mint: func(context.Context, string, string, bool) (string, error) {
 				if !strings.Contains(logs.String(), `"operation":"mint_github_token"`) || strings.Contains(logs.String(), `"msg":"admission_decision"`) {
@@ -250,15 +250,20 @@ func TestAdmissionLogsInFlightDependencyAndCorrelatedResult(t *testing.T) {
 	}
 }
 
-// A GitHub failure carries an authored detail of its own; the decision still
-// writes each key once (logctxtest.Lines rejects a repeated key).
-func TestAdmissionGitHubFailureWritesEachKeyOnce(t *testing.T) {
-	// The standard JSON handler writes every key it is given; the production
-	// handler would hide a repeated key by keeping the first value.
+// Keep duplicate keys visible to logctxtest. The production handler filters them.
+func captureRawStageLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &logs
+}
+
+// A GitHub failure carries an authored detail of its own; the decision still
+// writes each key once (logctxtest.Lines rejects a repeated key).
+func TestAdmissionGitHubFailureWritesEachKeyOnce(t *testing.T) {
+	logs := captureRawStageLogs(t)
 	raw, _ := json.Marshal(admissionRequest())
 	host := admissionHost(newMemStore(), &admissionProgress{})
 	host.ResolveIdentity = func(context.Context, string, string, int) (prepare.PullIdentity, error) {

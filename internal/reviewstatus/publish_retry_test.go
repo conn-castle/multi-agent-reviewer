@@ -119,18 +119,33 @@ func testAggregateRetryProbe(t *testing.T, stage string) {
 					raw, _ := json.Marshal(h.input)
 					h.execution.description.Input = aws.String(string(raw))
 					probe := &ConsolidationRetryProbe{Task: StageRetryProbe{ClusterARN: "cluster", TaskDefinitionARN: stage + ":1", Image: "image@sha256:" + strings.Repeat("a", 64)}, Fixture: !stored, SkipGitHub: !stored}
-					event := Event{ExecutionARN: executionARN, Consolidation: probe}
-					if publish {
-						event = Event{ExecutionARN: executionARN, Publish: probe}
-					}
-					// Both stage requests encode these shared fields identically.
-					request := cloudstage.ConsolidateRequest{RunID: runID, Bucket: h.input.Bucket, Repository: h.input.Repository, PullNumber: 7, ConsolidationAttemptID: normID, StoredInput: h.input.StoredInput, StoredInputPath: h.input.StoredInputPath, Fixture: !stored, SkipGitHub: !stored}
+					event := Event{ExecutionARN: executionARN}
+					var providers []cloudstage.ProviderWork
 					if !stored {
-						request.Providers = h.input.Providers
+						providers = h.input.Providers
 					}
-					raw, _ = json.Marshal(request)
+					var request any
+					if publish {
+						event.Publish = probe
+						request = cloudstage.PublishRequest{
+							RunID: runID, Bucket: h.input.Bucket, Repository: h.input.Repository, PullNumber: 7, ConsolidationAttemptID: normID,
+							StoredInput: h.input.StoredInput, StoredInputPath: h.input.StoredInputPath, Providers: providers, Fixture: !stored, SkipGitHub: !stored,
+						}
+					} else {
+						event.Consolidation = probe
+						request = cloudstage.ConsolidateRequest{
+							RunID: runID, Bucket: h.input.Bucket, Repository: h.input.Repository, PullNumber: 7, ConsolidationAttemptID: normID,
+							StoredInput: h.input.StoredInput, StoredInputPath: h.input.StoredInputPath, Providers: providers, Fixture: !stored, SkipGitHub: !stored,
+						}
+					}
+					raw, err := json.Marshal(request)
+					if err != nil {
+						t.Fatal(err)
+					}
 					var req map[string]any
-					json.Unmarshal(raw, &req)
+					if err := json.Unmarshal(raw, &req); err != nil {
+						t.Fatal(err)
+					}
 					// Retained native ECS shape: StartedAt and ExitCode are absent.
 					// Replace only identities/request with this controlled execution.
 					native, err := os.ReadFile("../launchreconcile/testdata/live-task-failed-to-start.json")

@@ -1012,7 +1012,7 @@ type launchManifestStore struct {
 }
 
 func (s *launchManifestStore) ReadObjectPrefix(ctx context.Context, _, key string, _ int64, parse func(io.Reader) error) (int64, string, error) {
-	if err := s.OnGetExact(ctx, key); err != nil {
+	if err := s.checkRead(ctx, key); err != nil {
 		return 0, "", err
 	}
 	raw, ok := s.Lookup(key)

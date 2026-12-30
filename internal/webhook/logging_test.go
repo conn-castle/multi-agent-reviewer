@@ -180,7 +180,8 @@ func TestWebhookLogsOperationBeforeDependencyReturns(t *testing.T) {
 	h.Logger = slog.Default()
 	h.Secret = func(context.Context) ([]byte, error) {
 		// Observe while the dependency is running, before any terminal log exists.
-		if !strings.Contains(logs.String(), `"msg":"webhook_operation_started"`) || !strings.Contains(logs.String(), `"operation":"load_webhook_secret"`) || strings.Contains(logs.String(), `"msg":"webhook_decision"`) {
+		start := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_operation_started")
+		if start["level"] != "INFO" || start["operation"] != "load_webhook_secret" || len(logctxtest.Records(t, logs.Bytes(), "webhook_decision")) != 0 {
 			t.Fatalf("in-flight operation is not observable: %s", logs.String())
 		}
 		return nil, context.DeadlineExceeded
@@ -194,12 +195,14 @@ func TestWebhookLogsOperationBeforeDependencyReturns(t *testing.T) {
 		if record["lambda_request_id"] != "invocation-123" {
 			t.Fatalf("missing invocation correlation: %v", record)
 		}
-		if record["msg"] == "webhook_operation_completed" && (record["success"] != false || record["duration_ms"] == nil) {
-			t.Fatalf("missing operation outcome: %v", record)
-		}
-		if record["msg"] == "webhook_decision" && record["deadline_exceeded"] != true {
-			t.Fatalf("missing timeout diagnosis: %v", record)
-		}
+	}
+	completed := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_operation_completed")
+	if completed["level"] != "DEBUG" || completed["success"] != false || completed["duration_ms"] == nil {
+		t.Fatalf("missing operation outcome: %v", completed)
+	}
+	decision := logctxtest.OnlyRecord(t, logs.Bytes(), "webhook_decision")
+	if decision["deadline_exceeded"] != true || decision["level"] != "ERROR" {
+		t.Fatalf("missing timeout diagnosis: %v", decision)
 	}
 }
 

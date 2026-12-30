@@ -921,7 +921,7 @@ func TestPublishCompletesInputPhaseOnPanic(t *testing.T) {
 	store := &publishResultStore{memStore: &memStore{}}
 	raw := []byte(`{"run_id":"abcdefghijklmnop","repository":"acme/widget","pull_number":3,"bucket":"mar-dev-bucket",
 		"normalization_attempt_id":"aggregatenorm000","stored_input":{"size_bytes":100,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`)
-	records := logctxtest.Capture(t, "cloudstage")
+	records := logbudgettest.Capture(t, "cloudstage")
 	defer func() {
 		if got := recover(); got != "synthetic hydration panic" {
 			t.Fatalf("panic=%v", got)
@@ -954,7 +954,7 @@ func TestPublishCompletesPublisherReadinessOnPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &publishResultStore{memStore: mem}
-	records := logctxtest.Capture(t, "cloudstage")
+	records := logbudgettest.Capture(t, "cloudstage")
 	defer func() {
 		if got := recover(); got != "synthetic token minting panic" {
 			t.Fatalf("panic=%v", got)
