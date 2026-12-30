@@ -195,6 +195,28 @@ test("a stopped sign-in handoff recovers through an explicit page reload", async
   await expect.poll(() => posts).toBe(2);
 });
 
+function reviewsPage(reviews, extra) {
+  return { json: { reviews, nextCursor: "", message: "", ...extra } };
+}
+
+function reviewDetail(review, extra) {
+  return { json: { review, agents: [], findings: [], message: "", ...extra } };
+}
+
+function startupProgress(scope) {
+  return scope.getByRole("progressbar", {
+    name: "Estimated infrastructure startup progress",
+  });
+}
+
+const historyUnavailable = {
+  status: 503,
+  json: {
+    error: "review_history_unavailable",
+    message: "Review history could not be read. Retry shortly.",
+  },
+};
+
 const historyLoading = {
   status: 503,
   json: { error: "review_history_loading", message: "Loading your reviews…" },
@@ -210,29 +232,12 @@ test("cold review history stays loading and recovers automatically", async ({
     return route.fulfill(
       reads <= 3
         ? historyLoading
-        : {
-            json: {
-              reviews: [
-                reviewRow(
-                  "0000000000000019",
-                  "Recovered review history",
-                  "complete",
-                  1,
-                ),
-              ],
-              nextCursor: "",
-              message: "",
-            },
-          },
+        : reviewsPage([reviewRow("0000000000000019", "Recovered review history", "complete", 1)]),
     );
   });
   await open(page);
   await expect.poll(() => reads).toBe(1);
-  await expect(
-    page.getByRole("progressbar", {
-      name: "Estimated infrastructure startup progress",
-    }),
-  ).toBeVisible();
+  await expect(startupProgress(page)).toBeVisible();
   for (let read = 2; read <= 4; read++) {
     await page.clock.runFor(5000);
     await expect.poll(() => reads).toBe(read);
@@ -256,27 +261,12 @@ test("infrastructure startup explains costs and slows its estimate until ready",
     reads++;
     return route.fulfill(
       ready
-        ? {
-            json: {
-              reviews: [
-                reviewRow(
-                  "000000000000001c",
-                  "Infrastructure is ready",
-                  "complete",
-                  1,
-                ),
-              ],
-              nextCursor: "",
-              message: "",
-            },
-          }
+        ? reviewsPage([reviewRow("000000000000001c", "Infrastructure is ready", "complete", 1)])
         : historyLoading,
     );
   });
   await open(page);
-  const bar = page.getByRole("progressbar", {
-    name: "Estimated infrastructure startup progress",
-  });
+  const bar = startupProgress(page);
   await expect(bar).toBeVisible();
   await expect(
     page.getByText(/minimize ongoing costs by pausing idle infrastructure/),
@@ -316,21 +306,11 @@ test("startup progress clears as soon as infrastructure is ready", async ({
     return route.fulfill(
       reads === 1
         ? historyLoading
-        : {
-            json: {
-              reviews: [
-                reviewRow("000000000000001d", "Quick startup", "complete", 1),
-              ],
-              nextCursor: "",
-              message: "",
-            },
-          },
+        : reviewsPage([reviewRow("000000000000001d", "Quick startup", "complete", 1)]),
     );
   });
   await open(page);
-  const bar = page.getByRole("progressbar", {
-    name: "Estimated infrastructure startup progress",
-  });
+  const bar = startupProgress(page);
   await expect(bar).toBeVisible();
   await page.clock.runFor(5000);
   await expect(page.getByText("Quick startup", { exact: true })).toBeVisible();
@@ -348,25 +328,13 @@ test("changing a history filter cancels its pending resume retries", async ({
       oldReads++;
       return route.fulfill(historyLoading);
     }
-    return route.fulfill({
-      json: {
-        reviews: [
-          reviewRow("000000000000001a", "New filter result", "complete", 1),
-        ],
-        nextCursor: "",
-        message: "",
-      },
-    });
+    return route.fulfill(reviewsPage([reviewRow("000000000000001a", "New filter result", "complete", 1)]));
   });
   await open(page);
   await expect.poll(() => oldReads).toBe(1);
   await page.getByRole("textbox", { name: "Search reviews" }).fill("new");
   // The cancelled load stays in its loading state until the search starts.
-  await expect(
-    page.getByRole("progressbar", {
-      name: "Estimated infrastructure startup progress",
-    }),
-  ).toBeVisible();
+  await expect(startupProgress(page)).toBeVisible();
   await expect(
     page.getByText("No matching reviews", { exact: true }),
   ).toHaveCount(0);
@@ -388,26 +356,9 @@ test("a manual history retry stops when a new filter supersedes it", async ({
     const query = new URL(route.request().url()).searchParams;
     if (!query.get("search")) {
       oldReads++;
-      return route.fulfill({
-        status: 503,
-        json:
-          oldReads === 1
-            ? {
-                error: "review_history_unavailable",
-                message: "Review history could not be read. Retry shortly.",
-              }
-            : historyLoading.json,
-      });
+      return route.fulfill(oldReads === 1 ? historyUnavailable : historyLoading);
     }
-    return route.fulfill({
-      json: {
-        reviews: [
-          reviewRow("000000000000001b", "New filter result", "complete", 1),
-        ],
-        nextCursor: "",
-        message: "",
-      },
-    });
+    return route.fulfill(reviewsPage([reviewRow("000000000000001b", "New filter result", "complete", 1)]));
   });
   await open(page);
   // A failure other than a resume is shown at once and is not retried.
@@ -461,11 +412,7 @@ test("a stalled history retry stops at the loading deadline", async ({
   await expect(
     page.getByText("Loading your reviews…", { exact: true }),
   ).toHaveCount(0);
-  await expect(
-    page.getByRole("progressbar", {
-      name: "Estimated infrastructure startup progress",
-    }),
-  ).toHaveCount(0);
+  await expect(startupProgress(page)).toHaveCount(0);
   expect(reads).toBe(2);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
@@ -496,11 +443,7 @@ test("a history retry wait never runs past the loading deadline", async ({
   await expect(page.getByRole("alert")).toContainText(
     "Your reviews are taking longer to load. Please try again.",
   );
-  await expect(
-    page.getByRole("progressbar", {
-      name: "Estimated infrastructure startup progress",
-    }),
-  ).toHaveCount(0);
+  await expect(startupProgress(page)).toHaveCount(0);
   await page.clock.runFor(5000);
   expect(reads).toBe(1);
 });
@@ -515,28 +458,13 @@ test("background startup progress gives way to a retry at the loading deadline",
     reads++;
     return route.fulfill(
       reads === 1 || ready
-        ? {
-            json: {
-              reviews: [
-                reviewRow(
-                  "0000000000000023",
-                  ready ? "Ready review" : "Cached review",
-                  "complete",
-                  1,
-                ),
-              ],
-              nextCursor: "",
-              message: "",
-            },
-          }
+        ? reviewsPage([reviewRow("0000000000000023", ready ? "Ready review" : "Cached review", "complete", 1)])
         : historyLoading,
     );
   });
   await open(page);
   await expect(page.getByText("Cached review", { exact: true })).toBeVisible();
-  const bar = page.getByRole("progressbar", {
-    name: "Estimated infrastructure startup progress",
-  });
+  const bar = startupProgress(page);
   // Background polls at 15, 30, 45 and 60 s keep finding a resume.
   await page.clock.runFor(15000);
   await expect.poll(() => reads).toBe(2);
@@ -596,23 +524,13 @@ test("a startup seen before leaving Reviews does not time out a later resume", a
     reads++;
     return route.fulfill(
       reads === 1 || !resuming
-        ? {
-            json: {
-              reviews: [
-                reviewRow("0000000000000027", "Cached review", "complete", 1),
-              ],
-              nextCursor: "",
-              message: "",
-            },
-          }
+        ? reviewsPage([reviewRow("0000000000000027", "Cached review", "complete", 1)])
         : historyLoading,
     );
   });
   await open(page);
   await expect(page.getByText("Cached review", { exact: true })).toBeVisible();
-  const bar = page.getByRole("progressbar", {
-    name: "Estimated infrastructure startup progress",
-  });
+  const bar = startupProgress(page);
   await page.clock.runFor(15000);
   await expect.poll(() => reads).toBe(2);
   await expect(bar).toBeVisible();
@@ -652,29 +570,14 @@ test("a background refresh during a resume keeps shown reviews without an error"
     return route.fulfill(
       reads === 2
         ? historyLoading
-        : {
-            json: {
-              reviews: [
-                reviewRow(
-                  "000000000000001c",
-                  reads === 1 ? "Shown review" : "Refreshed review",
-                  "complete",
-                  1,
-                ),
-              ],
-              nextCursor: "",
-              message: "",
-            },
-          },
+        : reviewsPage([reviewRow("000000000000001c", reads === 1 ? "Shown review" : "Refreshed review", "complete", 1)]),
     );
   });
   await open(page);
   await expect(page.getByText("Shown review", { exact: true })).toBeVisible();
   await page.clock.runFor(15000);
   await expect.poll(() => reads).toBe(2);
-  const bar = page.getByRole("progressbar", {
-    name: "Estimated infrastructure startup progress",
-  });
+  const bar = startupProgress(page);
   await expect(bar).toBeVisible();
   // The next poll is the retry: no extra five-second reads and no alert.
   await page.clock.runFor(10000);
@@ -696,25 +599,9 @@ test("startup progress replaces an earlier history error until reviews load", as
   let reads = 0;
   await page.route("**/api/workspace/reviews?**", (route) => {
     reads++;
-    if (reads === 1)
-      return route.fulfill({
-        status: 503,
-        json: {
-          error: "review_history_unavailable",
-          message: "Review history could not be read. Retry shortly.",
-        },
-      });
-    if (reads === 2)
-      return route.fulfill(historyLoading);
-    return route.fulfill({
-      json: {
-        reviews: [
-          reviewRow("000000000000001e", "Loaded after startup", "complete", 1),
-        ],
-        nextCursor: "",
-        message: "",
-      },
-    });
+    if (reads === 1) return route.fulfill(historyUnavailable);
+    if (reads === 2) return route.fulfill(historyLoading);
+    return route.fulfill(reviewsPage([reviewRow("000000000000001e", "Loaded after startup", "complete", 1)]));
   });
   await open(page);
   await expect(page.getByRole("alert")).toContainText(
@@ -723,9 +610,7 @@ test("startup progress replaces an earlier history error until reviews load", as
   // The background poll finds the paused infrastructure starting.
   await page.clock.runFor(15000);
   await expect.poll(() => reads).toBe(2);
-  const bar = page.getByRole("progressbar", {
-    name: "Estimated infrastructure startup progress",
-  });
+  const bar = startupProgress(page);
   await expect(bar).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   await page.clock.runFor(15000);
@@ -791,11 +676,7 @@ test("history loading eventually offers a retry instead of spinning forever", as
     await expect(page.getByRole("alert")).toContainText(
       "Your reviews are taking longer to load. Please try again.",
     );
-    await expect(
-      page.getByRole("progressbar", {
-        name: "Estimated infrastructure startup progress",
-      }),
-    ).toHaveCount(0);
+    await expect(startupProgress(page)).toHaveCount(0);
   }
 });
 
@@ -1068,11 +949,11 @@ test("review drawer keeps long reviewer names and model IDs apart from each othe
     message: "Analyzed the changed files.",
   }));
   await page.route("**/api/workspace/reviews**", (route) =>
-    route.fulfill({
-      json: new URL(route.request().url()).pathname.endsWith(review.id)
-        ? { review, agents, findings: [], message: "" }
-        : { reviews: [review], nextCursor: "", message: "" },
-    }),
+    route.fulfill(
+      new URL(route.request().url()).pathname.endsWith(review.id)
+        ? reviewDetail(review, { agents })
+        : reviewsPage([review]),
+    ),
   );
   await open(page);
   await page.getByRole("button", { name: review.title, exact: true }).click();
@@ -1749,19 +1630,22 @@ test("a queued pull request leaves the picker usable for another request", async
   expect(requests[0].get("request")).not.toBe(requests[1].get("request"));
 });
 
+function mockWorkspaceBootstrap(page, content) {
+  return page.route(origin + "/", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace(
+      /(<script\b(?=[^>]*id="workspace-bootstrap")[^>]*>)[\s\S]*?(<\/script>)/,
+      content === undefined ? "" : `$1${content}$2`,
+    );
+    await route.fulfill({ response, body });
+  });
+}
 test("workspace API fallback failure keeps recovery and sign-out available", async ({
   page,
 }) => {
   // The server omits initial data when it cannot build a complete snapshot.
   // Emulate that supported response so the client exercises its API fallback.
-  await page.route(origin + "/", async (route) => {
-    const response = await route.fetch();
-    const body = (await response.text()).replace(
-      /<script\b(?=[^>]*id="workspace-bootstrap")[^>]*>[\s\S]*?<\/script>/,
-      "",
-    );
-    await route.fulfill({ response, body });
-  });
+  await mockWorkspaceBootstrap(page);
   await page.route("**/api/workspace", (route) =>
     route.fulfill({
       status: 503,
@@ -1809,14 +1693,7 @@ test("initial workspace data avoids a duplicate fetch while later navigation ref
 test("invalid embedded workspace data fails visibly and retains recovery", async ({
   page,
 }) => {
-  await page.route(origin + "/", async (route) => {
-    const response = await route.fetch();
-    const body = (await response.text()).replace(
-      /(<script\b(?=[^>]*id="workspace-bootstrap")[^>]*>)[\s\S]*?(<\/script>)/,
-      "$1null$2",
-    );
-    await route.fulfill({ response, body });
-  });
+  await mockWorkspaceBootstrap(page, "null");
   await page.goto(origin + "/__fixture__/session");
   await page.goto(origin + "/");
   await expect(
@@ -1840,14 +1717,10 @@ test("partial active status never appears as a zero running count", async ({
     1,
   );
   await page.route("**/api/workspace/reviews?**", (route) =>
-    route.fulfill({
-      json: {
-        reviews: [completed],
-        nextCursor: "",
-        activeIncomplete: true,
-        message: "Active review status is unavailable. Retry shortly.",
-      },
-    }),
+    route.fulfill(reviewsPage([completed], {
+      activeIncomplete: true,
+      message: "Active review status is unavailable. Retry shortly.",
+    })),
   );
   await open(page);
   await expect(
@@ -1885,14 +1758,10 @@ test("an unreadable empty result shows a failure and can be retried", async ({
 }) => {
   let incomplete = true;
   await page.route("**/api/workspace/reviews?**", (route) =>
-    route.fulfill({
-      json: {
-        reviews: [],
-        nextCursor: "",
-        activeIncomplete: incomplete,
-        message: incomplete ? "Active status could not be read." : "",
-      },
-    }),
+    route.fulfill(reviewsPage([], {
+      activeIncomplete: incomplete,
+      message: incomplete ? "Active status could not be read." : "",
+    })),
   );
   await open(page);
   await expect(
@@ -2058,7 +1927,7 @@ test("the sidebar review count stays on its badge within the link at every width
     reviewRow(String(i + 1).padStart(16, "0"), "Running " + i, "running", 1),
   );
   await page.route("**/api/workspace/reviews?**", (route) =>
-    route.fulfill({ json: { reviews: running, nextCursor: "", message: "" } }),
+    route.fulfill(reviewsPage(running)),
   );
   for (const width of [1440, 1100, 900, 390]) {
     await page.setViewportSize({ width, height: 900 });
@@ -2102,7 +1971,7 @@ test("an empty review list says whether filters or the period hid reviews", asyn
       existing && !query.get("search") && query.get("tab") === "all"
         ? [existing]
         : [];
-    return route.fulfill({ json: { reviews, nextCursor: "", message: "" } });
+    return route.fulfill(reviewsPage(reviews));
   });
   await open(page);
   const results = page.locator("#review-results");
@@ -2350,26 +2219,13 @@ test("pagination preserves time order and refreshes finished reviews beyond the 
     const url = new URL(route.request().url());
     if (url.pathname.endsWith(oldest.id)) {
       detailReads++;
-      return route.fulfill({
-        json: {
-          review: { ...oldest, state: "complete", findings: 0 },
-          agents: [],
-          findings: [],
-          message: "",
-        },
-      });
+      return route.fulfill(reviewDetail({ ...oldest, state: "complete", findings: 0 }));
     }
-    return route.fulfill({
-      json: {
-        reviews: url.searchParams.get("cursor")
-          ? [middle]
-          : finished
-            ? [newest]
-            : [newest, oldest],
-        nextCursor: url.searchParams.get("cursor") ? "" : "older",
-        message: "",
-      },
-    });
+    const more = url.searchParams.get("cursor");
+    return route.fulfill(reviewsPage(
+      more ? [middle] : finished ? [newest] : [newest, oldest],
+      { nextCursor: more ? "" : "older" },
+    ));
   });
   await open(page);
   const table = page.getByRole("table");
@@ -2430,13 +2286,9 @@ test("failed pagination does not stop polling or hide newly arriving reviews", a
         json: { message: "History page unavailable" },
       });
     reads++;
-    return route.fulfill({
-      json: {
-        reviews: refresh ? [arrived, running] : [running],
-        nextCursor: "older",
-        message: "",
-      },
-    });
+    return route.fulfill(reviewsPage(refresh ? [arrived, running] : [running], {
+      nextCursor: "older",
+    }));
   });
   await open(page);
   await expect(
@@ -2468,23 +2320,13 @@ async function openRetainedReviews(page, { newest, older, running, detailError }
     if (review) {
       const error = detailError(review);
       if (error) return route.fulfill(error);
-      return route.fulfill({
-        json: {
-          review: { ...review, state: "complete", findings: 0 },
-          agents: [],
-          findings: [],
-          message: "",
-        },
-      });
+      return route.fulfill(reviewDetail({ ...review, state: "complete", findings: 0 }));
     }
     const more = url.searchParams.get("cursor");
-    return route.fulfill({
-      json: {
-        reviews: more ? [older] : finished ? [newest] : [newest, ...running],
-        nextCursor: more ? "" : "older",
-        message: "",
-      },
-    });
+    return route.fulfill(reviewsPage(
+      more ? [older] : finished ? [newest] : [newest, ...running],
+      { nextCursor: more ? "" : "older" },
+    ));
   });
   await open(page);
   const table = page.getByRole("table");
@@ -2562,9 +2404,7 @@ test("a retained status refresh during a resume shows startup progress over cach
   });
   await page.clock.fastForward(15001);
   await expect.poll(() => detailReads).toBe(1);
-  const bar = page.getByRole("progressbar", {
-    name: "Estimated infrastructure startup progress",
-  });
+  const bar = startupProgress(page);
   await expect(bar).toBeVisible();
   await expect(page.getByText(/Review #\d+:/)).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
@@ -2598,9 +2438,7 @@ test("a retained status that stays resuming reports the loading limit without re
       if (!ready) return historyLoading;
     },
   });
-  const bar = page.getByRole("progressbar", {
-    name: "Estimated infrastructure startup progress",
-  });
+  const bar = startupProgress(page);
   const limit = page.getByText(
     `Review #${running.number}: Your reviews are taking longer to load. Please try again.`,
   );
@@ -2651,13 +2489,7 @@ test("an empty reviews view discovers newly started work and tabs avoid false co
     0,
   );
   await page.route("**/api/workspace/reviews?**", (route) =>
-    route.fulfill({
-      json: {
-        reviews: arrived ? [review] : [],
-        nextCursor: "",
-        message: "",
-      },
-    }),
+    route.fulfill(reviewsPage(arrived ? [review] : [])),
   );
   await open(page);
   await expect(
@@ -2692,29 +2524,14 @@ test("review details show startup progress instead of a stale error until ready"
   await page.route("**/api/workspace/reviews**", (route) => {
     const url = new URL(route.request().url());
     if (!url.pathname.endsWith(running.id))
-      return route.fulfill({
-        json: { reviews: [running], nextCursor: "", message: "" },
-      });
+      return route.fulfill(reviewsPage([running]));
     const read = ++detailReads;
     if (read === 1) return route.fulfill(historyLoading);
-    if (read === 3)
-      return route.fulfill({
-        status: 503,
-        json: {
-          error: "review_history_unavailable",
-          message: "Review history could not be read. Retry shortly.",
-        },
-      });
+    if (read === 3) return route.fulfill(historyUnavailable);
     if (read === 4) return route.fulfill(historyLoading);
-    return route.fulfill({
-      json: {
-        review:
-          read === 2 ? running : { ...running, state: "complete", findings: 0 },
-        agents: [],
-        findings: [],
-        message: "",
-      },
-    });
+    return route.fulfill(reviewDetail(
+      read === 2 ? running : { ...running, state: "complete", findings: 0 },
+    ));
   });
   await open(page);
   await page
@@ -2722,9 +2539,7 @@ test("review details show startup progress instead of a stale error until ready"
     .getByRole("button", { name: running.title, exact: true })
     .click();
   const detail = page.getByRole("dialog");
-  const bar = detail.getByRole("progressbar", {
-    name: "Estimated infrastructure startup progress",
-  });
+  const bar = startupProgress(detail);
   // Opened while the infrastructure starts: progress, not a generic loader.
   await expect(bar).toBeVisible();
   await expect(detail.getByText("Loading review…")).toHaveCount(0);
@@ -2758,39 +2573,20 @@ test("a running review detail keeps polling through a failed check and can be re
     2,
   );
   const details = { [running.id]: 0, [stopped.id]: 0 };
-  const failure = {
-    status: 503,
-    json: {
-      error: "review_history_unavailable",
-      message: "Review history could not be read. Retry shortly.",
-    },
-  };
   await page.route("**/api/workspace/reviews**", (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith(running.id)) {
       const read = ++details[running.id];
-      if (read === 2) return route.fulfill(failure);
-      return route.fulfill({
-        json: {
-          review:
-            read === 1
-              ? running
-              : { ...running, state: "complete", findings: 0 },
-          agents: [],
-          findings: [],
-          message: "",
-        },
-      });
+      if (read === 2) return route.fulfill(historyUnavailable);
+      return route.fulfill(reviewDetail(
+        read === 1 ? running : { ...running, state: "complete", findings: 0 },
+      ));
     }
     if (url.pathname.endsWith(stopped.id)) {
-      if (++details[stopped.id] === 1) return route.fulfill(failure);
-      return route.fulfill({
-        json: { review: stopped, agents: [], findings: [], message: "" },
-      });
+      if (++details[stopped.id] === 1) return route.fulfill(historyUnavailable);
+      return route.fulfill(reviewDetail(stopped));
     }
-    return route.fulfill({
-      json: { reviews: [running, stopped], nextCursor: "", message: "" },
-    });
+    return route.fulfill(reviewsPage([running, stopped]));
   });
   await open(page);
   const table = page.getByRole("table");
@@ -2989,11 +2785,11 @@ test("finding source counts use the singular for one source", async ({
     body: "Finding body.",
   }));
   await page.route("**/api/workspace/reviews**", (route) =>
-    route.fulfill({
-      json: new URL(route.request().url()).pathname.endsWith(review.id)
-        ? { review, agents: [], findings, message: "" }
-        : { reviews: [review], nextCursor: "", message: "" },
-    }),
+    route.fulfill(
+      new URL(route.request().url()).pathname.endsWith(review.id)
+        ? reviewDetail(review, { findings })
+        : reviewsPage([review]),
+    ),
   );
   await open(page);
   await page.getByRole("button", { name: review.title, exact: true }).click();
@@ -3011,14 +2807,7 @@ test("dashboard ErrorBoundary catches post-mount render errors and ignores legac
   await open(page);
   const valid = await snapshot(page);
 
-  await page.route(origin + "/", async (route) => {
-    const response = await route.fetch();
-    const html = (await response.text()).replace(
-      /<script[^>]*id="workspace-bootstrap"[^>]*>[\s\S]*?<\/script>/,
-      "",
-    );
-    await route.fulfill({ response, body: html });
-  });
+  await mockWorkspaceBootstrap(page);
 
   let broken = true;
   await page.route("**/api/workspace", (route) =>
