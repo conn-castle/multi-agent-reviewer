@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { makeBilling } from "./billing-fixture.ts";
 import { memoryDynamo } from "./memory-dynamo.ts";
 import Stripe from "stripe";
 import { AccountError, type GitHubAccount } from "../lib/account.ts";
@@ -558,7 +559,51 @@ function setupHarness(onFirstPayment?: StripeBillingService["onFirstPayment"]) {
     getAcquisition: (id) => accountStore.getAcquisition(id),
     onFirstPayment,
   });
-  return { accountStore, billingStore, stripeState, service, profiles };
+
+  async function seedActiveSubscription(
+    accountId: string,
+    { quantity = 1, ageSec = 0 } = {},
+  ) {
+    const metadata = { mar_account_id: accountId };
+    const customer = await stripeState.gateway().customers.create({ metadata });
+    const sub = stripeState.makeSub({
+      customer: customer.id,
+      quantity,
+      status: "active",
+      metadata,
+    });
+    const item = sub.items.data[0];
+    const updatedAt = (stripeState.nowSec - ageSec) * 1000;
+    const record = makeBilling({
+      accountId,
+      stripeCustomerId: customer.id,
+      stripeSubscriptionId: sub.id,
+      stripeSubscriptionItemId: item.id,
+      priceId: stripeState.priceId,
+      paidCapacity: quantity,
+      currentPeriodStart: item.current_period_start,
+      currentPeriodEnd: item.current_period_end,
+      lastStripeEventCreated: stripeState.nowSec,
+      lastReconciledAt: updatedAt,
+      updatedAt,
+    });
+    await billingStore.withBillingLock(accountId, async (lease) =>
+      billingStore.saveBilling(record, null, {
+        lease,
+        ensureCustomerIndex: true,
+        ensureSubscriptionIndex: true,
+      }),
+    );
+    return { customer, sub };
+  }
+  return {
+    accountStore,
+    billingStore,
+    stripeState,
+    service,
+    profiles,
+    seedActiveSubscription,
+  };
 }
 
 test("Checkout lifecycle: requires >= 1 seat, incomplete checkout never grants paid, completed webhook activates paid, Portal disables quantity edits, duplicate active blocked", async (t) => {
@@ -776,54 +821,19 @@ test("scheduled reconciliation only converts a paid, positive invoice with curre
 });
 
 test("Proration quote == charge, double-click & tamper & expiry & period-rollover guards, 3DS pending_if_incomplete promotion, and schedule+pending phase void", async () => {
-  const { accountStore, billingStore, service, stripeState, profiles } =
-    setupHarness();
+  const {
+    seedActiveSubscription,
+    accountStore,
+    billingStore,
+    service,
+    stripeState,
+    profiles,
+  } = setupHarness();
   let account = await accountStore.ownerAccount("owner_quote");
   await accountStore.add(account, profiles.alice);
   account = await accountStore.ownerAccount("owner_quote");
 
-  const customer = await stripeState.gateway().customers.create({
-    metadata: { mar_account_id: account.id },
-  });
-  const sub = stripeState.makeSub({
-    customer: customer.id,
-    quantity: 1,
-    status: "active",
-    metadata: { mar_account_id: account.id },
-  });
-  await billingStore.withBillingLock(account.id, async (lease) => {
-    const saved = await billingStore.saveBilling(
-      {
-        accountId: account.id,
-        stripeCustomerId: customer.id,
-        stripeSubscriptionId: sub.id,
-        stripeSubscriptionItemId: sub.items.data[0].id,
-        stripeScheduleId: null,
-        priceId: stripeState.priceId,
-        currency: "usd",
-        unitAmountCents: 500,
-        subscriptionStatus: "active",
-        paidCapacity: 1,
-        scheduledQuantity: null,
-        currentPeriodStart: sub.items.data[0].current_period_start,
-        currentPeriodEnd: sub.items.data[0].current_period_end,
-        cancelAtPeriodEnd: false,
-        canceledAt: null,
-        endedAt: null,
-        hasEverPaid: true,
-        recoveryStartedAt: null,
-        recoveryAnchorInvoiceId: null,
-        recoveryEndsAt: null,
-        lastStripeEventCreated: stripeState.nowSec,
-        lastReconciledAt: stripeState.nowSec * 1000,
-        staleReason: null,
-        updatedAt: stripeState.nowSec * 1000,
-      },
-      null,
-      { lease, ensureCustomerIndex: true, ensureSubscriptionIndex: true },
-    );
-    void saved;
-  });
+  const { customer, sub } = await seedActiveSubscription(account.id);
 
   // Advance 10 days into 30-day cycle -> prorated charge should equal ~2/3 of $5.00 = 333 cents
   stripeState.nowSec += 10 * 86_400;
@@ -961,55 +971,21 @@ test("Proration quote == charge, double-click & tamper & expiry & period-rollove
 });
 
 test("Remove seat preserves paidCapacity, schedules reduction, $0 reuse updates/releases schedule, 0 seats & cancel/restore renewal work cleanly", async () => {
-  const { accountStore, billingStore, service, stripeState, profiles } =
-    setupHarness();
+  const {
+    seedActiveSubscription,
+    accountStore,
+    billingStore,
+    service,
+    stripeState,
+    profiles,
+  } = setupHarness();
   let account = await accountStore.ownerAccount("owner_schedule");
   await accountStore.add(account, profiles.alice);
   account = await accountStore.ownerAccount("owner_schedule");
   await accountStore.add(account, profiles.bob);
   account = await accountStore.ownerAccount("owner_schedule");
 
-  const customer = await stripeState.gateway().customers.create({
-    metadata: { mar_account_id: account.id },
-  });
-  const sub = stripeState.makeSub({
-    customer: customer.id,
-    quantity: 2,
-    status: "active",
-    metadata: { mar_account_id: account.id },
-  });
-  await billingStore.withBillingLock(account.id, async (lease) => {
-    await billingStore.saveBilling(
-      {
-        accountId: account.id,
-        stripeCustomerId: customer.id,
-        stripeSubscriptionId: sub.id,
-        stripeSubscriptionItemId: sub.items.data[0].id,
-        stripeScheduleId: null,
-        priceId: stripeState.priceId,
-        currency: "usd",
-        unitAmountCents: 500,
-        subscriptionStatus: "active",
-        paidCapacity: 2,
-        scheduledQuantity: null,
-        currentPeriodStart: sub.items.data[0].current_period_start,
-        currentPeriodEnd: sub.items.data[0].current_period_end,
-        cancelAtPeriodEnd: false,
-        canceledAt: null,
-        endedAt: null,
-        hasEverPaid: true,
-        recoveryStartedAt: null,
-        recoveryAnchorInvoiceId: null,
-        recoveryEndsAt: null,
-        lastStripeEventCreated: stripeState.nowSec,
-        lastReconciledAt: stripeState.nowSec * 1000,
-        staleReason: null,
-        updatedAt: stripeState.nowSec * 1000,
-      },
-      null,
-      { lease, ensureCustomerIndex: true, ensureSubscriptionIndex: true },
-    );
-  });
+  const { sub } = await seedActiveSubscription(account.id, { quantity: 2 });
 
   // Remove bob -> immediately unassigns bob, keeps paidCapacity=2, creates schedule for next cycle quantity=1
   const afterRemove = await service.removeSeatAndScheduleReduction(account, {
@@ -1086,57 +1062,20 @@ test("Remove seat preserves paidCapacity, schedules reduction, $0 reuse updates/
 });
 
 test("14-day single-anchor payment_recovery -> payment_paused -> blocked seat add -> verified recovery -> reconciliation & forged/out-of-order webhooks", async () => {
-  const { accountStore, billingStore, service, stripeState, profiles } =
-    setupHarness();
+  const {
+    seedActiveSubscription,
+    accountStore,
+    billingStore,
+    service,
+    stripeState,
+    profiles,
+  } = setupHarness();
   let account = await accountStore.ownerAccount("owner_recovery");
   await accountStore.add(account, profiles.alice);
   account = await accountStore.ownerAccount("owner_recovery");
 
-  const customer = await stripeState.gateway().customers.create({
-    metadata: { mar_account_id: account.id },
-  });
-  const periodStart = stripeState.nowSec;
-  const periodEnd = periodStart + 30 * 86_400;
-  const sub = stripeState.makeSub({
-    customer: customer.id,
-    quantity: 1,
-    status: "active",
-    periodStart,
-    periodEnd,
-    metadata: { mar_account_id: account.id },
-  });
-  await billingStore.withBillingLock(account.id, async (lease) => {
-    await billingStore.saveBilling(
-      {
-        accountId: account.id,
-        stripeCustomerId: customer.id,
-        stripeSubscriptionId: sub.id,
-        stripeSubscriptionItemId: sub.items.data[0].id,
-        stripeScheduleId: null,
-        priceId: stripeState.priceId,
-        currency: "usd",
-        unitAmountCents: 500,
-        subscriptionStatus: "active",
-        paidCapacity: 1,
-        scheduledQuantity: null,
-        currentPeriodStart: periodStart,
-        currentPeriodEnd: periodEnd,
-        cancelAtPeriodEnd: false,
-        canceledAt: null,
-        endedAt: null,
-        hasEverPaid: true,
-        recoveryStartedAt: null,
-        recoveryAnchorInvoiceId: null,
-        recoveryEndsAt: null,
-        lastStripeEventCreated: periodStart,
-        lastReconciledAt: periodStart * 1000,
-        staleReason: null,
-        updatedAt: periodStart * 1000,
-      },
-      null,
-      { lease, ensureCustomerIndex: true, ensureSubscriptionIndex: true },
-    );
-  });
+  const { customer, sub } = await seedActiveSubscription(account.id);
+  const periodEnd = sub.items.data[0].current_period_end;
 
   // Renewal fails at periodEnd
   stripeState.nowSec = periodEnd;
@@ -1272,53 +1211,18 @@ test("14-day single-anchor payment_recovery -> payment_paused -> blocked seat ad
 });
 
 test("Crash-after-payment recovery promotes pending seat on sync, and schedule+pending_update invoice void safely rejects grant", async () => {
-  const { accountStore, billingStore, service, stripeState, profiles } =
-    setupHarness();
+  const {
+    seedActiveSubscription,
+    accountStore,
+    service,
+    stripeState,
+    profiles,
+  } = setupHarness();
   let account = await accountStore.ownerAccount("owner_crash");
   await accountStore.add(account, profiles.alice);
   account = await accountStore.ownerAccount("owner_crash");
 
-  const customer = await stripeState.gateway().customers.create({
-    metadata: { mar_account_id: account.id },
-  });
-  const sub = stripeState.makeSub({
-    customer: customer.id,
-    quantity: 1,
-    status: "active",
-    metadata: { mar_account_id: account.id },
-  });
-  await billingStore.withBillingLock(account.id, async (lease) => {
-    await billingStore.saveBilling(
-      {
-        accountId: account.id,
-        stripeCustomerId: customer.id,
-        stripeSubscriptionId: sub.id,
-        stripeSubscriptionItemId: sub.items.data[0].id,
-        stripeScheduleId: null,
-        priceId: stripeState.priceId,
-        currency: "usd",
-        unitAmountCents: 500,
-        subscriptionStatus: "active",
-        paidCapacity: 1,
-        scheduledQuantity: null,
-        currentPeriodStart: sub.items.data[0].current_period_start,
-        currentPeriodEnd: sub.items.data[0].current_period_end,
-        cancelAtPeriodEnd: false,
-        canceledAt: null,
-        endedAt: null,
-        hasEverPaid: true,
-        recoveryStartedAt: null,
-        recoveryAnchorInvoiceId: null,
-        recoveryEndsAt: null,
-        lastStripeEventCreated: stripeState.nowSec,
-        lastReconciledAt: stripeState.nowSec * 1000,
-        staleReason: null,
-        updatedAt: stripeState.nowSec * 1000,
-      },
-      null,
-      { lease, ensureCustomerIndex: true, ensureSubscriptionIndex: true },
-    );
-  });
+  const { sub } = await seedActiveSubscription(account.id);
 
   // Case 1: Schedule phase transition voids invoice -> rejects commit and leaves seat unassigned
   stripeState.nextUpdateBehavior = "void_phase_race";
@@ -1588,53 +1492,19 @@ test("Late incomplete_expired & canceled resubscription incomplete webhooks do n
 });
 
 test("Open seat invoice without pending_update blocks $0 reuse_capacity bypass, and failed subscriptions.update cleans up PendingSeatRecord for retry", async () => {
-  const { accountStore, billingStore, service, stripeState, profiles } =
-    setupHarness();
+  const {
+    seedActiveSubscription,
+    accountStore,
+    billingStore,
+    service,
+    stripeState,
+    profiles,
+  } = setupHarness();
   let account = await accountStore.ownerAccount("owner_open_inv");
   await accountStore.add(account, profiles.alice);
   account = await accountStore.ownerAccount("owner_open_inv");
 
-  const customer = await stripeState.gateway().customers.create({
-    metadata: { mar_account_id: account.id },
-  });
-  const sub = stripeState.makeSub({
-    customer: customer.id,
-    quantity: 1,
-    status: "active",
-    metadata: { mar_account_id: account.id },
-  });
-  await billingStore.withBillingLock(account.id, async (lease) => {
-    await billingStore.saveBilling(
-      {
-        accountId: account.id,
-        stripeCustomerId: customer.id,
-        stripeSubscriptionId: sub.id,
-        stripeSubscriptionItemId: sub.items.data[0].id,
-        stripeScheduleId: null,
-        priceId: stripeState.priceId,
-        currency: "usd",
-        unitAmountCents: 500,
-        subscriptionStatus: "active",
-        paidCapacity: 1,
-        scheduledQuantity: null,
-        currentPeriodStart: sub.items.data[0].current_period_start,
-        currentPeriodEnd: sub.items.data[0].current_period_end,
-        cancelAtPeriodEnd: false,
-        canceledAt: null,
-        endedAt: null,
-        hasEverPaid: true,
-        recoveryStartedAt: null,
-        recoveryAnchorInvoiceId: null,
-        recoveryEndsAt: null,
-        lastStripeEventCreated: stripeState.nowSec,
-        lastReconciledAt: stripeState.nowSec * 1000,
-        staleReason: null,
-        updatedAt: stripeState.nowSec * 1000,
-      },
-      null,
-      { lease, ensureCustomerIndex: true, ensureSubscriptionIndex: true },
-    );
-  });
+  const { sub } = await seedActiveSubscription(account.id);
 
   // 1. Failed subscriptions.update cleans up PendingSeatRecord so retry with a fresh quote succeeds
   const cardErr = Object.assign(new Error("Your card was declined."), {
@@ -1729,53 +1599,18 @@ test("Open seat invoice without pending_update blocks $0 reuse_capacity bypass, 
 });
 
 test("removeSeatAndScheduleReduction reconciles newly paid 3DS seat before computing nextQuantity and blocks mid-3DS removal", async () => {
-  const { accountStore, billingStore, service, stripeState, profiles } =
-    setupHarness();
+  const {
+    seedActiveSubscription,
+    accountStore,
+    service,
+    stripeState,
+    profiles,
+  } = setupHarness();
   let account = await accountStore.ownerAccount("owner_remove_reconcile");
   await accountStore.add(account, profiles.alice);
   account = await accountStore.ownerAccount("owner_remove_reconcile");
 
-  const customer = await stripeState.gateway().customers.create({
-    metadata: { mar_account_id: account.id },
-  });
-  const sub = stripeState.makeSub({
-    customer: customer.id,
-    quantity: 1,
-    status: "active",
-    metadata: { mar_account_id: account.id },
-  });
-  await billingStore.withBillingLock(account.id, async (lease) => {
-    await billingStore.saveBilling(
-      {
-        accountId: account.id,
-        stripeCustomerId: customer.id,
-        stripeSubscriptionId: sub.id,
-        stripeSubscriptionItemId: sub.items.data[0].id,
-        stripeScheduleId: null,
-        priceId: stripeState.priceId,
-        currency: "usd",
-        unitAmountCents: 500,
-        subscriptionStatus: "active",
-        paidCapacity: 1,
-        scheduledQuantity: null,
-        currentPeriodStart: sub.items.data[0].current_period_start,
-        currentPeriodEnd: sub.items.data[0].current_period_end,
-        cancelAtPeriodEnd: false,
-        canceledAt: null,
-        endedAt: null,
-        hasEverPaid: true,
-        recoveryStartedAt: null,
-        recoveryAnchorInvoiceId: null,
-        recoveryEndsAt: null,
-        lastStripeEventCreated: stripeState.nowSec,
-        lastReconciledAt: stripeState.nowSec * 1000,
-        staleReason: null,
-        updatedAt: stripeState.nowSec * 1000,
-      },
-      null,
-      { lease, ensureCustomerIndex: true, ensureSubscriptionIndex: true },
-    );
-  });
+  const { sub } = await seedActiveSubscription(account.id);
 
   stripeState.nextUpdateBehavior = "requires_action";
   const quote = await service.createProrationQuote(account, {
@@ -1826,53 +1661,19 @@ test("removeSeatAndScheduleReduction reconciles newly paid 3DS seat before compu
 });
 
 test("commitSeatAdd rejects quote tampering on currency, priceId, subscriptionId, and subscriptionItemId", async () => {
-  const { accountStore, billingStore, service, stripeState, profiles } =
-    setupHarness();
+  const {
+    seedActiveSubscription,
+    accountStore,
+    billingStore,
+    service,
+    stripeState,
+    profiles,
+  } = setupHarness();
   let account = await accountStore.ownerAccount("owner_quote_bind");
   await accountStore.add(account, profiles.alice);
   account = await accountStore.ownerAccount("owner_quote_bind");
 
-  const customer = await stripeState.gateway().customers.create({
-    metadata: { mar_account_id: account.id },
-  });
-  const sub = stripeState.makeSub({
-    customer: customer.id,
-    quantity: 1,
-    status: "active",
-    metadata: { mar_account_id: account.id },
-  });
-  await billingStore.withBillingLock(account.id, async (lease) => {
-    await billingStore.saveBilling(
-      {
-        accountId: account.id,
-        stripeCustomerId: customer.id,
-        stripeSubscriptionId: sub.id,
-        stripeSubscriptionItemId: sub.items.data[0].id,
-        stripeScheduleId: null,
-        priceId: stripeState.priceId,
-        currency: "usd",
-        unitAmountCents: 500,
-        subscriptionStatus: "active",
-        paidCapacity: 1,
-        scheduledQuantity: null,
-        currentPeriodStart: sub.items.data[0].current_period_start,
-        currentPeriodEnd: sub.items.data[0].current_period_end,
-        cancelAtPeriodEnd: false,
-        canceledAt: null,
-        endedAt: null,
-        hasEverPaid: true,
-        recoveryStartedAt: null,
-        recoveryAnchorInvoiceId: null,
-        recoveryEndsAt: null,
-        lastStripeEventCreated: stripeState.nowSec,
-        lastReconciledAt: stripeState.nowSec * 1000,
-        staleReason: null,
-        updatedAt: stripeState.nowSec * 1000,
-      },
-      null,
-      { lease, ensureCustomerIndex: true, ensureSubscriptionIndex: true },
-    );
-  });
+  await seedActiveSubscription(account.id);
 
   for (const field of [
     "currency",
@@ -1945,55 +1746,20 @@ test("Concurrent double-click Checkout reuses matching open session and expires 
 });
 
 test("reconcileBillingAccounts paginates across >100 active accounts via ExclusiveStartKey", async () => {
-  const { accountStore, billingStore, service, stripeState, profiles } =
-    setupHarness();
+  const {
+    seedActiveSubscription,
+    accountStore,
+    billingStore,
+    service,
+    profiles,
+  } = setupHarness();
 
   const totalAccounts = 105;
   for (let i = 0; i < totalAccounts; i++) {
     const owner = `owner_page_${i.toString().padStart(3, "0")}`;
     const account = await accountStore.ownerAccount(owner);
     await accountStore.add(account, profiles.alice);
-    const customer = await stripeState.gateway().customers.create({
-      metadata: { mar_account_id: account.id },
-    });
-    const sub = stripeState.makeSub({
-      customer: customer.id,
-      quantity: 1,
-      status: "active",
-      metadata: { mar_account_id: account.id },
-    });
-    await billingStore.withBillingLock(account.id, async (lease) => {
-      await billingStore.saveBilling(
-        {
-          accountId: account.id,
-          stripeCustomerId: customer.id,
-          stripeSubscriptionId: sub.id,
-          stripeSubscriptionItemId: sub.items.data[0].id,
-          stripeScheduleId: null,
-          priceId: stripeState.priceId,
-          currency: "usd",
-          unitAmountCents: 500,
-          subscriptionStatus: "active",
-          paidCapacity: 1,
-          scheduledQuantity: null,
-          currentPeriodStart: sub.items.data[0].current_period_start,
-          currentPeriodEnd: sub.items.data[0].current_period_end,
-          cancelAtPeriodEnd: false,
-          canceledAt: null,
-          endedAt: null,
-          hasEverPaid: true,
-          recoveryStartedAt: null,
-          recoveryAnchorInvoiceId: null,
-          recoveryEndsAt: null,
-          lastStripeEventCreated: stripeState.nowSec,
-          lastReconciledAt: (stripeState.nowSec - 3_600) * 1000,
-          staleReason: null,
-          updatedAt: (stripeState.nowSec - 3_600) * 1000,
-        },
-        null,
-        { lease, ensureCustomerIndex: true, ensureSubscriptionIndex: true },
-      );
-    });
+    await seedActiveSubscription(account.id, { ageSec: 3_600 });
   }
 
   assert.equal((await billingStore.listActiveBilling(102)).length, 102);

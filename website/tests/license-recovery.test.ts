@@ -3,15 +3,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
 import { memoryDynamo } from "./memory-dynamo.ts";
-import { LicenseStore, change } from "../lib/license-store.ts";
-import {
-  Licensing,
-  hash,
-  scopes,
-  type BillingLicense,
-  type Keys,
-  type Delivery,
-} from "../lib/licensing.ts";
+import { licensingHarness } from "./installation-fixture.ts";
+import { change } from "../lib/license-store.ts";
+import { hash, scopes, type BillingLicense } from "../lib/licensing.ts";
 import { handleLicense } from "../lib/license-http.ts";
 import { captureServerConversion } from "../lib/server-analytics.ts";
 import { AccountError } from "../lib/account.ts";
@@ -20,7 +14,7 @@ test("lease cleanup failure retains committed result or primary error, logs safe
   for (const primaryFails of [false, true]) {
     const db = memoryDynamo();
     let now = Date.parse("2026-10-11T04:00:00Z");
-    const store = new LicenseStore(db.client, "fixture", () => now);
+    const { store } = licensingHarness({ database: db, now: () => now });
     const logs: string[] = [];
     const logger = t.mock.method(console, "error", (value: unknown) =>
       logs.push(String(value)),
@@ -97,16 +91,12 @@ test("lease cleanup failure retains committed result or primary error, logs safe
 test("trial HTTP boundary accepts bounded skew without extending first or existing trial and retains raw idempotency identity", async (t) => {
   const db = memoryDynamo();
   let now = Date.parse("2026-10-11T04:00:00Z");
-  const store = new LicenseStore(db.client, "fixture", () => now);
   let use: "commercial" | "noncommercial" = "commercial";
   const onTrialStarted = t.mock.fn(async () => {});
-  const service = new Licensing({
-    store,
-    onTrialStarted,
-    keys: {} as Keys,
-    delivery: {} as Delivery,
+  const { store, service } = licensingHarness({
+    database: db,
     now: () => now,
-    origin: "https://multiagentreviewer.com",
+    onTrialStarted,
     account: async (id) => ({
       id,
       owner: "fixture-owner",
@@ -223,7 +213,7 @@ test("trial HTTP boundary accepts bounded skew without extending first or existi
 test("a stale lease release cannot clear a newer owner or mask the original outcome", async (t) => {
   const db = memoryDynamo();
   let now = Date.parse("2026-10-11T04:00:00Z");
-  const store = new LicenseStore(db.client, "fixture", () => now);
+  const { store } = licensingHarness({ database: db, now: () => now });
   const logs: string[] = [];
   t.mock.method(console, "error", (value: unknown) => logs.push(String(value)));
   const result = await store.lock(
@@ -271,19 +261,11 @@ test("a stale lease release cannot clear a newer owner or mask the original outc
 });
 
 test("maintenance keeps failed jobs queued, continues independent expired links, logs ERROR and fails the invocation", async (t) => {
-  const db = memoryDynamo(),
-    now = Date.parse("2026-10-11T04:00:00Z");
-  const store = new LicenseStore(db.client, "fixture", () => now);
+  const now = Date.parse("2026-10-11T04:00:00Z");
   const logs: string[] = [];
   t.mock.method(console, "error", (value: unknown) => logs.push(String(value)));
-  const service = new Licensing({
-    store,
+  const { store, service } = licensingHarness({
     now: () => now,
-    origin: "https://multiagentreviewer.com",
-    account: async () => {
-      throw Error("not used");
-    },
-    delivery: {} as Delivery,
     keys: {
       revoke: async () => {
         throw Object.assign(Error("private-key-failure"), {
@@ -291,7 +273,7 @@ test("maintenance keeps failed jobs queued, continues independent expired links,
           status: 503,
         });
       },
-    } as unknown as Keys,
+    },
   });
   const link = {
     id: "expired",
@@ -365,9 +347,7 @@ test("maintenance keeps failed jobs queued, continues independent expired links,
 
 test("reconnect shows pending delivery without reviving disconnected keys or invalidating connected keys", async () => {
   for (const status of ["disconnected", "connected"] as const) {
-    const db = memoryDynamo(),
-      now = Date.parse("2026-10-11T04:00:00Z");
-    const store = new LicenseStore(db.client, "fixture", () => now);
+    const now = Date.parse("2026-10-11T04:00:00Z");
     const account = {
       id: "account",
       owner: "owner",
@@ -385,12 +365,9 @@ test("reconnect shows pending delivery without reviving disconnected keys or inv
       expires: now + 60_000,
       status: "pending",
     };
-    const service = new Licensing({
-      store,
+    const { store, service } = licensingHarness({
       now: () => now,
-      origin: "https://multiagentreviewer.com",
       account: async () => account,
-      delivery: {} as Delivery,
       keys: {
         verify: async () => ({
           id: keyId,
@@ -404,7 +381,7 @@ test("reconnect shows pending delivery without reviving disconnected keys or inv
             mar_link_id: "previous",
           },
         }),
-      } as unknown as Keys,
+      },
     });
     await store.save([
       change("link/reconnect", link),
@@ -462,30 +439,22 @@ for (const realDatabase of [false, true]) {
     },
     async (t) => {
       const now = Date.now();
-      let store: LicenseStore;
-      if (realDatabase) {
-        const { client, table } = await dynamoTable("maintenance-fairness", 2);
-        t.after(() => client.destroy());
-        store = new LicenseStore(client, table, () => now);
-      } else
-        store = new LicenseStore(memoryDynamo().client, "fixture", () => now);
+      const database = realDatabase
+        ? await dynamoTable("maintenance-fairness", 2)
+        : memoryDynamo();
+      if (realDatabase) t.after(() => database.client.destroy());
       const logs: string[] = [];
       t.mock.method(console, "error", (v: unknown) => logs.push(String(v)));
       let attempts = 0;
-      const service = new Licensing({
-        store,
+      const { store, service } = licensingHarness({
+        database,
         now: () => now,
-        origin: "https://multiagentreviewer.com",
-        account: async () => {
-          throw Error("not used");
-        },
-        delivery: {} as Delivery,
         keys: {
           revoke: async () => {
             attempts++;
             throw Error("synthetic persistent revoke failure");
           },
-        } as unknown as Keys,
+        },
       });
       const link = {
         id: "independent-expired",
@@ -561,21 +530,14 @@ test("slow failed and busy maintenance jobs rotate without starving independent 
   let now = Date.parse("2026-10-11T04:00:00Z");
   t.mock.method(Date, "now", () => now);
   t.mock.method(console, "error", () => {});
-  const store = new LicenseStore(memoryDynamo().client, "fixture", () => now);
-  const service = new Licensing({
-    store,
+  const { store, service } = licensingHarness({
     now: () => now,
-    origin: "https://multiagentreviewer.com",
-    account: async () => {
-      throw Error("not used");
-    },
-    delivery: {} as Delivery,
     keys: {
       revoke: async () => {
         now += 12_000;
         throw Error("synthetic twelve-second revoke failure");
       },
-    } as unknown as Keys,
+    },
   });
   await store.save([
     change(
@@ -646,9 +608,18 @@ test("slow failed and busy maintenance jobs rotate without starving independent 
 });
 
 test("failed atomic maintenance rotation retains the original job and launches no external work", async (t) => {
-  const db = memoryDynamo(),
-    now = Date.now();
-  const store = new LicenseStore(db.client, "fixture", () => now);
+  const db = memoryDynamo();
+  const now = Date.now();
+  let attempts = 0;
+  const { store, service } = licensingHarness({
+    database: db,
+    now: () => now,
+    keys: {
+      revoke: async () => {
+        attempts++;
+      },
+    },
+  });
   await store.save([
     change(
       "license-maintenance",
@@ -664,21 +635,7 @@ test("failed atomic maintenance rotation retains the original job and launches n
     return send(command);
   });
   t.mock.method(console, "error", () => {});
-  let attempts = 0;
-  const service = new Licensing({
-    store,
-    now: () => now,
-    origin: "https://multiagentreviewer.com",
-    account: async () => {
-      throw Error("not used");
-    },
-    delivery: {} as Delivery,
-    keys: {
-      revoke: async () => {
-        attempts++;
-      },
-    } as unknown as Keys,
-  });
+
   await assert.rejects(service.cleanup(), AggregateError);
   assert.equal(attempts, 0);
   assert.equal((await store.list("license-maintenance")).length, 1);
@@ -690,7 +647,6 @@ test("failed atomic maintenance rotation retains the original job and launches n
 test("partial slow link cleanup resumes from authoritative revoked-key state without repeating work", async (t) => {
   let now = Date.parse("2026-10-11T04:00:00Z");
   t.mock.method(Date, "now", () => now);
-  const store = new LicenseStore(memoryDynamo().client, "fixture", () => now);
   const link = {
     id: "partial",
     installation: "partial-installation",
@@ -714,14 +670,8 @@ test("partial slow link cleanup resumes from authoritative revoked-key state wit
     expired: false,
   }));
   const revoked: string[] = [];
-  const service = new Licensing({
-    store,
+  const { store, service } = licensingHarness({
     now: () => now,
-    origin: "https://multiagentreviewer.com",
-    account: async () => {
-      throw Error("not used");
-    },
-    delivery: {} as Delivery,
     keys: {
       list: async () => keys,
       revoke: async (id: string) => {
@@ -729,7 +679,7 @@ test("partial slow link cleanup resumes from authoritative revoked-key state wit
         revoked.push(id);
         keys.find((key) => key.id === id)!.revoked = true;
       },
-    } as unknown as Keys,
+    },
   });
   await store.save([
     change("link/partial", link),
@@ -775,7 +725,6 @@ test("partial slow link cleanup resumes from authoritative revoked-key state wit
 test("GET /api/license and POST /api/license/trial-start cover all 8 license states and billing validation", async (t) => {
   t.mock.method(console, "error", () => {});
   let now = Date.parse("2026-10-11T04:00:00Z");
-  const store = new LicenseStore(memoryDynamo().client, "fixture", () => now);
   const accountId = "11111111-1111-4111-8111-111111111111";
   const ownerId = "owner-1";
   const secret = "mar_key_fixture_secret";
@@ -794,6 +743,43 @@ test("GET /api/license and POST /api/license/trial-start cover all 8 license sta
     revoked: false,
     expired: false,
   };
+  let billingCalls = 0;
+  let billingImpl: (id: string) => Promise<BillingLicense | null> = async () =>
+    null;
+
+  const original = process.env;
+  t.after(() => (process.env = original));
+  process.env = { ...original, MAR_ANALYTICS_ENABLED: "true" };
+  const post = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("posthog down");
+  });
+
+  const { store, service } = licensingHarness({
+    now: () => now,
+    account: async (id) => ({
+      id,
+      owner: ownerId,
+      email: "owner@example.com",
+      revision: 0,
+      createdAt: "2026-10-10T00:00:00Z",
+    }),
+    billing: async (id) => {
+      billingCalls++;
+      return billingImpl(id);
+    },
+    onTrialStarted: (id) =>
+      captureServerConversion("commercial_trial_started", id, async () => ({
+        utm_source: "hn",
+        landing_path: "/lp/launch",
+      })),
+    keys: {
+      verify: async (token: string) => {
+        if (token !== secret) throw Error("bad token");
+        return key;
+      },
+      get: async (id: string) => (id === keyId ? key : null),
+    },
+  });
   let installationUse: "commercial" | "noncommercial" = "commercial";
   const seedInstallation = async (use: "commercial" | "noncommercial") => {
     installationUse = use;
@@ -827,47 +813,6 @@ test("GET /api/license and POST /api/license/trial-start cover all 8 license sta
       status: "active",
     }),
   ]);
-
-  let billingCalls = 0;
-  let billingImpl: (id: string) => Promise<BillingLicense | null> = async () =>
-    null;
-
-  const original = process.env;
-  t.after(() => (process.env = original));
-  process.env = { ...original, MAR_ANALYTICS_ENABLED: "true" };
-  const post = t.mock.method(globalThis, "fetch", async () => {
-    throw new Error("posthog down");
-  });
-
-  const service = new Licensing({
-    store,
-    now: () => now,
-    origin: "https://multiagentreviewer.com",
-    account: async (id) => ({
-      id,
-      owner: ownerId,
-      email: "owner@example.com",
-      revision: 0,
-      createdAt: "2026-10-10T00:00:00Z",
-    }),
-    billing: async (id) => {
-      billingCalls++;
-      return billingImpl(id);
-    },
-    onTrialStarted: (id) =>
-      captureServerConversion("commercial_trial_started", id, async () => ({
-        utm_source: "hn",
-        landing_path: "/lp/launch",
-      })),
-    delivery: {} as Delivery,
-    keys: {
-      verify: async (token: string) => {
-        if (token !== secret) throw Error("bad token");
-        return key;
-      },
-      get: async (id: string) => (id === keyId ? key : null),
-    } as unknown as Keys,
-  });
 
   const callLicense = () =>
     handleLicense(

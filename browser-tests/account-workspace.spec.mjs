@@ -41,6 +41,32 @@ serveComponent({
   ],
 }, url => { origin = url; });
 
+function billingSummary(overrides) {
+  return {
+    accountId: workspace.account.id,
+    accountRevision: workspace.account.revision,
+    licenseStatus: "paid",
+    billingLicense: {
+      status: "paid",
+      paid_through: "2026-12-01T00:00:00Z",
+      licensed_github_ids: [101],
+    },
+    trial: { status: "trial_not_started" },
+    paidCapacity: 1,
+    reusableSeats: 0,
+    scheduledQuantity: null,
+    cancelAtPeriodEnd: false,
+    currentPeriodStart: "2026-11-01T00:00:00Z",
+    currentPeriodEnd: "2026-12-01T00:00:00Z",
+    recoveryEndsAt: null,
+    currency: "usd",
+    unitAmountCents: 500,
+    pendingSeats: [],
+    staleReason: null,
+    ...overrides,
+  };
+}
+
 async function responses(page, mode, trial = { status: "trial_not_started" }) {
   await page.route("**/api/account/installations/*/progress", (r) =>
     r.fulfill({
@@ -62,25 +88,15 @@ async function responses(page, mode, trial = { status: "trial_not_started" }) {
   );
   await page.route("**/api/account/billing", (route) =>
     route.fulfill({
-      json: {
-        accountId: workspace.account.id,
-        accountRevision: workspace.account.revision,
+      json: billingSummary({
         licenseStatus: trial.status,
         billingLicense: null,
         trial,
         selectedAccounts: [],
         paidCapacity: 0,
-        reusableSeats: 0,
-        scheduledQuantity: null,
-        cancelAtPeriodEnd: false,
         currentPeriodStart: null,
         currentPeriodEnd: null,
-        recoveryEndsAt: null,
-        currency: "usd",
-        unitAmountCents: 500,
-        pendingSeats: [],
-        staleReason: null,
-      },
+      }),
     }),
   );
   await page.route("**/api/account", (route) => {
@@ -1342,29 +1358,7 @@ test("BillingSection mounts in #billing, manages seats and renewal, updates #acc
     account: { ...workspace.account, revision: 2 },
     github: [alice],
   };
-  let summary = {
-    accountId: workspace.account.id,
-    accountRevision: 2,
-    licenseStatus: "paid",
-    billingLicense: {
-      status: "paid",
-      paid_through: "2026-12-01T00:00:00Z",
-      licensed_github_ids: [101],
-    },
-    trial: { status: "trial_not_started" },
-    selectedAccounts: [alice],
-    paidCapacity: 1,
-    reusableSeats: 0,
-    scheduledQuantity: null,
-    cancelAtPeriodEnd: false,
-    currentPeriodStart: "2026-11-01T00:00:00Z",
-    currentPeriodEnd: "2026-12-01T00:00:00Z",
-    recoveryEndsAt: null,
-    currency: "usd",
-    unitAmountCents: 500,
-    pendingSeats: [],
-    staleReason: null,
-  };
+  let summary = billingSummary({ accountRevision: 2, selectedAccounts: [alice] });
 
   await savedInstallations(page, [{ ...installation, use: "commercial" }]);
   await page.route("**/api/account", (route) =>
@@ -1521,25 +1515,17 @@ for (const [licenseStatus, expectedBanner, staleReason] of [
     );
     await page.route("**/api/account/billing", (route) =>
       route.fulfill({
-        json: {
-          accountId: workspace.account.id,
-          accountRevision: 0,
+        json: billingSummary({
           licenseStatus,
           billingLicense: null,
           trial: { status: "trial_expired" },
           selectedAccounts: [{ id: 101, login: "alice", name: "Alice", email: null }],
           paidCapacity: licenseStatus === "subscription_expired" ? 0 : 1,
-          reusableSeats: 0,
-          scheduledQuantity: null,
-          cancelAtPeriodEnd: false,
           currentPeriodStart: "2026-10-01T00:00:00Z",
           currentPeriodEnd: "2026-11-01T00:00:00Z",
           recoveryEndsAt: "2026-11-15T00:00:00Z",
-          currency: "usd",
-          unitAmountCents: 500,
-          pendingSeats: [],
           staleReason: staleReason ?? null,
-        },
+        }),
       }),
     );
     if (licenseStatus === "paid") {
@@ -1626,29 +1612,7 @@ test("#billing Licensed GitHub seats table stacks cleanly at mobile width withou
   );
   await page.route("**/api/account/billing", (route) =>
     route.fulfill({
-      json: {
-        accountId: workspace.account.id,
-        accountRevision: 0,
-        licenseStatus: "paid",
-        billingLicense: {
-          status: "paid",
-          paid_through: "2026-12-01T00:00:00Z",
-          licensed_github_ids: [101],
-        },
-        trial: { status: "trial_not_started" },
-        selectedAccounts: [longOrg],
-        paidCapacity: 1,
-        reusableSeats: 0,
-        scheduledQuantity: null,
-        cancelAtPeriodEnd: false,
-        currentPeriodStart: "2026-11-01T00:00:00Z",
-        currentPeriodEnd: "2026-12-01T00:00:00Z",
-        recoveryEndsAt: null,
-        currency: "usd",
-        unitAmountCents: 500,
-        pendingSeats: [],
-        staleReason: null,
-      },
+      json: billingSummary({ selectedAccounts: [longOrg] }),
     }),
   );
   await page.goto(origin + "/account#billing");
