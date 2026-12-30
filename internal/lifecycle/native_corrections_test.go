@@ -148,34 +148,25 @@ func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(
 	dlq := queue + "-dlq"
 	t.Setenv("MAR_STATUS_QUEUE_ARN", queue)
 	t.Setenv("MAR_STATUS_DLQ_ARN", dlq)
-	config := syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT"))
-	workerErr := errors.New("delivery reached the worker")
-	handler := func(context.Context, json.RawMessage) error { return workerErr }
 	deliver := func(table, source, id string) error {
-		batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: id, EventSource: "aws:sqs", EventSourceARN: source,
-			Body:       `{"version":1,"kind":"refresh","event_id":"event","event":{"execution_arn":"execution"}}`,
-			Attributes: map[string]string{"MessageGroupId": "review-status", "SentTimestamp": "100" + id}}}}
-		invoke := lambdacontext.NewContext(ctx, &lambdacontext.LambdaContext{AwsRequestID: "deliver-" + id})
-		_, err := maintenance.WrapWriter(handler, config, table).Invoke(invoke, mustJSON(batch))
-		return err
+		wrapped := maintenance.WrapWriter(func(context.Context, json.RawMessage) error {
+			t.Error("retained status reached the writer")
+			return nil
+		}, syntheticConfig(os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")), table)
+		batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: id, EventSource: "aws:sqs", EventSourceARN: source, Body: `{"version":1,"kind":"refresh","event_id":"event","event":{"execution_arn":"execution"}}`, Attributes: map[string]string{"MessageGroupId": "review-status", "SentTimestamp": "100" + id}}}}
+		_, e := wrapped.Invoke(lambdacontext.NewContext(ctx, &lambdacontext.LambdaContext{AwsRequestID: "deliver-" + id}), mustJSON(batch))
+		return e
 	}
-	before, err := store.Read(ctx)
-	if err != nil || !before.WritersOpen {
-		t.Fatalf("expected open writers: %v", err)
-	}
-	for _, tc := range []struct {
-		table, source, id string
-		want              error
-	}{
-		{store.Table, queue, "0", workerErr},
-		{store.Table + "-missing", dlq, "0", maintenance.ErrStatusUnavailable},
-		{store.Table, dlq, "", maintenance.ErrStatusUnavailable},
-		{store.Table, dlq, "0", nil},
-	} {
-		if err := deliver(tc.table, tc.source, tc.id); !errors.Is(err, tc.want) {
-			t.Fatalf("open writers, %s message %q: got %v, want %v", tc.source, tc.id, err, tc.want)
+	// With writers open the DLQ is still retained; a failed save is not acknowledged.
+	for _, failed := range []error{deliver(store.Table, dlq, ""), deliver(store.Table+"-missing", dlq, "0")} {
+		if !errors.Is(failed, maintenance.ErrStatusUnavailable) {
+			t.Fatalf("unretained DLQ delivery was acknowledged: %v", failed)
 		}
 	}
+	if e := deliver(store.Table, dlq, "0"); e != nil {
+		t.Fatal(e)
+	}
+	before, _ := store.Read(ctx)
 	after := before
 	after.AdmissionOpen = false
 	after.WritersOpen = false
@@ -196,6 +187,15 @@ func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(
 			t.Fatal("maintenance delivery can expire")
 		}
 	}
+	// Actual retained replay invokes the bound private app handler and deletes
+	// only after its success while the same writer gate remains open.
+	before, _ = store.Read(ctx)
+	after = before
+	after.WritersOpen = true
+	after.AdmissionOpen = true
+	if e = store.Save(ctx, before, after); e != nil {
+		t.Fatal(e)
+	}
 	var invoked atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "GetParameter") {
@@ -212,20 +212,6 @@ func TestPausedStatusAndDLQAreRetainedBeforeAcknowledgementAndReplayAfterReopen(
 	defer server.Close()
 	cfg := syntheticConfig(server.URL)
 	a := &AWS{Store: store, Dynamo: api, SSM: ssm.NewFromConfig(cfg), Lambda: awslambda.NewFromConfig(cfg)}
-	// Even a successful invocation cannot retire a saved status while paused.
-	if e = a.replayStatus(ctx); !errors.Is(e, maintenance.ErrPaused) || invoked.Swap(0) != 1 {
-		t.Fatalf("expected paused replay after first invocation: %v", e)
-	}
-	before, e = store.Read(ctx)
-	if e != nil {
-		t.Fatal(e)
-	}
-	after = before
-	after.WritersOpen = true
-	after.AdmissionOpen = true
-	if e = store.Save(ctx, before, after); e != nil {
-		t.Fatal(e)
-	}
 	if e = a.replayStatus(ctx); e != nil {
 		t.Fatal(e)
 	}

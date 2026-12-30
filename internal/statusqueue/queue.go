@@ -184,7 +184,7 @@ func (r Receipt) Matches(messageID, digest, requestID string) bool {
 type Worker struct {
 	Store            Store
 	Bucket, QueueARN string
-	DLQARN           string // Optional direct source when maintenance passes the delivery through.
+	DLQARN           string // Optional source normalized to QueueARN when maintenance is not intercepting it.
 	Callbacks        Callbacks
 	Resolve          func(context.Context, reviewstatus.Event) (reviewstatus.Event, bool, error)
 	Report           func(context.Context, reviewstatus.Event) (reviewstatus.Result, error)
@@ -243,14 +243,9 @@ func (w Worker) Handle(ctx context.Context, raw json.RawMessage) (retErr error) 
 			}
 		}
 	}()
-	delivery, ok := maintenance.DecodeStatus(raw, w.QueueARN, w.DLQARN)
-	if !ok {
-		slog.ErrorContext(ctx, "status_queue_rejected", "reason", "expected_one_sqs_record")
-		return nil
-	}
-	m, ok := delivery.Normalize()
-	if !ok {
-		slog.ErrorContext(ctx, "status_queue_rejected", "reason", "source_or_group_invalid")
+	m, _, reject := maintenance.StatusRecord(raw, w.QueueARN, w.DLQARN)
+	if reject != "" {
+		slog.ErrorContext(ctx, "status_queue_rejected", "reason", reject)
 		return nil
 	}
 	messageID = m.MessageId

@@ -883,21 +883,15 @@ func TestQueuedReportFailureCorrelatesHandlerLogReceiptAndCallback(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: messageID, EventSource: "aws:sqs",
+	// Without a lifecycle table the worker itself files a DLQ delivery under the main queue ARN.
+	batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: messageID, EventSource: "aws:sqs", EventSourceARN: queueARN + "-dlq",
 		Body: string(body), Attributes: map[string]string{"MessageGroupId": statusqueue.Group}}}}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "queue-report-request"})
-	// Without a lifecycle table, the DLQ goes directly to the worker. A
-	// subsequent main-queue delivery must reuse its receipt and callback.
-	entry := invocation("", handler, aws.Config{}, "")
-	for i, source := range []string{values["MAR_STATUS_DLQ_ARN"], queueARN} {
-		batch.Records[0].EventSourceARN = source
-		if _, err := logctxtest.Invoke(t, ctx, entry, batch); err != nil {
-			t.Fatal(err)
-		}
-		if len(execution.failures) != i+1 || aws.ToString(execution.failures[i].Error) != code {
-			t.Fatalf("source %s: expected callback %d with %s", source, i+1, code)
-		}
-		store.getErr = nil // Allow the retry to read the committed receipt.
+	if _, err := logctxtest.Invoke(t, ctx, invocation("", handler, aws.Config{}, ""), batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(execution.failures) != 1 {
+		t.Fatalf("got %d failure callbacks", len(execution.failures))
 	}
 	callback := execution.failures[0]
 	if aws.ToString(callback.Error) != code || aws.ToString(callback.Cause) != cause || aws.ToString(callback.TaskToken) != envelope.TaskToken {

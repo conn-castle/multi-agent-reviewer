@@ -95,27 +95,22 @@ func wrap(handler any, cfg aws.Config, table string, eager, useDeadline bool) la
 			return nil, errors.New("bounded Lambda invocation deadline is required")
 		}
 		ctx = context.WithValue(ctx, scopeKey{}, sc)
+		if eager && statusDLQ(payload) {
+			saved, e := store.DeferStatus(ctx, payload)
+			if !saved || e != nil {
+				return nil, errors.Join(ErrStatusUnavailable, e)
+			}
+			return nil, nil
+		}
 		if eager {
-			var delivery StatusDelivery
-			queue, dlq := os.Getenv("MAR_STATUS_QUEUE_ARN"), os.Getenv("MAR_STATUS_DLQ_ARN")
-			if queue != "" || dlq != "" {
-				delivery, _ = DecodeStatus(payload, queue, dlq)
-			}
-			if delivery.fromDLQ {
-				eligible, e := store.DeferStatus(ctx, delivery)
-				if !eligible || e != nil {
-					return nil, errors.Join(ErrStatusUnavailable, e)
-				}
-				return nil, nil
-			}
 			writer := LambdaWriter(sc.id, time.Now())
 			if sc.notBefore != 0 {
 				writer.NotBefore = sc.notBefore
 			}
 			if e := store.Register(ctx, writer, false); e != nil {
 				if errors.Is(e, ErrPaused) {
-					eligible, saveErr := store.DeferStatus(ctx, delivery)
-					if eligible {
+					saved, saveErr := store.DeferStatus(ctx, payload)
+					if saved {
 						if saveErr != nil {
 							return nil, errors.Join(ErrStatusUnavailable, saveErr)
 						}
