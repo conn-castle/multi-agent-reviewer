@@ -4,19 +4,19 @@ import {
   isInstalledGitHubAccount,
   type InstallationDetails,
 } from "../lib/installation-details";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   InstallationStage,
   InstallationProgress as ProgressReport,
 } from "../lib/installation-status";
 import type { BillingSummary } from "../lib/stripe-types";
-import { readJSONResponse } from "../lib/client-response";
+import AccountDialog from "./AccountDialog";
+import { requestJSON } from "../lib/client-response";
 import InstallationProgress, {
   installationAction,
 } from "./InstallationProgress";
 import InstallationUse from "./InstallationUse";
 import {
-  awsSetupConsoleURL,
   isInstallationSelection,
   type InstallationSelection,
 } from "../lib/installation-selection";
@@ -53,12 +53,9 @@ export const validInstallations = (value: { installations?: unknown }) =>
           isDashboardURL(item.details.dashboard_url))),
   );
 async function readInstallations(): Promise<Installation[]> {
-  const response = await fetch("/api/account/installations", {
-    cache: "no-store",
-    signal: AbortSignal.timeout(30_000),
-  });
-  const value = await readJSONResponse(
-    response,
+  const value = await requestJSON(
+    "/api/account/installations",
+    undefined,
     "Installations could not be loaded. Try again shortly.",
     validInstallations,
   );
@@ -92,10 +89,13 @@ function installationStatus(status: string, stage?: InstallationStage | null) {
   }
 }
 const ignoreKnownProgress = () => {};
-export function installationIdentity(item: Installation) {
-  const name = item.selection?.awsAccountId
+function installationName(item: Installation) {
+  return item.selection?.awsAccountId
     ? `AWS account ${item.selection.awsAccountId}`
     : item.label;
+}
+export function installationIdentity(item: Installation) {
+  const name = installationName(item);
   const aws = item.selection ? `${name}, ${item.selection.region}` : name;
   return item.details ? `@${item.details.github_account.login} · ${aws}` : aws;
 }
@@ -213,6 +213,35 @@ function InstallationStatusButton({
   );
 }
 
+const mutationMessages = {
+  use: {
+    submit: "Save license type",
+    pending: "Saving…",
+    recovery: "The license change could not be confirmed.",
+    retry:
+      "We also couldn’t check the saved license. Your selection is retained; try saving again shortly.",
+    notice: null,
+  },
+  disconnect: {
+    submit: "Disconnect installation",
+    pending: "Disconnecting…",
+    recovery: "Disconnecting this installation could not be confirmed.",
+    retry:
+      "We also couldn’t check the saved installation status. Try disconnecting again shortly.",
+    notice:
+      "Installation disconnected. Reconnect anytime from its AWS dashboard.",
+  },
+  remove: {
+    submit: "Remove installation",
+    pending: "Removing…",
+    recovery: "Removing this installation could not be confirmed.",
+    retry:
+      "We also couldn’t check the saved installation status. Try removing it again shortly.",
+    notice:
+      "Installation removed from MAR. You can now install MAR in that AWS account again.",
+  },
+};
+
 export default function Installations({
   initial,
   onChange,
@@ -231,22 +260,19 @@ export default function Installations({
   const [items, setItems] = useState<Installation[]>(initial ?? []),
     [loading, setLoading] = useState(initial === undefined);
   const [error, setError] = useState(""),
-    [saveError, setSaveError] = useState(""),
-    [busy, setBusy] = useState(false),
-    [selected, setSelected] = useState<Installation | null>(null);
+    [mutationError, setMutationError] = useState(""),
+    [busy, setBusy] = useState(false);
+  const [mutation, setMutation] = useState<{
+    action: keyof typeof mutationMessages;
+    item: Installation;
+  } | null>(null);
+  const action = mutation?.action;
+  const selected = mutation?.item;
+  const editing = action === "use";
+  const removing = action === "remove";
   const [use, setUse] = useState(""),
     [confirmed, setConfirmed] = useState(false);
-  const [disconnecting, setDisconnecting] = useState<Installation | null>(null),
-    [disconnectError, setDisconnectError] = useState(""),
-    [disconnectBusy, setDisconnectBusy] = useState(false);
-  const [removing, setRemoving] = useState<Installation | null>(null),
-    [removeError, setRemoveError] = useState(""),
-    [removeBusy, setRemoveBusy] = useState(false),
-    [removeConfirmed, setRemoveConfirmed] = useState(false);
-  const modal = useRef<HTMLDialogElement>(null);
-  const progressModal = useRef<HTMLDialogElement>(null);
-  const disconnectModal = useRef<HTMLDialogElement>(null);
-  const removeModal = useRef<HTMLDialogElement>(null);
+
   const [viewing, setViewing] = useState<Installation | null>(null);
   const viewingID = viewing?.id;
   const updateViewedProgress = useCallback(
@@ -291,205 +317,116 @@ export default function Installations({
   useEffect(() => {
     if (initial === undefined) void load();
   }, [load, initial]);
-  useEffect(() => {
-    if (selected && !modal.current?.open) modal.current?.showModal();
-    else if (!selected && modal.current?.open) modal.current?.close();
-  }, [selected]);
-  useEffect(() => {
-    if (viewing && !progressModal.current?.open)
-      progressModal.current?.showModal();
-    else if (!viewing && progressModal.current?.open)
-      progressModal.current?.close();
-  }, [viewing]);
-  useEffect(() => {
-    if (disconnecting && !disconnectModal.current?.open)
-      disconnectModal.current?.showModal();
-    else if (!disconnecting && disconnectModal.current?.open)
-      disconnectModal.current?.close();
-  }, [disconnecting]);
-  useEffect(() => {
-    if (removing && !removeModal.current?.open)
-      removeModal.current?.showModal();
-    else if (!removing && removeModal.current?.open)
-      removeModal.current?.close();
-  }, [removing]);
-  async function removeInstallation() {
-    if (!removing || removeBusy || !removeConfirmed) return;
-    setRemoveBusy(true);
-    setRemoveError("");
-    try {
-      const response = await fetch("/api/account/installations/remove", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          installation_id: removing.id,
-          revision: removing.revision,
-          confirmed: true,
-        }),
-        cache: "no-store",
-        signal: AbortSignal.timeout(30_000),
-      });
-      const value = await readJSONResponse(
-        response,
-        "Removing this installation could not be confirmed.",
-        validInstallations,
-      );
-      setItems(value.installations);
-      onChange?.(value.installations);
-      setRemoving(null);
-      onNotice?.(
-        "Installation removed from MAR. You can now install MAR in that AWS account again.",
-      );
-    } catch (failure) {
-      const reason =
-        failure instanceof Error
-          ? failure.message
-          : "Removing this installation could not be confirmed.";
-      try {
-        const saved = await readInstallations();
-        setItems(saved);
-        onChange?.(saved);
-        const current = saved.find((item) => item.id === removing.id);
-        if (!current) {
-          setRemoving(null);
-          onNotice?.(
-            "Installation removed from MAR. You can now install MAR in that AWS account again.",
-          );
-        } else if (current.status !== "disconnected") {
-          setRemoving(current);
-          setRemoveError(
-            `${reason} We checked your saved installation: its status is now ${installationStatus(current.status, current.aws_stage)}. Close this dialog and disconnect it before removing.`,
-          );
-        } else {
-          setRemoving(current);
-          setRemoveError(
-            `${reason} We checked your saved installation: it is still Disconnected. Try removing it again.`,
-          );
-        }
-      } catch {
-        setRemoveError(
-          `${reason} We also couldn’t check the saved installation status. Try removing it again shortly.`,
-        );
-      }
-    } finally {
-      setRemoveBusy(false);
-    }
+
+  function closeMutation() {
+    setMutationError("");
+    setConfirmed(false);
+    setMutation(null);
   }
-  async function disconnect() {
-    if (!disconnecting || disconnectBusy) return;
-    setDisconnectBusy(true);
-    setDisconnectError("");
-    try {
-      const response = await fetch("/api/account/installations/disconnect", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          installation_id: disconnecting.id,
-          confirmed: true,
-        }),
-        cache: "no-store",
-        signal: AbortSignal.timeout(30_000),
-      });
-      const value = await readJSONResponse(
-        response,
-        "Disconnecting this installation could not be confirmed.",
-        validInstallations,
-      );
-      setItems(value.installations);
-      onChange?.(value.installations);
-      setDisconnecting(null);
-      onNotice?.(
-        "Installation disconnected. Reconnect anytime from its AWS dashboard.",
-      );
-    } catch (failure) {
-      const reason =
-        failure instanceof Error
-          ? failure.message
-          : "Disconnecting this installation could not be confirmed.";
-      try {
-        const saved = await readInstallations();
-        setItems(saved);
-        onChange?.(saved);
-        const current = saved.find((item) => item.id === disconnecting.id);
-        if (!current) {
-          setDisconnectError(
-            `${reason} This installation is no longer listed for your account. Close this dialog to review your installations.`,
-          );
-        } else if (current.status === "disconnected") {
-          setDisconnecting(null);
-          onNotice?.(
-            "Installation disconnected. Reconnect anytime from its AWS dashboard.",
-          );
-        } else {
-          setDisconnecting(current);
-          setDisconnectError(
-            `${reason} We checked your saved installation: its status is still ${installationStatus(current.status, current.aws_stage)}. Try disconnecting again.`,
-          );
-        }
-      } catch {
-        setDisconnectError(
-          `${reason} We also couldn’t check the saved installation status. Try disconnecting again shortly.`,
-        );
-      }
-    } finally {
-      setDisconnectBusy(false);
+
+  const disabled =
+    busy ||
+    (editing && (!use || (use === "noncommercial" && !confirmed))) ||
+    (removing && (!confirmed || selected?.status !== "disconnected"));
+
+  async function mutate() {
+    if (!mutation || disabled) return;
+    const { action, item } = mutation;
+    const { recovery, retry, notice } = mutationMessages[action];
+    function complete() {
+      closeMutation();
+      if (notice) onNotice?.(notice);
     }
-  }
-  async function save() {
-    if (!selected || busy) return;
+
     setBusy(true);
-    setSaveError("");
+    setMutationError("");
     try {
-      const response = await fetch("/api/account/installations/use", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            installation_id: selected.id,
-            confirmed: true,
-            use,
-            revision: selected.revision,
-          }),
-          cache: "no-store",
-          signal: AbortSignal.timeout(30_000),
-        }),
-        value = await readJSONResponse(
-          response,
-          "The license change could not be confirmed.",
-          validInstallations,
-        );
+      const value = await requestJSON(
+        `/api/account/installations/${action}`,
+        {
+          installation_id: item.id,
+          confirmed: true,
+          revision: action === "disconnect" ? undefined : item.revision,
+          use: action === "use" ? use : undefined,
+        },
+        recovery,
+        validInstallations,
+      );
       setItems(value.installations);
       onChange?.(value.installations);
-      setSelected(null);
+      complete();
     } catch (failure) {
-      const reason =
-        failure instanceof Error
-          ? failure.message
-          : "The license change could not be confirmed.";
+      const reason = failure instanceof Error ? failure.message : recovery;
+      let saved: Installation[];
       try {
-        const saved = await readInstallations();
-        setItems(saved);
-        onChange?.(saved);
-        const current = saved.find((item) => item.id === selected.id);
-        if (!current) {
-          setSaveError(
+        saved = await readInstallations();
+      } catch {
+        setMutationError(`${reason} ${retry}`);
+        return;
+      }
+      setItems(saved);
+      onChange?.(saved);
+      const current = saved.find((entry) => entry.id === item.id);
+      if (!current) {
+        if (action === "remove") complete();
+        else
+          setMutationError(
             `${reason} This installation is no longer listed for your account. Close this dialog to review your installations.`,
           );
-        } else if (current.use === use) {
-          setSelected(null);
-        } else {
-          setSelected(current);
-          setSaveError(
-            `${reason} We checked your saved license: ${current.use === "commercial" ? "Commercial" : current.use === "noncommercial" ? "Non-commercial" : "not selected"}. Your selection is retained; try saving again.`,
-          );
-        }
-      } catch {
-        setSaveError(
-          `${reason} We also couldn’t check the saved license. Your selection is retained; try saving again shortly.`,
+        return;
+      }
+      if (
+        (action === "disconnect" && current.status === "disconnected") ||
+        (action === "use" && current.use === use)
+      ) {
+        complete();
+        return;
+      }
+
+      setMutation({ action, item: current });
+      const status = installationStatus(current.status, current.aws_stage);
+      if (action === "use") {
+        setMutationError(
+          `${reason} We checked your saved license: ${current.use === "commercial" ? "Commercial" : "Non-commercial"}. Your selection is retained; try saving again.`,
+        );
+      } else if (action === "disconnect") {
+        setMutationError(
+          `${reason} We checked your saved installation: its status is still ${status}. Try disconnecting again.`,
+        );
+      } else if (current.status !== "disconnected") {
+        setMutationError(
+          `${reason} We checked your saved installation: its status is now ${status}. Close this dialog and disconnect it before removing.`,
+        );
+      } else {
+        setMutationError(
+          `${reason} We checked your saved installation: it is still Disconnected. Try removing it again.`,
         );
       }
     } finally {
       setBusy(false);
     }
+  }
+
+  function renderConnectionAction(item: Installation) {
+    const remove = item.status === "disconnected";
+    const disconnect =
+      item.status === "connected" ||
+      (!item.cleanup_available &&
+        ["pending", "connection_incomplete"].includes(item.status));
+    if (!remove && !disconnect) return null;
+    const label = remove ? "Remove" : "Disconnect";
+    return (
+      <button
+        type="button"
+        className="installation-remove installation-disconnect"
+        aria-label={`${label} ${installationIdentity(item)}`}
+        onClick={() =>
+          setMutation({ action: remove ? "remove" : "disconnect", item })
+        }
+      >
+        {label}
+      </button>
+    );
   }
   const viewedStatus = viewing && displayStatus(viewing, commercialStatus);
   return (
@@ -626,10 +563,8 @@ export default function Installations({
                           aria-label={`Change license type for ${installationIdentity(item)}`}
                           title="Change license type"
                           onClick={() => {
-                            setSaveError("");
                             setUse(item.use ?? "");
-                            setConfirmed(false);
-                            setSelected(item);
+                            setMutation({ action: "use", item });
                           }}
                         >
                           <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -686,37 +621,7 @@ export default function Installations({
                               Clean up setup
                             </a>
                           )}
-                        {(item.status === "connected" ||
-                          (!item.cleanup_available &&
-                            ["pending", "connection_incomplete"].includes(
-                              item.status,
-                            ))) && (
-                          <button
-                            type="button"
-                            className="installation-remove installation-disconnect"
-                            aria-label={`Disconnect ${installationIdentity(item)}`}
-                            onClick={() => {
-                              setDisconnectError("");
-                              setDisconnecting(item);
-                            }}
-                          >
-                            Disconnect
-                          </button>
-                        )}
-                        {item.status === "disconnected" && (
-                          <button
-                            type="button"
-                            className="installation-remove installation-disconnect"
-                            aria-label={`Remove ${installationIdentity(item)}`}
-                            onClick={() => {
-                              setRemoveError("");
-                              setRemoveConfirmed(false);
-                              setRemoving(item);
-                            }}
-                          >
-                            Remove
-                          </button>
-                        )}
+                        {renderConnectionAction(item)}
                       </div>
                     </td>
                   </tr>
@@ -748,41 +653,22 @@ export default function Installations({
           </p>
         </section>
       )}
-      <dialog
-        ref={progressModal}
+      <AccountDialog
+        open={!!viewing}
+        titleId="installation-progress-title"
+        title={viewedStatus?.label}
         className="installation-progress-dialog"
-        aria-labelledby="installation-progress-title"
-        onCancel={() => setViewing(null)}
-        onClose={() => setViewing(null)}
-        onClick={(event) => {
-          if (event.target !== event.currentTarget) return;
-          const bounds = event.currentTarget.getBoundingClientRect();
-          if (
-            event.clientX < bounds.left ||
-            event.clientX > bounds.right ||
-            event.clientY < bounds.top ||
-            event.clientY > bounds.bottom
-          )
-            setViewing(null);
-        }}
+        eyebrow={
+          <span className="installation-dialog-eyebrow">
+            Installation details
+          </span>
+        }
+        closeLabel="Close installation details"
+        onDismiss={() => setViewing(null)}
+        dismissOnBackdrop
       >
         {viewing && (
           <>
-            <div className="dialog-header">
-              <div>
-                <span className="installation-dialog-eyebrow">
-                  Installation details
-                </span>
-                <h2 id="installation-progress-title">{viewedStatus?.label}</h2>
-              </div>
-              <button
-                className="close"
-                aria-label="Close installation details"
-                onClick={() => setViewing(null)}
-              >
-                ×
-              </button>
-            </div>
             <div className="installation-dialog-body">
               {viewedStatus?.status === "blocked" && (
                 <div className="notice danger">
@@ -860,245 +746,123 @@ export default function Installations({
             </div>
           </>
         )}
-      </dialog>
-      <dialog
-        ref={modal}
-        aria-labelledby="installation-dialog-title"
-        onClose={() => setSelected(null)}
-        onClick={(event) => {
-          if (busy || event.target !== event.currentTarget) return;
-          const bounds = event.currentTarget.getBoundingClientRect();
-          if (
-            event.clientX < bounds.left ||
-            event.clientX > bounds.right ||
-            event.clientY < bounds.top ||
-            event.clientY > bounds.bottom
-          )
-            setSelected(null);
-        }}
-        onCancel={(event) => {
-          if (busy) event.preventDefault();
-          else setSelected(null);
-        }}
+      </AccountDialog>
+      <AccountDialog
+        open={!!selected}
+        titleId={`installation-${editing || !action ? "dialog" : action}-title`}
+        title={
+          selected &&
+          (editing
+            ? `License type for ${installationName(selected)}`
+            : `${removing ? "Remove" : "Disconnect"} ${installationName(selected)}?`)
+        }
+        closeLabel={editing || !action ? undefined : `Close ${action} dialog`}
+        busy={busy}
+        onDismiss={closeMutation}
+        dismissOnBackdrop
       >
-        {selected && (
+        {mutation && (
           <>
-            <div className="dialog-header">
-              <h2 id="installation-dialog-title">
-                License type for{" "}
-                {selected.selection?.awsAccountId
-                  ? `AWS account ${selected.selection.awsAccountId}`
-                  : selected.label}
-              </h2>
-            </div>
-            <p>
-              This changes only this installation. Other installations, selected
-              GitHub accounts and the original commercial trial are retained.
-            </p>
-            {commercialRelevant && (
-              <p className="installation-seat-management">
-                Commercial seats are shared across your installations.{" "}
-                <a
-                  href="/account#accounts"
-                  onClick={(event) => {
-                    if (busy) event.preventDefault();
-                    else setSelected(null);
-                  }}
-                  aria-disabled={busy || undefined}
-                >
-                  Manage licensed accounts →
-                </a>
-              </p>
+            {editing ? (
+              <>
+                <p>
+                  This changes only this installation. Other installations,
+                  selected GitHub accounts and the original commercial trial are
+                  retained.
+                </p>
+                {commercialRelevant && (
+                  <p className="installation-seat-management">
+                    Commercial seats are shared across your installations.{" "}
+                    <a
+                      href="/account#accounts"
+                      onClick={(event) => {
+                        if (busy) event.preventDefault();
+                        else closeMutation();
+                      }}
+                      aria-disabled={busy || undefined}
+                    >
+                      Manage licensed accounts →
+                    </a>
+                  </p>
+                )}
+                <InstallationUse
+                  use={use}
+                  setUse={setUse}
+                  confirmed={confirmed}
+                  setConfirmed={setConfirmed}
+                  editing
+                  disabled={busy}
+                />
+              </>
+            ) : removing ? (
+              <>
+                <p className="muted">
+                  This removes the saved installation from MAR and frees{" "}
+                  {mutation.item.selection?.awsAccountId
+                    ? `AWS account ${mutation.item.selection.awsAccountId}`
+                    : "this AWS account"}{" "}
+                  for a fresh install. Only do this after deleting MAR’s stacks
+                  and resources in AWS.{" "}
+                  <a
+                    href="/docs/manage#uninstall"
+                    target="_blank"
+                    rel="noopener"
+                  >
+                    Uninstall guide <span aria-hidden="true">↗</span>
+                    <span className="sr-only"> (opens in a new tab)</span>
+                  </a>
+                </p>
+                <p className="muted">
+                  This does not delete AWS resources. Your selected GitHub
+                  accounts, billing, and original commercial trial dates remain
+                  unchanged.
+                </p>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
+                    disabled={busy}
+                    onChange={(event) => setConfirmed(event.target.checked)}
+                  />
+                  I have removed MAR’s AWS resources for this installation.
+                </label>
+              </>
+            ) : (
+              <>
+                <p className="muted">
+                  This revokes the MAR account key for this installation so it
+                  can no longer authenticate licensing checks until reconnected
+                  from its AWS dashboard.
+                </p>
+                <p className="muted">
+                  Your AWS resources, review history, selected GitHub accounts,
+                  and original commercial trial dates are retained.
+                </p>
+              </>
             )}
-            <InstallationUse
-              use={use}
-              setUse={setUse}
-              confirmed={confirmed}
-              setConfirmed={setConfirmed}
-              editing
-              disabled={busy}
-            />
-            {saveError && <p role="alert">{saveError}</p>}
+            {mutationError &&
+              (editing ? (
+                <p role="alert">{mutationError}</p>
+              ) : (
+                <div className="field-error" role="alert">
+                  {mutationError}
+                </div>
+              ))}
             <div className="dialog-actions">
-              <button disabled={busy} onClick={() => setSelected(null)}>
+              <button disabled={busy} onClick={closeMutation}>
                 Cancel
               </button>
               <button
-                className="primary"
-                disabled={
-                  busy || !use || (use === "noncommercial" && !confirmed)
-                }
-                onClick={() => void save()}
+                className={editing ? "primary" : "danger-button"}
+                disabled={disabled}
+                onClick={() => void mutate()}
               >
-                {busy ? "Saving…" : "Save license type"}
+                {mutationMessages[mutation.action][busy ? "pending" : "submit"]}
               </button>
             </div>
           </>
         )}
-      </dialog>
-      <dialog
-        ref={disconnectModal}
-        aria-labelledby="installation-disconnect-title"
-        onClose={() => {
-          if (!disconnectBusy) setDisconnecting(null);
-        }}
-        onClick={(event) => {
-          if (disconnectBusy || event.target !== event.currentTarget) return;
-          const bounds = event.currentTarget.getBoundingClientRect();
-          if (
-            event.clientX < bounds.left ||
-            event.clientX > bounds.right ||
-            event.clientY < bounds.top ||
-            event.clientY > bounds.bottom
-          )
-            setDisconnecting(null);
-        }}
-        onCancel={(event) => {
-          if (disconnectBusy) event.preventDefault();
-          else setDisconnecting(null);
-        }}
-      >
-        {disconnecting && (
-          <>
-            <div className="dialog-header">
-              <h2 id="installation-disconnect-title">
-                Disconnect{" "}
-                {disconnecting.selection?.awsAccountId
-                  ? `AWS account ${disconnecting.selection.awsAccountId}`
-                  : disconnecting.label}
-                ?
-              </h2>
-              <button
-                className="close"
-                aria-label="Close disconnect dialog"
-                disabled={disconnectBusy}
-                onClick={() => setDisconnecting(null)}
-              >
-                ×
-              </button>
-            </div>
-            <p className="muted">
-              This revokes the MAR account key for this installation so it can
-              no longer authenticate licensing checks until reconnected from its
-              AWS dashboard.
-            </p>
-            <p className="muted">
-              Your AWS resources, review history, selected GitHub accounts, and
-              original commercial trial dates are retained.
-            </p>
-            {disconnectError && (
-              <div className="field-error" role="alert">
-                {disconnectError}
-              </div>
-            )}
-            <div className="dialog-actions">
-              <button
-                disabled={disconnectBusy}
-                onClick={() => setDisconnecting(null)}
-              >
-                Cancel
-              </button>
-              <button
-                className="danger-button"
-                disabled={disconnectBusy}
-                onClick={() => void disconnect()}
-              >
-                {disconnectBusy ? "Disconnecting…" : "Disconnect installation"}
-              </button>
-            </div>
-          </>
-        )}
-      </dialog>
-      <dialog
-        ref={removeModal}
-        aria-labelledby="installation-remove-title"
-        onClose={() => {
-          if (!removeBusy) setRemoving(null);
-        }}
-        onClick={(event) => {
-          if (removeBusy || event.target !== event.currentTarget) return;
-          const bounds = event.currentTarget.getBoundingClientRect();
-          if (
-            event.clientX < bounds.left ||
-            event.clientX > bounds.right ||
-            event.clientY < bounds.top ||
-            event.clientY > bounds.bottom
-          )
-            setRemoving(null);
-        }}
-        onCancel={(event) => {
-          if (removeBusy) event.preventDefault();
-          else setRemoving(null);
-        }}
-      >
-        {removing && (
-          <>
-            <div className="dialog-header">
-              <h2 id="installation-remove-title">
-                Remove{" "}
-                {removing.selection?.awsAccountId
-                  ? `AWS account ${removing.selection.awsAccountId}`
-                  : removing.label}
-                ?
-              </h2>
-              <button
-                className="close"
-                aria-label="Close remove dialog"
-                disabled={removeBusy}
-                onClick={() => setRemoving(null)}
-              >
-                ×
-              </button>
-            </div>
-            <p className="muted">
-              This removes the saved installation from MAR and frees{" "}
-              {removing.selection?.awsAccountId
-                ? `AWS account ${removing.selection.awsAccountId}`
-                : "this AWS account"}{" "}
-              for a fresh install. Only do this after deleting MAR’s stacks and
-              resources in AWS.{" "}
-              <a href="/docs/manage#uninstall" target="_blank" rel="noopener">
-                Uninstall guide <span aria-hidden="true">↗</span>
-                <span className="sr-only"> (opens in a new tab)</span>
-              </a>
-            </p>
-            <p className="muted">
-              This does not delete AWS resources. Your selected GitHub accounts,
-              billing, and original commercial trial dates remain unchanged.
-            </p>
-            <label className="checkbox">
-              <input
-                type="checkbox"
-                checked={removeConfirmed}
-                disabled={removeBusy}
-                onChange={(event) => setRemoveConfirmed(event.target.checked)}
-              />
-              I have removed MAR’s AWS resources for this installation.
-            </label>
-            {removeError && (
-              <div className="field-error" role="alert">
-                {removeError}
-              </div>
-            )}
-            <div className="dialog-actions">
-              <button disabled={removeBusy} onClick={() => setRemoving(null)}>
-                Cancel
-              </button>
-              <button
-                className="danger-button"
-                disabled={
-                  removeBusy ||
-                  !removeConfirmed ||
-                  removing.status !== "disconnected"
-                }
-                onClick={() => void removeInstallation()}
-              >
-                {removeBusy ? "Removing…" : "Remove installation"}
-              </button>
-            </div>
-          </>
-        )}
-      </dialog>
+      </AccountDialog>
     </>
   );
 }

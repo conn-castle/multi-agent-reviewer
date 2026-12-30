@@ -73,3 +73,9 @@ export async function requestJSON(
 ) {
   return readJSONResponse(await fetchJSON(path, value), recovery, valid);
 }
+
+export function clientErrorMessage(error: unknown, fallback: string) {
+  return error instanceof Error && error.name !== "TimeoutError"
+    ? error.message
+    : fallback;
+}

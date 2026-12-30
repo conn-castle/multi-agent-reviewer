@@ -798,21 +798,12 @@ test("BillingSection clears pendingActionUrl banner after 3DS invoice is paid an
   (addSeatBtn.props.onClick as () => void)();
 
   tree = renderTree();
-  const lookupInput = collectElements(
+  const lookup = collectElements(
     tree,
-    (el) => el.type === "input" && el.props.id === "billing-github-login",
+    (el) => el.props.id === "billing-github-login",
   )[0];
-  (lookupInput.props.onChange as (e: { target: { value: string } }) => void)({
-    target: { value: "bob" },
-  });
-
-  tree = renderTree();
-  const form = collectElements(tree, (el) => el.type === "form")[0];
-  await (
-    form.props.onSubmit as (e: { preventDefault(): void }) => Promise<void>
-  )({
-    preventDefault() {},
-  });
+  assert.ok(lookup);
+  await (lookup.props.onLookup as (login: string) => Promise<void>)("bob");
 
   tree = renderTree();
   const confirmBtn = collectElements(

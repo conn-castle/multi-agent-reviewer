@@ -11,7 +11,7 @@ const documentationLinks = [
   ["/docs/troubleshooting", "Troubleshoot setup"],
 ] as const;
 
-export type GuideSection = {
+type GuideSection = {
   id: string;
   label: string;
 };
