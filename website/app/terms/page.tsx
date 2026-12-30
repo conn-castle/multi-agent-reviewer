@@ -15,28 +15,30 @@ export default function Terms() {
       <h1>Terms of Service</h1>
       <p className="lead">
         These Terms of Service govern your use of the Multi-Agent Reviewer
-        website, commercial trials, paid licenses, and self-hosted software
-        provided by Conn Castle Studios.
+        website, commercial trials, paid licenses, and commercial use of the
+        self-hosted software provided by Conn Castle Studios.
       </p>
       <p className="legal-meta">
-        Effective date: November 28, 2026 · Conn Castle Studios
+        Effective date: December 30, 2026 · Conn Castle Studios
       </p>
 
       <div className="notice">
         <strong>Summary</strong>
         <p>
-          Non-commercial self-hosted use is free under the{" "}
+          MAR is dual-licensed. Non-commercial use of the software is free under
+          the{" "}
           <a
             href="https://github.com/conn-castle/multi-agent-reviewer/blob/main/LICENSE"
             target="_blank"
             rel="noopener noreferrer"
           >
-            Multi-Agent Reviewer Source-Available License
+            PolyForm Noncommercial License 1.0.0
           </a>
-          . Commercial use includes a 14-day no-card trial and is billed at $5
-          USD per licensed GitHub PR author account per month via Stripe. You
-          run MAR in your own AWS account and remain responsible for your AWS
-          costs and third-party AI provider subscriptions.
+          . Commercial use requires a Commercial License under these Terms,
+          starting with a 14-day no-card trial and billed at $5 USD per licensed
+          GitHub PR author account per month via Stripe. You run MAR in your own
+          AWS account and remain responsible for your AWS costs and third-party
+          AI provider subscriptions.
         </p>
       </div>
 
@@ -44,13 +46,15 @@ export default function Terms() {
         <p className="legal-toc-heading">Contents</p>
         <ol>
           <li>
-            <a href="#terms-agreement">Agreement and software license</a>
+            <a href="#terms-agreement">Agreement and dual licensing</a>
           </li>
           <li>
             <a href="#terms-tiers">Non-commercial and commercial use</a>
           </li>
           <li>
-            <a href="#terms-restrictions">License restrictions</a>
+            <a href="#terms-restrictions">
+              Commercial license and service restrictions
+            </a>
           </li>
           <li>
             <a href="#terms-third-party">
@@ -75,17 +79,36 @@ export default function Terms() {
       </nav>
 
       <section aria-labelledby="terms-agreement">
-        <h2 id="terms-agreement">1. Agreement and software license</h2>
+        <h2 id="terms-agreement">1. Agreement and dual licensing</h2>
         <p>
-          By creating a MAR account, installing the software, or purchasing a
-          commercial license at{" "}
-          <a href="https://multiagentreviewer.com">multiagentreviewer.com</a>,
-          you agree to these Terms of Service and the Multi-Agent Reviewer
-          Source-Available License (<code>LICENSE</code> in the repository)
-          provided by Conn Castle Studios (“Licensor”, “we”, “us”). If you
-          accept on behalf of an organization, you represent that you have
-          authority to bind that organization.
+          Multi-Agent Reviewer is dual-licensed by Conn Castle Studios
+          (“Licensor”, “we”, “us”):
         </p>
+        <ul>
+          <li>
+            <strong>Non-Commercial License:</strong> Non-commercial use of the
+            MAR software is governed by the{" "}
+            <a
+              href="https://github.com/conn-castle/multi-agent-reviewer/blob/main/LICENSE"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              PolyForm Noncommercial License 1.0.0
+            </a>{" "}
+            (<code>LICENSE</code> in the repository). Nothing in these Terms
+            restricts rights granted to you for non-commercial use under that
+            license.
+          </li>
+          <li>
+            <strong>Hosted Service and Commercial License:</strong> By creating
+            a MAR account, connecting an installation to{" "}
+            <a href="https://multiagentreviewer.com">multiagentreviewer.com</a>,
+            starting a commercial trial or paid subscription, or installing or
+            using the software for Commercial Use, you agree to these Terms of
+            Service. If you accept on behalf of an organization, you represent
+            that you have authority to bind that organization.
+          </li>
+        </ul>
       </section>
 
       <section aria-labelledby="terms-tiers">
@@ -96,18 +119,39 @@ export default function Terms() {
             (such as a single AWS account installation).
           </li>
           <li>
-            <strong>Non-Commercial Use (free):</strong> Use solely for personal,
-            educational, open-source, or non-profit projects with no commercial
-            purpose. Eligibility is evaluated per Installation: any Installation
-            that reviews any commercial repository is Commercial Use in its
-            entirety.
+            <strong>Non-Commercial Use (free):</strong> Permitted non-commercial
+            purposes under the PolyForm Noncommercial License 1.0.0, including
+            personal study, hobby projects, charities, educational institutions,
+            public research organizations, and other non-commercial uses defined
+            in <code>LICENSE</code>.
           </li>
           <li>
-            <strong>Commercial Use:</strong> Any use other than Non-Commercial
-            Use, including evaluating or reviewing repositories for a business,
-            organization, paid product, client engagement, or revenue-generating
-            or commercial-purpose activity, regardless of revenue level (there
-            is no revenue threshold or pre-revenue exception).
+            <strong>Commercial Use (Commercial License required):</strong> Any
+            use outside the non-commercial purposes permitted by the PolyForm
+            Noncommercial License 1.0.0, including evaluating or reviewing
+            repositories for a business, paid product, client engagement, or
+            commercial-purpose activity regardless of revenue level (there is no
+            revenue threshold or pre-revenue exception). Subject to your
+            compliance with these Terms, Licensor grants you a non-exclusive,
+            worldwide, non-transferable, non-sublicensable Commercial License to
+            inspect, copy, modify, and self-host MAR in your own AWS account(s)
+            (and run supported local development and qualification workflows)
+            for your organization’s pull request reviews, including client
+            engagement repositories: (a) to install and configure MAR prior to
+            starting your 14-day commercial trial; (b) to perform commercial
+            pull request reviews during an active commercial trial or paid
+            subscription; and (c) after a trial or subscription lapses, to
+            finish in-progress reviews and retain access to your AWS dashboard
+            and review history.
+          </li>
+          <li>
+            <strong>Connected installation declaration:</strong> For
+            installations connected to <code>multiagentreviewer.com</code>, use
+            status is declared per Installation: any Installation that reviews
+            any repository outside the non-commercial purposes permitted by the
+            PolyForm Noncommercial License 1.0.0 must be declared commercial and
+            requires a Commercial License covering every commercial PR author it
+            reviews.
           </li>
           <li>
             <strong>Seat counting:</strong> Commercial licenses are billed per
@@ -120,10 +164,12 @@ export default function Terms() {
       </section>
 
       <section aria-labelledby="terms-restrictions">
-        <h2 id="terms-restrictions">3. License restrictions</h2>
+        <h2 id="terms-restrictions">
+          3. Commercial license and service restrictions
+        </h2>
         <p>
-          Unless expressly authorized in writing by Conn Castle Studios, you may
-          not:
+          Under a Commercial License, unless expressly authorized in writing by
+          Conn Castle Studios, you may not:
         </p>
         <ul>
           <li>
@@ -133,14 +179,22 @@ export default function Terms() {
           </li>
           <li>
             Bypass, disable, tamper with, or circumvent license verification,
-            trial enforcement, or usage-accounting mechanisms.
+            trial enforcement, or usage-accounting mechanisms for commercial
+            use.
           </li>
           <li>
-            Remove, obscure, or alter copyright notices, the License text, or
-            third-party attribution notices in <code>docs/redistribution/</code>
-            .
+            Remove, obscure, or alter copyright notices, <code>LICENSE</code>,{" "}
+            <code>NOTICE</code>, or third-party attribution notices in{" "}
+            <code>docs/redistribution/</code>.
           </li>
         </ul>
+        <p>
+          When using the <code>multiagentreviewer.com</code> website, installer,
+          or licensing API (for either commercial or non-commercial
+          installations), you may not misrepresent commercial use as
+          non-commercial, spoof installation credentials, or abuse or disrupt
+          the service.
+        </p>
       </section>
 
       <section aria-labelledby="terms-third-party">
