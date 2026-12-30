@@ -5,11 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,107 +19,102 @@ import (
 	dt "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	sfntypes "github.com/aws/aws-sdk-go-v2/service/sfn/types"
-	"github.com/aws/smithy-go/middleware"
-	"github.com/conn-castle/multi-agent-reviewer/internal/awsbody"
 	"github.com/conn-castle/multi-agent-reviewer/internal/cloudstage"
 	"github.com/conn-castle/multi-agent-reviewer/internal/hosted"
 	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle"
+	"github.com/conn-castle/multi-agent-reviewer/internal/lifecycle/lifecycletest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/maintenance"
 	"github.com/conn-castle/multi-agent-reviewer/internal/modelcatalog"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewprogress"
 )
 
-// Real configured SDK clients, with only loopback transport and synthetic
-// credentials. Every table is uniquely created/owned and retired by the test.
-func nativeReentryClient(t *testing.T, lost bool, running bool, respond ...http.HandlerFunc) (*sfn.Client, *lifecycle.AWS, *atomic.Int32) {
+func nativeReentryClient(t *testing.T, lost, running bool, respond ...http.HandlerFunc) (*sfn.Client, *lifecycle.AWS, *atomic.Int32) {
 	t.Helper()
-	endpoint := os.Getenv("MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT")
-	if endpoint == "" {
-		t.Skip("set MAR_LIFECYCLE_TEST_DYNAMO_ENDPOINT to loopback Dynamo")
-	}
-	if !strings.HasPrefix(endpoint, "http://127.0.0.1:") {
-		t.Fatal("loopback required")
-	}
-	cfg := aws.Config{APIOptions: []func(*middleware.Stack) error{awsbody.HideWriterTo}, Region: "us-east-1", BaseEndpoint: aws.String(endpoint), Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
-	api := dynamodb.NewFromConfig(cfg)
-	table := fmt.Sprintf("mar-native-callers-%d", time.Now().UnixNano())
-	ctx := context.Background()
-	_, e := api.CreateTable(ctx, &dynamodb.CreateTableInput{TableName: aws.String(table), BillingMode: dt.BillingModePayPerRequest, KeySchema: []dt.KeySchemaElement{{AttributeName: aws.String("pk"), KeyType: dt.KeyTypeHash}, {AttributeName: aws.String("sk"), KeyType: dt.KeyTypeRange}}, AttributeDefinitions: []dt.AttributeDefinition{{AttributeName: aws.String("pk"), AttributeType: dt.ScalarAttributeTypeS}, {AttributeName: aws.String("sk"), AttributeType: dt.ScalarAttributeTypeS}}})
-	if e != nil {
+	client, native, starts := lifecycletest.NativeClient(t, lost, running, respond...)
+	if e := native.Store.Initialize(t.Context(), lifecycle.Binding{OwnerID: 1, AppID: 2, InstallationID: 3, AppTable: native.Store.Table, Account: "111122223333", Region: "us-east-1", AppStack: "app", AssetsStack: "assets", Origin: "https://lifecycle.test", Installed: strings.Repeat("a", 64), Schema: "schema1"}); e != nil {
 		t.Fatal(e)
 	}
-	t.Cleanup(func() {
-		_, e := api.DeleteTable(ctx, &dynamodb.DeleteTableInput{TableName: aws.String(table)})
-		if e != nil {
-			t.Error(e)
-		}
-	})
-	store := lifecycle.Store{API: api, Table: table}
-	if e = store.Initialize(ctx, lifecycle.Binding{OwnerID: 1, AppID: 2, InstallationID: 3, AppTable: table, Account: "111122223333", Region: "us-east-1", AppStack: "app", AssetsStack: "assets", Origin: "https://lifecycle.test", Installed: strings.Repeat("a", 64), Schema: "schema1"}); e != nil {
-		t.Fatal(e)
+
+	return client, native, starts
+}
+
+type reviewExecution struct {
+	mu         sync.Mutex
+	input, arn string
+	missing    atomic.Bool
+	onStart    func(string)
+}
+
+func (e *reviewExecution) frozenInput() []byte {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return []byte(e.input)
+}
+
+func (e *reviewExecution) respond(w http.ResponseWriter, r *http.Request) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var in map[string]string
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
 	}
-	parsed, _ := url.Parse(endpoint)
-	var starts atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		target := r.Header.Get("X-Amz-Target")
-		if strings.HasPrefix(target, "DynamoDB_") {
-			forward := r.Clone(r.Context())
-			forward.RequestURI = ""
-			forward.URL.Scheme, forward.URL.Host = parsed.Scheme, parsed.Host
-			response, e := http.DefaultClient.Do(forward)
-			if e != nil {
-				t.Error(e)
-				w.WriteHeader(500)
-				return
-			}
-			defer response.Body.Close()
-			for k, v := range response.Header {
-				w.Header()[k] = v
-			}
-			w.WriteHeader(response.StatusCode)
-			_, _ = io.Copy(w, response.Body)
-			return
+	switch target := r.Header.Get("X-Amz-Target"); {
+	case strings.HasSuffix(target, "StartExecution"):
+		e.input = in["input"]
+		e.arn = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
+		if e.onStart != nil {
+			e.onStart(e.input)
 		}
-		// Frozen-review confirmation needs full authoritative metadata and
-		// failure responses, through the same configured SDK/transaction fence.
-		if len(respond) == 1 {
-			if strings.HasSuffix(target, "StartExecution") {
-				starts.Add(1)
-			}
-			respond[0](w, r)
-			return
-		}
-		var in map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		if strings.HasSuffix(target, "DescribeExecution") {
-			if running {
-				fmt.Fprintf(w, `{"executionArn":%q,"status":"RUNNING","startDate":1}`, in["executionArn"])
-			} else {
-				w.WriteHeader(400)
-				fmt.Fprint(w, `{"__type":"ExecutionDoesNotExist"}`)
-			}
-			return
-		}
-		if !strings.HasSuffix(target, "StartExecution") {
-			t.Errorf("unexpected call %s", target)
+		_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": e.arn, "startDate": 1})
+	case strings.HasSuffix(target, "DescribeExecution"):
+		if e.missing.Load() {
 			w.WriteHeader(400)
+			fmt.Fprint(w, `{"__type":"ExecutionDoesNotExist"}`)
 			return
 		}
-		if starts.Add(1) == 1 && lost {
-			connection, _, e := w.(http.Hijacker).Hijack()
-			if e != nil {
-				t.Error(e)
-				return
-			}
-			_ = connection.Close()
-			return
-		}
-		execution := strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-		fmt.Fprintf(w, `{"executionArn":%q,"startDate":1}`, execution)
-	}))
-	t.Cleanup(server.Close)
-	cfg.BaseEndpoint = aws.String(server.URL)
-	return sfn.NewFromConfig(maintenance.Configure(cfg, table)), &lifecycle.AWS{Store: store, Dynamo: api}, &starts
+		_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": e.arn, "input": e.input, "status": "RUNNING", "startDate": 1})
+	default:
+		http.Error(w, "unexpected call "+target, 400)
+	}
+}
+
+func updateGate(t *testing.T, store lifecycle.Store, change func(*lifecycle.State)) lifecycle.State {
+	t.Helper()
+	before, err := store.Read(t.Context())
+	if err != nil {
+		t.Error(err)
+		return lifecycle.State{}
+	}
+	after := before
+	change(&after)
+	if err := store.Save(t.Context(), before, after); err != nil {
+		t.Error(err)
+		return lifecycle.State{}
+	}
+	// Save advances the revision on its own copy. A subsequent conditional
+	// write must use the committed revision.
+	saved, err := store.Read(t.Context())
+	if err != nil {
+		t.Error(err)
+	} else if saved.AdmissionOpen != after.AdmissionOpen || saved.WritersOpen != after.WritersOpen || saved.AdmissionEpoch != after.AdmissionEpoch {
+		t.Error("saved admission gate differs from requested state")
+	}
+	return saved
+}
+
+func pauseAdmission(state *lifecycle.State) {
+	state.AdmissionOpen = false
+	state.AdmissionEpoch++
+}
+
+func nativeProgress(native *lifecycle.AWS) *reviewprogress.DynamoStore {
+	return &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}
+}
+
+func admitReview(ctx context.Context, progress *reviewprogress.DynamoStore, frozen cloudstage.PrepareRequest) error {
+	_, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: frozen.RunID, Automatic: frozen.Automatic, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: frozen.LifecycleEpoch})
+	return err
 }
 
 func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
@@ -205,8 +197,8 @@ func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
 				if decode != nil {
 					t.Fatal(decode)
 				}
-				admitted := reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}
-				if _, err := admitted.Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: frozen.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: frozen.LifecycleEpoch}); err != nil {
+				admitted := nativeProgress(native)
+				if err := admitReview(ctx, admitted, frozen); err != nil {
 					t.Fatal(err)
 				}
 
@@ -227,19 +219,11 @@ func TestFrozenManualReviewConfirmationThroughConfiguredSDK(t *testing.T) {
 					}
 				}
 			}
-			before, err := native.Store.Read(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			paused := before
-			paused.AdmissionOpen, paused.WritersOpen = false, false
-			paused.AdmissionEpoch++
-			if scenario == "stale-epoch-missing" {
-				paused.AdmissionOpen, paused.WritersOpen = true, true
-			}
-			if err := native.Store.Save(ctx, before, paused); err != nil {
-				t.Fatal(err)
-			}
+			paused := updateGate(t, native.Store, func(s *lifecycle.State) {
+				s.AdmissionEpoch++
+				s.AdmissionOpen = scenario == "stale-epoch-missing"
+				s.WritersOpen = s.AdmissionOpen
+			})
 			mu.Lock()
 			lookupMode = scenario
 			if strings.HasPrefix(scenario, "completed-") {
@@ -362,12 +346,7 @@ func TestModelCatalogReentersMatchingNativeJobThroughConfiguredSDK(t *testing.T)
 			}
 			gate := func(open bool) {
 				t.Helper()
-				before, err := native.Store.Read(ctx)
-				require(err == nil, "read gate", err)
-				after := before
-				after.AdmissionOpen = open
-				err = native.Store.Save(ctx, before, after)
-				require(err == nil, "save gate", err)
+				updateGate(t, native.Store, func(s *lifecycle.State) { s.AdmissionOpen = open })
 			}
 			invoke, logs := Invocation(f.h), captureLogs(t)
 			refresh := func(want int32, failure bool) modelcatalog.Catalog {
@@ -529,12 +508,7 @@ func TestQueuedManualRequestKeepsDeliveryOwnershipAfterReopenAndReplay(t *testin
 	f.h.Lifecycle = native
 	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 	f.h.Reviews.Executions = client
-	before, _ := native.Store.Read(ctx)
-	paused := before
-	paused.AdmissionOpen = false
-	if err := native.Store.Save(ctx, before, paused); err != nil {
-		t.Fatal(err)
-	}
+	updateGate(t, native.Store, func(s *lifecycle.State) { s.AdmissionOpen = false })
 	requestID := "82345678-1234-4234-8234-123456789abc"
 	code, _, body := post(form(requestID))
 	var ack struct{ Pending int }
@@ -542,13 +516,10 @@ func TestQueuedManualRequestKeepsDeliveryOwnershipAfterReopenAndReplay(t *testin
 	if code != 202 || ack.Pending != 1 {
 		t.Fatalf("accepted request count: %d %s", code, body)
 	}
-	before, _ = native.Store.Read(ctx)
-	open := before
-	open.AdmissionOpen = true
-	open.AdmissionEpoch++
-	if err := native.Store.Save(ctx, before, open); err != nil {
-		t.Fatal(err)
-	}
+	open := updateGate(t, native.Store, func(s *lifecycle.State) {
+		s.AdmissionOpen = true
+		s.AdmissionEpoch++
+	})
 	if code, _, body := post(form(requestID)); code != 202 || starts.Load() != 0 {
 		t.Fatalf("reopened retry bypassed durable receipt: %d %s starts=%d", code, body, starts.Load())
 	}
@@ -581,12 +552,7 @@ func TestQueuedManualAcceptanceCountsOtherMalformedIntents(t *testing.T) {
 	_, native, _ := nativeReentryClient(t, false, false)
 	f.h.Lifecycle = native
 	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
-	before, _ := native.Store.Read(ctx)
-	paused := before
-	paused.AdmissionOpen = false
-	if err := native.Store.Save(ctx, before, paused); err != nil {
-		t.Fatal(err)
-	}
+	updateGate(t, native.Store, func(s *lifecycle.State) { s.AdmissionOpen = false })
 	if err := native.Store.Record(ctx, "intent/99/9", map[string]string{"revision": "malformed"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -603,27 +569,8 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 		t.Run(fmt.Sprint("claimUnavailable=", claimFailure), func(t *testing.T) {
 			f, _, _, _, form, post := liveStartFixture(t)
 			ctx := context.Background()
-			var mu sync.Mutex
-			var input, arn string
-			var missing bool
-			client, native, starts := nativeReentryClient(t, false, false, func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				var in map[string]string
-				_ = json.NewDecoder(r.Body).Decode(&in)
-				if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartExecution") {
-					input = in["input"]
-					arn = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-					_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "startDate": 1})
-					return
-				}
-				if missing {
-					w.WriteHeader(400)
-					fmt.Fprint(w, `{"__type":"ExecutionDoesNotExist"}`)
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": "RUNNING", "startDate": 1})
-			})
+			var execution reviewExecution
+			client, native, starts := nativeReentryClient(t, false, false, execution.respond)
 			f.h.Lifecycle, f.h.Reviews.Executions = native, client
 			f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 			id := "82345678-1234-4234-8234-123456789abc"
@@ -631,26 +578,16 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 			if code != 200 || starts.Load() != 1 {
 				t.Fatalf("initial start: %d %s", code, body)
 			}
-			frozen, err := cloudstage.DecodeExecutionInput([]byte(input))
+			frozen, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
 			if err != nil {
 				t.Fatal(err)
 			}
-			progress := reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}
-			{
-				if _, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: frozen.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: frozen.LifecycleEpoch}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			before, err := native.Store.Read(ctx)
-			if err != nil {
+			progress := nativeProgress(native)
+			if err := admitReview(ctx, progress, frozen); err != nil {
 				t.Fatal(err)
 			}
-			closed := before
-			closed.AdmissionOpen = false
-			closed.AdmissionEpoch++
-			if err := native.Store.Save(ctx, before, closed); err != nil {
-				t.Fatal(err)
-			}
+
+			updateGate(t, native.Store, pauseAdmission)
 			if claimFailure {
 				failed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					var request struct{ ConsistentRead bool }
@@ -666,9 +603,7 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 				f.h.Reviews.Claims.API = native.Dynamo
 			}
 
-			mu.Lock()
-			missing = true
-			mu.Unlock()
+			execution.missing.Store(true)
 			code, _, body = post(form(id))
 			pending, err := native.Store.Pending(ctx)
 			want := 409
@@ -678,9 +613,7 @@ func TestFrozenMissingNativeLookupCannotReplaceAdmittedReview(t *testing.T) {
 			if code != want || starts.Load() != 1 || err != nil || len(pending) != 0 {
 				t.Fatalf("eventually-consistent native absence duplicated admitted review: status=%d body=%s starts=%d pending=%+v err=%v", code, body, starts.Load(), pending, err)
 			}
-			mu.Lock()
-			missing = false
-			mu.Unlock()
+			execution.missing.Store(false)
 			f.h.Reviews.Claims.API = progress.API
 			code, confirmed, body := post(form(id))
 			if code != 200 || confirmed.ID != original.ID || starts.Load() != 1 {
@@ -716,21 +649,8 @@ func TestFrozenNativeConfirmationIgnoresLifecycleMetadataOutage(t *testing.T) {
 	for _, fail := range []string{"control", "delivery"} {
 		t.Run(fail, func(t *testing.T) {
 			f, _, _, _, form, post := liveStartFixture(t)
-			var mu sync.Mutex
-			var input, arn string
-			client, native, starts := nativeReentryClient(t, false, false, func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				var in map[string]string
-				_ = json.NewDecoder(r.Body).Decode(&in)
-				if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartExecution") {
-					input = in["input"]
-					arn = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-					_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "startDate": 1})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": "RUNNING", "startDate": 1})
-			})
+			var execution reviewExecution
+			client, native, starts := nativeReentryClient(t, false, false, execution.respond)
 			f.h.Lifecycle, f.h.Reviews.Executions = native, client
 			f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 			id := "92345678-1234-4234-8234-123456789abc"
@@ -738,12 +658,12 @@ func TestFrozenNativeConfirmationIgnoresLifecycleMetadataOutage(t *testing.T) {
 			if code != 200 {
 				t.Fatalf("initial start: %d %s", code, body)
 			}
-			frozen, err := cloudstage.DecodeExecutionInput([]byte(input))
+			frozen, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
 			if err != nil {
 				t.Fatal(err)
 			}
-			claims := &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}
-			if _, err := claims.Admit(context.Background(), reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: frozen.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: frozen.LifecycleEpoch}); err != nil {
+			claims := nativeProgress(native)
+			if err := admitReview(context.Background(), claims, frozen); err != nil {
 				t.Fatal(err)
 			}
 			f.h.Reviews.Claims = claims
@@ -782,16 +702,7 @@ func TestPausedNativeStartRetainsOnlyFencedUnadmittedRequest(t *testing.T) {
 	f.h.Lifecycle, f.h.Reviews.Executions = native, client
 	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 	f.h.Store = pauseAfterReviewFreeze{Store: f.store, close: func() {
-		before, err := native.Store.Read(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		closed := before
-		closed.AdmissionOpen = false
-		closed.AdmissionEpoch++
-		if err := native.Store.Save(ctx, before, closed); err != nil {
-			t.Fatal(err)
-		}
+		updateGate(t, native.Store, pauseAdmission)
 	}}
 	id := "a2345678-1234-4234-8234-123456789abc"
 	code, _, body := post(form(id))
@@ -810,15 +721,7 @@ func TestPausedNativeStartRetainsOnlyFencedUnadmittedRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	closed, err := native.Store.Read(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	open := closed
-	open.AdmissionOpen = true
-	if err := native.Store.Save(ctx, closed, open); err != nil {
-		t.Fatal(err)
-	}
+	open := updateGate(t, native.Store, func(s *lifecycle.State) { s.AdmissionOpen = true })
 	replay, err := f.h.ReplayIntent(ctx, pending[0], open.AdmissionEpoch)
 	if err != nil {
 		t.Fatal(err)
@@ -831,7 +734,7 @@ func TestPausedNativeStartRetainsOnlyFencedUnadmittedRequest(t *testing.T) {
 	if _, err := client.StartExecution(ctx, &sfn.StartExecutionInput{StateMachineArn: aws.String(record.ReviewStart.Machine), Name: aws.String(old.RunID), Input: aws.String(record.ReviewStart.Input)}); err != nil {
 		t.Fatal(err)
 	}
-	progress := reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}
+	progress := nativeProgress(native)
 	request := reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: old.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: old.LifecycleEpoch}
 	if _, err := progress.Admit(ctx, request); !errors.Is(err, maintenance.ErrPaused) {
 		t.Fatalf("in-flight original bypassed replay fence: %v", err)
@@ -873,51 +776,27 @@ func TestManualAcceptanceRechecksConcurrentFrozenOwnership(t *testing.T) {
 		t.Run(checkpoint, func(t *testing.T) {
 			f, _, _, _, form, post := liveStartFixture(t)
 			ctx := context.Background()
-			var input, arn string
-			client, native, starts := nativeReentryClient(t, false, false, func(w http.ResponseWriter, r *http.Request) {
-				var in map[string]string
-				_ = json.NewDecoder(r.Body).Decode(&in)
-				if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartExecution") {
-					input = in["input"]
-					arn = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-					_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "startDate": 1})
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": "RUNNING", "startDate": 1})
-			})
+			var execution reviewExecution
+			client, native, starts := nativeReentryClient(t, false, false, execution.respond)
 			f.h.Lifecycle, f.h.Reviews.Executions = native, client
 			f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 			id := "b2345678-1234-4234-8234-123456789abc"
 			hook := &duringReviewRecord{Store: f.store}
 			f.h.Store = hook
 			closeGate := func() lifecycle.State {
-				before, err := native.Store.Read(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				closed := before
-				closed.AdmissionOpen = false
-				closed.AdmissionEpoch++
-				if err := native.Store.Save(ctx, before, closed); err != nil {
-					t.Fatal(err)
-				}
-				closed, err = native.Store.Read(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return closed
+				return updateGate(t, native.Store, pauseAdmission)
 			}
 			if checkpoint == "admitted-before-pause" {
 				hook.afterMissingGet = func() {
 					if code, _, body := post(form(id)); code != 200 {
 						t.Fatalf("concurrent original start: %d %s", code, body)
 					}
-					frozen, err := cloudstage.DecodeExecutionInput([]byte(input))
+					frozen, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
 					if err != nil {
 						t.Fatal(err)
 					}
-					progress := reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}
-					if _, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: frozen.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: frozen.LifecycleEpoch}); err != nil {
+					progress := nativeProgress(native)
+					if err := admitReview(ctx, progress, frozen); err != nil {
 						t.Fatal(err)
 					}
 					closeGate()
@@ -968,37 +847,11 @@ func (s *reopenBeforeIntentWrite) TransactWriteItems(ctx context.Context, in *dy
 func TestNewManualAcceptanceCannotCommitThroughReopen(t *testing.T) {
 	f, _, _, _, form, post := liveStartFixture(t)
 	ctx := context.Background()
-	var mu sync.Mutex
-	var input, arn string
-	client, native, starts := nativeReentryClient(t, false, false, func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		var in map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartExecution") {
-			input = in["input"]
-			arn = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-			_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "startDate": 1})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": "RUNNING", "startDate": 1})
-	})
+	var execution reviewExecution
+	client, native, starts := nativeReentryClient(t, false, false, execution.respond)
 	f.h.Lifecycle, f.h.Reviews.Executions = native, client
 	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
-	before, err := native.Store.Read(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := before
-	closed.AdmissionOpen = false
-	closed.AdmissionEpoch++
-	if err := native.Store.Save(ctx, before, closed); err != nil {
-		t.Fatal(err)
-	}
-	closed, err = native.Store.Read(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	closed := updateGate(t, native.Store, pauseAdmission)
 	original := native.Store
 	api := &reopenBeforeIntentWrite{API: original.API, after: func() {
 		open := closed
@@ -1073,21 +926,12 @@ func TestRetainedReceiptOwnsLateVisibleOriginalExecution(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			before, err := native.Store.Read(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			closed := before
-			closed.AdmissionOpen = false
-			closed.AdmissionEpoch++
-			if err := native.Store.Save(ctx, before, closed); err != nil {
-				t.Fatal(err)
-			}
+			updateGate(t, native.Store, pauseAdmission)
 			code, _, body = post(form(id))
 			if code != 202 {
 				t.Fatalf("unadmitted obsolete original not retained: %d %s", code, body)
 			}
-			closed, err = native.Store.Read(ctx)
+			closed, err := native.Store.Read(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1096,7 +940,7 @@ func TestRetainedReceiptOwnsLateVisibleOriginalExecution(t *testing.T) {
 			if err := native.Store.Save(ctx, closed, open); err != nil {
 				t.Fatal(err)
 			}
-			progress := reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}
+			progress := nativeProgress(native)
 			if phase != "before-replay" {
 				if err := native.Store.Replay(ctx, func(ctx context.Context, i lifecycle.Intent) error {
 					replay, err := f.h.ReplayIntent(ctx, i, open.AdmissionEpoch)
@@ -1112,7 +956,7 @@ func TestRetainedReceiptOwnsLateVisibleOriginalExecution(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: original.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: original.LifecycleEpoch}); !errors.Is(err, maintenance.ErrPaused) {
+			if err := admitReview(ctx, progress, original); !errors.Is(err, maintenance.ErrPaused) {
 				t.Fatalf("late original bypassed epoch fence: %v", err)
 			}
 			if _, found, err := progress.Lookup(ctx, 42, 7, original.RunID); err != nil || found {
@@ -1151,48 +995,22 @@ func TestManualStartRetainsEpochRacesAcrossFreezeAndNativeResponse(t *testing.T)
 		t.Run(stage, func(t *testing.T) {
 			f, _, _, _, form, post := liveStartFixture(t)
 			ctx := context.Background()
-			var native *lifecycle.AWS
-			var mu sync.Mutex
-			var input, arn string
-			closeGate := func() {
-				before, err := native.Store.Read(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				closed := before
-				closed.AdmissionOpen = false
-				closed.AdmissionEpoch++
-				if err := native.Store.Save(ctx, before, closed); err != nil {
-					t.Fatal(err)
-				}
-			}
-			client, retained, starts := nativeReentryClient(t, false, false, func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				var in map[string]string
-				_ = json.NewDecoder(r.Body).Decode(&in)
-				if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartExecution") {
-					input = in["input"]
-					arn = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-					if stage == "admitted-native-response" {
-						frozen, err := cloudstage.DecodeExecutionInput([]byte(input))
-						if err != nil {
-							t.Error(err)
-							return
-						}
-						_, err = (&reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}).Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: frozen.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: frozen.LifecycleEpoch})
-						if err != nil {
-							t.Error(err)
-							return
-						}
+			var execution reviewExecution
+			client, native, starts := nativeReentryClient(t, false, false, execution.respond)
+			execution.onStart = func(input string) {
+				if stage == "admitted-native-response" {
+					frozen, err := cloudstage.DecodeExecutionInput([]byte(input))
+					if err != nil {
+						t.Error(err)
+						return
 					}
-					closeGate()
-					_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "startDate": 1})
-					return
+					if err := admitReview(ctx, nativeProgress(native), frozen); err != nil {
+						t.Error(err)
+						return
+					}
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": "RUNNING", "startDate": 1})
-			})
-			native = retained
+				updateGate(t, native.Store, pauseAdmission)
+			}
 			f.h.Lifecycle, f.h.Reviews.Executions = native, client
 			f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 			if stage == "before-freeze" {
@@ -1200,7 +1018,7 @@ func TestManualStartRetainsEpochRacesAcrossFreezeAndNativeResponse(t *testing.T)
 				f.h.Reviews.Outputs = func(ctx context.Context) (hosted.Outputs, error) {
 					out, err := outputs(ctx)
 					if err == nil {
-						closeGate()
+						updateGate(t, native.Store, pauseAdmission)
 					}
 					return out, err
 				}
@@ -1224,55 +1042,27 @@ func TestManualStartRetainsEpochRacesAcrossFreezeAndNativeResponse(t *testing.T)
 func TestFrozenMissingExecutionDoesNotReadForeignAdmissionTable(t *testing.T) {
 	f, _, _, _, form, post := liveStartFixture(t)
 	ctx := context.Background()
-	var mu sync.Mutex
-	var input, arn string
-	missing := false
-	client, native, starts := nativeReentryClient(t, false, false, func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		var in map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartExecution") {
-			input = in["input"]
-			arn = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-			_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "startDate": 1})
-			return
-		}
-		if missing {
-			w.WriteHeader(400)
-			fmt.Fprint(w, `{"__type":"ExecutionDoesNotExist"}`)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": "RUNNING", "startDate": 1})
-	})
+	var execution reviewExecution
+	client, native, starts := nativeReentryClient(t, false, false, execution.respond)
 	f.h.Lifecycle, f.h.Reviews.Executions = native, client
 	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 	id := "f2345678-1234-4234-8234-123456789abc"
 	if code, _, body := post(form(id)); code != 200 {
 		t.Fatalf("initial: %d %s", code, body)
 	}
-	original, err := cloudstage.DecodeExecutionInput([]byte(input))
+	original, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (&reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}).Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: original.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), LifecycleEpoch: original.LifecycleEpoch}); err != nil {
+	if err := admitReview(ctx, nativeProgress(native), original); err != nil {
 		t.Fatal(err)
 	}
 	_, foreign, _ := nativeReentryClient(t, false, false)
-	before, err := native.Store.Read(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := before
-	closed.AdmissionOpen = false
-	closed.AdmissionEpoch++
-	closed.Binding.AppTable = foreign.Store.Table
-	if err := native.Store.Save(ctx, before, closed); err != nil {
-		t.Fatal(err)
-	}
-	mu.Lock()
-	missing = true
-	mu.Unlock()
+	updateGate(t, native.Store, func(s *lifecycle.State) {
+		pauseAdmission(s)
+		s.Binding.AppTable = foreign.Store.Table
+	})
+	execution.missing.Store(true)
 	code, _, body := post(form(id))
 	pending, err := native.Store.Pending(ctx)
 	if code != 503 || starts.Load() != 1 || err != nil || len(pending) != 0 {
@@ -1282,21 +1072,8 @@ func TestFrozenMissingExecutionDoesNotReadForeignAdmissionTable(t *testing.T) {
 
 func TestNativeConfirmationLogsClaimLookupFailureWithoutLeakingResponse(t *testing.T) {
 	f, _, _, _, form, post := liveStartFixture(t)
-	var mu sync.Mutex
-	var input, arn string
-	client, native, starts := nativeReentryClient(t, false, false, func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		var in map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartExecution") {
-			input = in["input"]
-			arn = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-			_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "startDate": 1})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": "RUNNING", "startDate": 1})
-	})
+	var execution reviewExecution
+	client, native, starts := nativeReentryClient(t, false, false, execution.respond)
 	f.h.Lifecycle, f.h.Reviews.Executions = native, client
 	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 	id := "12345678-1234-4234-8234-123456789abc"
@@ -1349,21 +1126,8 @@ func (s *transientClaimRead) GetItem(ctx context.Context, in *dynamodb.GetItemIn
 func TestConfirmedOriginalUsesSubsequentlyProvenAdmission(t *testing.T) {
 	f, _, _, _, form, post := liveStartFixture(t)
 	ctx := context.Background()
-	var mu sync.Mutex
-	var input, arn string
-	client, native, starts := nativeReentryClient(t, false, false, func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		var in map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		if strings.HasSuffix(r.Header.Get("X-Amz-Target"), "StartExecution") {
-			input = in["input"]
-			arn = strings.Replace(in["stateMachineArn"], ":stateMachine:", ":execution:", 1) + ":" + in["name"]
-			_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "startDate": 1})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"executionArn": arn, "input": input, "status": "RUNNING", "startDate": 1})
-	})
+	var execution reviewExecution
+	client, native, starts := nativeReentryClient(t, false, false, execution.respond)
 	f.h.Lifecycle, f.h.Reviews.Executions = native, client
 	f.h.Reviews.Claims = &reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table}
 	id := "32345678-1234-4234-8234-123456789abc"
@@ -1371,24 +1135,15 @@ func TestConfirmedOriginalUsesSubsequentlyProvenAdmission(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("initial: %d %s", code, body)
 	}
-	frozen, err := cloudstage.DecodeExecutionInput([]byte(input))
+	frozen, err := cloudstage.DecodeExecutionInput(execution.frozenInput())
 	if err != nil || frozen.Automatic {
 		t.Fatalf("public manual producer was not manual: %+v %v", frozen, err)
 	}
-	progress := reviewprogress.DynamoStore{API: native.Dynamo, Table: native.Store.Table, LifecycleTable: native.Store.Table}
-	if _, err := progress.Admit(ctx, reviewprogress.Request{RepositoryID: 42, PullNumber: 7, RunID: frozen.RunID, Head: strings.Repeat("a", 40), Base: strings.Repeat("b", 40), Automatic: frozen.Automatic, LifecycleEpoch: frozen.LifecycleEpoch}); err != nil {
+	progress := nativeProgress(native)
+	if err := admitReview(ctx, progress, frozen); err != nil {
 		t.Fatal(err)
 	}
-	before, err := native.Store.Read(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed := before
-	closed.AdmissionEpoch++
-	closed.AdmissionOpen = false
-	if err := native.Store.Save(ctx, before, closed); err != nil {
-		t.Fatal(err)
-	}
+	updateGate(t, native.Store, pauseAdmission)
 	read := &transientClaimRead{API: native.Dynamo}
 	f.h.Reviews.Claims.API = read
 	code, confirmed, body := post(form(id))
@@ -1453,16 +1208,7 @@ func TestReopenedFreezeRetryRevalidatesCurrentPullRequest(t *testing.T) {
 		out, err := outputs(ctx)
 		if err == nil && !closedOnce {
 			closedOnce = true
-			before, read := original.Read(ctx)
-			if read != nil {
-				t.Fatal(read)
-			}
-			closed := before
-			closed.AdmissionOpen = false
-			closed.AdmissionEpoch++
-			if err := original.Save(ctx, before, closed); err != nil {
-				t.Fatal(err)
-			}
+			updateGate(t, original, pauseAdmission)
 		}
 		return out, err
 	}

@@ -11,12 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -41,27 +39,7 @@ func TestGitHubPhaseExitsAtAppApprovalWithLifecycleConfigured(t *testing.T) {
 
 func testGitHubPhase(t *testing.T, appApproval bool) {
 	t.Helper()
-	parameters := map[string]any{"ReleaseID": map[string]string{"Type": "String", "AllowedPattern": "[a-f0-9]{64}"}}
-	for _, key := range []string{"ArtifactsBucket", "ImageRepositoryName", "GitHubAppId", "GitHubInstallationId", "CatalogURL"} {
-		parameters[key] = map[string]string{"Type": "String"}
-	}
-	bundle := install.Bundle{Schema: strings.Repeat("a", 64), Version: "v1.2.3", Images: map[string]string{}, PreparedImages: map[string]string{}, NativeWorkerSHA: strings.Repeat("b", 64), NativeTools: install.EmbeddedNativeRecipe(), NativeRecipe: install.EmbeddedNativeRecipe().ID()}
-	for _, target := range install.Targets {
-		bundle.Images[target] = "public.ecr.aws/example/mar/" + target + "@sha256:" + strings.Repeat("a", 64)
-		parts := strings.Split(target, "-")
-		for i, part := range parts {
-			parts[i] = strings.ToUpper(part[:1]) + part[1:]
-		}
-		parameters[strings.Join(parts, "")+"Digest"] = map[string]string{"Type": "String"}
-	}
-	for _, target := range install.NativeTargets {
-		bundle.PreparedImages[target] = "sha256:" + strings.Repeat("a", 64)
-	}
-	lambdaCode, archives := lambdaFixture(parameters)
-	bundle.LambdaCode = lambdaCode
-	template, _ := json.Marshal(map[string]any{"Parameters": parameters, "Outputs": map[string]any{"ReleaseID": map[string]any{"Value": map[string]string{"Ref": "ReleaseID"}}}, "Resources": map[string]any{"Endpoint": map[string]string{"Type": "AWS::Lambda::Function"}}})
-	bundle.AssetsTemplate, bundle.ApplicationTemplate, bundle.BootstrapTemplate = template, template, template
-	bundle.LifecycleTemplate = template
+	bundle, archives := testBundle(t)
 	raw, _ := json.Marshal(bundle)
 	release := bundle.ID()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -117,136 +95,64 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 			delete(values, name)
 		}
 	}
-	var mu sync.Mutex
+
 	phase := "bootstrap"
 	sourceDrift := false
 	completionMode := ""
 	completionReads := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		target := r.Header.Get("X-Amz-Target")
-		if appApproval && strings.HasPrefix(target, "DynamoDB") {
-			t.Error("App approval reached lifecycle binding")
-			w.WriteHeader(400)
-			return
-		}
-		if strings.HasPrefix(target, "AmazonSSM.") {
-			w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-			var request struct {
-				Name, Value string
-				Names       []string
-				Overwrite   bool
-			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				t.Error(err)
+	awsServer := fakeAWS{values: values, role: "fixture", manifest: raw, release: release, allowBulkReads: true,
+		other: func(w http.ResponseWriter, r *http.Request) {
+			target := r.Header.Get("X-Amz-Target")
+			if appApproval && strings.HasPrefix(target, "DynamoDB") {
+				t.Error("App approval reached lifecycle binding")
 				w.WriteHeader(400)
 				return
 			}
-			switch {
-			case strings.HasSuffix(target, ".GetParameter"):
-				value, ok := values[request.Name]
-				if !ok {
-					w.WriteHeader(400)
-					fmt.Fprint(w, `{"__type":"ParameterNotFound"}`)
-					return
+			switch r.Form.Get("Action") {
+			case "DescribeChangeSet":
+				fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><ChangeSetId>native-completion</ChangeSetId><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><Status>CREATE_COMPLETE</Status><ExecutionStatus>EXECUTE_IN_PROGRESS</ExecutionStatus><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags></DescribeChangeSetResult></DescribeChangeSetResponse>`, release)
+			case "DescribeStacks":
+				response := applicationStack(release, phase, "https://dashboard.example/")
+				if appApproval {
+					response = strings.ReplaceAll(response, "<ParameterValue>123</ParameterValue>", "<ParameterValue>0</ParameterValue>")
+					response = strings.ReplaceAll(response, "<ParameterValue>456</ParameterValue>", "<ParameterValue>0</ParameterValue>")
 				}
-				json.NewEncoder(w).Encode(map[string]any{"Parameter": map[string]string{"Name": request.Name, "Value": value}})
-			case strings.HasSuffix(target, ".GetParameters"):
-				params := []map[string]string{}
-				for _, name := range request.Names {
-					if value, ok := values[name]; ok {
-						params = append(params, map[string]string{"Name": name, "Value": value})
-					}
-				}
-				json.NewEncoder(w).Encode(map[string]any{"Parameters": params})
-			case strings.HasSuffix(target, ".GetParametersByPath"):
-				fmt.Fprint(w, `{"Parameters":[]}`)
-			case strings.HasSuffix(target, ".PutParameter"):
-				if _, exists := values[request.Name]; exists && !request.Overwrite {
-					w.WriteHeader(400)
-					fmt.Fprint(w, `{"__type":"ParameterAlreadyExists"}`)
-					return
-				}
-				values[request.Name] = request.Value
-				fmt.Fprint(w, `{"Version":1}`)
-			default:
-				t.Errorf("unexpected SSM operation: %s", target)
-				w.WriteHeader(400)
-			}
-			return
-		}
-		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/release.json") {
-			w.Write(raw)
-			return
-		}
-		r.ParseForm()
-		w.Header().Set("Content-Type", "text/xml")
-		switch r.Form.Get("Action") {
-		case "GetCallerIdentity":
-			fmt.Fprint(w, `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:role/fixture</Arn><UserId>fixture</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>`)
-		case "DescribeChangeSet":
-			fmt.Fprintf(w, `<DescribeChangeSetResponse><DescribeChangeSetResult><ChangeSetId>native-completion</ChangeSetId><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><Status>CREATE_COMPLETE</Status><ExecutionStatus>EXECUTE_IN_PROGRESS</ExecutionStatus><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags></DescribeChangeSetResult></DescribeChangeSetResponse>`, release)
-		case "GetTemplate":
-			fmt.Fprint(w, `<GetTemplateResponse><GetTemplateResult><TemplateBody>{"Resources":{"Endpoint":{"Type":"AWS::Lambda::Function"}}}</TemplateBody></GetTemplateResult></GetTemplateResponse>`)
-		case "ListStackResources":
-			fmt.Fprint(w, `<ListStackResourcesResponse><ListStackResourcesResult><StackResourceSummaries><member><LogicalResourceId>Endpoint</LogicalResourceId><ResourceType>AWS::Lambda::Function</ResourceType><PhysicalResourceId>retained-function</PhysicalResourceId></member></StackResourceSummaries></ListStackResourcesResult></ListStackResourcesResponse>`)
-		case "DescribeStacks":
-			if strings.Contains(r.Form.Get("StackName"), "MarAssets") {
-				fmt.Fprintf(w, `<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MarAssets</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MarAssets/fixture</StackId><StackStatus>CREATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Outputs><member><OutputKey>Bucket</OutputKey><OutputValue>bucket</OutputValue></member><member><OutputKey>RepositoryName</OutputKey><OutputValue>images</OutputValue></member></Outputs><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member></Parameters></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release)
-				return
-			}
-			output := "<member><OutputKey>ManagementAuthTable</OutputKey><OutputValue>auth-table</OutputValue></member>"
-			if phase != "" {
-				output += `<member><OutputKey>InstallPhase</OutputKey><OutputValue>` + phase + `</OutputValue></member>`
-			}
-			response := fmt.Sprintf(`<DescribeStacksResponse><DescribeStacksResult><Stacks><member><StackName>MultiAgentReviewer</StackName><StackId>arn:aws:cloudformation:us-east-1:123456789012:stack/MultiAgentReviewer/fixture</StackId><StackStatus>UPDATE_COMPLETE</StackStatus><CreationTime>2026-11-11T00:00:00Z</CreationTime><Tags><member><Key>mar:managed-by</Key><Value>mar</Value></member></Tags><Parameters><member><ParameterKey>ReleaseID</ParameterKey><ParameterValue>%s</ParameterValue></member><member><ParameterKey>ArtifactsBucket</ParameterKey><ParameterValue>bucket</ParameterValue></member><member><ParameterKey>ImageRepositoryName</ParameterKey><ParameterValue>images</ParameterValue></member><member><ParameterKey>GitHubAppId</ParameterKey><ParameterValue>123</ParameterValue></member><member><ParameterKey>GitHubInstallationId</ParameterKey><ParameterValue>456</ParameterValue></member></Parameters><Outputs>%s<member><OutputKey>ManagementUrl</OutputKey><OutputValue>https://dashboard.example/</OutputValue></member><member><OutputKey>WebhookUrl</OutputKey><OutputValue>https://webhook.example/</OutputValue></member></Outputs></member></Stacks></DescribeStacksResult></DescribeStacksResponse>`, release, output)
-			if appApproval {
-				response = strings.ReplaceAll(response, "<ParameterValue>123</ParameterValue>", "<ParameterValue>0</ParameterValue>")
-				response = strings.ReplaceAll(response, "<ParameterValue>456</ParameterValue>", "<ParameterValue>0</ParameterValue>")
-			}
-			if completionMode != "" {
-				completionReads++
-				if completionReads < 4 {
-					response = strings.ReplaceAll(response, "UPDATE_COMPLETE", "UPDATE_IN_PROGRESS")
-					response = strings.Replace(response, "</StackStatus>", "</StackStatus><ChangeSetId>native-completion</ChangeSetId>", 1)
-					a, z := strings.Index(response, "<Outputs>"), strings.Index(response, "</Outputs>")
-					response = response[:a] + "<Outputs>" + response[z:]
-				} else {
-					response = strings.ReplaceAll(response, "<OutputValue>bootstrap</OutputValue>", "<OutputValue>complete</OutputValue>")
-					switch completionMode {
-					case "ManagementUrl":
-						response = strings.ReplaceAll(response, "https://dashboard.example/", "https://changed.example/")
-					case "WebhookUrl":
-						response = strings.ReplaceAll(response, "https://webhook.example/", "https://changed.example/")
-					case "ready-drift":
-						if completionReads >= 5 {
+				if completionMode != "" {
+					completionReads++
+					if completionReads < 4 {
+						response = strings.ReplaceAll(response, "UPDATE_COMPLETE", "UPDATE_IN_PROGRESS")
+						response = strings.Replace(response, "</StackStatus>", "</StackStatus><ChangeSetId>native-completion</ChangeSetId>", 1)
+						a, z := strings.Index(response, "<Outputs>"), strings.Index(response, "</Outputs>")
+						response = response[:a] + "<Outputs>" + response[z:]
+					} else {
+						response = strings.ReplaceAll(response, "<OutputValue>bootstrap</OutputValue>", "<OutputValue>complete</OutputValue>")
+						switch completionMode {
+						case "ManagementUrl":
+							response = strings.ReplaceAll(response, "https://dashboard.example/", "https://changed.example/")
+						case "WebhookUrl":
+							response = strings.ReplaceAll(response, "https://webhook.example/", "https://changed.example/")
+						case "ready-drift":
+							if completionReads >= 5 {
+								response = strings.ReplaceAll(response, "auth-table", "changed-table")
+							}
+						case "ManagementAuthTable":
 							response = strings.ReplaceAll(response, "auth-table", "changed-table")
 						}
-					case "ManagementAuthTable":
-						response = strings.ReplaceAll(response, "auth-table", "changed-table")
 					}
 				}
+				if sourceDrift {
+					response = strings.ReplaceAll(response, "https://webhook.example/", "https://foreign.example/")
+				}
+				fmt.Fprint(w, response)
+			default:
+				t.Errorf("unexpected AWS mutation/request: %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(400)
 			}
-			if sourceDrift {
-				response = strings.ReplaceAll(response, "https://webhook.example/", "https://foreign.example/")
-			}
-			fmt.Fprint(w, response)
-		default:
-			t.Errorf("unexpected AWS mutation/request: %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(400)
-		}
-	}))
-	defer server.Close()
-	t.Setenv("AWS_ACCESS_KEY_ID", "synthetic")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic")
-	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-	t.Setenv("AWS_ENDPOINT_URL", server.URL)
-	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+		},
+	}
 	t.Setenv("AWS_ENDPOINT_URL_DYNAMODB", dynamoEndpoint)
-	t.Setenv("MAR_INSTALL_EXECUTION", "")
 	t.Setenv("CODEBUILD_BUILD_ID", "")
-	endpoint, _ := url.Parse(server.URL)
+	endpoint, _ := url.Parse(awsServer.start(t))
 	original := http.DefaultTransport
 	http.DefaultTransport = releaseTransport(func(r *http.Request) (*http.Response, error) {
 		dynamoURL, _ := url.Parse(dynamoEndpoint)
@@ -260,8 +166,8 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		err := Run(ctx, Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "github", CacheBucket: "control-cache"})
-		mu.Lock()
-		defer mu.Unlock()
+		awsServer.mu.Lock()
+		defer awsServer.mu.Unlock()
 		var progress githubonboarding.BrowserProgress
 		decodeErr := json.Unmarshal([]byte(values[githubonboarding.SetupPrefix+"progress"]), &progress)
 		if err != nil || decodeErr != nil || progress.Phase != string(githubonboarding.AwaitingAppApproval) ||
@@ -279,11 +185,11 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			mu.Lock()
+			awsServer.mu.Lock()
 			completionMode = strings.TrimPrefix(nextPhase, "join-")
 			completionReads = 0
 			values["/multi-agent-reviewer/setup/complete"] = `"` + release + `"`
-			mu.Unlock()
+			awsServer.mu.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			e = Run(ctx, Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "complete", CacheBucket: "control-cache"})
 			cancel()
@@ -306,9 +212,9 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 			if e != nil || !reflect.DeepEqual(before, after) {
 				t.Fatalf("completion changed durable setup record: %v", e)
 			}
-			mu.Lock()
+			awsServer.mu.Lock()
 			completionMode = ""
-			mu.Unlock()
+			awsServer.mu.Unlock()
 			continue
 		}
 		if nextPhase == "complete" {
@@ -354,7 +260,7 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 				t.Fatal(e)
 			}
 		}
-		mu.Lock()
+		awsServer.mu.Lock()
 		phase = nextPhase
 		if nextPhase != "bootstrap" {
 			phase = ""
@@ -365,7 +271,7 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 			raw, _ := json.Marshal(controls)
 			values["/multi-agent-reviewer/lifecycle/outputs"] = string(raw)
 		}
-		mu.Unlock()
+		awsServer.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := Run(ctx, Options{LambdaArchives: archives, Account: "123456789012", Region: "us-east-1", AdminID: 77, ReleaseID: release, Phase: "github", CacheBucket: "control-cache"})
 		cancel()
@@ -406,17 +312,17 @@ func testGitHubPhase(t *testing.T, appApproval bool) {
 		if nextPhase == "drift" || nextPhase == "history" || nextPhase == "held" {
 			continue
 		}
-		mu.Lock()
+		awsServer.mu.Lock()
 		connected := values["/multi-agent-reviewer/setup/github-connected"]
 		var progress githubonboarding.BrowserProgress
 		json.Unmarshal([]byte(values["/multi-agent-reviewer/setup/progress"]), &progress)
-		mu.Unlock()
+		awsServer.mu.Unlock()
 		if connected != `"`+release+`"` || progress.Phase != "confirm_installation" {
 			t.Fatalf("GitHub checkpoint not bound to native release: connected=%s phase=%s", connected, progress.Phase)
 		}
 	}
-	mu.Lock()
-	defer mu.Unlock()
+	awsServer.mu.Lock()
+	defer awsServer.mu.Unlock()
 	if values[githubonboarding.PrivateKeyParameter] != privateKey {
 		t.Fatal("retry overwrote existing GitHub credentials")
 	}

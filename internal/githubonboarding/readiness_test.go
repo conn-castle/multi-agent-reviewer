@@ -231,8 +231,8 @@ func TestInstallationCheckDistinguishesMissingFromUnreadableCredentials(t *testi
 	}{
 		{name: "setup incomplete", reason: "setup_incomplete", level: "DEBUG", message: "GitHub App setup is incomplete", action: "browser installation page", params: &memoryParameters{values: map[string]string{}}},
 		{name: "key missing", reason: "credentials_missing", level: "ERROR", message: "private key is missing from Parameter Store", action: "GitHub connection diagnostics", params: &memoryParameters{values: map[string]string{}}, appID: 1},
-		{name: "key read throttled", reason: "credentials_unreadable", level: "WARN", message: "could not be read (ThrottlingException)", action: "Retry shortly", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "ThrottlingException"}, appID: 1},
-		{name: "key read denied", reason: "credentials_unreadable", level: "ERROR", message: "could not be read (AccessDeniedException)", action: "access to the GitHub App parameters", params: &failingParameters{memoryParameters: &memoryParameters{values: map[string]string{}}, getSuffix: "/private-key", code: "AccessDeniedException"}, appID: 1},
+		{name: "key read throttled", reason: "credentials_unreadable", level: "WARN", message: "could not be read (ThrottlingException)", action: "Retry shortly", params: &memoryParameters{failGet: map[string]string{PrivateKeyParameter: "ThrottlingException"}}, appID: 1},
+		{name: "key read denied", reason: "credentials_unreadable", level: "ERROR", message: "could not be read (AccessDeniedException)", action: "access to the GitHub App parameters", params: &memoryParameters{failGet: map[string]string{PrivateKeyParameter: "AccessDeniedException"}}, appID: 1},
 		{name: "key invalid", reason: "credentials_invalid", level: "ERROR", message: "private key is unusable", action: "GitHub connection diagnostics", params: &memoryParameters{values: map[string]string{PrivateKeyParameter: "not a key"}}, appID: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
