@@ -1,6 +1,6 @@
-import { makeBilling } from "./billing-fixture.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { makeBilling } from "./billing-fixture.ts";
 import { memoryDynamo } from "./memory-dynamo.ts";
 import Stripe from "stripe";
 import { AccountError, type GitHubAccount } from "../lib/account.ts";
