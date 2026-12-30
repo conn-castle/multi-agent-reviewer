@@ -168,7 +168,7 @@ function creationConflict(error: unknown) {
   return undefined;
 }
 
-export type SeatGatingBillingRecord = {
+type SeatGatingBillingRecord = {
   stripeSubscriptionId?: string | null;
   subscriptionStatus?: string | null;
   hasEverPaid?: boolean | null;
