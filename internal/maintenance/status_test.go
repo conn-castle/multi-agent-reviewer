@@ -40,46 +40,59 @@ func TestValidStatusGroup(t *testing.T) {
 func TestDeferStatusAcceptsLegacyAndScopedGroups(t *testing.T) {
 	const queue = "arn:aws:sqs:us-east-1:111122223333:status.fifo"
 	const dlq = queue + "-dlq"
-	t.Setenv("MAR_STATUS_QUEUE_ARN", queue)
-	t.Setenv("MAR_STATUS_DLQ_ARN", dlq)
+	const invalid = "source_or_group_invalid"
+	message := func(source, group string) events.SQSMessage {
+		return events.SQSMessage{
+			MessageId: "msg-1", EventSource: "aws:sqs", EventSourceARN: source,
+			Body:       `{"version":1,"kind":"refresh","event_id":"e1","event":{"execution_arn":"arn"}}`,
+			Attributes: map[string]string{"MessageGroupId": group, "SentTimestamp": "1000"},
+		}
+	}
+	main := message(queue, maintenance.StatusGroup)
+	dead := message(dlq, "review-status/exec/0123456789abcdef")
+	missingID, nonSQS := dead, dead
+	missingID.MessageId = ""
+	nonSQS.EventSource = "aws:sns"
 
 	for _, tc := range []struct {
-		name      string
-		source    string
-		group     string
-		wantSaved bool
+		name, queue, dlq string
+		records          []events.SQSMessage
+		fromDLQ          bool
+		arn, reject      string
 	}{
-		{name: "legacy group", source: queue, group: maintenance.StatusGroup, wantSaved: true},
-		{name: "scoped run group", source: queue, group: "review-status/run/testrun000000001", wantSaved: true},
-		{name: "scoped exec dlq", source: dlq, group: "review-status/exec/0123456789abcdef", wantSaved: true},
-		{name: "foreign group rejected", source: queue, group: "other", wantSaved: false},
-		{name: "empty scoped suffix rejected", source: queue, group: "review-status/", wantSaved: false},
+		{"legacy group", queue, dlq, []events.SQSMessage{main}, false, queue, ""},
+		{"scoped run group", queue, dlq, []events.SQSMessage{message(queue, "review-status/run/testrun000000001")}, false, queue, ""},
+		{"scoped exec dlq", queue, dlq, []events.SQSMessage{dead}, true, queue, ""},
+		{"foreign group", queue, dlq, []events.SQSMessage{message(queue, "other")}, false, queue, invalid},
+		{"foreign group on DLQ", queue, dlq, []events.SQSMessage{message(dlq, "other")}, true, dlq, invalid},
+		{"empty scoped suffix", queue, dlq, []events.SQSMessage{message(queue, "review-status/")}, false, queue, invalid},
+		{"missing ID", queue, dlq, []events.SQSMessage{missingID}, true, dlq, invalid},
+		{"missing queue", "", dlq, []events.SQSMessage{dead}, true, dlq, invalid},
+		{"unconfigured DLQ", queue, "", []events.SQSMessage{message("", maintenance.StatusGroup)}, false, "", invalid},
+		{"wrong service", queue, dlq, []events.SQSMessage{nonSQS}, false, dlq, invalid},
+		{"batch", queue, dlq, []events.SQSMessage{dead, dead}, false, "", "expected_one_sqs_record"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := &registrationDB{open: true}
-			raw, err := json.Marshal(events.SQSEvent{Records: []events.SQSMessage{{
-				MessageId:      "msg-1",
-				EventSource:    "aws:sqs",
-				EventSourceARN: tc.source,
-				Body:           `{"version":1,"kind":"refresh","event_id":"e1","event":{"execution_arn":"arn"}}`,
-				Attributes:     map[string]string{"MessageGroupId": tc.group, "SentTimestamp": "1000"},
-			}}})
+			t.Setenv("MAR_STATUS_QUEUE_ARN", tc.queue)
+			t.Setenv("MAR_STATUS_DLQ_ARN", tc.dlq)
+			raw, err := json.Marshal(events.SQSEvent{Records: tc.records})
 			if err != nil {
 				t.Fatal(err)
 			}
+			record, fromDLQ, reject := maintenance.StatusRecord(raw, tc.queue, tc.dlq)
+			if fromDLQ != tc.fromDLQ || record.EventSourceARN != tc.arn || reject != tc.reject {
+				t.Errorf("fromDLQ=%t ARN=%q reject=%q", fromDLQ, record.EventSourceARN, reject)
+			}
+
+			db := &registrationDB{open: true}
 			saved, err := (maintenance.Store{API: db, Table: "fixture"}).DeferStatus(context.Background(), raw)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if saved != tc.wantSaved {
-				t.Fatalf("saved = %v, want %v", saved, tc.wantSaved)
-			}
+			wantSaved := tc.reject == ""
 			wantWrites := 0
-			if tc.wantSaved {
+			if wantSaved {
 				wantWrites = 1
 			}
-			if db.writes != wantWrites {
-				t.Fatalf("writes = %d, want %d", db.writes, wantWrites)
+			if err != nil || saved != wantSaved || db.writes != wantWrites {
+				t.Fatalf("saved=%t writes=%d want %d writes, err=%v", saved, db.writes, wantWrites, err)
 			}
 		})
 	}

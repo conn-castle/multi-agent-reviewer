@@ -859,6 +859,11 @@ func (e *queuedReportExecution) SendTaskFailure(_ context.Context, input *sfn.Se
 
 func TestQueuedReportFailureCorrelatesHandlerLogReceiptAndCallback(t *testing.T) {
 	const queueARN = "arn:aws:sqs:us-east-1:123456789012:status.fifo"
+	t.Run("main", func(t *testing.T) { testQueuedReportFailure(t, queueARN, queueARN) })
+	t.Run("DLQ", func(t *testing.T) { testQueuedReportFailure(t, queueARN, queueARN+"-dlq") })
+}
+
+func testQueuedReportFailure(t *testing.T, queueARN, sourceARN string) {
 	const messageID = "queue-message-id"
 	const key = "runs/testrun000000001/admission.json"
 	const code = "ReportFailed.artifact_transfer_failed"
@@ -883,8 +888,8 @@ func TestQueuedReportFailureCorrelatesHandlerLogReceiptAndCallback(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Without a lifecycle table the worker itself files a DLQ delivery under the main queue ARN.
-	batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: messageID, EventSource: "aws:sqs", EventSourceARN: queueARN + "-dlq",
+	// Without a lifecycle table both sources must produce a receipt under the main queue ARN.
+	batch := events.SQSEvent{Records: []events.SQSMessage{{MessageId: messageID, EventSource: "aws:sqs", EventSourceARN: sourceARN,
 		Body: string(body), Attributes: map[string]string{"MessageGroupId": statusqueue.Group}}}}
 	ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "queue-report-request"})
 	if _, err := logctxtest.Invoke(t, ctx, invocation("", handler, aws.Config{}, ""), batch); err != nil {
