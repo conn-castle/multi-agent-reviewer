@@ -209,4 +209,108 @@ func TestAntigravityDualLayoutAuthoritativeResolution(t *testing.T) {
 			assertLoginTestFile(t, filepath.Join(durable, nestedRel), "refreshed-nested")
 		})
 	}
+
+	for _, tc := range []struct {
+		name, unrelated, wantRel string
+	}{
+		{"deleted-nested", "", antigravityOAuthTokenName},
+		{"unrelated-nested-file", filepath.Join(antigravityProfileDir, "note.txt"), nestedRel},
+	} {
+		t.Run("reconnect-flat/"+tc.name, func(t *testing.T) {
+			durable := t.TempDir()
+			requireAuthSuccess(t, os.MkdirAll(filepath.Join(durable, antigravityProfileDir), 0o700))
+			if tc.unrelated != "" {
+				writeLoginTestFile(t, filepath.Join(durable, tc.unrelated), "keep-me")
+			}
+			_, login, complete, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
+			requireAuthSuccess(t, err)
+			writeLoginTestFile(t, filepath.Join(login, antigravityOAuthTokenName), "reconnected")
+			requireAuthSuccess(t, CurrentCredentials(t.Context(), durable, durable, func() error { return complete(nil) }))
+			if got := CredentialRelPath(Antigravity, durable); got != tc.wantRel || !HasRequiredCredentials(Antigravity, durable) {
+				t.Fatalf("rel=%q has=%v want=%q", got, HasRequiredCredentials(Antigravity, durable), tc.wantRel)
+			}
+			assertLoginTestFile(t, filepath.Join(durable, tc.wantRel), "reconnected")
+			if tc.unrelated != "" {
+				assertLoginTestFile(t, filepath.Join(durable, tc.unrelated), "keep-me")
+				if _, err := os.Lstat(filepath.Join(durable, antigravityOAuthTokenName)); !os.IsNotExist(err) {
+					t.Fatalf("flat shadow remained: %v", err)
+				}
+			} else if _, err := os.Lstat(filepath.Join(durable, antigravityProfileDir)); !os.IsNotExist(err) {
+				t.Fatalf("empty nested dir remained: %v", err)
+			}
+			_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
+			requireAuthSuccess(t, err)
+			assertLoginTestFile(t, filepath.Join(auth, tc.wantRel), "reconnected")
+			requireAuthSuccess(t, check())
+		})
+	}
+
+	t.Run("concurrent-layout-switch", func(t *testing.T) {
+		durable := t.TempDir()
+		seedAntigravityAuth(t, durable, []string{antigravityOAuthTokenName})
+		_, _, _, nonRefreshCheck, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
+		requireAuthSuccess(t, err)
+		_, refreshAuth, _, refreshCheck, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
+		requireAuthSuccess(t, err)
+		loginRuntime, probeRuntime := t.TempDir(), t.TempDir()
+
+		done := make(chan struct{})
+		errs := make(chan error, 1)
+		go func() {
+			defer close(done)
+			for i := 0; i < 40; i++ {
+				targetRel := nestedRel
+				if i%2 == 1 {
+					targetRel = antigravityOAuthTokenName
+				}
+				_, login, complete, err := (Config{AuthSource: durable, Runtime: loginRuntime}).LoginRuntime(Antigravity)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(login, targetRel)), 0o700); err != nil {
+					errs <- err
+					return
+				}
+				if err := os.WriteFile(filepath.Join(login, targetRel), []byte(fmt.Sprintf("account-%d", i)), 0o600); err != nil {
+					errs <- err
+					return
+				}
+				if err := CurrentCredentials(t.Context(), durable, durable, func() error { return complete(nil) }); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+
+		var probeErr error
+		for iter := 0; probeErr == nil; iter++ {
+			select {
+			case <-done:
+				goto finished
+			default:
+			}
+			if err := nonRefreshCheck(); err != nil {
+				probeErr = fmt.Errorf("non-refreshing check failed during layout switch: %w", err)
+			} else if err := atomicReplaceFile(filepath.Join(refreshAuth, antigravityOAuthTokenName), []byte(fmt.Sprintf("refreshed-%d", iter)), 0o600, nil); err != nil {
+				probeErr = err
+			} else if err := refreshCheck(); err != nil {
+				probeErr = fmt.Errorf("refreshing check failed during layout switch: %w", err)
+			} else if _, _, _, check, err := (Config{AuthSource: durable, Runtime: probeRuntime}).IsolatedInvocationRuntime(Antigravity); err != nil {
+				probeErr = fmt.Errorf("shareCredentials failed during layout switch: %w", err)
+			} else if err := check(); err != nil {
+				probeErr = fmt.Errorf("new invocation check failed during layout switch: %w", err)
+			}
+		}
+	finished:
+		<-done
+		select {
+		case err := <-errs:
+			t.Fatal(err)
+		default:
+		}
+		if probeErr != nil {
+			t.Fatal(probeErr)
+		}
+	})
 }

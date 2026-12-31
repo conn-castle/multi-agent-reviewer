@@ -138,14 +138,37 @@ func (inv invocationRuntime) checkAuth() error {
 			return err
 		}
 	}
-	digest, err := CredentialDigest(inv.provider, inv.durable)
-	if err != nil {
-		return err
+	return inv.verifySharedCredentials()
+}
+
+// verifySharedCredentials confirms the store holds a usable authoritative
+// credential. Antigravity serializes layout resolution and read with sign-in
+// publication so a concurrent layout switch is never observed half-applied.
+func (inv invocationRuntime) verifySharedCredentials() error {
+	read := func() error {
+		digest, err := CredentialDigest(inv.provider, inv.durable)
+		if err != nil {
+			return err
+		}
+		if digest == "" {
+			return sharedCredentialsMissing(inv.provider)
+		}
+		return nil
 	}
-	if digest == "" {
+	if inv.provider != Antigravity {
+		return read()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), credentialSaveTimeout)
+	defer cancel()
+	err := credentialStoreLock(ctx, credentialStoreRoot(inv.durable), read)
+	if os.IsNotExist(err) {
 		return sharedCredentialsMissing(inv.provider)
 	}
-	return nil
+	var classifiedErr *Error
+	if err != nil && !errors.As(err, &classifiedErr) {
+		return &Error{Provider: inv.provider, Phase: "auth-source", Classification: LaunchFailed, Message: credentialMessage(err, signInReadFailure), Cause: err}
+	}
+	return err
 }
 
 func sharedCredentialsMissing(provider string) error {
@@ -290,12 +313,27 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 // shareCredentials projects only the authoritative credential file into the
 // private native home.
 func shareCredentials(provider, durable, auth string, cred *syscall.Credential) ([]projectedCredential, error) {
-	rel := CredentialRelPath(provider, durable)
-	if rel == "" {
-		return nil, classified(provider, "auth-source", AuthenticationRequired, signInRequired)
+	var (
+		rel    string
+		shared []byte
+		err    error
+	)
+	read := func() error {
+		rel = CredentialRelPath(provider, durable)
+		if rel == "" {
+			return errCredentialMissing
+		}
+		shared, err = readConfinedCredential(durable, rel)
+		return err
 	}
-	shared, err := readConfinedCredential(durable, rel)
-	if errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) {
+	if provider == Antigravity {
+		ctx, cancel := context.WithTimeout(context.Background(), credentialSaveTimeout)
+		defer cancel()
+		err = credentialStoreLock(ctx, credentialStoreRoot(durable), read)
+	} else {
+		err = read()
+	}
+	if os.IsNotExist(err) || errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) {
 		return nil, classified(provider, "auth-source", AuthenticationRequired, signInRequired)
 	}
 	if err != nil {
@@ -353,6 +391,7 @@ func projectCredentials(provider, src, dst string, require bool, cred *syscall.C
 		return classified(provider, "runtime", LaunchFailed, privateFolderFailure)
 	}
 	present := make(map[string]bool, 1)
+	var copiedRel string
 	if rel := CredentialRelPath(provider, src); rel != "" {
 		ok, err := projectCredentialFile(provider, src, dst, rel, cred)
 		if err != nil {
@@ -360,6 +399,7 @@ func projectCredentials(provider, src, dst string, require bool, cred *syscall.C
 		}
 		if ok {
 			present[rel] = true
+			copiedRel = rel
 		}
 	}
 	if require && len(CredentialRelPaths(provider)) > 0 && len(present) == 0 {
@@ -370,6 +410,21 @@ func projectCredentials(provider, src, dst string, require bool, cred *syscall.C
 	}
 	if err := removeAbsentCredentials(dst, CredentialRelPaths(provider), present); err != nil {
 		return classified(provider, "runtime", LaunchFailed, credentialMessage(err, signInSaveFailure))
+	}
+	// If an unrelated non-empty profile directory kept another layout
+	// authoritative in dst, place the published credential there instead of
+	// leaving it shadowed or deleting unrelated files.
+	if active := CredentialRelPath(provider, dst); active != "" && active != copiedRel {
+		ok, err := projectCredentialFileTo(provider, src, copiedRel, dst, active, cred)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return classified(provider, "runtime", LaunchFailed, signInSaveFailure)
+		}
+		if err := removeConfinedCredential(dst, copiedRel); err != nil {
+			return classified(provider, "runtime", LaunchFailed, credentialMessage(err, signInSaveFailure))
+		}
 	}
 	return nil
 }
@@ -420,18 +475,22 @@ func credentialDigest(body []byte) string {
 }
 
 func projectCredentialFile(provider, src, dst, rel string, cred *syscall.Credential) (bool, error) {
-	_, err := confinedCredentialPath(src, rel)
+	return projectCredentialFileTo(provider, src, rel, dst, rel, cred)
+}
+
+func projectCredentialFileTo(provider, src, srcRel, dst, dstRel string, cred *syscall.Credential) (bool, error) {
+	_, err := confinedCredentialPath(src, srcRel)
 	if errors.Is(err, errCredentialMissing) {
 		return false, nil
 	}
 	if err != nil {
 		return false, classified(provider, "runtime", LaunchFailed, credentialMessage(err, signInSaveFailure))
 	}
-	body, err := readConfinedCredential(src, rel)
+	body, err := readConfinedCredential(src, srcRel)
 	if err != nil {
 		return false, classified(provider, "runtime", LaunchFailed, credentialMessage(err, signInSaveFailure))
 	}
-	if err := writeConfinedFile(dst, rel, body, cred); err != nil {
+	if err := writeConfinedFile(dst, dstRel, body, cred); err != nil {
 		zero(body)
 		return false, classified(provider, "runtime", LaunchFailed, signInSaveFailure)
 	}
@@ -592,16 +651,18 @@ func removeConfinedCredential(root, rel string) error {
 		return errCredentialPath
 	}
 	parts := strings.Split(rel, "/")
-	full := root
-	for i, part := range parts {
+	for _, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			return errCredentialPath
 		}
+	}
+	full := root
+	for i, part := range parts {
 		full = filepath.Join(full, part)
 		info, err := os.Lstat(full)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return nil
+				break
 			}
 			return err
 		}
@@ -635,7 +696,10 @@ func removeConfinedCredential(root, rel string) error {
 			return nil
 		}
 		if err := os.Remove(dir); err != nil {
-			return nil
+			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+				return nil
+			}
+			return err
 		}
 		dir = filepath.Dir(dir)
 	}
