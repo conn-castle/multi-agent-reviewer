@@ -1474,6 +1474,7 @@ test("BillingSection mounts in #billing, manages seats and renewal, updates #acc
 
   // Remove seat -> reusable paid seat appears
   await page.getByRole("button", { name: "Remove seat bob", exact: true }).click();
+  await expect(dialog).toContainText("your next renewal reduces to 1 seat with no partial-period credit.");
   await dialog.getByRole("button", { name: "Remove seat", exact: true }).click();
   await expect(dialog).toBeHidden();
   await expect(page.getByText("Reusable paid seats ($0)")).toBeVisible();

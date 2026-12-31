@@ -66,6 +66,21 @@ func (c *ModelCatalog) admitted(ctx context.Context) error {
 	return err
 }
 
+// connection reads the saved connection record and its durable receipt. It never
+// cleans up connection handoffs or queries login workflows.
+func (c *ModelCatalog) connection(ctx context.Context, p string) (Record, bool, error) {
+	connection := c.Connections.forProvider(p)
+	if connection == nil {
+		return Record{}, false, errors.New("model catalog provider workflow is unavailable")
+	}
+	record, err := connection.current(ctx)
+	if err != nil {
+		return record, false, err
+	}
+	connected, err := connection.catalogConnected(ctx, record)
+	return record, connected, err
+}
+
 func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, trigger bool) (catalogView, error) {
 	view := catalogView{Provider: p}
 	now := c.now()
@@ -74,38 +89,32 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		return view, err
 	}
 	view = catalogStatus(p, cached, now)
+	record, connected, err := c.connection(ctx, p)
+	if err != nil {
+		if trigger {
+			return view, err
+		}
+		// Polling still serves the cached choices when the connection is unreadable.
+		slog.WarnContext(ctx, "model_catalog_connection_unreadable", "provider", p, logctx.CauseOf(err).Attr())
+	} else if !connected {
+		if force {
+			reason := "no_active_connection"
+			if record.Connection == nil {
+				reason = "no_connection"
+			}
+			catalogDecision(ctx, p, "", "skipped", reason)
+		}
+		view.Refreshing = false
+		view.Failed = false
+		view.Message = "Connect this provider to refresh its models."
+		return view, nil
+	}
 	if !trigger {
 		if view.Refreshing && cached.Pending.Image != image {
 			view.Refreshing = false
 			view.Failed = true
 			view.Message = "Model refresh needs to be restarted. Use Refresh models."
 		}
-		return view, nil
-	}
-	connection := c.Connections.forProvider(p)
-	if connection == nil {
-		return view, errors.New("model catalog provider workflow is unavailable")
-	}
-	record, err := connection.current(ctx)
-	if err != nil {
-		return view, err
-	}
-	if record.Connection == nil {
-		if force {
-			catalogDecision(ctx, p, "", "skipped", "no_connection")
-		}
-		view.Message = "Connect this provider to refresh its models."
-		return view, nil
-	}
-	connected, err := connection.catalogConnected(ctx, record)
-	if err != nil {
-		return view, err
-	}
-	if !connected {
-		if force {
-			catalogDecision(ctx, p, "", "skipped", "no_active_connection")
-		}
-		view.Message = "Connect this provider to refresh its models."
 		return view, nil
 	}
 	raw := record.stored
@@ -211,8 +220,7 @@ func catalogDecision(ctx context.Context, provider, refresh, outcome, reason str
 	slog.InfoContext(logctx.With(ctx, logctx.Provider, provider, "refresh_id", logctx.Token(refresh)), "catalog_refresh_decision", attrs...)
 }
 
-// Catalog status polling reads the cache only; it never cleans up connection
-// handoffs or queries historical login workflows.
+// catalogStatus describes the cached catalog of a connected provider.
 func catalogStatus(provider string, cached modelcatalog.Catalog, now time.Time) catalogView {
 	view := catalogView{Provider: provider, Models: cached.Choices.Models, Efforts: cached.Choices.Efforts, Updated: cached.Updated, Refreshing: cached.Active(now)}
 	switch {

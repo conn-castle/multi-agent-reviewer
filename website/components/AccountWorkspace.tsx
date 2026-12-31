@@ -7,6 +7,7 @@ import Installations, {
 } from "./Installations";
 import AccountHome from "./AccountHome";
 import BillingSection, {
+  formatCount,
   readBillingSummary,
   statusBadge,
 } from "./BillingSection";
@@ -296,8 +297,8 @@ export default function AccountWorkspace({
         </p>
         <p className="panel-description">
           {subscriptionActive
-            ? `${billingSummary.paidCapacity} paid seats × $5. Non-commercial installations are free.`
-            : `${github.length} GitHub accounts × $5. Non-commercial installations are free.`}
+            ? `${formatCount(billingSummary.paidCapacity, "paid seat")} × $5. Non-commercial installations are free.`
+            : `${formatCount(github.length, "GitHub account")} × $5. Non-commercial installations are free.`}
         </p>
       </div>
       <div className="panel-accounting">

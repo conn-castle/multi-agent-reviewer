@@ -1,6 +1,6 @@
 import { bundleModule } from "./bundle-fixture.ts";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { createElement, isValidElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Stripe from "stripe";
@@ -412,7 +412,7 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
       },
     }),
   );
-  assert.match(paidReducedPendingHtml, /Next renewal reduced to 1 seats/);
+  assert.match(paidReducedPendingHtml, /Next renewal reduced to 1 seat</);
   assert.match(paidReducedPendingHtml, /Reusable paid seats \(\$0\)/);
   assert.match(paidReducedPendingHtml, /Complete payment authentication/);
   assert.match(
@@ -741,15 +741,10 @@ test("AccountDialog synchronizes the native dialog only when needed", async () =
   }
 });
 
-test("AccountWorkspace mounts BillingSection in the billing view", async (t) => {
-  const {
-    default: AccountWorkspace,
-    beginRender,
-    runEffects,
-  } = await componentHarness("AccountWorkspace");
+function stubWindow(t: TestContext, hash: string) {
   const originalWindow = (globalThis as { window?: unknown }).window;
   (globalThis as { window: unknown }).window = {
-    location: { hash: "#billing", search: "" },
+    location: { hash, search: "" },
     addEventListener() {},
     removeEventListener() {},
   };
@@ -760,6 +755,15 @@ test("AccountWorkspace mounts BillingSection in the billing view", async (t) => 
       (globalThis as { window: unknown }).window = originalWindow;
     }
   });
+}
+
+test("AccountWorkspace mounts BillingSection in the billing view", async (t) => {
+  const {
+    default: AccountWorkspace,
+    beginRender,
+    runEffects,
+  } = await componentHarness("AccountWorkspace");
+  stubWindow(t, "#billing");
 
   const initial = {
     workspace: {
@@ -801,3 +805,72 @@ test("AccountWorkspace mounts BillingSection in the billing view", async (t) => 
   assert.match(billingHtml, /Subscribe · \$5\.00/);
   assert.doesNotMatch(billingHtml, /Subscription estimate/);
 });
+
+for (const [count, seats, accounts] of [
+  [0, "0 paid seats", "0 selected GitHub accounts"],
+  [1, "1 paid seat", "1 selected GitHub account"],
+  [2, "2 paid seats", "2 selected GitHub accounts"],
+] as const) {
+  test(`Account and Billing pages word a count of ${count} correctly`, async (t) => {
+    const github = [101, 102].slice(0, count).map((id) => ({
+      id,
+      login: `user${id}`,
+      name: null,
+      email: null,
+    }));
+    stubWindow(t, "#accounts");
+    for (const licenseStatus of ["paid", "trial_active"] as const) {
+      const summary = billingSummary({
+        licenseStatus,
+        paidCapacity: count,
+        selectedAccounts: github,
+      });
+      const copy = licenseStatus === "paid" ? seats : accounts;
+
+      const { default: BillingSection } = await bundleModule(
+        "components/BillingSection.tsx",
+      );
+      const billingHtml = renderToStaticMarkup(
+        createElement(BillingSection, { initialBilling: summary }),
+      );
+      assert.ok(billingHtml.includes(`>${copy} × $5.00.`), billingHtml);
+
+      t.mock.method(globalThis, "fetch", async () => Response.json(summary));
+      const {
+        default: AccountWorkspace,
+        beginRender,
+        runEffects,
+      } = await componentHarness("AccountWorkspace");
+      const render = () => {
+        beginRender();
+        return AccountWorkspace({
+          name: "Tester",
+          email: null,
+          initial: {
+            workspace: {
+              account: { id: summary.accountId, revision: 2 },
+              github,
+            },
+            trial: { status: "trial_active" },
+            installations: [],
+          },
+        });
+      };
+      // The first pass selects the view; the second loads its billing summary.
+      for (let pass = 0; pass < 2; pass++) {
+        render();
+        runEffects();
+        await new Promise((resolve) => setTimeout(resolve));
+      }
+      const [panel] = collectElements(
+        render(),
+        (el) => el.props.className === "panel-description",
+      );
+      assert.ok(
+        String(panel.props.children).startsWith(
+          `${copy.replace("selected ", "")} × $5.`,
+        ),
+      );
+    }
+  });
+}

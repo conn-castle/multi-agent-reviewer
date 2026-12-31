@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
@@ -202,7 +203,7 @@ func TestCatalogResponseWriteFailureUsesWorkspaceLog(t *testing.T) {
 		status        int
 		imagesErr     error
 	}{
-		{"readable catalog", "Model choices are refreshed automatically each day.", 200, nil},
+		{"readable catalog", "Connect this provider to refresh its models.", 200, nil},
 		{"unavailable images", "The current model list could not be read. Your previous choices are still available; retry shortly.", 503, errors.New("private image dependency failure")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -390,9 +391,13 @@ func TestCatalogStatusPollingUsesOnlyCacheAndDoesNotStartOrCleanUp(t *testing.T)
 	cloud.failStatus = true
 	cloud.failCleanup = true
 	before := len(cloud.starts)
+	logs := captureLogs(t)
 	views, err := f.h.Catalog.Views(context.Background(), false, false)
 	if err != nil || len(views) != 5 || views[1].Models[0] != "haiku" || len(cloud.starts) != before {
 		t.Fatal(views, err)
+	}
+	if got := strings.Count(logs.buf.String(), `"level":"WARN","msg":"model_catalog_connection_unreadable"`); got != len(views) {
+		t.Fatalf("want one unreadable connection warning per provider, got %d", got)
 	}
 	f.store.fail = false
 	w := f.request("GET", "/settings/models", nil, cookie)
@@ -401,9 +406,52 @@ func TestCatalogStatusPollingUsesOnlyCacheAndDoesNotStartOrCleanUp(t *testing.T)
 	}
 }
 
+func TestDisconnectedProviderAsksToConnectWhateverItsCacheHolds(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	store := addCatalog(f, cloud)
+	c, ctx := f.h.Connections, context.Background()
+	if err := c.Start(ctx, "", f.now); err != nil {
+		t.Fatal(err)
+	}
+	connected := currentAttempt(t, f)
+	cloud.states[connected.arn()] = types.ExecutionStatusSucceeded
+	publishConnectionResult(t, c, connected)
+	choices := modelcatalog.Choices{Models: []string{"cached-model"}}
+	failed := modelcatalog.Catalog{Updated: 1, Choices: choices, Error: "refresh_expired"}
+	store.rows["codex"] = failed
+	if views, err := f.h.Catalog.Views(ctx, false, false); err != nil || !views[0].Failed || !strings.Contains(views[0].Message, "failed or expired") {
+		t.Fatal("connected provider lost its refresh failure", views, err)
+	}
+	if err := c.Disconnect(ctx, connected.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	cloud.failStatus = true // Login workflow history must not be read.
+	starts, deletes := len(cloud.starts), cloud.deletes
+	for name, cached := range map[string]modelcatalog.Catalog{
+		"fresh":      {Updated: f.now.Unix(), Choices: choices},
+		"failed":     failed,
+		"refreshing": {Choices: choices, Pending: &modelcatalog.Job{Expires: f.now.Add(time.Minute).Unix()}},
+	} {
+		for _, trigger := range []bool{false, true} {
+			store.rows["codex"] = cached
+			views, err := f.h.Catalog.Views(ctx, trigger, trigger)
+			if err != nil || views[0].Message != "Connect this provider to refresh its models." || views[0].Failed || views[0].Refreshing || len(views[0].Models) != 1 {
+				t.Fatal(name, trigger, views, err)
+			}
+		}
+	}
+	if len(cloud.starts) != starts || cloud.deletes != deletes {
+		t.Fatal("reading a disconnected provider started or cleaned up work")
+	}
+}
+
 func TestOldImageClaimDoesNotLeaveFalseRefreshingMessage(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	store := addCatalog(f, cloud)
+	if err := f.h.Connections.Start(context.Background(), "", f.now); err != nil {
+		t.Fatal(err)
+	}
+	publishConnectionResult(t, f.h.Connections, currentAttempt(t, f))
 	store.rows["codex"] = modelcatalog.Catalog{Pending: &modelcatalog.Job{Image: "sha256:" + strings.Repeat("c", 64), Expires: f.now.Add(time.Minute).Unix()}}
 	views, err := f.h.Catalog.Views(context.Background(), false, false)
 	if err != nil || views[0].Refreshing || !views[0].Failed || strings.Contains(views[0].Message, "Refreshing") || !strings.Contains(views[0].Message, "Use Refresh models") {
