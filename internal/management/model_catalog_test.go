@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -407,6 +408,31 @@ func TestCatalogPollingServesCachedChoicesWhenConnectionsAreUnavailable(t *testi
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "haiku") {
 		t.Fatal(w.Code)
 	}
+}
+
+func TestCatalogPollingServesCachedChoicesWhenConnectionLookupsHang(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	store := addCatalog(f, cloud)
+	for _, p := range reviewsettings.Providers {
+		if err := f.h.Connections.forProvider(p).Start(t.Context(), "", f.now); err != nil {
+			t.Fatal(err)
+		}
+		store.rows[p] = modelcatalog.Catalog{Updated: 1, Choices: modelcatalog.Choices{Models: []string{p + "-cached"}}}
+	}
+	cloud.observeGet = func(ctx context.Context) { <-ctx.Done() }
+	cloud.getErr = context.DeadlineExceeded
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		views, err := f.h.Catalog.Views(t.Context(), false, false)
+		if elapsed := time.Since(started); err != nil || len(views) != len(reviewsettings.Providers) || elapsed > 5*time.Second {
+			t.Fatal(views, err, elapsed)
+		}
+		for _, view := range views {
+			if view.Failed || len(view.Models) != 1 || view.Models[0] != view.Provider+"-cached" {
+				t.Fatal(view)
+			}
+		}
+	})
 }
 
 func TestCatalogStatusBeforeAndAfterDisconnect(t *testing.T) {

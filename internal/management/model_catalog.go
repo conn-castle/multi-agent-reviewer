@@ -31,6 +31,11 @@ type ModelCatalog struct {
 	Barrier     maintenance.Store
 	Now         func() time.Time
 }
+
+// pollingLookupBudget bounds all connection lookups in one status read, so a
+// slow dependency cannot withhold the cached choices.
+const pollingLookupBudget = 2 * time.Second
+
 type catalogView struct {
 	Provider   string   `json:"provider"`
 	Models     []string `json:"models"`
@@ -66,7 +71,8 @@ func (c *ModelCatalog) admitted(ctx context.Context) error {
 	return err
 }
 
-func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, trigger bool) (catalogView, error) {
+// lookupCtx bounds only the connection lookup.
+func (c *ModelCatalog) provider(ctx, lookupCtx context.Context, p, image string, force, trigger bool) (catalogView, error) {
 	view := catalogView{Provider: p}
 	now := c.now()
 	cached, err := c.Store.Load(ctx, p)
@@ -82,8 +88,8 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 	connection := c.Connections.forProvider(p)
 	if connection == nil {
 		err = errors.New("model catalog provider workflow is unavailable")
-	} else if record, err = connection.current(ctx); err == nil {
-		connected, err = connection.catalogConnected(ctx, record)
+	} else if record, err = connection.current(lookupCtx); err == nil {
+		connected, err = connection.catalogConnected(lookupCtx, record)
 	}
 	if err != nil {
 		if trigger {
@@ -171,7 +177,7 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 			// StartExecution's exact name/input makes that launch idempotent.
 			claimed, err = c.Store.Load(ctx, p)
 			if err == nil && (!claimed.Active(now) || claimed.Pending.Image != image || claimed.Pending.Connection != binding) {
-				return c.provider(ctx, p, image, false, false)
+				return c.provider(ctx, lookupCtx, p, image, false, false)
 			}
 		}
 		if err != nil {
@@ -248,10 +254,16 @@ func (c *ModelCatalog) Views(ctx context.Context, force, trigger bool) ([]catalo
 		}
 		return views, err
 	}
+	lookupCtx := ctx
+	if !trigger {
+		var cancel context.CancelFunc
+		lookupCtx, cancel = context.WithTimeout(ctx, pollingLookupBudget)
+		defer cancel()
+	}
 	var views []catalogView
 	var failures []error
 	for _, p := range reviewsettings.Providers {
-		view, err := c.provider(ctx, p, images[p], force, trigger)
+		view, err := c.provider(ctx, lookupCtx, p, images[p], force, trigger)
 		if !force && errors.Is(err, maintenance.ErrPaused) {
 			// ReplayEvent retries automatic refreshes when the update reopens MAR.
 			catalogDecision(ctx, p, "", "deferred", "update_in_progress")
