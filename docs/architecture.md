@@ -62,8 +62,7 @@ after weeks without use while AWS prepares an image again.
 The release worker carries the packages and stores them in the `MarAssets`
 bucket as `lambda-code/<sha256>/<name>.zip`; only CloudFormation reads them.
 `release.json` pins each package's SHA-256 and size. Review tasks run the six
-container images. Installations from before the ZIP packages need one
-[operator migration](zip-lambda-migration.md).
+container images.
 
 ## Review inputs and native behavior
 

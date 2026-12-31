@@ -219,7 +219,7 @@ export async function websiteCases() {
           });
           const popup = page.waitForEvent('popup');
           try {
-            await button(page, 'Open AWS ↗').click();
+            await button(page, 'Open AWS (opens in a new tab)').click();
             const waiting = await popup;
             await capture('preparing-aws-tab', heading(waiting, 'Preparing your AWS setup…'), { target: waiting });
           } finally {

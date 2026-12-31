@@ -1109,8 +1109,8 @@ function discoverLifecycleOrphans(call, lifecycleSnapshot) {
   };
 }
 
-// An unfinished ZIP move (docs/zip-lambda-migration.md) leaves functions that the
-// lifecycle stack replaced and no longer lists.
+// Lifecycle Lambda functions use RemovalPolicy.RETAIN, so an interrupted full
+// uninstall after the stack finishes deleting leaves them outside stack listings.
 function lifecycleFunctions(call) {
   return (call(["lambda", "list-functions"])?.Functions ?? [])
     // CloudFormation shortens the stack name in long function names.

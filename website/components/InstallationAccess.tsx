@@ -28,6 +28,7 @@ export default function InstallationAccess({
         Opening your AWS dashboard…{" "}
         <a href={dashboard} target="_blank" rel="noopener noreferrer">
           Open dashboard
+          <span className="sr-only"> (opens in a new tab)</span>
         </a>
       </p>
     );
@@ -84,7 +85,10 @@ export default function InstallationAccess({
             target="_blank"
             rel="noopener noreferrer"
           >
-            Open AWS dashboard ↗
+            <span>
+              Open AWS dashboard <span aria-hidden="true">↗</span>
+            </span>
+            <span className="sr-only"> (opens in a new tab)</span>
           </a>
         )}
         <div className="install-section">
@@ -97,7 +101,8 @@ export default function InstallationAccess({
             <p>
               You can also choose{" "}
               <a href={lifecycle} target="_blank" rel="noopener noreferrer">
-                Open update ↗
+                Open update <span aria-hidden="true">↗</span>
+                <span className="sr-only"> (opens in a new tab)</span>
               </a>
               , sign in with GitHub, then choose{" "}
               <strong>More options → Open review dashboard</strong>.
@@ -139,7 +144,11 @@ export default function InstallationAccess({
               target="_blank"
               rel="noopener noreferrer"
             >
-              Open dashboard link in AWS Outputs ↗
+              <span>
+                Open dashboard link in AWS Outputs{" "}
+                <span aria-hidden="true">↗</span>
+              </span>
+              <span className="sr-only"> (opens in a new tab)</span>
             </a>
           )}
         </div>
