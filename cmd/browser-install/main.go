@@ -11,7 +11,6 @@ import (
 	"github.com/conn-castle/multi-agent-reviewer/internal/nativebuild"
 	"log/slog"
 	"os"
-	"os/signal"
 	"strconv"
 	"time"
 )
@@ -22,15 +21,6 @@ func main() {
 		defer cancel()
 		if err := nativebuild.RunNativeEngineering(ctx, os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "preparing the review tools failed:", err)
-			os.Exit(1)
-		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == zipMigration {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		if err := migrateLambdas(ctx, os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, zipMigration+":", err)
 			os.Exit(1)
 		}
 		return
