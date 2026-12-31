@@ -62,8 +62,10 @@ computed from the official download. Check archive layout and measured sizes
 against the existing download, extraction and file-count limits.
 
 Hosted `native-cloudstage` also assembles Claude's pinned payload onto the
-shared runtime base and runs the native setup-token long-paste fixture with
-networking disabled. Its offline Normalize and Consolidate gate and `native-reviewer`'s Muse
+shared runtime base, runs the native setup-token long-paste fixture with
+networking disabled, and runs `TestCodexRuntimeDeviceLoginStorage` in the pinned
+Codex image to verify that device login and token refresh still write the shared
+credential file in place. Its offline Normalize and Consolidate gate and `native-reviewer`'s Muse
 gate check canonical executable hashes/versions and actual Agent Layer launches
 for normalization and consolidation as UID 65532, with synthetic credentials, bounded
 termination and bounded synthetic diagnostics. These checks establish observed
