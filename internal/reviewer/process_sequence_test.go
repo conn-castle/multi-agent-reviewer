@@ -79,7 +79,7 @@ func TestRefreshedTokensStayWithheldInLaterStepCalls(t *testing.T) {
 	for _, record := range final.Records {
 		text.Write(record.Data)
 	}
-	const keys = `{"[REDACTED]":"[REDACTED]","[REDACTED]*":"[REDACTED]"}` + "\n"
+	const keys = `{"[REDACTED]":"[REDACTED]","[REDACTED]#2":"[REDACTED]"}` + "\n"
 	want := strings.Repeat("useful [REDACTED]\n", 3) + keys + strings.Repeat("useful [REDACTED] [REDACTED]\n", 3) + keys
 	if text.String() != want {
 		t.Fatalf("retained %q, want %q", text.String(), want)

@@ -629,16 +629,6 @@ func redactJSONValue(value *any, secrets []string) bool {
 		}
 	case map[string]any:
 		for k, item := range v {
-			// Screen the decoded key: the raw text can hide it behind escapes.
-			if safe, keyChanged := redactEvidenceText([]byte(k), secrets); keyChanged {
-				delete(v, k)
-				k = string(safe)
-				for _, taken := v[k]; taken; _, taken = v[k] {
-					k += "*" // Keep every entry when redacted keys collide.
-				}
-				v[k] = item
-				changed = true
-			}
 			normalized := strings.ToLower(strings.ReplaceAll(k, "_", ""))
 			if normalized == "accesstoken" || normalized == "refreshtoken" || normalized == "idtoken" || normalized == "clientsecret" {
 				if value, ok := item.(string); ok && (value == "" || value == "[REDACTED]") {
@@ -655,6 +645,8 @@ func redactJSONValue(value *any, secrets []string) bool {
 				changed = true
 			}
 		}
+		// Values are screened first because a field's name can mark it sensitive.
+		changed = redactJSONKeys(v, secrets) || changed
 	case []any:
 		for i := range v {
 			if redactJSONValue(&v[i], secrets) {
@@ -663,6 +655,31 @@ func redactJSONValue(value *any, secrets []string) bool {
 		}
 	}
 	return changed
+}
+
+// redactJSONKeys renames keys that contain a credential. It screens decoded keys
+// because escapes can hide a credential in the raw text. Names that collide get
+// a number, so every entry is kept; each number is tried once per object.
+func redactJSONKeys(object map[string]any, secrets []string) bool {
+	var unsafe []string
+	for key := range object {
+		if _, changed := redactEvidenceText([]byte(key), secrets); changed {
+			unsafe = append(unsafe, key)
+		}
+	}
+	slices.Sort(unsafe)
+	number := 1
+	for _, key := range unsafe {
+		safe, _ := redactEvidenceText([]byte(key), secrets)
+		name := string(safe)
+		for _, taken := object[name]; taken; _, taken = object[name] {
+			number++
+			name = fmt.Sprintf("%s#%d", safe, number)
+		}
+		object[name] = object[key]
+		delete(object, key)
+	}
+	return len(unsafe) > 0
 }
 
 func redactEvidenceText(raw []byte, secrets []string) ([]byte, bool) {
