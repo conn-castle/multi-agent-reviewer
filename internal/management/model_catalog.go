@@ -66,21 +66,6 @@ func (c *ModelCatalog) admitted(ctx context.Context) error {
 	return err
 }
 
-// connection reads the saved connection record and its durable receipt. It never
-// cleans up connection handoffs or queries login workflows.
-func (c *ModelCatalog) connection(ctx context.Context, p string) (Record, bool, error) {
-	connection := c.Connections.forProvider(p)
-	if connection == nil {
-		return Record{}, false, errors.New("model catalog provider workflow is unavailable")
-	}
-	record, err := connection.current(ctx)
-	if err != nil {
-		return record, false, err
-	}
-	connected, err := connection.catalogConnected(ctx, record)
-	return record, connected, err
-}
-
 func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, trigger bool) (catalogView, error) {
 	view := catalogView{Provider: p}
 	now := c.now()
@@ -89,7 +74,17 @@ func (c *ModelCatalog) provider(ctx context.Context, p, image string, force, tri
 		return view, err
 	}
 	view = catalogStatus(p, cached, now)
-	record, connected, err := c.connection(ctx, p)
+
+	// Read only the saved record and receipt. Polling must not query login
+	// workflows or clean up connection handoffs.
+	var record Record
+	var connected bool
+	connection := c.Connections.forProvider(p)
+	if connection == nil {
+		err = errors.New("model catalog provider workflow is unavailable")
+	} else if record, err = connection.current(ctx); err == nil {
+		connected, err = connection.catalogConnected(ctx, record)
+	}
 	if err != nil {
 		if trigger {
 			return view, err
@@ -220,7 +215,6 @@ func catalogDecision(ctx context.Context, provider, refresh, outcome, reason str
 	slog.InfoContext(logctx.With(ctx, logctx.Provider, provider, "refresh_id", logctx.Token(refresh)), "catalog_refresh_decision", attrs...)
 }
 
-// catalogStatus describes the cached catalog of a connected provider.
 func catalogStatus(provider string, cached modelcatalog.Catalog, now time.Time) catalogView {
 	view := catalogView{Provider: provider, Models: cached.Choices.Models, Efforts: cached.Choices.Efforts, Updated: cached.Updated, Refreshing: cached.Active(now)}
 	switch {

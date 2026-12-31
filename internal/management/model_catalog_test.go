@@ -359,6 +359,9 @@ func TestDailyRefreshHandlesJitterAndExpiredLoginHistory(t *testing.T) {
 	if err := store.Complete(context.Background(), job, nil, "discovery_failed", f.now); err != nil {
 		t.Fatal(err)
 	}
+	if views, err := f.h.Catalog.Views(t.Context(), false, false); err != nil || !views[0].Failed || !strings.Contains(views[0].Message, "failed or expired") {
+		t.Fatal(views, err)
+	}
 	f.now = f.now.Add(24*time.Hour - time.Minute)
 	previous = len(cloud.starts)
 	if _, err := f.h.Catalog.Views(context.Background(), false, true); err != nil {
@@ -380,7 +383,7 @@ func TestDailyRefreshHandlesJitterAndExpiredLoginHistory(t *testing.T) {
 		t.Fatal("expired login history blocked a connected provider")
 	}
 }
-func TestCatalogStatusPollingUsesOnlyCacheAndDoesNotStartOrCleanUp(t *testing.T) {
+func TestCatalogPollingServesCachedChoicesWhenConnectionsAreUnavailable(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	store := addCatalog(f, cloud)
 	cookie := f.login(t)
@@ -406,56 +409,38 @@ func TestCatalogStatusPollingUsesOnlyCacheAndDoesNotStartOrCleanUp(t *testing.T)
 	}
 }
 
-func TestDisconnectedProviderAsksToConnectWhateverItsCacheHolds(t *testing.T) {
-	f, cloud := connectionFixture(t)
-	store := addCatalog(f, cloud)
-	c, ctx := f.h.Connections, context.Background()
-	if err := c.Start(ctx, "", f.now); err != nil {
-		t.Fatal(err)
-	}
-	connected := currentAttempt(t, f)
-	cloud.states[connected.arn()] = types.ExecutionStatusSucceeded
-	publishConnectionResult(t, c, connected)
-	choices := modelcatalog.Choices{Models: []string{"cached-model"}}
-	failed := modelcatalog.Catalog{Updated: 1, Choices: choices, Error: "refresh_expired"}
-	store.rows["codex"] = failed
-	if views, err := f.h.Catalog.Views(ctx, false, false); err != nil || !views[0].Failed || !strings.Contains(views[0].Message, "failed or expired") {
-		t.Fatal("connected provider lost its refresh failure", views, err)
-	}
-	if err := c.Disconnect(ctx, connected.ID, f.now); err != nil {
-		t.Fatal(err)
-	}
-	cloud.failStatus = true // Login workflow history must not be read.
-	starts, deletes := len(cloud.starts), cloud.deletes
-	for name, cached := range map[string]modelcatalog.Catalog{
-		"fresh":      {Updated: f.now.Unix(), Choices: choices},
-		"failed":     failed,
-		"refreshing": {Choices: choices, Pending: &modelcatalog.Job{Expires: f.now.Add(time.Minute).Unix()}},
-	} {
-		for _, trigger := range []bool{false, true} {
-			store.rows["codex"] = cached
-			views, err := f.h.Catalog.Views(ctx, trigger, trigger)
-			if err != nil || views[0].Message != "Connect this provider to refresh its models." || views[0].Failed || views[0].Refreshing || len(views[0].Models) != 1 {
-				t.Fatal(name, trigger, views, err)
-			}
-		}
-	}
-	if len(cloud.starts) != starts || cloud.deletes != deletes {
-		t.Fatal("reading a disconnected provider started or cleaned up work")
-	}
-}
-
-func TestOldImageClaimDoesNotLeaveFalseRefreshingMessage(t *testing.T) {
+func TestCatalogStatusBeforeAndAfterDisconnect(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	store := addCatalog(f, cloud)
 	if err := f.h.Connections.Start(context.Background(), "", f.now); err != nil {
 		t.Fatal(err)
 	}
-	publishConnectionResult(t, f.h.Connections, currentAttempt(t, f))
+	attempt := currentAttempt(t, f)
+	cloud.states[attempt.arn()] = types.ExecutionStatusSucceeded
+	publishConnectionResult(t, f.h.Connections, attempt)
 	store.rows["codex"] = modelcatalog.Catalog{Pending: &modelcatalog.Job{Image: "sha256:" + strings.Repeat("c", 64), Expires: f.now.Add(time.Minute).Unix()}}
 	views, err := f.h.Catalog.Views(context.Background(), false, false)
 	if err != nil || views[0].Refreshing || !views[0].Failed || strings.Contains(views[0].Message, "Refreshing") || !strings.Contains(views[0].Message, "Use Refresh models") {
 		t.Fatal(views, err)
+	}
+
+	if err := f.h.Connections.Disconnect(t.Context(), attempt.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	cloud.failStatus, cloud.failCleanup = true, true
+	starts, deletes := len(cloud.starts), cloud.deletes
+	for _, cached := range []modelcatalog.Catalog{{}, {Error: "refresh_expired"}, store.rows["codex"]} {
+		cached.Updated, cached.Choices.Models = f.now.Unix(), []string{"cached-model"}
+		store.rows["codex"] = cached
+		for _, trigger := range []bool{false, true} {
+			views, err := f.h.Catalog.Views(t.Context(), trigger, trigger)
+			if err != nil || views[0].Message != "Connect this provider to refresh its models." || views[0].Failed || views[0].Refreshing || len(views[0].Models) != 1 {
+				t.Fatal(trigger, views, err)
+			}
+		}
+	}
+	if len(cloud.starts) != starts || cloud.deletes != deletes {
+		t.Fatal("reading a disconnected provider started or cleaned up work")
 	}
 }
 

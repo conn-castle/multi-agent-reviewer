@@ -219,6 +219,7 @@ export default function BillingSection({
   }, [hasValidTrialEnd, trialEndMs]);
   const unitCents = summary?.unitAmountCents ?? 500;
   const currency = summary?.currency ?? "usd";
+  const unitPrice = formatCurrency(unitCents, currency);
   const badge = statusBadge(
     effectiveStatus,
     summary?.cancelAtPeriodEnd ?? false,
@@ -583,8 +584,8 @@ export default function BillingSection({
             </p>
             <p className="plan-description">
               {hasSubscription && effectiveStatus !== "subscription_expired"
-                ? `${formatCount(summary?.paidCapacity ?? 0, "paid seat")} × ${formatCurrency(unitCents, currency)}.`
-                : `${formatCount(effectiveAccounts.length, "selected GitHub account")} × ${formatCurrency(unitCents, currency)}. Non-commercial installations are free.`}
+                ? `${formatCount(summary?.paidCapacity ?? 0, "paid seat")} × ${unitPrice}.`
+                : `${formatCount(effectiveAccounts.length, "selected GitHub account")} × ${unitPrice}. Non-commercial installations are free.`}
             </p>
 
             {effectiveStatus === "trial_active" && (
@@ -867,11 +868,7 @@ export default function BillingSection({
               <p className="muted">
                 Your subscription will renew on{" "}
                 {formatDate(summary?.currentPeriodEnd)} for your{" "}
-                {formatCount(
-                  effectiveAccounts.length,
-                  "currently selected seat",
-                )}
-                .
+                {`${formatCount(effectiveAccounts.length, "currently selected seat")}.`}
               </p>
             )}
 

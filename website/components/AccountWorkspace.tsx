@@ -297,8 +297,9 @@ export default function AccountWorkspace({
         </p>
         <p className="panel-description">
           {subscriptionActive
-            ? `${formatCount(billingSummary.paidCapacity, "paid seat")} × $5. Non-commercial installations are free.`
-            : `${formatCount(github.length, "GitHub account")} × $5. Non-commercial installations are free.`}
+            ? formatCount(billingSummary.paidCapacity, "paid seat")
+            : formatCount(github.length, "GitHub account")}{" "}
+          × $5. Non-commercial installations are free.
         </p>
       </div>
       <div className="panel-accounting">
