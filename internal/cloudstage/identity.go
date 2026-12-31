@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
@@ -22,7 +21,7 @@ func savedAccount(provider, root string) (*authhandoff.Account, error) {
 	case reviewer.Codex, reviewer.Grok, reviewer.Muse:
 		name = "auth.json"
 	case reviewer.Antigravity:
-		name = filepath.Join("antigravity-cli", "antigravity-oauth-token")
+		name = reviewer.CredentialRelPath(provider, root)
 	default:
 		return nil, nil
 	}
@@ -32,9 +31,6 @@ func savedAccount(provider, root string) (*authhandoff.Account, error) {
 	}
 	defer credentialRoot.Close()
 	f, err := credentialRoot.Open(name)
-	if err != nil && provider == reviewer.Antigravity && errors.Is(err, os.ErrNotExist) {
-		f, err = credentialRoot.Open("antigravity-oauth-token")
-	}
 	if err != nil {
 		return nil, err
 	}

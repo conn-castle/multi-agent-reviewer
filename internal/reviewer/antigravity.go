@@ -175,9 +175,11 @@ func projectAntigravityHome(runtime projectedRuntime, cred *syscall.Credential) 
 	return filepath.Join(runtime.Auth, antigravityProfileRel(runtime.Auth)), nil
 }
 
-// antigravityProfileRel preserves the native profile when its directory exists.
+// antigravityProfileRel selects the nested profile whenever an antigravity-cli
+// entry is present (including unsafe symlinks or non-directories so callers
+// reject them rather than falling back to the flat token).
 func antigravityProfileRel(auth string) string {
-	if isDir(filepath.Join(auth, "antigravity-cli")) {
+	if _, err := os.Lstat(filepath.Join(auth, "antigravity-cli")); err == nil || !os.IsNotExist(err) {
 		return "antigravity-cli"
 	}
 	return ""
@@ -719,8 +721,10 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 const antigravityOAuthTokenName = "antigravity-oauth-token"
 
 func installAntigravitySecret(authDest string, credential *syscall.Credential) error {
-	if HasRequiredCredentials(Antigravity, authDest) {
-		return nil
+	for _, rel := range CredentialRelPaths(Antigravity) {
+		if _, err := confinedCredentialPath(authDest, rel); err == nil {
+			return nil // Never mask a saved token, even one outside the selected layout.
+		}
 	}
 	src := os.Getenv("ANTIGRAVITY_SECRET_FILE")
 	if src == "" {

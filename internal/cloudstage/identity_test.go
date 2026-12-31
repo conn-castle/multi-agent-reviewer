@@ -84,3 +84,29 @@ func TestSavedAccountDoesNotInventMissingIdentity(t *testing.T) {
 		t.Fatalf("Antigravity OAuth-only credential became account: %+v %v", account, err)
 	}
 }
+
+func TestSavedAccountUsesOnlySelectedAntigravityLayout(t *testing.T) {
+	root := t.TempDir()
+	token := func(email string) []byte {
+		return []byte(`{"id_token":"` + testJWT(`{"email":"`+email+`","email_verified":true,"sub":"user"}`) + `"}`)
+	}
+	nested := filepath.Join(root, "antigravity-cli", "antigravity-oauth-token")
+	if err := os.WriteFile(filepath.Join(root, "antigravity-oauth-token"), token("flat@example.test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if account, err := savedAccount(reviewer.Antigravity, root); err != nil || account.Email != "flat@example.test" {
+		t.Fatalf("flat layout: %+v %v", account, err)
+	}
+	if err := os.Mkdir(filepath.Dir(nested), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if account, err := savedAccount(reviewer.Antigravity, root); err == nil {
+		t.Fatalf("unused flat token named the account of an empty nested profile: %+v", account)
+	}
+	if err := os.WriteFile(nested, token("nested@example.test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if account, err := savedAccount(reviewer.Antigravity, root); err != nil || account.Email != "nested@example.test" {
+		t.Fatalf("nested layout: %+v %v", account, err)
+	}
+}

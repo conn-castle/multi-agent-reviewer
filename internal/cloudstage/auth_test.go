@@ -435,6 +435,18 @@ func TestAntigravityTokenDigestTreatsEmptyFileAsUnwritten(t *testing.T) {
 	if err != nil || digest != "" {
 		t.Fatalf("digest=%q err=%v", digest, err)
 	}
+	// An incidental antigravity-cli directory in the live login folder must not
+	// hide a flat token written to JETSKI_APP_DATA_DIR.
+	if err := os.Mkdir(filepath.Join(root, "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "antigravity-oauth-token"), []byte("flat-login-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	digest, err = antigravityTokenDigest(root)
+	if err != nil || digest == "" {
+		t.Fatalf("flat token beside incidental profile dir: digest=%q err=%v", digest, err)
+	}
 }
 
 func TestAntigravityAuthRunsInteractivePTYAndPublishesAtomicToken(t *testing.T) {

@@ -139,7 +139,7 @@ func runAntigravityAuthProcess(ctx context.Context, path string, env []string, h
 }
 
 func antigravityTokenDigest(authRoot string) (string, error) {
-	return reviewer.CredentialDigest(reviewer.Antigravity, authRoot)
+	return reviewer.LoginCredentialDigest(reviewer.Antigravity, authRoot)
 }
 
 func validProviderURL(provider, raw string) bool {
