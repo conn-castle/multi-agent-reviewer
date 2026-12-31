@@ -80,17 +80,21 @@ export default function Guide({
         {children}
         {(previous || next) && (
           <nav className="docs-pager" aria-label="Guide navigation">
-            {previous ? (
+            {previous && (
               <a className="docs-pager-link" href={previous[0]}>
-                <span className="docs-pager-direction">← Previous</span>
+                <span className="docs-pager-arrow" aria-hidden="true">
+                  ←
+                </span>
+                <span className="docs-pager-direction">Previous</span>
                 <strong>{previous[1]}</strong>
               </a>
-            ) : (
-              <span />
             )}
             {next && (
               <a className="docs-pager-link docs-pager-next" href={next[0]}>
-                <span className="docs-pager-direction">Next →</span>
+                <span className="docs-pager-arrow" aria-hidden="true">
+                  →
+                </span>
+                <span className="docs-pager-direction">Next</span>
                 <strong>{next[1]}</strong>
               </a>
             )}
