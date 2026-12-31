@@ -334,6 +334,7 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		}
 	}
 	exitedAt := time.Now()
+	_ = capture.refreshCredentials() // Withhold unscreened records before the final diagnostic reads.
 	finishDiagnostics()
 	finishDiagnostics = nil
 	finishFiles()

@@ -62,6 +62,9 @@ func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work str
 			return "", "", "", nil, classified(provider, "runtime", LaunchFailed, "MAR could not prepare Antigravity's sign-in for this run; check the task's disk space and permissions")
 		}
 		inv.Auth = destination
+		if err := c.Evidence.trackCredentials(inv.Root, destination); err != nil {
+			return "", "", "", nil, err
+		}
 	}
 	return inv.Home, inv.Auth, inv.Work, inv.checkAuthWith, nil
 }

@@ -559,26 +559,33 @@ func TestAdapterFailures(t *testing.T) {
 		want      Classification
 	}{
 		{"auth-success", reviewsettings.Providers, AuthenticationRequired},
+		{"refresh", reviewsettings.Providers, CredentialDetected},
 		{"limit-success", []string{Claude}, UsageLimit},
 		{"rejected-arguments", reviewsettings.Providers, NativeFailed},
 	} {
 		for _, provider := range tc.providers {
 			t.Run(provider+"/"+tc.behavior, func(t *testing.T) {
 				req, root := testRequest(t)
-				adapter := testAdapter(t, provider, Config{
+				cfg := Config{
 					Binary:     bin,
 					AuthSource: filepath.Join(root, "auth"),
 					Runtime:    filepath.Join(root, "runtime"),
 					Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
 						{Name: "REVIEW_FAKE_BEHAVIOR", Value: tc.behavior},
 					}},
-				})
-				if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
-					t.Fatal(err)
 				}
-				err := adapter.Review(context.Background(), req)
+				dir := t.TempDir()
+				requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: dir, Provider: provider}))
+				err := testAdapter(t, provider, cfg).Review(t.Context(), req)
 				if Classify(err) != tc.want {
 					t.Fatalf("want %s, got %s: %v", tc.want, Classify(err), err)
+				}
+				if tc.behavior == "refresh" {
+					index := readEvidenceIndex(t, dir)
+					text := evidenceText(t, dir, index)
+					if !index.Complete || strings.Contains(text, "synthetic-private-token") || !strings.Contains(text, "Earlier assistant chatter [REDACTED]") {
+						t.Fatalf("complete=%t evidence=%s", index.Complete, text)
+					}
 				}
 				if tc.want != NativeFailed {
 					if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {

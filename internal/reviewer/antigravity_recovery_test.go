@@ -747,6 +747,21 @@ func TestAntigravityStartupRetryRecoversCleanly(t *testing.T) {
 	}
 }
 
+func TestAntigravityStartupRetryWithholdsItsRefreshedToken(t *testing.T) {
+	process := hostedStartupProcess(recoveryStream(recoveryConversation, "SUCCESS", "Review quotes opaque-retry-token\n", ""))
+	adapter, req, _, _ := recoveryAdapter(t, process)
+	r := adapter.(AntigravityReviewer)
+	requireAuthSuccess(t, r.ConfigureEvidence(*r.Evidence))
+	process.after = func(invocation int) {
+		if invocation == 2 {
+			writeLoginTestFile(t, filepath.Join(r.Runtime, "auth-retry", antigravityOAuthTokenName), `{"token":"opaque-retry-token"}`)
+		}
+	}
+	if err := r.Review(t.Context(), req); Classify(err) != CredentialDetected {
+		t.Fatalf("token refreshed by the retry accepted: %v", err)
+	}
+}
+
 func TestAntigravityZeroWorkStartupValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

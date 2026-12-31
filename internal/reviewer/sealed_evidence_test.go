@@ -316,19 +316,26 @@ func TestSharedSealedStorageFailureDropsOutputAcrossCalls(t *testing.T) {
 
 func TestSharedSealedCaptureTicksEachCall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		store := &testSealedStore{}
-		step := &StepCapture{Path: "consolidate/normalization001/result.json.gz", Identity: agentoutput.Invocation{Local: "localinvocation1"}}
+		cfg := Config{AuthSource: t.TempDir()}
+		step := &StepCapture{Path: "consolidate/normalization001/result.json.gz", Identity: testCaptureIdentity()}
+		requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Provider: Codex, Secrets: []string{"caller-secret"}}))
 		var ticks []time.Time
-		for n := 1; n <= 2; n++ {
-			c := startEvidence(t.Context(), &EvidenceConfig{
-				Store: store, Provider: "codex", Model: "test", Reasoning: "low", Operation: "group",
-				Sealed: &SealedCaptureConfig{Step: step, Call: n},
-			})
+		for i, token := range []string{"opaque-first", "opaque-second"} {
+			cfg.Evidence.Sealed = &SealedCaptureConfig{Step: step, Call: i + 1}
+			c := startEvidence(t.Context(), cfg.Evidence)
 			w := c.stream("stderr")
-			const line = "screened line\n"
+			// Repeat the same line across a refresh, then again after the
+			// first token has been replaced in the store.
+			const line = "screened opaque-first\n"
 			if _, err := io.WriteString(w, line); err != nil {
 				t.Fatal(err)
 			}
+			writeLoginTestFile(t, filepath.Join(cfg.AuthSource, "auth.json"), `{"access_token":"`+token+`"}`)
+			if err := cfg.CheckOutput([]byte(token)); Classify(err) != CredentialDetected {
+				t.Fatalf("accepted refreshed token: %v", err)
+			}
+			_, _ = io.WriteString(w, line)
+			_, _ = io.WriteString(w, `{"caller-secret":"`+token+`","opaque\u002dfirst":"`+token+`"}`+"\n")
 			ticks = append(ticks, time.Now().Add(5*time.Second))
 			time.Sleep(5*time.Second + time.Millisecond)
 			synctest.Wait()
@@ -341,6 +348,12 @@ func TestSharedSealedCaptureTicksEachCall(t *testing.T) {
 		if err != nil || len(final.Records) != 2 || final.Records[0].Call != 1 || final.Records[1].Call != 2 ||
 			!final.Records[0].Time.Equal(ticks[0]) || !final.Records[1].Time.Equal(ticks[1]) {
 			t.Fatalf("capture records=%+v want flush times=%v error=%v", final.Records, ticks, err)
+		}
+		const want = "screened [REDACTED]\nscreened [REDACTED]\n" + `{"[REDACTED]":"[REDACTED]","[REDACTED]#2":"[REDACTED]"}` + "\n"
+		for _, record := range final.Records {
+			if string(record.Data) != want {
+				t.Fatalf("call %d retained %q, want %q", record.Call, record.Data, want)
+			}
 		}
 	})
 }

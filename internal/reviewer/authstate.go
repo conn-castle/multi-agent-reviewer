@@ -41,6 +41,7 @@ var (
 	errCredentialSymlink    = errors.New("credential path contains an unsafe symlink")
 	errCredentialNotRegular = errors.New("credential file is not a regular file")
 	errCredentialEmpty      = errors.New("credential file is empty")
+	errCredentialIncomplete = errors.New("credential file is incomplete")
 	errCredentialTooLarge   = errors.New("credential file exceeds size limit")
 	errCredentialPath       = errors.New("credential path is invalid")
 	errCredentialSignedOut  = errors.New("credential file has lost its refresh token")
@@ -95,7 +96,7 @@ func openInvocation(provider string, cfg Config) (invocationRuntime, error) {
 	if cfg.Evidence != nil {
 		inv.correlation = cfg.Evidence.correlation()
 	}
-	return inv, nil
+	return inv, cfg.Evidence.trackCredentials(runtime.Root, runtime.Auth)
 }
 
 // checkAuth saves private refreshes and checks the store before retry or exit.
