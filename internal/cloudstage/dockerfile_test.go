@@ -337,25 +337,42 @@ func TestCodexRuntimeDeviceLoginStorage(t *testing.T) {
 }
 
 func runNativeReviewerTest(t *testing.T, imageVariable, optIn, name string) {
+	t.Helper()
 	image := os.Getenv(imageVariable)
 	if image == "" {
 		t.Skip(imageVariable + " must name a built candidate image")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+	buildCtx, cancelBuild := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancelBuild()
 	binary := filepath.Join(t.TempDir(), "native.test")
-	build := exec.CommandContext(ctx, "go", "test", "-c", "-o", binary, "./internal/reviewer")
+	build := exec.CommandContext(buildCtx, "go", "test", "-c", "-o", binary, "./internal/reviewer")
 	build.Dir = filepath.Dir(filepath.Dir(dockerfilePath(t)))
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build native qualification: %v\n%s", err, output)
 	}
-	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--network", "none", "--read-only", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777", "--env", optIn+"=1", "--mount", "type=bind,source="+binary+",target=/opt/mar/native.test,readonly", "--entrypoint", "/opt/mar/native.test", image, "-test.run", "^"+name+"$", "-test.v", "-test.timeout", "60s")
-	if output, err := cmd.CombinedOutput(); err != nil {
+	cancelBuild()
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancelRun()
+	cmd := exec.CommandContext(runCtx, "docker", "run", "--rm", "--network", "none", "--read-only", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777", "--env", optIn+"=1", "--mount", "type=bind,source="+binary+",target=/opt/mar/native.test,readonly", "--entrypoint", "/opt/mar/native.test", image, "-test.run", "^"+name+"$", "-test.v", "-test.timeout", "60s")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("%s failed in the candidate image: %v\n%s", name, err, output)
-	} else {
-		t.Log(strings.TrimSpace(string(output)))
 	}
+	if !passedNamedTest(output, name) {
+		t.Fatalf("%s did not pass in the candidate image:\n%s", name, output)
+	}
+	t.Log(strings.TrimSpace(string(output)))
+}
+
+func passedNamedTest(output []byte, name string) bool {
+	prefix := "--- PASS: " + name + " ("
+	for _, line := range strings.Split(string(output), "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // Reuse the actual setup-token UI fixture in the assembled Claude runtime.
