@@ -48,7 +48,7 @@ func TestCodexLoginPublishesOnlyNewCredentials(t *testing.T) {
 			}
 			// Native review refresh still writes directly into the canonical store.
 			writeLoginTestFile(t, filepath.Join(next, "auth.json"), "refreshed-synthetic")
-			if err := check(true); err != nil {
+			if err := check(t.Context(), true); err != nil {
 				t.Fatal(err)
 			}
 			assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "refreshed-synthetic")
@@ -132,7 +132,7 @@ func TestExistingCodexReaderDoesNotUndoNewLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertLoginTestFile(t, filepath.Join(auth, "auth.json"), "new-synthetic")
-	if err := check(true); err != nil {
+	if err := check(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
 	assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "new-synthetic")
@@ -180,7 +180,7 @@ func TestAntigravityAtomicLoginPublication(t *testing.T) {
 					t.Fatal(err)
 				}
 				assertLoginTestFile(t, filepath.Join(next, rel), "new-synthetic")
-				if err := check(true); err != nil {
+				if err := check(t.Context(), true); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := os.Stat(filepath.Join(shared, "history.json")); !os.IsNotExist(err) {
@@ -240,7 +240,7 @@ func TestAntigravityLoginReplacesAlternateCredentialLayout(t *testing.T) {
 				if newRel == antigravityOAuthTokenName && appData != next {
 					t.Fatal("review still preferred the previous nested credential layout")
 				}
-				if err := check(true); err != nil {
+				if err := check(t.Context(), true); err != nil {
 					t.Fatal(err)
 				}
 			})

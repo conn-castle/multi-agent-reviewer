@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/reviewer"
 )
@@ -143,36 +143,94 @@ func TestMuseDispatchRequiresSubscriptionBeforeNativeLaunch(t *testing.T) {
 }
 
 func TestAntigravityDispatchSavesRefreshOnlyAfterStopProof(t *testing.T) {
-	const seed, refreshed = `{"token":{"refresh_token":"seed"}}`, `{"token":{"refresh_token":"refreshed"}}`
-	for _, stopped := range []bool{true, false} {
-		t.Run(fmt.Sprintf("stopped=%t", stopped), func(t *testing.T) {
+	const (
+		seed       = `{"token":{"refresh_token":"seed"}}`
+		refreshed1 = `{"token":{"refresh_token":"refreshed-1"}}`
+		refreshed2 = `{"token":{"refresh_token":"refreshed-2"}}`
+		taskARN    = "arn:aws:ecs:us-east-1:123456789012:task/test/1"
+	)
+	for _, tc := range []struct {
+		name        string
+		wantErr     bool
+		wantToken   string
+		wantSkipped int
+		wantCancel  string
+	}{
+		{"confirmed", false, refreshed1, 0, ""},
+		{"unconfirmed", true, seed, 1, ""},
+		{"correction_turn_unconfirmed", true, refreshed1, 1, ""},
+		{"stale_reused_invocation", true, seed, 1, fixtureInvocation(2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			logs := logctxtest.Capture(t, "consolidate")
-			r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
-				writeFile(t, envValue(spec.ExtraEnv, "JETSKI_APP_DATA_DIR"), "antigravity-oauth-token", refreshed)
+			var cancelled string
+			r := &correctingRunner{t: t, respond: func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
+				authDir := envValue(spec.ExtraEnv, "JETSKI_APP_DATA_DIR")
+				switch tc.name {
+				case "correction_turn_unconfirmed":
+					if attempt == 1 {
+						writeFile(t, authDir, "antigravity-oauth-token", refreshed1)
+						return invalidSelection, handle
+					}
+					writeFile(t, authDir, "antigravity-oauth-token", refreshed2)
+				case "stale_reused_invocation":
+					if attempt == 1 {
+						return invalidSelection, handle
+					}
+					writeFile(t, authDir, "antigravity-oauth-token", refreshed2)
+				default:
+					writeFile(t, authDir, "antigravity-oauth-token", refreshed1)
+				}
 				return submitConsolidationFixture(t, spec, validSelection), handle
 			}}
 			cfg, req := correctionFixture(t, agentRunnerFunc(func(ctx context.Context, spec reviewer.ProcessSpec) (reviewer.ProcessResult, error) {
-				if !stopped && spec.Args[1] != "start" {
+				cmd := spec.Args[1]
+				if cmd == "cancel" {
+					cancelled = spec.Args[2]
+				}
+				if tc.name == "unconfirmed" && cmd != "start" {
+					return reviewer.ProcessResult{}, errors.New("stop proof unavailable")
+				}
+				if (tc.name == "correction_turn_unconfirmed" || tc.name == "stale_reused_invocation") && len(r.calls[spec.Dir]) >= 2 && cmd != "continue" {
 					return reviewer.ProcessResult{}, errors.New("stop proof unavailable")
 				}
 				result, err := r.Run(ctx, spec)
-				if !stopped && err == nil {
-					var observation dispatchObservation
-					_ = json.Unmarshal(result.Stdout, &observation)
-					observation.Stopped = false
-					result.Stdout, _ = json.Marshal(observation)
+				if err != nil {
+					return result, err
 				}
-				return result, err
+				var obs dispatchObservation
+				_ = json.Unmarshal(result.Stdout, &obs)
+				switch {
+				case tc.name == "unconfirmed" && cmd == "start", tc.name == "correction_turn_unconfirmed" && cmd == "continue":
+					obs.Stopped = false
+				case tc.name == "stale_reused_invocation" && cmd == "continue":
+					// Return the prior invocation's stopped observation while run 2 exists on disk.
+					obs.Invocation, obs.Stopped = fixtureInvocation(1), true
+				default:
+					return result, nil
+				}
+				result.Stdout, _ = json.Marshal(obs)
+				return result, nil
 			}))
 			req.Agent, req.Model, req.Reasoning = reviewer.Antigravity, "claude-opus-5-5-high", "high"
 			shared := writeFile(t, cfg.AuthSource, "antigravity-oauth-token", seed)
+			ctx := logctx.With(t.Context(), logctx.Generation, "2", logctx.TaskARN, taskARN)
 
-			err := NewDispatch(cfg).Run(t.Context(), req)
+			err := NewDispatch(cfg).Run(ctx, req)
 			saved, _ := os.ReadFile(shared)
 			skipped := logctxtest.Records(t, logs.Bytes(), "credential_refresh_save_skipped")
-			want := map[bool]string{true: refreshed, false: seed}[stopped]
-			if (err == nil) != stopped || string(saved) != want || (len(skipped) == 0) != stopped {
-				t.Fatalf("err=%v shared token=%q skipped=%v", err, saved, skipped)
+			if (err != nil) != tc.wantErr || string(saved) != tc.wantToken || len(skipped) != tc.wantSkipped {
+				t.Fatalf("err=%v shared=%q want=%q skipped=%v", err, saved, tc.wantToken, skipped)
+			}
+			if tc.wantSkipped == 1 {
+				got := skipped[0]
+				if got["level"] != "WARN" || got["provider"] != reviewer.Antigravity || got["reason"] != "termination_unconfirmed" ||
+					got["generation"] != "2" || got["task_arn"] != taskARN {
+					t.Fatalf("skipped warning=%v", got)
+				}
+			}
+			if tc.wantCancel != "" && cancelled != tc.wantCancel {
+				t.Fatalf("cancelled=%q want %q", cancelled, tc.wantCancel)
 			}
 		})
 	}

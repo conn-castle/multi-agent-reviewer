@@ -43,7 +43,7 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 	}
 	// Nothing runs before the first turn, so there is nothing left to stop.
 	dispatch := &dispatchConversation{agent: agent, stopped: true}
-	defer func() { returnedErr = reviewer.CombineRunAuthCheck(returnedErr, checkAuth(dispatch.stopped)) }()
+	defer func() { returnedErr = reviewer.CombineRunAuthCheck(returnedErr, checkAuth(ctx, dispatch.stopped)) }()
 	work, err = filepath.EvalSymlinks(work)
 	if err != nil {
 		return err
@@ -197,12 +197,15 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 		}
 		zero(raw.Body)
 		if runErr == nil && reviewer.Classify(err) == reviewer.InvalidOutput {
+			if checkAuth(ctx, dispatch.stopped) != nil {
+				return err
+			}
 			validationErr = err
 			lastErr = err
 			prompt = correctionPrompt(req.Operation, err)
 			continue
 		}
-		if !retryable || reviewer.Classify(readErr) == reviewer.CredentialDetected || !fitsCallLogBudget(turns, prompt) || checkAuth(dispatch.stopped) != nil {
+		if !retryable || reviewer.Classify(readErr) == reviewer.CredentialDetected || !fitsCallLogBudget(turns, prompt) || checkAuth(ctx, dispatch.stopped) != nil {
 			return err
 		}
 		if !waitStartupRetry(ctx) {

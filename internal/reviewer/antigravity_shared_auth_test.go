@@ -119,7 +119,7 @@ func TestConcurrentAntigravityReviewsShareCredentialsButNotSessionState(t *testi
 			requireAuthSuccess(t, err)
 			assertLoginTestFile(t, filepath.Join(auth, written), first)
 			writeLoginTestFile(t, filepath.Join(auth, written), "next")
-			requireAuthSuccess(t, check(true))
+			requireAuthSuccess(t, check(t.Context(), true))
 			assertLoginTestFile(t, filepath.Join(durable, written), "next")
 			var names []string
 			_ = filepath.WalkDir(durable, func(path string, d os.DirEntry, err error) error {
