@@ -100,12 +100,20 @@ func openInvocation(provider string, cfg Config) (invocationRuntime, error) {
 
 // checkAuth saves private refreshes and checks the store before retry or exit.
 func (inv invocationRuntime) checkAuth() error {
+	return inv.checkAuthWith(context.Background(), true)
+}
+
+// checkAuthWith checks shared credential storage and, when savePrivate is true,
+// persists private credential refreshes. When savePrivate is false, private
+// copies are left unsaved and skipped saves are logged.
+func (inv invocationRuntime) checkAuthWith(ctx context.Context, savePrivate bool) error {
 	if inv.environmentAuth {
 		return nil
 	}
 	if inv.durable == "" || inv.Auth == "" {
 		return classified(inv.provider, "auth-source", LaunchFailed, "MAR could not find the storage for this provider's sign-in; check the task's storage mount in AWS")
 	}
+	skippedSave := false
 	for i := range inv.credentials {
 		given := &inv.credentials[i]
 		if writesThroughLink(inv.provider) {
@@ -117,9 +125,20 @@ func (inv invocationRuntime) checkAuth() error {
 			}
 			continue
 		}
+		if !savePrivate {
+			skippedSave = true
+			continue
+		}
 		if err := inv.saveRefreshedCredential(given); err != nil {
 			return err
 		}
+	}
+	if skippedSave {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		slog.WarnContext(ctx, "credential_refresh_save_skipped",
+			append([]any{"provider", inv.provider, "reason", "termination_unconfirmed"}, inv.correlation...)...)
 	}
 	digest, err := CredentialDigest(inv.provider, inv.durable)
 	if err != nil {

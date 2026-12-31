@@ -142,7 +142,7 @@ func TestNativeCredentialRefresh(t *testing.T) {
 			refresh := func(value string, want Classification, stored string) {
 				t.Helper()
 				requireAuthSuccess(t, atomicReplaceFile(token, []byte(value), 0600, nil))
-				if err := check(); Classify(err) != want {
+				if err := check(t.Context(), true); Classify(err) != want {
 					t.Fatalf("got %v, want %s", err, want)
 				}
 				assertLoginTestFile(t, shared, stored)
@@ -167,7 +167,7 @@ func TestNativeCredentialRefresh(t *testing.T) {
 			refresh("previous account", Success, "new account")
 			requireAuthSuccess(t, DisconnectCredentials(t.Context(), provider, root))
 			writeLoginTestFile(t, token, "disconnected")
-			if err := check(); Classify(err) != AuthenticationRequired || HasRequiredCredentials(provider, pinned) {
+			if err := check(t.Context(), true); Classify(err) != AuthenticationRequired || HasRequiredCredentials(provider, pinned) {
 				t.Fatalf("refresh after disconnect: %v", err)
 			}
 		})
@@ -189,17 +189,17 @@ func TestSignedOutCopyCannotReplaceSharedCredential(t *testing.T) {
 			durable, rel := t.TempDir(), CredentialRelPaths(tc.provider)[0]
 			shared, renewed := filepath.Join(durable, rel), fmt.Sprintf(tc.format, "new")
 			writeLoginTestFile(t, shared, fmt.Sprintf(tc.format, "old"))
-			start := func(leave string) func() error {
+			start := func(leave string) func(context.Context, bool) error {
 				_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(tc.provider)
 				requireAuthSuccess(t, err)
 				requireAuthSuccess(t, atomicReplaceFile(filepath.Join(auth, rel), []byte(leave), 0600, nil))
 				return check
 			}
 			accepted, rejected := start(renewed), start(tc.left)
-			if err := rejected(); Classify(err) != LaunchFailed || !errors.Is(err, errCredentialSignedOut) {
+			if err := rejected(t.Context(), true); Classify(err) != LaunchFailed || !errors.Is(err, errCredentialSignedOut) {
 				t.Fatalf("signed-out copy: %v", err)
 			}
-			requireAuthSuccess(t, accepted())
+			requireAuthSuccess(t, accepted(t.Context(), true))
 			assertLoginTestFile(t, shared, renewed)
 		})
 	}
@@ -214,7 +214,7 @@ func TestAntigravityEmptyProfileAndRedirects(t *testing.T) {
 	requireAuthSuccess(t, err)
 	verify := func(want Classification) {
 		t.Helper()
-		if err := check(); Classify(err) != want {
+		if err := check(t.Context(), true); Classify(err) != want {
 			t.Fatalf("got %v, want %s", err, want)
 		}
 		assertLoginTestFile(t, shared, "seed")

@@ -78,8 +78,9 @@ private copies. MAR saves changes under the store lock only if the shared file
 still matches the original copy. If another refresh or sign-in already changed
 that file, MAR keeps it and logs `credential_refresh_superseded`. A copy that
 lost its refresh token fails the task and is not saved. A disconnect
-cannot be undone by a late save. Normalize and Consolidate can save even when
-MAR could not confirm that the native process stopped.
+cannot be undone by a late save. Normalize and Consolidate save a refreshed copy
+only after confirmed native termination; when termination is unconfirmed, MAR
+skips saving the private copy and logs `credential_refresh_save_skipped`.
 Missing, invalid, or redirected credentials and replaced Codex or Muse links
 fail the task. The pinned native login tests check for writes through links.
 Shared storage is not a guarantee against native refresh races.

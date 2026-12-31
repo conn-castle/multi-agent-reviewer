@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -22,8 +23,10 @@ type projectedRuntime struct {
 
 // IsolatedInvocationRuntime allocates a distinct runtime even when a shared
 // adapter executes concurrent calls. The caller retains it across continuation.
-// After execution, checkAuth saves refreshed credentials and checks storage.
-func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work string, checkAuth func() error, err error) {
+// After execution, checkAuth checks storage and, when terminationConfirmed is
+// true, saves refreshed private credentials; otherwise it skips saving private
+// copies and logs the skip.
+func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work string, checkAuth func(ctx context.Context, terminationConfirmed bool) error, err error) {
 	root, err := c.resolvedRuntime(provider)
 	if err != nil {
 		return "", "", "", nil, err
@@ -61,7 +64,7 @@ func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work str
 		}
 		inv.Auth = destination
 	}
-	return inv.Home, inv.Auth, inv.Work, inv.checkAuth, nil
+	return inv.Home, inv.Auth, inv.Work, inv.checkAuthWith, nil
 }
 
 // LoginRuntime prepares a private login candidate. Only successful login
