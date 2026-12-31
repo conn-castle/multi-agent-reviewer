@@ -577,7 +577,7 @@ func TestOperationalOutcomes(t *testing.T) {
 			}
 			c := h.checks[0]
 			title := map[string]string{"timed_out": "Review incomplete — timed out", "cancelled": "Review incomplete — stopped"}[tc.want]
-			if c.Conclusion != tc.want || !strings.Contains(c.Output.Title, title) || !strings.Contains(c.Output.Summary+c.Output.Title, tc.detail) {
+			if c.Conclusion != tc.want || (title != "" && c.Output.Title != title) || !strings.Contains(c.Output.Summary+c.Output.Title, tc.detail) {
 				t.Fatalf("check = %+v", c)
 			}
 			logbudgettest.Check(t, logbudget.Report, logs.Bytes())

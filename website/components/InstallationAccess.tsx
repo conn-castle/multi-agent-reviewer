@@ -85,7 +85,9 @@ export default function InstallationAccess({
             target="_blank"
             rel="noopener noreferrer"
           >
-            Open AWS dashboard <span aria-hidden="true">↗</span>
+            <span>
+              Open AWS dashboard <span aria-hidden="true">↗</span>
+            </span>
             <span className="sr-only"> (opens in a new tab)</span>
           </a>
         )}
@@ -142,8 +144,10 @@ export default function InstallationAccess({
               target="_blank"
               rel="noopener noreferrer"
             >
-              Open dashboard link in AWS Outputs{" "}
-              <span aria-hidden="true">↗</span>
+              <span>
+                Open dashboard link in AWS Outputs{" "}
+                <span aria-hidden="true">↗</span>
+              </span>
               <span className="sr-only"> (opens in a new tab)</span>
             </a>
           )}

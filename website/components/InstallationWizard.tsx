@@ -320,7 +320,9 @@ export default function InstallationWizard({
                   "Preparing installation…"
                 ) : (
                   <>
-                    Open AWS <span aria-hidden="true">↗</span>
+                    <span>
+                      Open AWS <span aria-hidden="true">↗</span>
+                    </span>
                     <span className="sr-only"> (opens in a new tab)</span>
                   </>
                 )}
@@ -707,7 +709,9 @@ function LaunchedJourney({
       target="_blank"
       rel="noopener noreferrer"
     >
-      Open the setup stack in AWS <span aria-hidden="true">↗</span>
+      <span>
+        Open the setup stack in AWS <span aria-hidden="true">↗</span>
+      </span>
       <span className="sr-only"> (opens in a new tab)</span>
     </a>
   );
@@ -887,7 +891,9 @@ function LaunchedJourney({
                     onReopen?.();
                   }}
                 >
-                  Open AWS <span aria-hidden="true">↗</span>
+                  <span>
+                    Open AWS <span aria-hidden="true">↗</span>
+                  </span>
                   <span className="sr-only"> (opens in a new tab)</span>
                 </button>
               </div>
@@ -985,8 +991,10 @@ function LaunchedJourney({
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                Open the MultiAgentReviewer stack in AWS{" "}
-                <span aria-hidden="true">↗</span>
+                <span>
+                  Open the MultiAgentReviewer stack in AWS{" "}
+                  <span aria-hidden="true">↗</span>
+                </span>
                 <span className="sr-only"> (opens in a new tab)</span>
               </a>
             ) : (
