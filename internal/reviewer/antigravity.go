@@ -172,9 +172,11 @@ func projectAntigravityHome(runtime projectedRuntime, cred *syscall.Credential) 
 	return filepath.Join(runtime.Auth, antigravityProfileRel(runtime.Auth)), nil
 }
 
-// antigravityProfileRel preserves the native profile when its directory exists.
+// antigravityProfileRel selects the nested profile whenever an antigravity-cli
+// entry is present (including unsafe symlinks or non-directories so callers
+// reject them rather than falling back to the flat token).
 func antigravityProfileRel(auth string) string {
-	if isDir(filepath.Join(auth, "antigravity-cli")) {
+	if _, err := os.Lstat(filepath.Join(auth, "antigravity-cli")); err == nil || !os.IsNotExist(err) {
 		return "antigravity-cli"
 	}
 	return ""
