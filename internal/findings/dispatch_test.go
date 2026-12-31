@@ -336,23 +336,36 @@ func TestDispatchCloseWaitsForCompletedWorkerDrain(t *testing.T) {
 	}
 }
 
-func TestNormalizationDiscardsStateWhenAnswerContainsCredentials(t *testing.T) {
+// Antigravity refreshes a private copy that MAR saves only after the run.
+func TestNormalizationDiscardsStateWhenAnswerContainsRefreshedToken(t *testing.T) {
+	const secret = "opaque-refreshed-value"
 	var state string
-	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
-		state = envValue(spec.ExtraEnv, "MAR_FINDINGS_STATE")
-		if err := os.WriteFile(state, []byte("synthetic-private-token"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		return "synthetic-private-token", handle
-	}}
-	cfg, req := correctionFixture(t, r)
+	cfg, req, r := startupFixture(t, reviewer.Antigravity, startupFailure{})
+	r.respond = func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		state = writeFile(t, spec.Dir, "findings.json", secret)
+		writeFile(t, envValue(spec.ExtraEnv, "JETSKI_APP_DATA_DIR"), "antigravity-oauth-token", `{"token":"`+secret+`"}`)
+		return secret, handle
+	}
 	req.Operation = OpNormalize
-	cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(req.OutputPath), "evidence"), Secrets: []string{"synthetic-private-token"}}
-	if err := NewDispatch(cfg).Run(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
+	dir := filepath.Join(filepath.Dir(req.OutputPath), "evidence")
+	if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: dir, Provider: req.Agent}); err != nil {
+		t.Fatal(err)
+	}
+	// An accepted answer would otherwise be corrected until the call log fills.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := NewDispatch(cfg).Run(ctx, req); reviewer.Classify(err) != reviewer.CredentialDetected {
 		t.Fatalf("unexpected result: %v", err)
 	}
 	if _, err := os.Lstat(state); !os.IsNotExist(err) {
 		t.Fatal("unsafe Normalize state retained")
+	}
+	answers, _ := filepath.Glob(filepath.Join(dir, "*-dispatch-result.md"))
+	if len(answers) != 1 {
+		t.Fatalf("answer evidence=%v", answers)
+	}
+	if body, err := os.ReadFile(answers[0]); err != nil || string(body) != "[REDACTED]" {
+		t.Fatalf("answer evidence=%q err=%v", body, err)
 	}
 }
 

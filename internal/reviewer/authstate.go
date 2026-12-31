@@ -95,7 +95,7 @@ func openInvocation(provider string, cfg Config) (invocationRuntime, error) {
 	if cfg.Evidence != nil {
 		inv.correlation = cfg.Evidence.correlation()
 	}
-	return inv, nil
+	return inv, cfg.trackCredentials(runtime)
 }
 
 // checkAuth saves private refreshes and checks the store before retry or exit.

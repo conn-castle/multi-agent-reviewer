@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
@@ -47,6 +48,57 @@ func TestSnapshotReaderRedactsAcrossArtifactReadBoundaries(t *testing.T) {
 				t.Fatal("redaction or surrounding diagnostic missing")
 			}
 		})
+	}
+}
+
+// Calls in one step share refreshed tokens, including one already replaced in
+// the store. A repeated record in an open stream is screened again.
+func TestRefreshedTokensStayWithheldInLaterStepCalls(t *testing.T) {
+	cfg := Config{AuthSource: t.TempDir()}
+	step := &StepCapture{Identity: testCaptureIdentity(), Path: "normalize/codex/normattempt00001/result.json.gz"}
+	requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: t.TempDir(), Provider: Codex, Operation: "extract"}))
+	body := []byte("useful")
+	for call, token := range []string{"opaque-first", "opaque-second"} {
+		evidence := *cfg.Evidence
+		evidence.Sealed = &SealedCaptureConfig{Step: step, Call: call + 1}
+		sequence := (Config{Evidence: &evidence}).NewProcessSequence(t.Context())
+		body = append(body, " "+token...)
+		record := append(bytes.Clone(body), '\n')
+		live := sequence.capture.stream("stdout")
+		_, _ = live.Write(record)
+		writeLoginTestFile(t, filepath.Join(cfg.AuthSource, "auth.json"), `{"access_token":"`+token+`"}`)
+		sequence.Snapshot("artifact", record)
+		_, _ = live.Write(record)
+		requireAuthSuccess(t, sequence.Finish(nil))
+	}
+	final, _, err := agentoutput.DecodeSealedPart(step.Finish(nil).FinalPart)
+	requireAuthSuccess(t, err)
+	var text strings.Builder
+	for _, record := range final.Records {
+		text.Write(record.Data)
+	}
+	want := strings.Repeat("useful [REDACTED]\n", 3) + strings.Repeat("useful [REDACTED] [REDACTED]\n", 3)
+	if text.String() != want {
+		t.Fatalf("retained %q, want %q", text.String(), want)
+	}
+}
+
+func TestUnreadableRefreshedCredentialWithholdsOutputAndArtifacts(t *testing.T) {
+	cfg, dir := Config{AuthSource: t.TempDir(), Runtime: t.TempDir()}, t.TempDir()
+	seedTestCredentials(t, Claude, cfg.AuthSource)
+	requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: dir, Provider: Claude}))
+	inv, err := openInvocation(Claude, cfg)
+	requireAuthSuccess(t, err)
+	requireAuthSuccess(t, os.Remove(filepath.Join(inv.Auth, claudeCredentialsRel)))
+	requireAuthSuccess(t, os.Symlink("/etc/passwd", filepath.Join(inv.Auth, claudeCredentialsRel)))
+	if err := cfg.CheckOutput([]byte("review")); Classify(err) != LaunchFailed {
+		t.Fatalf("output published without its refreshed token: %v", err)
+	}
+	sequence := cfg.NewProcessSequence(t.Context())
+	sequence.Snapshot("artifact", []byte("artifact\n"))
+	requireAuthSuccess(t, sequence.Finish(nil))
+	if index := readEvidenceIndex(t, dir); index.Complete || len(index.Chunks) != 0 {
+		t.Fatalf("artifact retained without its refreshed token: %+v", index)
 	}
 }
 

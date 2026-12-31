@@ -951,6 +951,34 @@ func TestAdaptersRetainOnlyFinalReviewAndCaptureChatterAsEvidence(t *testing.T) 
 	}
 }
 
+// An opaque token that the provider's CLI refreshes during a review is withheld
+// from its output and from evidence written after the process exits.
+func TestAdaptersWithholdTokenRefreshedDuringReview(t *testing.T) {
+	bin := buildFakeCLI(t)
+	for _, provider := range reviewsettings.Providers {
+		t.Run(provider, func(t *testing.T) {
+			req, root := testRequest(t)
+			auth, dir := filepath.Join(root, "auth"), filepath.Join(root, "evidence")
+			requireAuthSuccess(t, os.Mkdir(auth, 0o700))
+			seedTestCredentials(t, provider, auth)
+			cfg := Config{Binary: bin, AuthSource: auth, Runtime: filepath.Join(root, "runtime"),
+				Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "refresh"}}}}
+			requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: dir, Prefix: "output", Provider: provider}))
+			if err := testAdapter(t, provider, cfg).Review(t.Context(), req); Classify(err) != CredentialDetected {
+				t.Fatalf("refreshed token accepted in review: %v", err)
+			}
+			if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
+				t.Fatal("review with refreshed token retained")
+			}
+			index := readEvidenceIndex(t, dir)
+			text := evidenceText(t, dir, index)
+			if !index.Complete || strings.Contains(text, "synthetic-private-token") || !strings.Contains(text, "Earlier assistant chatter [REDACTED]") {
+				t.Fatalf("complete=%t evidence=%s", index.Complete, text)
+			}
+		})
+	}
+}
+
 func TestAdaptersRejectProgressWithoutFinalResponse(t *testing.T) {
 	bin := buildFakeCLI(t)
 	for _, provider := range []string{Codex, Grok} {

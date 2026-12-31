@@ -46,6 +46,12 @@ func main() {
 		writeChatter()
 		writeBody("## Final review\n\nPreserve `\\n` and café.\n")
 		return
+	case "refresh":
+		// Store an opaque refreshed token, then repeat it on every surface.
+		refreshCredential("synthetic-private-token")
+		writeChatter()
+		writeBody("Final review quotes synthetic-private-token")
+		return
 	case "codex-progress-only":
 		writeChatter()
 		return
@@ -135,6 +141,16 @@ func writeChatter() {
 		}
 	}
 	fmt.Fprintln(os.Stderr, "diagnostic synthetic-private-token")
+}
+
+func refreshCredential(token string) {
+	for home, name := range map[string]string{"CODEX_HOME": "auth.json", "CLAUDE_CONFIG_DIR": ".credentials.json", "GROK_AUTH_PATH": "", "XDG_CONFIG_HOME": "muse/auth.json", "JETSKI_APP_DATA_DIR": "antigravity-oauth-token"} {
+		if root := os.Getenv(home); root != "" {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(`{"access_token":"`+token+`"}`), 0o600); err != nil {
+				panic(err)
+			}
+		}
+	}
 }
 
 func writeSuccess() {

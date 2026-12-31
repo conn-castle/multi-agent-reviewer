@@ -76,10 +76,14 @@ func (s *ProcessSequence) Snapshot(name string, body []byte) {
 }
 
 // SnapshotReader keeps one redaction stream for the entire artifact, including
-// credentials or PEM markers split across reader boundaries.
+// credentials or PEM markers split across reader boundaries. It withholds the
+// artifact when refreshed credentials cannot be read.
 func (s *ProcessSequence) SnapshotReader(name string, source io.Reader) error {
 	if s.capture == nil {
 		return nil
+	}
+	if err := s.capture.refreshCredentials(); err != nil {
+		return err
 	}
 	s.capture.mu.Lock()
 	writer := s.capture.stream(name)
