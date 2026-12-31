@@ -6,7 +6,6 @@
 - [Documentation guide](docs/README.md)
 - [Installation and updates](docs/installation.md)
 - [Browser updates](docs/browser-upgrades.md)
-- [Move to ZIP Lambda functions](docs/zip-lambda-migration.md)
 - [Architecture](docs/architecture.md)
 - [Development and releases](docs/development.md)
 - [Diagnostics](docs/review-evidence.md)
@@ -34,7 +33,7 @@
 | [cmd/review-status](cmd/review-status/)                     | Review status, Check reporting, and admission handlers                                           |
 | [cmd/review-recorder](cmd/review-recorder/)                 | Event-driven ECS stop-report and execution-end recorder                                          |
 | [cmd/package-lambdas](cmd/package-lambdas/)                 | Deterministic ZIP packages of the four Lambda programs                                           |
-| [cmd/browser-install](cmd/browser-install/)                 | Customer-AWS installation, update and ZIP migration worker                                       |
+| [cmd/browser-install](cmd/browser-install/)                 | Customer-AWS installation and update worker                                                      |
 | [cmd/package-browser-release](cmd/package-browser-release/) | Browser release artifact and manifest packager                                                   |
 | [internal/management](internal/management/)                 | GitHub sign-in, account connections, reviewer settings, access management                        |
 | [internal/githubonboarding](internal/githubonboarding/)     | Browser setup, GitHub App connection, installer workflow and GitHub readiness                    |

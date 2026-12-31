@@ -100,7 +100,11 @@ func openInvocation(provider string, cfg Config) (invocationRuntime, error) {
 }
 
 // checkAuth saves private refreshes and checks the store before retry or exit.
-func (inv invocationRuntime) checkAuth() error {
+func (inv invocationRuntime) checkAuth() error { return inv.checkAuthWith(context.Background(), true) }
+
+// checkAuthWith leaves private copies unsaved without proof that the native
+// process stopped, because that process may still be writing them.
+func (inv invocationRuntime) checkAuthWith(ctx context.Context, stopped bool) error {
 	if inv.environmentAuth {
 		return nil
 	}
@@ -117,6 +121,14 @@ func (inv invocationRuntime) checkAuth() error {
 				return classified(inv.provider, "auth-source", LaunchFailed, signInUpdateFailure)
 			}
 			continue
+		}
+		if !stopped {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			slog.WarnContext(ctx, "credential_refresh_save_skipped",
+				append([]any{"provider", inv.provider, "reason", "termination_unconfirmed"}, inv.correlation...)...)
+			break
 		}
 		if err := inv.saveRefreshedCredential(given); err != nil {
 			return err

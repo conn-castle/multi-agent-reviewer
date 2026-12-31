@@ -136,24 +136,35 @@ func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []b
 	observation, err := d.command(launchCtx, args...)
 	d.sequence.Snapshot("dispatch-prompt", prompt)
 	defer cancel()
-	if observation.Handle == "" || !sessionUUID.MatchString(observation.Invocation) {
+	identityInvalid := func(obs dispatchObservation) bool {
+		return (oldHandle != "" && oldHandle != obs.Handle) || oldInvocation == obs.Invocation
+	}
+	if observation.Handle == "" || !sessionUUID.MatchString(observation.Invocation) || identityInvalid(observation) {
 		if err == nil {
-			err = classified(reviewer.NativeFailed, "dispatch", "Agent Layer omitted its conversation or invocation identifier")
+			if observation.Handle != "" && sessionUUID.MatchString(observation.Invocation) && identityInvalid(observation) {
+				err = classified(reviewer.InvalidOutput, "dispatch", "Agent Layer continuation changed conversation or reused invocation")
+			} else {
+				err = classified(reviewer.NativeFailed, "dispatch", "Agent Layer omitted its conversation or invocation identifier")
+			}
 		}
 		// Recover only from this isolated project's newly created invocation.
 		// The launch error remains fatal; recovery is for cleanup and evidence.
 		recoveryCtx, stopRecovery := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		recovered, recoverErr := d.recoverLaunch(recoveryCtx, priorRuns)
 		stopRecovery()
+		observation = dispatchObservation{}
 		if recoverErr == nil {
 			observation = recovered
 		}
 		err = reviewer.WithSecondary(err, recoverErr)
 	}
 	if observation.Handle != "" && sessionUUID.MatchString(observation.Invocation) {
-		d.handle, d.invocation, d.stopped = observation.Handle, observation.Invocation, observation.Stopped
-		if (oldHandle != "" && oldHandle != d.handle) || oldInvocation == d.invocation {
-			return observation, classified(reviewer.InvalidOutput, "dispatch", "Agent Layer continuation changed conversation or reused invocation")
+		if identityInvalid(observation) {
+			if err == nil {
+				err = classified(reviewer.InvalidOutput, "dispatch", "Agent Layer continuation changed conversation or reused invocation")
+			}
+		} else {
+			d.handle, d.invocation, d.stopped = observation.Handle, observation.Invocation, observation.Stopped
 		}
 	} else if err == nil {
 		err = classified(reviewer.InvalidOutput, "dispatch", "Agent Layer omitted its conversation or invocation identifier")
