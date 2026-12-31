@@ -247,21 +247,36 @@
 }
 .docs-article .docs-pager-link {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 14px 16px;
+  align-items: center;
+  gap: 12px;
+  padding: 16px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: #fffefa;
-  color: var(--ink);
+  line-height: 1.35;
   text-decoration: none;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
 }
-.docs-article .docs-pager-link:hover {
+.docs-article .docs-pager-link:hover,
+.docs-article .docs-pager-link:focus-visible {
   border-color: var(--coral);
   background: var(--soft);
+  text-decoration: none;
+}
+.docs-article .docs-pager-link:focus-visible {
+  outline-offset: 2px;
 }
 .docs-pager-next {
+  grid-column: 2;
+  justify-content: flex-end;
   text-align: right;
+}
+.docs-pager-label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
 }
 .docs-pager-direction {
   font-size: 13px;
@@ -270,7 +285,17 @@
 .docs-pager-link strong {
   font-size: 16px;
   font-weight: 600;
-  color: var(--coral);
+}
+.docs-pager-arrow {
+  font-size: 20px;
+  line-height: 1;
+  transition: transform 0.15s ease;
+}
+.docs-pager-link:hover .docs-pager-arrow {
+  transform: translateX(-3px);
+}
+.docs-pager-next:hover .docs-pager-arrow {
+  transform: translateX(3px);
 }
 @media (max-width: 1180px) {
   .docs-layout.has-toc {
@@ -353,9 +378,12 @@
     font-weight: 650;
   }
   .docs-pager {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
   }
   .docs-pager-next {
+    grid-column: auto;
+    justify-content: space-between;
     text-align: left;
   }
 }
