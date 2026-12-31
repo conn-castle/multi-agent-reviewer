@@ -113,7 +113,7 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 		}
 		retryRuntime, appData, err := projectAntigravityRetryHome(inv, r.Credential)
 		if err == nil {
-			err = r.trackCredentials(retryRuntime)
+			err = r.Evidence.trackCredentials(retryRuntime.Root, retryRuntime.Auth)
 		}
 		if err != nil {
 			return inv.finish(err)

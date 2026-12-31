@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,8 +27,7 @@ import (
 
 // EvidenceConfig selects local capture or sealed storage for the trusted host.
 // Prefix identifies one invocation. Credential values are screened from capture
-// and omitted from metadata. Secrets holds only values supplied by the caller;
-// ConfigureEvidence adds the provider's stored tokens to credentials.
+// and omitted from metadata.
 type EvidenceConfig struct {
 	Store                                 artifacts.Store
 	Bucket, Prefix, Directory             string
@@ -378,9 +378,7 @@ func (s *evidenceStream) flush() {
 	zero(safe)
 }
 
-// rescreen applies secrets registered since the uncommitted records were
-// screened, and returns the current set. It also drops lastSafe, which would
-// otherwise let a repeated record skip the new secrets.
+// A new secret invalidates both buffered records and the repeated-record cache.
 func (s *evidenceStream) rescreen() []string {
 	secrets := s.c.cfg.secrets()
 	if len(secrets) == s.screened {
@@ -389,7 +387,7 @@ func (s *evidenceStream) rescreen() []string {
 	zero(s.lastSafe)
 	s.screened, s.lastSafe = len(secrets), nil
 	safe, changed := redactRecords(s.safe, secrets)
-	if s.c.sealed != nil {
+	if s.c.sealed != nil && len(safe) != len(s.safe) {
 		s.c.sealed.trackPending(len(safe) - len(s.safe))
 	}
 	zero(s.safe)
@@ -502,7 +500,7 @@ func redactEvidence(raw []byte, secrets []string) ([]byte, bool) {
 func redactRecords(body []byte, secrets []string) ([]byte, bool) {
 	var safe []byte
 	changed := false
-	for _, line := range bytes.SplitAfter(body, []byte("\n")) {
+	for line := range bytes.Lines(body) {
 		redacted, recordChanged := redactEvidence(line, secrets)
 		safe = append(safe, redacted...)
 		changed = changed || recordChanged
@@ -547,13 +545,12 @@ func DecodeEvidenceIndex(body []byte) (EvidenceIndex, error) {
 	return index, nil
 }
 
-// CheckOutput prevents known invocation credentials, including tokens refreshed
-// during the run, from reaching source findings/publication even if their format
-// is not in the generic detectors. It fails if those tokens cannot be read.
+// CheckOutput prevents known invocation credentials from reaching source
+// findings/publication even if their format is not in the generic detectors.
 func (c Config) CheckOutput(body []byte) error {
 	var secrets []string
 	if c.Evidence != nil {
-		if err := c.Evidence.credentials.refresh(); err != nil {
+		if err := c.Evidence.refreshCredentials(); err != nil {
 			return err
 		}
 		secrets = c.Evidence.secrets()
@@ -628,7 +625,11 @@ func redactJSONValue(value *any, secrets []string) bool {
 			changed = true
 		}
 	case map[string]any:
+		renames := make(map[string]string)
 		for k, item := range v {
+			if safe, masked := redactEvidenceText([]byte(k), secrets); masked {
+				renames[k] = string(safe)
+			}
 			normalized := strings.ToLower(strings.ReplaceAll(k, "_", ""))
 			if normalized == "accesstoken" || normalized == "refreshtoken" || normalized == "idtoken" || normalized == "clientsecret" {
 				if value, ok := item.(string); ok && (value == "" || value == "[REDACTED]") {
@@ -645,8 +646,19 @@ func redactJSONValue(value *any, secrets []string) bool {
 				changed = true
 			}
 		}
-		// Values are screened first because a field's name can mark it sensitive.
-		changed = redactJSONKeys(v, secrets) || changed
+		// Keep the original keys until their values have been screened. Resolve
+		// collisions deterministically, trying each suffix only once per object.
+		number := 1
+		for _, key := range slices.Sorted(maps.Keys(renames)) {
+			name := renames[key]
+			for _, taken := v[name]; taken; _, taken = v[name] {
+				number++
+				name = fmt.Sprintf("%s#%d", renames[key], number)
+			}
+			v[name] = v[key]
+			delete(v, key)
+			changed = true
+		}
 	case []any:
 		for i := range v {
 			if redactJSONValue(&v[i], secrets) {
@@ -655,31 +667,6 @@ func redactJSONValue(value *any, secrets []string) bool {
 		}
 	}
 	return changed
-}
-
-// redactJSONKeys renames keys that contain a credential. It screens decoded keys
-// because escapes can hide a credential in the raw text. Names that collide get
-// a number, so every entry is kept; each number is tried once per object.
-func redactJSONKeys(object map[string]any, secrets []string) bool {
-	var unsafe []string
-	for key := range object {
-		if _, changed := redactEvidenceText([]byte(key), secrets); changed {
-			unsafe = append(unsafe, key)
-		}
-	}
-	slices.Sort(unsafe)
-	number := 1
-	for _, key := range unsafe {
-		safe, _ := redactEvidenceText([]byte(key), secrets)
-		name := string(safe)
-		for _, taken := object[name]; taken; _, taken = object[name] {
-			number++
-			name = fmt.Sprintf("%s#%d", safe, number)
-		}
-		object[name] = object[key]
-		delete(object, key)
-	}
-	return len(unsafe) > 0
 }
 
 func redactEvidenceText(raw []byte, secrets []string) ([]byte, bool) {
@@ -709,131 +696,117 @@ func redactEvidenceText(raw []byte, secrets []string) ([]byte, bool) {
 
 // ConfigureEvidence reads only this provider's existing credential files and
 // registers known token fields in memory. It never serializes the registry.
-// The registry is read again after each native process and before output checks.
 func (cfg *Config) ConfigureEvidence(e EvidenceConfig) error {
 	if e.Store != nil && e.Sealed == nil {
 		return errors.New("remote evidence storage requires sealed capture")
 	}
-	durable := cfg.AuthSource
-	if durable == "" {
-		durable = os.Getenv("REVIEWER_AUTH_SOURCE")
+	root := cfg.AuthSource
+	if root == "" {
+		root = os.Getenv("REVIEWER_AUTH_SOURCE")
 	}
-	e.credentials = &credentialRegistry{provider: e.Provider, durable: durable}
-	e.credentials.register(append([]string{cfg.ClaudeOAuthToken}, e.Secrets...))
-	if err := e.credentials.refresh(); err != nil {
+	e.credentials = &credentialRegistry{durable: root, values: slices.Clone(e.Secrets)}
+	if cfg.ClaudeOAuthToken != "" {
+		e.credentials.values = append(e.credentials.values, cfg.ClaudeOAuthToken)
+	}
+	if err := e.trackCredentials(root, root); err != nil {
 		return err
 	}
 	cfg.Evidence = &e
 	return nil
 }
 
-// secrets returns every value to withhold. Evidence assembled without
-// ConfigureEvidence has no registry and withholds only the caller's values.
-func (c *EvidenceConfig) secrets() []string {
-	if c.credentials == nil {
-		return c.Secrets
-	}
-	return c.credentials.snapshot()
-}
-
-// credentialRegistry holds the exact values to withhold and the places a
-// provider can store a refreshed token. Copies of a configured EvidenceConfig
-// share it, so a refreshed token also protects the active capture and later calls.
+// Config copies and active captures share append-only slices. A reader can
+// keep its snapshot without holding the lock during file I/O or redaction.
 type credentialRegistry struct {
-	provider, durable string
-	mu                sync.Mutex
-	private           []projectedRuntime
-	values            []string // Append-only, so a snapshot stays valid.
+	mu      sync.Mutex
+	durable string
+	files   []credentialFile
+	values  []string
 }
 
-// trackCredentials adds an invocation's private credential copy and registers
-// the values it was given, which can be newer than the last ones read.
-func (c Config) trackCredentials(runtime projectedRuntime) error {
-	if c.Evidence == nil || c.Evidence.credentials == nil {
+type credentialFile struct {
+	root, rel string
+	link      string // Expected target for a private write-through link.
+}
+
+func (e *EvidenceConfig) secrets() []string {
+	r := e.credentials
+	if r == nil {
+		return e.Secrets
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.values
+}
+
+// Only trust paths confined to the original root, even when a provider
+// moves or replaces a credential inside its private directory.
+func (e *EvidenceConfig) trackCredentials(root, auth string) error {
+	if e == nil || e.credentials == nil || root == "" {
 		return nil
 	}
-	r := c.Evidence.credentials
+	dir, err := filepath.Rel(root, auth)
+	if err != nil {
+		return err
+	}
+	r := e.credentials
 	r.mu.Lock()
-	r.private = append(r.private, runtime)
+	for _, rel := range CredentialRelPaths(e.Provider) {
+		file := credentialFile{root: root, rel: filepath.Join(dir, rel)}
+		if root != r.durable && writesThroughLink(e.Provider) {
+			file.link = filepath.Join(r.durable, rel)
+		}
+		r.files = append(r.files, file)
+	}
 	r.mu.Unlock()
-	return r.refresh()
+	return e.refreshCredentials()
 }
 
-// refresh registers the tokens now in the durable store and in every private
-// copy. It reads files without its lock, so other captures can keep streaming.
-func (r *credentialRegistry) refresh() error {
+// Keep earlier tokens even after a later turn replaces them.
+func (e *EvidenceConfig) refreshCredentials() error {
+	r := e.credentials
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
-	private := r.private
+	files := r.files
 	r.mu.Unlock()
+
 	var found []string
 	var failures []error
-	read := func(root, path string) {
-		values, err := readCredentialValues(r.provider, root, path)
-		found, failures = append(found, values...), append(failures, err)
-	}
-	for _, rel := range CredentialRelPaths(r.provider) {
-		shared := filepath.Join(r.durable, rel)
-		if r.durable != "" {
-			read(r.durable, shared)
+	for _, file := range files {
+		body, err := readConfinedCredential(file.root, file.rel)
+		if errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) || os.IsNotExist(err) {
+			continue
 		}
-		for _, runtime := range private {
-			path := filepath.Join(runtime.Auth, rel)
-			// MAR's own link leads to the shared file read above.
-			if target, err := os.Readlink(path); err != nil || target != shared {
-				read(runtime.Root, path)
+		if file.link != "" && errors.Is(err, errCredentialSymlink) {
+			if target, err := os.Readlink(filepath.Join(file.root, file.rel)); err == nil && target == file.link {
+				continue // Already read from the durable store.
 			}
 		}
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		var value any
+		if json.Unmarshal(body, &value) == nil {
+			collectCredentialValues(value, &found)
+		} else if e.Provider == Antigravity {
+			found = append(found, strings.TrimSpace(string(body)))
+		}
+		zero(body)
 	}
-	r.register(found)
-	if err := errors.Join(failures...); err != nil {
-		return &Error{Provider: r.provider, Phase: "evidence", Classification: LaunchFailed, Message: "credential redaction registry could not be read", Cause: err}
-	}
-	return nil
-}
-
-// readCredentialValues returns the tokens in one credential file. The native
-// CLI can control every directory between root and path. A missing or empty
-// file holds no token; a CLI that writes in place can briefly leave one empty.
-func readCredentialValues(provider, root, path string) ([]string, error) {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return nil, err
-	}
-	body, err := readConfinedCredential(root, rel)
-	if errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) || os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer zero(body)
-	var value any
-	var found []string
-	if json.Unmarshal(body, &value) == nil {
-		collectCredentialValues(value, &found)
-	} else if provider == Antigravity {
-		found = append(found, strings.TrimSpace(string(body)))
-	}
-	return found, nil
-}
-
-func (r *credentialRegistry) register(values []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, value := range values {
+	for _, value := range found {
 		if value != "" && !slices.Contains(r.values, value) {
 			r.values = append(r.values, value)
 		}
 	}
-}
-
-func (r *credentialRegistry) snapshot() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.values
+	if err := errors.Join(failures...); err != nil {
+		return &Error{Provider: e.Provider, Phase: "evidence", Classification: LaunchFailed, Message: "credential redaction registry could not be read", Cause: err}
+	}
+	return nil
 }
 
 func collectCredentialValues(value any, out *[]string) {
@@ -856,18 +829,15 @@ func collectCredentialValues(value any, out *[]string) {
 	}
 }
 
-// refreshCredentials registers tokens refreshed by a native process before more
-// evidence is written. If they cannot be read, nothing more can be screened for
-// them, so it closes the capture: buffered and later records are withheld.
-// Evidence already committed keeps its earlier screening. The lock prevents a
-// periodic commit while the files are read.
+// Exclude periodic commits during the read. On failure, withhold buffered
+// and future records because they cannot be screened for the new tokens.
 func (c *evidenceCapture) refreshCredentials() error {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	err := c.cfg.credentials.refresh()
+	err := c.cfg.refreshCredentials()
 	if err != nil {
 		c.gap("refreshed credentials could not be read for redaction")
 		c.closed = true

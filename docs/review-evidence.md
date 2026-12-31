@@ -152,16 +152,15 @@ dumps, or unrelated sessions. No detector guarantees discovery of every encoded
 or unknown secret; evidence remains private. Publication independently screens
 findings fail-closed rather than rewriting a secret-bearing finding.
 
-Providers can refresh their tokens during a run. MAR reads the shared and private
-credential files again when a call starts, after each native process exits, before
-it saves an artifact, and before each publication check. Refreshed values stay
-registered for later turns and calls in the step. If a credential file cannot be
-read safely, MAR withholds the output and all evidence of that call not yet
-committed, and records a capture gap. Records already committed while the process was running are not screened again, so
-they can contain a refreshed token that has no known credential format.
+MAR rereads shared and private credentials at call start, after each native
+process exits, and before artifact capture and publication checks. Refreshed
+tokens stay registered for later turns and calls in the step. A read failure
+blocks publication and leaves a gap in uncommitted evidence. Live records
+already committed during the same invocation can still contain an opaque
+token refreshed by that process.
 
-Review evidence (`runs/`, `ecs-stop-reports/`, `deployments/`) has no automatic
-S3 expiration policy; temporary prefixes (`snapshots/`, `status-queue/`,
+Review evidence (`runs/`, `ecs-stop-reports/`, `deployments/`) has no automatic S3
+expiration policy; temporary prefixes (`snapshots/`, `status-queue/`,
 `releases/`) expire via S3 lifecycle rules.
 
 ## Agent output parts

@@ -559,26 +559,33 @@ func TestAdapterFailures(t *testing.T) {
 		want      Classification
 	}{
 		{"auth-success", reviewsettings.Providers, AuthenticationRequired},
+		{"refresh", reviewsettings.Providers, CredentialDetected},
 		{"limit-success", []string{Claude}, UsageLimit},
 		{"rejected-arguments", reviewsettings.Providers, NativeFailed},
 	} {
 		for _, provider := range tc.providers {
 			t.Run(provider+"/"+tc.behavior, func(t *testing.T) {
 				req, root := testRequest(t)
-				adapter := testAdapter(t, provider, Config{
+				cfg := Config{
 					Binary:     bin,
 					AuthSource: filepath.Join(root, "auth"),
 					Runtime:    filepath.Join(root, "runtime"),
 					Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{
 						{Name: "REVIEW_FAKE_BEHAVIOR", Value: tc.behavior},
 					}},
-				})
-				if err := os.MkdirAll(filepath.Join(root, "auth"), 0o700); err != nil {
-					t.Fatal(err)
 				}
-				err := adapter.Review(context.Background(), req)
+				dir := t.TempDir()
+				requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: dir, Provider: provider}))
+				err := testAdapter(t, provider, cfg).Review(t.Context(), req)
 				if Classify(err) != tc.want {
 					t.Fatalf("want %s, got %s: %v", tc.want, Classify(err), err)
+				}
+				if tc.behavior == "refresh" {
+					index := readEvidenceIndex(t, dir)
+					text := evidenceText(t, dir, index)
+					if !index.Complete || strings.Contains(text, "synthetic-private-token") || !strings.Contains(text, "Earlier assistant chatter [REDACTED]") {
+						t.Fatalf("complete=%t evidence=%s", index.Complete, text)
+					}
 				}
 				if tc.want != NativeFailed {
 					if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
@@ -946,34 +953,6 @@ func TestAdaptersRetainOnlyFinalReviewAndCaptureChatterAsEvidence(t *testing.T) 
 			}
 			if !strings.Contains(stdout.String(), "Earlier assistant chatter") || !strings.Contains(stderr.String(), "diagnostic") {
 				t.Fatal("lost execution evidence")
-			}
-		})
-	}
-}
-
-// An opaque token that the provider's CLI refreshes during a review is withheld
-// from its output and from evidence written after the process exits.
-func TestAdaptersWithholdTokenRefreshedDuringReview(t *testing.T) {
-	bin := buildFakeCLI(t)
-	for _, provider := range reviewsettings.Providers {
-		t.Run(provider, func(t *testing.T) {
-			req, root := testRequest(t)
-			auth, dir := filepath.Join(root, "auth"), filepath.Join(root, "evidence")
-			requireAuthSuccess(t, os.Mkdir(auth, 0o700))
-			seedTestCredentials(t, provider, auth)
-			cfg := Config{Binary: bin, AuthSource: auth, Runtime: filepath.Join(root, "runtime"),
-				Runner: injectingRunner{inner: NativeRunner{}, extra: []EnvAssignment{{Name: "REVIEW_FAKE_BEHAVIOR", Value: "refresh"}}}}
-			requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: dir, Prefix: "output", Provider: provider}))
-			if err := testAdapter(t, provider, cfg).Review(t.Context(), req); Classify(err) != CredentialDetected {
-				t.Fatalf("refreshed token accepted in review: %v", err)
-			}
-			if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
-				t.Fatal("review with refreshed token retained")
-			}
-			index := readEvidenceIndex(t, dir)
-			text := evidenceText(t, dir, index)
-			if !index.Complete || strings.Contains(text, "synthetic-private-token") || !strings.Contains(text, "Earlier assistant chatter [REDACTED]") {
-				t.Fatalf("complete=%t evidence=%s", index.Complete, text)
 			}
 		})
 	}

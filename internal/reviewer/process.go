@@ -334,10 +334,7 @@ func (n NativeRunner) Run(ctx context.Context, spec ProcessSpec) (returned Proce
 		}
 	}
 	exitedAt := time.Now()
-	// Later reads and buffered records must be screened for tokens this process
-	// refreshed. A failure records a gap and withholds them; CheckOutput then
-	// blocks publication.
-	_ = capture.refreshCredentials()
+	_ = capture.refreshCredentials() // Withhold unscreened records before the final diagnostic reads.
 	finishDiagnostics()
 	finishDiagnostics = nil
 	finishFiles()

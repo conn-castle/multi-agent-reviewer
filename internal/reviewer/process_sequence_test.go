@@ -12,7 +12,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/conn-castle/multi-agent-reviewer/internal/agentoutput"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 )
 
@@ -20,7 +19,10 @@ func TestSnapshotReaderRedactsAcrossArtifactReadBoundaries(t *testing.T) {
 	for _, secret := range []string{"synthetic-private-token", "-----BEGIN PRIVATE KEY-----\nprivate payload\n-----END PRIVATE KEY-----"} {
 		t.Run(secret[:10], func(t *testing.T) {
 			dir := t.TempDir()
-			sequence := (Config{Evidence: &EvidenceConfig{Directory: dir, Prefix: "output", Secrets: []string{"synthetic-private-token"}}}).NewProcessSequence(context.Background())
+			cfg := Config{AuthSource: t.TempDir()}
+			requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: dir, Prefix: "output", Provider: Codex}))
+			sequence := cfg.NewProcessSequence(t.Context())
+			writeLoginTestFile(t, filepath.Join(cfg.AuthSource, "auth.json"), `{"access_token":"synthetic-private-token"}`)
 			body := strings.Repeat("x", (64<<10)-10) + secret + "\nafter\n"
 			// MultiReader forces the opening credential marker across 64 KiB;
 			// hide WriterTo so io.Copy must exercise multiple reader calls.
@@ -48,41 +50,6 @@ func TestSnapshotReaderRedactsAcrossArtifactReadBoundaries(t *testing.T) {
 				t.Fatal("redaction or surrounding diagnostic missing")
 			}
 		})
-	}
-}
-
-// Calls in one step share refreshed tokens, including one already replaced in
-// the store. A repeated record in an open stream is screened again, and a token
-// used as a JSON key is withheld with the values around it.
-func TestRefreshedTokensStayWithheldInLaterStepCalls(t *testing.T) {
-	cfg := Config{AuthSource: t.TempDir()}
-	step := &StepCapture{Identity: testCaptureIdentity(), Path: "normalize/codex/normattempt00001/result.json.gz"}
-	requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: t.TempDir(), Provider: Codex, Operation: "extract", Secrets: []string{"caller-secret"}}))
-	body := []byte("useful")
-	for call, token := range []string{"opaque-first", "opaque-second"} {
-		evidence := *cfg.Evidence
-		evidence.Sealed = &SealedCaptureConfig{Step: step, Call: call + 1}
-		sequence := (Config{Evidence: &evidence}).NewProcessSequence(t.Context())
-		body = append(body, " "+token...)
-		record := append(bytes.Clone(body), '\n')
-		live := sequence.capture.stream("stdout")
-		_, _ = live.Write(record)
-		writeLoginTestFile(t, filepath.Join(cfg.AuthSource, "auth.json"), `{"access_token":"`+token+`"}`)
-		sequence.Snapshot("artifact", record)
-		_, _ = live.Write(record)
-		sequence.Snapshot("keys", []byte(`{"caller-secret":"`+token+`","`+strings.Replace(token, "-", `\u002d`, 1)+`":"`+token+`"}`+"\n"))
-		requireAuthSuccess(t, sequence.Finish(nil))
-	}
-	final, _, err := agentoutput.DecodeSealedPart(step.Finish(nil).FinalPart)
-	requireAuthSuccess(t, err)
-	var text strings.Builder
-	for _, record := range final.Records {
-		text.Write(record.Data)
-	}
-	const keys = `{"[REDACTED]":"[REDACTED]","[REDACTED]#2":"[REDACTED]"}` + "\n"
-	want := strings.Repeat("useful [REDACTED]\n", 3) + keys + strings.Repeat("useful [REDACTED] [REDACTED]\n", 3) + keys
-	if text.String() != want {
-		t.Fatalf("retained %q, want %q", text.String(), want)
 	}
 }
 

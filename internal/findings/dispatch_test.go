@@ -336,25 +336,24 @@ func TestDispatchCloseWaitsForCompletedWorkerDrain(t *testing.T) {
 	}
 }
 
-// Antigravity refreshes a private copy that MAR saves only after the run.
-func TestNormalizationDiscardsStateWhenAnswerContainsRefreshedToken(t *testing.T) {
+func TestNormalizationDiscardsStateWhenAnswerContainsCredentials(t *testing.T) {
 	const secret = "opaque-refreshed-value"
 	var state string
 	cfg, req, r := startupFixture(t, reviewer.Antigravity, startupFailure{})
-	r.respond = func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
+	r.respond = func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		if attempt != 1 {
+			t.Fatal("continued after a credential-bearing answer")
+		}
 		state = writeFile(t, spec.Dir, "findings.json", secret)
 		writeFile(t, envValue(spec.ExtraEnv, "JETSKI_APP_DATA_DIR"), "antigravity-oauth-token", `{"token":"`+secret+`"}`)
 		return secret, handle
 	}
 	req.Operation = OpNormalize
-	dir := filepath.Join(filepath.Dir(req.OutputPath), "evidence")
+	dir := t.TempDir()
 	if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: dir, Provider: req.Agent}); err != nil {
 		t.Fatal(err)
 	}
-	// An accepted answer would otherwise be corrected until the call log fills.
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	if err := NewDispatch(cfg).Run(ctx, req); reviewer.Classify(err) != reviewer.CredentialDetected {
+	if err := NewDispatch(cfg).Run(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
 		t.Fatalf("unexpected result: %v", err)
 	}
 	if _, err := os.Lstat(state); !os.IsNotExist(err) {
