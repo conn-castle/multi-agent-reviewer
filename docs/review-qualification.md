@@ -123,6 +123,15 @@ without that variable it is recorded as an explicit optional skip.
 The PR and release workflows build the Codex image and set the variable, making
 this check required in their existing qualification jobs before release pushes.
 
+The same `MAR_NORMALIZATION_IMAGE` candidate also gates Codex device-login
+storage and in-place token refresh write-through (`TestCodexRuntimeDeviceLoginStorage`,
+which runs `TestPinnedCodexDeviceLoginStorage` with `MAR_CODEX_NATIVE_TEST=1` inside
+the pinned Codex image with networking disabled and a read-only root filesystem):
+
+```bash
+node scripts/qualify-images.mjs --targets codex -- go test ./internal/cloudstage -run '^TestCodexRuntimeDeviceLoginStorage$' -count=1 -v
+```
+
 The platform bundle is authenticated and separately distributed. An existing
 configured session can sync it through the supported CLI path. Qualification
 provenance is the captured helper file plus its matching bundle manifest checksum,
