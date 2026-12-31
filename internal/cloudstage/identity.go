@@ -16,13 +16,13 @@ import (
 // claim means the identity is unknown; it must never be inferred from the
 // management user's GitHub account or from a local developer login.
 func savedAccount(provider, root string) (*authhandoff.Account, error) {
+	var name string
 	switch provider {
-	case reviewer.Codex, reviewer.Grok, reviewer.Muse, reviewer.Antigravity:
+	case reviewer.Codex, reviewer.Grok, reviewer.Muse:
+		name = "auth.json"
+	case reviewer.Antigravity:
+		name = reviewer.CredentialRelPath(provider, root)
 	default:
-		return nil, nil
-	}
-	name := reviewer.CredentialRelPath(provider, root)
-	if name == "" {
 		return nil, nil
 	}
 	credentialRoot, err := os.OpenRoot(root)

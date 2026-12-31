@@ -650,22 +650,24 @@ func (cfg *Config) ConfigureEvidence(e EvidenceConfig) error {
 	if root == "" {
 		root = os.Getenv("REVIEWER_AUTH_SOURCE")
 	}
-	if root != "" {
-		if rel := CredentialRelPath(e.Provider, root); rel != "" {
-			body, err := readConfinedFile(filepath.Join(root, rel))
-			if err != nil && !os.IsNotExist(err) {
-				return classified(e.Provider, "evidence", LaunchFailed, "credential redaction registry could not be read")
-			}
-			if err == nil {
-				var value any
-				if json.Unmarshal(body, &value) == nil {
-					collectCredentialValues(value, &e.Secrets)
-				} else if e.Provider == Antigravity {
-					e.Secrets = append(e.Secrets, strings.TrimSpace(string(body)))
-				}
-				zero(body)
-			}
+	for _, rel := range CredentialRelPaths(e.Provider) {
+		if root == "" {
+			continue
 		}
+		body, err := readConfinedFile(filepath.Join(root, rel))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return classified(e.Provider, "evidence", LaunchFailed, "credential redaction registry could not be read")
+		}
+		var value any
+		if json.Unmarshal(body, &value) == nil {
+			collectCredentialValues(value, &e.Secrets)
+		} else if e.Provider == Antigravity {
+			e.Secrets = append(e.Secrets, strings.TrimSpace(string(body)))
+		}
+		zero(body)
 	}
 	cfg.Evidence = &e
 	return nil

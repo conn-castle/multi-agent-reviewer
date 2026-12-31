@@ -154,15 +154,14 @@ func (r AntigravityReviewer) Review(ctx context.Context, req ReviewRequest) (rev
 func projectAntigravityHome(runtime projectedRuntime, cred *syscall.Credential) (string, error) {
 	geminiHome := filepath.Join(runtime.Home, ".gemini")
 	_ = os.RemoveAll(geminiHome)
-	profileRel := antigravityProfileRel(runtime.Auth)
-	if profileRel == "" {
+	if antigravityProfileRel(runtime.Auth) == "" {
 		if err := os.Mkdir(geminiHome, credentialDirMode); err != nil {
 			return "", classified(Antigravity, "runtime", LaunchFailed, antigravityHomeFailure)
 		}
 		if err := applyCredential(geminiHome, cred); err != nil {
 			return "", classified(Antigravity, "runtime", LaunchFailed, antigravityHomeFailure)
 		}
-		if err := os.Symlink(runtime.Auth, filepath.Join(geminiHome, antigravityProfileDir)); err != nil {
+		if err := os.Symlink(runtime.Auth, filepath.Join(geminiHome, "antigravity-cli")); err != nil {
 			return "", classified(Antigravity, "runtime", LaunchFailed, antigravityHomeFailure)
 		}
 		return runtime.Auth, nil
@@ -170,14 +169,13 @@ func projectAntigravityHome(runtime projectedRuntime, cred *syscall.Credential) 
 	if err := os.Symlink(runtime.Auth, geminiHome); err != nil {
 		return "", classified(Antigravity, "runtime", LaunchFailed, antigravityHomeFailure)
 	}
-	return filepath.Join(runtime.Auth, profileRel), nil
+	return filepath.Join(runtime.Auth, antigravityProfileRel(runtime.Auth)), nil
 }
 
-// antigravityProfileRel returns the authoritative nested profile directory when
-// present, or "" for the flat layout.
+// antigravityProfileRel preserves the native profile when its directory exists.
 func antigravityProfileRel(auth string) string {
-	if dir := filepath.Dir(CredentialRelPath(Antigravity, auth)); dir != "." {
-		return dir
+	if isDir(filepath.Join(auth, "antigravity-cli")) {
+		return "antigravity-cli"
 	}
 	return ""
 }
@@ -715,15 +713,12 @@ func extractAntigravityResult(stdout []byte) ([]byte, error) {
 	return body, nil
 }
 
-const (
-	antigravityProfileDir     = "antigravity-cli"
-	antigravityOAuthTokenName = "antigravity-oauth-token"
-)
+const antigravityOAuthTokenName = "antigravity-oauth-token"
 
 func installAntigravitySecret(authDest string, credential *syscall.Credential) error {
 	for _, rel := range CredentialRelPaths(Antigravity) {
 		if _, err := confinedCredentialPath(authDest, rel); err == nil {
-			return nil
+			return nil // Never mask a saved token, even one outside the selected layout.
 		}
 	}
 	src := os.Getenv("ANTIGRAVITY_SECRET_FILE")
@@ -739,7 +734,7 @@ func installAntigravitySecret(authDest string, credential *syscall.Credential) e
 		return err
 	}
 	defer zero(body)
-	return writeConfinedFile(authDest, CredentialRelPath(Antigravity, authDest), body, credential)
+	return writeConfinedFile(authDest, filepath.Join(antigravityProfileRel(authDest), antigravityOAuthTokenName), body, credential)
 }
 
 func isDir(path string) bool {

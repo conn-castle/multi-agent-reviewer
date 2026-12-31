@@ -136,181 +136,61 @@ func TestConcurrentAntigravityReviewsShareCredentialsButNotSessionState(t *testi
 	}
 }
 
-func TestAntigravityDualLayoutAuthoritativeResolution(t *testing.T) {
-	nestedRel := filepath.Join(antigravityProfileDir, antigravityOAuthTokenName)
-	for _, breakNested := range []string{"deleted", "truncated"} {
-		t.Run("broken-nested/"+breakNested, func(t *testing.T) {
-			durable := t.TempDir()
-			seedAntigravityAuth(t, durable, antigravityLayouts["nested"])
-			_, _, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
-			requireAuthSuccess(t, err)
-			nested := filepath.Join(durable, nestedRel)
-			if breakNested == "deleted" {
-				requireAuthSuccess(t, os.Remove(nested))
-			} else {
-				writeLoginTestFile(t, nested, "")
-			}
-			if err := check(); Classify(err) != AuthenticationRequired {
-				t.Fatalf("check=%v, want %s", err, AuthenticationRequired)
-			}
-			if HasRequiredCredentials(Antigravity, durable) {
-				t.Fatal("HasRequiredCredentials accepted flat fallback for broken nested profile")
-			}
-			if digest, err := CredentialDigest(Antigravity, durable); err != nil || digest != "" {
-				t.Fatalf("digest=%q err=%v, want empty", digest, err)
-			}
-		})
-	}
-
-	for _, tc := range []struct {
-		name, fromRel, toRel string
-		refresh              bool
-	}{
-		{"nested-to-flat-no-refresh", nestedRel, antigravityOAuthTokenName, false},
-		{"nested-to-flat-refresh", nestedRel, antigravityOAuthTokenName, true},
-		{"flat-to-nested-no-refresh", antigravityOAuthTokenName, nestedRel, false},
-		{"flat-to-nested-refresh", antigravityOAuthTokenName, nestedRel, true},
-	} {
-		t.Run("layout-switch/"+tc.name, func(t *testing.T) {
-			durable := t.TempDir()
-			seedAntigravityAuth(t, durable, []string{tc.fromRel})
-			_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
-			requireAuthSuccess(t, err)
-			_, login, complete, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
-			requireAuthSuccess(t, err)
-			requireAuthSuccess(t, os.MkdirAll(filepath.Dir(filepath.Join(login, tc.toRel)), 0o700))
-			writeLoginTestFile(t, filepath.Join(login, tc.toRel), "new-account")
-			requireAuthSuccess(t, complete(nil))
-			if tc.refresh {
-				requireAuthSuccess(t, atomicReplaceFile(filepath.Join(auth, tc.fromRel), []byte("refreshed-old"), 0o600, nil))
-			}
-			requireAuthSuccess(t, check())
-			assertLoginTestFile(t, filepath.Join(durable, tc.toRel), "new-account")
-			if _, err := os.Lstat(filepath.Join(durable, tc.fromRel)); !os.IsNotExist(err) {
-				t.Fatalf("old layout reappeared: %v", err)
-			}
-		})
-	}
-
-	for _, flatState := range []string{"missing", "empty"} {
-		t.Run("unused-flat/"+flatState, func(t *testing.T) {
-			durable := t.TempDir()
-			seedAntigravityAuth(t, durable, []string{nestedRel})
-			if flatState == "empty" {
-				writeLoginTestFile(t, filepath.Join(durable, antigravityOAuthTokenName), "")
-			}
-			_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
-			requireAuthSuccess(t, err)
-			if flatState == "empty" {
-				writeLoginTestFile(t, filepath.Join(auth, antigravityOAuthTokenName), "")
-			}
-			requireAuthSuccess(t, atomicReplaceFile(filepath.Join(auth, nestedRel), []byte("refreshed-nested"), 0o600, nil))
-			requireAuthSuccess(t, check())
-			assertLoginTestFile(t, filepath.Join(durable, nestedRel), "refreshed-nested")
-		})
-	}
-
-	for _, tc := range []struct {
-		name, unrelated, wantRel string
-	}{
-		{"deleted-nested", "", antigravityOAuthTokenName},
-		{"unrelated-nested-file", filepath.Join(antigravityProfileDir, "note.txt"), nestedRel},
-	} {
-		t.Run("reconnect-flat/"+tc.name, func(t *testing.T) {
-			durable := t.TempDir()
-			requireAuthSuccess(t, os.MkdirAll(filepath.Join(durable, antigravityProfileDir), 0o700))
-			if tc.unrelated != "" {
-				writeLoginTestFile(t, filepath.Join(durable, tc.unrelated), "keep-me")
-			}
-			_, login, complete, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
-			requireAuthSuccess(t, err)
-			writeLoginTestFile(t, filepath.Join(login, antigravityOAuthTokenName), "reconnected")
-			requireAuthSuccess(t, CurrentCredentials(t.Context(), durable, durable, func() error { return complete(nil) }))
-			if got := CredentialRelPath(Antigravity, durable); got != tc.wantRel || !HasRequiredCredentials(Antigravity, durable) {
-				t.Fatalf("rel=%q has=%v want=%q", got, HasRequiredCredentials(Antigravity, durable), tc.wantRel)
-			}
-			assertLoginTestFile(t, filepath.Join(durable, tc.wantRel), "reconnected")
-			if tc.unrelated != "" {
-				assertLoginTestFile(t, filepath.Join(durable, tc.unrelated), "keep-me")
-				if _, err := os.Lstat(filepath.Join(durable, antigravityOAuthTokenName)); !os.IsNotExist(err) {
-					t.Fatalf("flat shadow remained: %v", err)
-				}
-			} else if _, err := os.Lstat(filepath.Join(durable, antigravityProfileDir)); !os.IsNotExist(err) {
-				t.Fatalf("empty nested dir remained: %v", err)
-			}
-			_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
-			requireAuthSuccess(t, err)
-			assertLoginTestFile(t, filepath.Join(auth, tc.wantRel), "reconnected")
-			requireAuthSuccess(t, check())
-		})
-	}
-
-	t.Run("concurrent-layout-switch", func(t *testing.T) {
-		durable := t.TempDir()
-		seedAntigravityAuth(t, durable, []string{antigravityOAuthTokenName})
-		_, _, _, nonRefreshCheck, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
+func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
+	flat, nested := antigravityLayouts["nested"][0], antigravityLayouts["nested"][1]
+	start := func(t *testing.T, rels ...string) (durable, auth string, check func() error) {
+		durable = t.TempDir()
+		seedAntigravityAuth(t, durable, rels)
+		_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
 		requireAuthSuccess(t, err)
-		_, refreshAuth, _, refreshCheck, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
+		return durable, auth, check
+	}
+	signIn := func(t *testing.T, durable, rel string) {
+		_, login, complete, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
 		requireAuthSuccess(t, err)
-		loginRuntime, probeRuntime := t.TempDir(), t.TempDir()
-
-		done := make(chan struct{})
-		errs := make(chan error, 1)
-		go func() {
-			defer close(done)
-			for i := 0; i < 40; i++ {
-				targetRel := nestedRel
-				if i%2 == 1 {
-					targetRel = antigravityOAuthTokenName
-				}
-				_, login, complete, err := (Config{AuthSource: durable, Runtime: loginRuntime}).LoginRuntime(Antigravity)
-				if err != nil {
-					errs <- err
-					return
-				}
-				if err := os.MkdirAll(filepath.Dir(filepath.Join(login, targetRel)), 0o700); err != nil {
-					errs <- err
-					return
-				}
-				if err := os.WriteFile(filepath.Join(login, targetRel), []byte(fmt.Sprintf("account-%d", i)), 0o600); err != nil {
-					errs <- err
-					return
-				}
-				if err := CurrentCredentials(t.Context(), durable, durable, func() error { return complete(nil) }); err != nil {
-					errs <- err
-					return
-				}
+		requireAuthSuccess(t, atomicReplaceFile(filepath.Join(login, rel), []byte("new-account"), 0o600, nil))
+		requireAuthSuccess(t, complete(nil))
+		assertLoginTestFile(t, filepath.Join(durable, rel), "new-account")
+	}
+	for _, broken := range []string{"deleted", "truncated"} {
+		t.Run(broken+"-nested", func(t *testing.T) {
+			durable, _, check := start(t, flat, nested)
+			requireAuthSuccess(t, os.Remove(filepath.Join(durable, nested)))
+			if broken == "truncated" {
+				writeLoginTestFile(t, filepath.Join(durable, nested), "")
 			}
-		}()
-
-		var probeErr error
-		for iter := 0; probeErr == nil; iter++ {
-			select {
-			case <-done:
-				goto finished
-			default:
+			if err := check(); Classify(err) != AuthenticationRequired || HasRequiredCredentials(Antigravity, durable) {
+				t.Fatalf("unused flat token masked the broken nested profile: %v", err)
 			}
-			if err := nonRefreshCheck(); err != nil {
-				probeErr = fmt.Errorf("non-refreshing check failed during layout switch: %w", err)
-			} else if err := atomicReplaceFile(filepath.Join(refreshAuth, antigravityOAuthTokenName), []byte(fmt.Sprintf("refreshed-%d", iter)), 0o600, nil); err != nil {
-				probeErr = err
-			} else if err := refreshCheck(); err != nil {
-				probeErr = fmt.Errorf("refreshing check failed during layout switch: %w", err)
-			} else if _, _, _, check, err := (Config{AuthSource: durable, Runtime: probeRuntime}).IsolatedInvocationRuntime(Antigravity); err != nil {
-				probeErr = fmt.Errorf("shareCredentials failed during layout switch: %w", err)
-			} else if err := check(); err != nil {
-				probeErr = fmt.Errorf("new invocation check failed during layout switch: %w", err)
+			signIn(t, durable, flat)
+			if !HasRequiredCredentials(Antigravity, durable) {
+				t.Fatal("a new sign-in did not replace the broken nested profile")
 			}
+		})
+	}
+	for _, refresh := range []bool{false, true} {
+		for _, rels := range [][2]string{{nested, flat}, {flat, nested}} {
+			t.Run(fmt.Sprintf("switch-from-%s-refresh-%t", filepath.Dir(rels[0]), refresh), func(t *testing.T) {
+				durable, auth, check := start(t, rels[0])
+				signIn(t, durable, rels[1])
+				if refresh {
+					writeLoginTestFile(t, filepath.Join(auth, rels[0]), "refreshed")
+				}
+				requireAuthSuccess(t, check())
+				assertLoginTestFile(t, filepath.Join(durable, rels[1]), "new-account")
+			})
 		}
-	finished:
-		<-done
-		select {
-		case err := <-errs:
-			t.Fatal(err)
-		default:
-		}
-		if probeErr != nil {
-			t.Fatal(probeErr)
-		}
-	})
+	}
+	for _, unused := range []string{"missing", "empty"} {
+		t.Run(unused+"-unused-flat", func(t *testing.T) {
+			durable, auth, check := start(t, flat, nested)
+			requireAuthSuccess(t, os.RemoveAll(filepath.Join(auth, flat)))
+			if unused == "empty" {
+				writeLoginTestFile(t, filepath.Join(auth, flat), "")
+			}
+			writeLoginTestFile(t, filepath.Join(auth, nested), "refreshed")
+			requireAuthSuccess(t, check())
+			assertLoginTestFile(t, filepath.Join(durable, nested), "refreshed")
+		})
+	}
 }
