@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,13 +27,17 @@ import (
 
 // EvidenceConfig selects local capture or sealed storage for the trusted host.
 // Prefix identifies one invocation. Credential values are screened from capture
-// and omitted from metadata.
+// and omitted from metadata. Copying it starts a new call in the same step: the
+// copies share known credential values, but not later private files or failures.
 type EvidenceConfig struct {
 	Store                                 artifacts.Store
 	Bucket, Prefix, Directory             string
 	Provider, Model, Reasoning, Operation string
 	ReviewIntensity                       string
 	Secrets                               []string
+	credentials                           *credentialRegistry
+	credentialFiles                       []credentialFile
+	credentialErr                         error
 	Result                                *EvidenceReference
 	Sealed                                *SealedCaptureConfig
 	// Correlation identities, MAR-validated by the stage host, that name the
@@ -140,6 +146,7 @@ type evidenceStream struct {
 	discard    bool
 	safe       []byte
 	lastSafe   []byte
+	screened   int // Number of secrets applied to safe and lastSafe.
 	redacted   bool
 	offset     int64
 }
@@ -153,7 +160,7 @@ type evidenceCapture struct {
 	diagnosticEntries int
 	invocation        int
 	mu                sync.Mutex
-	cfg               EvidenceConfig
+	cfg               *EvidenceConfig // Shared with the call's output checks.
 	index             EvidenceIndex
 	started           time.Time
 	streams           []*evidenceStream
@@ -191,7 +198,7 @@ func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 		return nil
 	}
 	now := time.Now()
-	c := &evidenceCapture{cfg: *cfg, started: now, stop: make(chan struct{}), done: make(chan struct{})}
+	c := &evidenceCapture{cfg: cfg, started: now, stop: make(chan struct{}), done: make(chan struct{})}
 	c.ctx = logctx.With(context.WithoutCancel(ctx), append(cfg.correlation(), "provider", cfg.Provider)...)
 	c.uploadCtx, c.uploadCancel = context.WithCancel(c.ctx)
 	c.uploadDone = make(chan struct{})
@@ -344,9 +351,10 @@ func (s *evidenceStream) flush() {
 	// A native stream can repeat progress records many thousands of times.
 	// Reuse only an identical, already screened record, after the stateful
 	// PEM checks above. Never cache raw bytes that needed redaction.
+	secrets := s.rescreen()
 	safe, changed := raw, false
 	if !bytes.Equal(raw, s.lastSafe) {
-		safe, changed = redactEvidence(raw, s.c.cfg.Secrets)
+		safe, changed = redactEvidence(raw, secrets)
 		if !changed && !pemRedacted && len(safe) <= evidenceChunkBytes {
 			s.lastSafe = append(s.lastSafe[:0], safe...)
 		}
@@ -373,11 +381,29 @@ func (s *evidenceStream) flush() {
 	zero(safe)
 }
 
+// A new secret invalidates both buffered records and the repeated-record cache.
+func (s *evidenceStream) rescreen() []string {
+	secrets := s.c.cfg.secrets()
+	if len(secrets) == s.screened {
+		return secrets
+	}
+	zero(s.lastSafe)
+	s.screened, s.lastSafe = len(secrets), nil
+	safe, changed := redactRecords(s.safe, secrets)
+	if s.c.sealed != nil && len(safe) != len(s.safe) {
+		s.c.sealed.trackPending(len(safe) - len(s.safe))
+	}
+	zero(s.safe)
+	s.safe, s.redacted = safe, s.redacted || changed
+	return secrets
+}
+
 func (s *evidenceStream) commit() {
 	if len(s.safe) == 0 {
 		s.redacted = false
 		return
 	}
+	s.rescreen()
 	if s.c.sealed != nil {
 		s.c.sealed.trackPending(-len(s.safe))
 	}
@@ -472,6 +498,20 @@ func redactEvidence(raw []byte, secrets []string) ([]byte, bool) {
 	return redactEvidenceText(raw, secrets)
 }
 
+// redactRecords screens each line as its own record. A whole-document pass
+// cannot see credential fields escaped inside embedded JSON records.
+func redactRecords(body []byte, secrets []string) ([]byte, bool) {
+	var safe []byte
+	changed := false
+	for line := range bytes.Lines(body) {
+		redacted, recordChanged := redactEvidence(line, secrets)
+		safe = append(safe, redacted...)
+		changed = changed || recordChanged
+		zero(redacted)
+	}
+	return safe, changed
+}
+
 // SafeDiagnostic rechecks already-redacted data at a container handoff. It is
 // not a claim that arbitrary unknown or encoded credentials are detectable.
 func SafeDiagnostic(body []byte) bool {
@@ -513,7 +553,10 @@ func DecodeEvidenceIndex(body []byte) (EvidenceIndex, error) {
 func (c Config) CheckOutput(body []byte) error {
 	var secrets []string
 	if c.Evidence != nil {
-		secrets = c.Evidence.Secrets
+		if err := c.Evidence.refreshCredentials(); err != nil {
+			return err
+		}
+		secrets = c.Evidence.secrets()
 	}
 	// Diagnostic redaction deliberately also masks ambiguous prose (for
 	// example, "Bearer tokens"). Publication rejects actual known credentials
@@ -585,7 +628,11 @@ func redactJSONValue(value *any, secrets []string) bool {
 			changed = true
 		}
 	case map[string]any:
+		renames := make(map[string]string)
 		for k, item := range v {
+			if safe, masked := redactEvidenceText([]byte(k), secrets); masked {
+				renames[k] = string(safe)
+			}
 			normalized := strings.ToLower(strings.ReplaceAll(k, "_", ""))
 			if normalized == "accesstoken" || normalized == "refreshtoken" || normalized == "idtoken" || normalized == "clientsecret" {
 				if value, ok := item.(string); ok && (value == "" || value == "[REDACTED]") {
@@ -601,6 +648,19 @@ func redactJSONValue(value *any, secrets []string) bool {
 				v[k] = item
 				changed = true
 			}
+		}
+		// Keep the original keys until their values have been screened. Resolve
+		// collisions deterministically, trying each suffix only once per object.
+		number := 1
+		for _, key := range slices.Sorted(maps.Keys(renames)) {
+			name := renames[key]
+			for _, taken := v[name]; taken; _, taken = v[name] {
+				number++
+				name = fmt.Sprintf("%s#%d", renames[key], number)
+			}
+			v[name] = v[key]
+			delete(v, key)
+			changed = true
 		}
 	case []any:
 		for i := range v {
@@ -643,34 +703,138 @@ func (cfg *Config) ConfigureEvidence(e EvidenceConfig) error {
 	if e.Store != nil && e.Sealed == nil {
 		return errors.New("remote evidence storage requires sealed capture")
 	}
-	if cfg.ClaudeOAuthToken != "" {
-		e.Secrets = append(e.Secrets, cfg.ClaudeOAuthToken)
-	}
 	root := cfg.AuthSource
 	if root == "" {
 		root = os.Getenv("REVIEWER_AUTH_SOURCE")
 	}
-	for _, rel := range CredentialRelPaths(e.Provider) {
-		if root == "" {
-			continue
-		}
-		body, err := readConfinedFile(filepath.Join(root, rel))
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return classified(e.Provider, "evidence", LaunchFailed, "credential redaction registry could not be read")
-		}
-		var value any
-		if json.Unmarshal(body, &value) == nil {
-			collectCredentialValues(value, &e.Secrets)
-		} else if e.Provider == Antigravity {
-			e.Secrets = append(e.Secrets, strings.TrimSpace(string(body)))
-		}
-		zero(body)
+	e.credentials = &credentialRegistry{durable: root, values: slices.Clone(e.Secrets)}
+	if cfg.ClaudeOAuthToken != "" {
+		e.credentials.values = append(e.credentials.values, cfg.ClaudeOAuthToken)
+	}
+	if err := e.trackCredentials(root, root); err != nil {
+		return err
 	}
 	cfg.Evidence = &e
 	return nil
+}
+
+// Config copies and active captures share append-only slices. A reader can
+// keep its snapshot without holding the lock during file I/O or redaction.
+type credentialRegistry struct {
+	mu      sync.Mutex
+	durable string
+	values  []string
+}
+
+// A CLI can rewrite its credential in place, even while MAR reads it. Wait this
+// long for a complete file. CompletionReserve includes it.
+const credentialReadWait = 500 * time.Millisecond
+
+type credentialFile struct {
+	root, rel string
+	link      string // Expected target for a private write-through link.
+}
+
+func (e *EvidenceConfig) secrets() []string {
+	r := e.credentials
+	if r == nil {
+		return e.Secrets
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.values
+}
+
+// Only trust paths confined to the original root, even when a provider
+// moves or replaces a credential inside its private directory.
+func (e *EvidenceConfig) trackCredentials(root, auth string) error {
+	if e == nil || e.credentials == nil || root == "" {
+		return nil
+	}
+	dir, err := filepath.Rel(root, auth)
+	if err != nil {
+		return err
+	}
+	r := e.credentials
+	r.mu.Lock()
+	for _, rel := range CredentialRelPaths(e.Provider) {
+		file := credentialFile{root: root, rel: filepath.Join(dir, rel)}
+		if root != r.durable && writesThroughLink(e.Provider) {
+			file.link = filepath.Join(r.durable, rel)
+		}
+		e.credentialFiles = append(slices.Clip(e.credentialFiles), file)
+	}
+	r.mu.Unlock()
+	return e.refreshCredentials()
+}
+
+// Keep earlier tokens even after a later turn replaces them. A failure lasts
+// for the rest of the call: a later read can succeed on a newer version without
+// ever seeing the token that this read missed.
+func (e *EvidenceConfig) refreshCredentials() error {
+	r := e.credentials
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	files, err := e.credentialFiles, e.credentialErr
+	r.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	var found []string
+	var failures []error
+	deadline := time.Now().Add(credentialReadWait)
+	for _, file := range files {
+		values, err := file.read(e.Provider)
+		for err != nil && time.Now().Before(deadline) {
+			time.Sleep(credentialReadWait / 10)
+			values, err = file.read(e.Provider)
+		}
+		found = append(found, values...)
+		failures = append(failures, err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, value := range found {
+		if value != "" && !slices.Contains(r.values, value) {
+			r.values = append(r.values, value)
+		}
+	}
+	if err := errors.Join(failures...); err != nil {
+		e.credentialErr = &Error{Provider: e.Provider, Phase: "evidence", Classification: LaunchFailed, Message: "credential redaction registry could not be read", Cause: err}
+	}
+	return e.credentialErr
+}
+
+// read returns the file's tokens. Only an absent file is known to hold none; an
+// empty or incomplete one may be hiding a token the provider already printed.
+func (f credentialFile) read(provider string) ([]string, error) {
+	body, err := readConfinedCredential(f.root, f.rel)
+	if errors.Is(err, errCredentialMissing) || os.IsNotExist(err) {
+		return nil, nil
+	}
+	if f.link != "" && errors.Is(err, errCredentialSymlink) {
+		if target, err := os.Readlink(filepath.Join(f.root, f.rel)); err == nil && target == f.link {
+			return nil, nil // Already read from the durable store.
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer zero(body)
+	var value any
+	if json.Unmarshal(body, &value) == nil {
+		var values []string
+		collectCredentialValues(value, &values)
+		return values, nil
+	}
+	// Antigravity may also store a bare token.
+	if raw := strings.TrimSpace(string(body)); provider == Antigravity && raw != "" && !strings.ContainsAny(raw[:1], "{[") {
+		return []string{raw}, nil
+	}
+	return nil, errCredentialIncomplete
 }
 
 func collectCredentialValues(value any, out *[]string) {
@@ -691,6 +855,22 @@ func collectCredentialValues(value any, out *[]string) {
 			collectCredentialValues(item, out)
 		}
 	}
+}
+
+// Exclude periodic commits during the read. On failure, withhold buffered
+// and future records because they cannot be screened for the new tokens.
+func (c *evidenceCapture) refreshCredentials() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	err := c.cfg.refreshCredentials()
+	if err != nil {
+		c.gap("refreshed credentials could not be read for redaction")
+		c.closed = true
+	}
+	return err
 }
 
 func (c *evidenceCapture) gap(message string) {
@@ -738,7 +918,8 @@ func (c *evidenceCapture) input(raw []byte) {
 		c.gap("invocation stdin exceeds safe capture limit")
 		return
 	}
-	safe, changed := redactEvidence(raw, c.cfg.Secrets)
+	secrets := c.cfg.secrets()
+	safe, changed := redactEvidence(raw, secrets)
 	// Prompts mix instructions with embedded JSON/JSONL. A whole-document text
 	// pass cannot see escaped credential fields inside those records. Apply the
 	// same record interpretation used by SafeDiagnostic before publishing. Keep
@@ -746,15 +927,9 @@ func (c *evidenceCapture) input(raw []byte) {
 	// Unchanged input without LF would repeat the same scan on identical bytes.
 	// Changed input still needs rechecking: masking can form a registered secret.
 	if !json.Valid(safe) && (changed || bytes.ContainsRune(safe, '\n')) {
-		var records []byte
-		for _, line := range bytes.SplitAfter(safe, []byte("\n")) {
-			redacted, recordChanged := redactEvidence(line, c.cfg.Secrets)
-			records = append(records, redacted...)
-			changed = changed || recordChanged
-			zero(redacted)
-		}
+		records, recordsChanged := redactRecords(safe, secrets)
 		zero(safe)
-		safe = records
+		safe, changed = records, changed || recordsChanged
 	}
 	defer zero(safe)
 	if len(safe) > TransportLimitBytes {

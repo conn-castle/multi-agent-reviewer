@@ -81,6 +81,9 @@ func (s *ProcessSequence) SnapshotReader(name string, source io.Reader) error {
 	if s.capture == nil {
 		return nil
 	}
+	if err := s.capture.refreshCredentials(); err != nil {
+		return err
+	}
 	s.capture.mu.Lock()
 	writer := s.capture.stream(name)
 	s.capture.mu.Unlock()

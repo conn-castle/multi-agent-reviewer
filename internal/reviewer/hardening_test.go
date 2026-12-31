@@ -364,6 +364,26 @@ func TestJSONCredentialKeysRedactNonStringValues(t *testing.T) {
 	}
 }
 
+// Many keys can redact to one name. The record must stay small and keep every
+// entry, including one that already uses a numbered name.
+func TestJSONCredentialKeysStayDistinctAndBounded(t *testing.T) {
+	object := map[string]any{"[REDACTED]#2": "kept"}
+	for i := range 10000 {
+		object[fmt.Sprintf("Bearer item%d", i)] = i
+	}
+	raw, _ := json.Marshal(object)
+	safe, _ := redactEvidence(raw, nil)
+	var got map[string]any
+	if err := json.Unmarshal(safe, &got); err != nil || len(got) != len(object) || got["[REDACTED]#2"] != "kept" || len(safe) > 2*len(raw) || bytes.Contains(safe, []byte("item")) {
+		t.Fatalf("entries=%d want %d, bytes=%d from %d, err=%v", len(got), len(object), len(safe), len(raw), err)
+	}
+	// A registered value can match a sensitive field's name or the mask itself.
+	safe, _ = redactEvidence([]byte(`{"access_token":"opaque","REDACTED":1}`), []string{"access_token", "REDACTED"})
+	if bytes.Contains(safe, []byte("opaque")) {
+		t.Fatalf("renamed field kept its credential: %s", safe)
+	}
+}
+
 func TestLateEvidenceDuringFinishDrainDoesNotFailCapture(t *testing.T) {
 	store := &blockedEvidenceStore{started: make(chan struct{}), release: make(chan struct{})}
 	var sealed SealedEvidence

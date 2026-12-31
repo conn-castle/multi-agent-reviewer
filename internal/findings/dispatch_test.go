@@ -337,22 +337,34 @@ func TestDispatchCloseWaitsForCompletedWorkerDrain(t *testing.T) {
 }
 
 func TestNormalizationDiscardsStateWhenAnswerContainsCredentials(t *testing.T) {
+	const secret = "opaque-refreshed-value"
 	var state string
-	r := &correctingRunner{t: t, respond: func(_ int, spec reviewer.ProcessSpec, handle string) (string, string) {
-		state = envValue(spec.ExtraEnv, "MAR_FINDINGS_STATE")
-		if err := os.WriteFile(state, []byte("synthetic-private-token"), 0600); err != nil {
-			t.Fatal(err)
+	cfg, req, r := startupFixture(t, reviewer.Antigravity, startupFailure{})
+	r.respond = func(attempt int, spec reviewer.ProcessSpec, handle string) (string, string) {
+		if attempt != 1 {
+			t.Fatal("continued after a credential-bearing answer")
 		}
-		return "synthetic-private-token", handle
-	}}
-	cfg, req := correctionFixture(t, r)
+		state = writeFile(t, spec.Dir, "findings.json", secret)
+		writeFile(t, envValue(spec.ExtraEnv, "JETSKI_APP_DATA_DIR"), "antigravity-oauth-token", `{"token":"`+secret+`"}`)
+		return secret, handle
+	}
 	req.Operation = OpNormalize
-	cfg.Evidence = &reviewer.EvidenceConfig{Directory: filepath.Join(filepath.Dir(req.OutputPath), "evidence"), Secrets: []string{"synthetic-private-token"}}
+	dir := t.TempDir()
+	if err := cfg.ConfigureEvidence(reviewer.EvidenceConfig{Directory: dir, Provider: req.Agent}); err != nil {
+		t.Fatal(err)
+	}
 	if err := NewDispatch(cfg).Run(context.Background(), req); reviewer.Classify(err) != reviewer.CredentialDetected {
 		t.Fatalf("unexpected result: %v", err)
 	}
 	if _, err := os.Lstat(state); !os.IsNotExist(err) {
 		t.Fatal("unsafe Normalize state retained")
+	}
+	answers, _ := filepath.Glob(filepath.Join(dir, "*-dispatch-result.md"))
+	if len(answers) != 1 {
+		t.Fatalf("answer evidence=%v", answers)
+	}
+	if body, err := os.ReadFile(answers[0]); err != nil || string(body) != "[REDACTED]" {
+		t.Fatalf("answer evidence=%q err=%v", body, err)
 	}
 }
 
