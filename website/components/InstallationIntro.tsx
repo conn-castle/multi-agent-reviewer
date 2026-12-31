@@ -695,6 +695,7 @@ export default function InstallationIntro({
                       rel="noopener noreferrer"
                     >
                       @{profile.login}
+                      <span className="sr-only"> (opens in a new tab)</span>
                     </a>
                     <label className="confirm">
                       <input

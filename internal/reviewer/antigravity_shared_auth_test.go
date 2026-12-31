@@ -119,7 +119,7 @@ func TestConcurrentAntigravityReviewsShareCredentialsButNotSessionState(t *testi
 			requireAuthSuccess(t, err)
 			assertLoginTestFile(t, filepath.Join(auth, written), first)
 			writeLoginTestFile(t, filepath.Join(auth, written), "next")
-			requireAuthSuccess(t, check())
+			requireAuthSuccess(t, check(t.Context(), true))
 			assertLoginTestFile(t, filepath.Join(durable, written), "next")
 			var names []string
 			_ = filepath.WalkDir(durable, func(path string, d os.DirEntry, err error) error {
@@ -138,7 +138,7 @@ func TestConcurrentAntigravityReviewsShareCredentialsButNotSessionState(t *testi
 
 func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 	flat, nested := antigravityLayouts["nested"][0], antigravityLayouts["nested"][1]
-	start := func(t *testing.T, rels ...string) (durable, auth string, check func() error) {
+	start := func(t *testing.T, rels ...string) (durable, auth string, check func(context.Context, bool) error) {
 		durable = t.TempDir()
 		seedAntigravityAuth(t, durable, rels)
 		_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
@@ -159,7 +159,7 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 			if broken == "truncated" {
 				writeLoginTestFile(t, filepath.Join(durable, nested), "")
 			}
-			if err := check(); Classify(err) != AuthenticationRequired || HasRequiredCredentials(Antigravity, durable) {
+			if err := check(t.Context(), true); Classify(err) != AuthenticationRequired || HasRequiredCredentials(Antigravity, durable) {
 				t.Fatalf("unused flat token masked the broken nested profile: %v", err)
 			}
 			signIn(t, durable, flat)
@@ -176,7 +176,7 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 				if refresh {
 					writeLoginTestFile(t, filepath.Join(auth, rels[0]), "refreshed")
 				}
-				requireAuthSuccess(t, check())
+				requireAuthSuccess(t, check(t.Context(), true))
 				assertLoginTestFile(t, filepath.Join(durable, rels[1]), "new-account")
 			})
 		}
@@ -189,7 +189,7 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 				writeLoginTestFile(t, filepath.Join(auth, flat), "")
 			}
 			writeLoginTestFile(t, filepath.Join(auth, nested), "refreshed")
-			requireAuthSuccess(t, check())
+			requireAuthSuccess(t, check(t.Context(), true))
 			assertLoginTestFile(t, filepath.Join(durable, nested), "refreshed")
 		})
 	}
@@ -224,7 +224,7 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 		_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
 		requireAuthSuccess(t, err)
 		assertLoginTestFile(t, filepath.Join(auth, nested), "new-account")
-		requireAuthSuccess(t, check())
+		requireAuthSuccess(t, check(t.Context(), true))
 	})
 	t.Run("login-candidate-selection", func(t *testing.T) {
 		// Flat token beside an incidental profile dir publishes flat; dual tokens publish only nested.
@@ -288,15 +288,15 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 				goto finished
 			default:
 			}
-			if err := nonRefreshCheck(); err != nil {
+			if err := nonRefreshCheck(t.Context(), true); err != nil {
 				probeErr = fmt.Errorf("non-refreshing check: %w", err)
 			} else if err := atomicReplaceFile(filepath.Join(refreshAuth, flat), []byte(fmt.Sprintf("refreshed-%d", iter)), 0o600, nil); err != nil {
 				probeErr = err
-			} else if err := refreshCheck(); err != nil {
+			} else if err := refreshCheck(t.Context(), true); err != nil {
 				probeErr = fmt.Errorf("refreshing check: %w", err)
 			} else if _, _, _, check, err := (Config{AuthSource: durable, Runtime: probeRuntime}).IsolatedInvocationRuntime(Antigravity); err != nil {
 				probeErr = fmt.Errorf("shareCredentials: %w", err)
-			} else if err := check(); err != nil {
+			} else if err := check(t.Context(), true); err != nil {
 				probeErr = fmt.Errorf("new invocation check: %w", err)
 			}
 		}

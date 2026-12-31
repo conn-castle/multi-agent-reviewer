@@ -140,6 +140,7 @@ type harness struct {
 	checks     []Check
 	eyes       int
 	eyesStatus int
+	headStatus int
 	requests   int
 	input      cloudstage.PrepareRequest
 }
@@ -209,6 +210,10 @@ func newHarness(t *testing.T) *harness {
 			}
 			h.eyes++
 		case r.Method == "GET" && r.URL.Path == "/repos/acme/widget/pulls/7":
+			if h.headStatus != 0 {
+				http.Error(w, "head lookup failed", h.headStatus)
+				return
+			}
 			json.NewEncoder(w).Encode(map[string]any{"head": map[string]string{"sha": strings.Repeat("b", 40)}})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL)
@@ -571,7 +576,8 @@ func TestOperationalOutcomes(t *testing.T) {
 				t.Fatalf("expected one Check update, got %d", len(h.checks))
 			}
 			c := h.checks[0]
-			if c.Conclusion != tc.want || !strings.Contains(c.Output.Summary+c.Output.Title, tc.detail) {
+			title := map[string]string{"timed_out": "Review incomplete — timed out", "cancelled": "Review incomplete — stopped"}[tc.want]
+			if c.Conclusion != tc.want || (title != "" && c.Output.Title != title) || !strings.Contains(c.Output.Summary+c.Output.Title, tc.detail) {
 				t.Fatalf("check = %+v", c)
 			}
 			logbudgettest.Check(t, logbudget.Report, logs.Bytes())

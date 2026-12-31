@@ -10,6 +10,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 type sharedAuthRunner struct {
@@ -142,15 +145,30 @@ func TestNativeCredentialRefresh(t *testing.T) {
 			refresh := func(value string, want Classification, stored string) {
 				t.Helper()
 				requireAuthSuccess(t, atomicReplaceFile(token, []byte(value), 0600, nil))
-				if err := check(); Classify(err) != want {
+				if err := check(t.Context(), true); Classify(err) != want {
 					t.Fatalf("got %v, want %s", err, want)
 				}
 				assertLoginTestFile(t, shared, stored)
 			}
+			logs := logctxtest.Capture(t, "normalize")
+			stageCtx := logctx.With(t.Context(), logctx.Generation, "2", logctx.TaskARN, "arn:aws:ecs:us-east-1:123456789012:task/test/1")
 			if provider == Codex {
 				writeLoginTestFile(t, shared, "peer")
 				refresh("detached", LaunchFailed, "peer")
+				if err := check(stageCtx, false); Classify(err) != LaunchFailed {
+					t.Fatalf("unconfirmed link check: %v", err)
+				}
+				if skipped := logctxtest.Records(t, logs.Bytes(), "credential_refresh_save_skipped"); len(skipped) != 0 {
+					t.Fatalf("symlink provider logged skipped save: %v", skipped)
+				}
 				return
+			}
+			requireAuthSuccess(t, atomicReplaceFile(token, []byte("unconfirmed"), 0600, nil))
+			requireAuthSuccess(t, check(stageCtx, false))
+			assertLoginTestFile(t, shared, "seed")
+			skipped := logctxtest.Records(t, logs.Bytes(), "credential_refresh_save_skipped")
+			if len(skipped) != 1 || skipped[0]["level"] != "WARN" || skipped[0]["provider"] != provider || skipped[0]["reason"] != "termination_unconfirmed" || skipped[0]["generation"] != "2" || skipped[0]["task_arn"] == nil {
+				t.Fatalf("skipped=%v", skipped)
 			}
 			refresh("", LaunchFailed, "seed")
 			refresh(strings.Repeat("x", maxCredentialBytes+1), LaunchFailed, "seed")
@@ -167,7 +185,10 @@ func TestNativeCredentialRefresh(t *testing.T) {
 			refresh("previous account", Success, "new account")
 			requireAuthSuccess(t, DisconnectCredentials(t.Context(), provider, root))
 			writeLoginTestFile(t, token, "disconnected")
-			if err := check(); Classify(err) != AuthenticationRequired || HasRequiredCredentials(provider, pinned) {
+			if err := check(stageCtx, false); Classify(err) != AuthenticationRequired || HasRequiredCredentials(provider, pinned) {
+				t.Fatalf("unconfirmed check after disconnect: %v", err)
+			}
+			if err := check(t.Context(), true); Classify(err) != AuthenticationRequired || HasRequiredCredentials(provider, pinned) {
 				t.Fatalf("refresh after disconnect: %v", err)
 			}
 		})
@@ -189,17 +210,17 @@ func TestSignedOutCopyCannotReplaceSharedCredential(t *testing.T) {
 			durable, rel := t.TempDir(), CredentialRelPaths(tc.provider)[0]
 			shared, renewed := filepath.Join(durable, rel), fmt.Sprintf(tc.format, "new")
 			writeLoginTestFile(t, shared, fmt.Sprintf(tc.format, "old"))
-			start := func(leave string) func() error {
+			start := func(leave string) func(context.Context, bool) error {
 				_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(tc.provider)
 				requireAuthSuccess(t, err)
 				requireAuthSuccess(t, atomicReplaceFile(filepath.Join(auth, rel), []byte(leave), 0600, nil))
 				return check
 			}
 			accepted, rejected := start(renewed), start(tc.left)
-			if err := rejected(); Classify(err) != LaunchFailed || !errors.Is(err, errCredentialSignedOut) {
+			if err := rejected(t.Context(), true); Classify(err) != LaunchFailed || !errors.Is(err, errCredentialSignedOut) {
 				t.Fatalf("signed-out copy: %v", err)
 			}
-			requireAuthSuccess(t, accepted())
+			requireAuthSuccess(t, accepted(t.Context(), true))
 			assertLoginTestFile(t, shared, renewed)
 		})
 	}
@@ -219,7 +240,7 @@ func TestAntigravityEmptyProfileAndRedirects(t *testing.T) {
 	requireAuthSuccess(t, err)
 	verify := func(want Classification) {
 		t.Helper()
-		if err := check(); Classify(err) != want {
+		if err := check(t.Context(), true); Classify(err) != want {
 			t.Fatalf("got %v, want %s", err, want)
 		}
 		assertLoginTestFile(t, shared, "seed")
