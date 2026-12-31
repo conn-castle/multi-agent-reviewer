@@ -154,10 +154,14 @@ findings fail-closed rather than rewriting a secret-bearing finding.
 
 MAR rereads shared and private credentials at call start, after each native
 process exits, and before artifact capture and publication checks. Refreshed
-tokens stay registered for later turns and calls in the step. A read failure
-blocks publication and leaves a gap in uncommitted evidence. Live records
-already committed during the same invocation can still contain an opaque
-token refreshed by that process.
+tokens stay registered for later turns and calls in the step. MAR briefly
+rereads a file that is unreadable, empty or incomplete. If that fails, the call
+cannot publish, and its uncommitted evidence is withheld and recorded as a gap.
+Later calls are unaffected unless the shared file itself is unreadable.
+
+MAR can still miss an opaque refreshed token in two cases: live records already
+committed during the same invocation, and a token in a shared Codex, Grok or
+Muse file that another task replaces before MAR's next read.
 
 Review evidence (`runs/`, `ecs-stop-reports/`, `deployments/`) has no automatic S3
 expiration policy; temporary prefixes (`snapshots/`, `status-queue/`,

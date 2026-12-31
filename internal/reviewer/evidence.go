@@ -27,7 +27,8 @@ import (
 
 // EvidenceConfig selects local capture or sealed storage for the trusted host.
 // Prefix identifies one invocation. Credential values are screened from capture
-// and omitted from metadata.
+// and omitted from metadata. Copying it starts a new call in the same step: the
+// copies share known credential values, but not later private files or failures.
 type EvidenceConfig struct {
 	Store                                 artifacts.Store
 	Bucket, Prefix, Directory             string
@@ -35,6 +36,8 @@ type EvidenceConfig struct {
 	ReviewIntensity                       string
 	Secrets                               []string
 	credentials                           *credentialRegistry
+	credentialFiles                       []credentialFile
+	credentialErr                         error
 	Result                                *EvidenceReference
 	Sealed                                *SealedCaptureConfig
 	// Correlation identities, MAR-validated by the stage host, that name the
@@ -157,7 +160,7 @@ type evidenceCapture struct {
 	diagnosticEntries int
 	invocation        int
 	mu                sync.Mutex
-	cfg               EvidenceConfig
+	cfg               *EvidenceConfig // Shared with the call's output checks.
 	index             EvidenceIndex
 	started           time.Time
 	streams           []*evidenceStream
@@ -195,7 +198,7 @@ func startEvidence(ctx context.Context, cfg *EvidenceConfig) *evidenceCapture {
 		return nil
 	}
 	now := time.Now()
-	c := &evidenceCapture{cfg: *cfg, started: now, stop: make(chan struct{}), done: make(chan struct{})}
+	c := &evidenceCapture{cfg: cfg, started: now, stop: make(chan struct{}), done: make(chan struct{})}
 	c.ctx = logctx.With(context.WithoutCancel(ctx), append(cfg.correlation(), "provider", cfg.Provider)...)
 	c.uploadCtx, c.uploadCancel = context.WithCancel(c.ctx)
 	c.uploadDone = make(chan struct{})
@@ -720,9 +723,12 @@ func (cfg *Config) ConfigureEvidence(e EvidenceConfig) error {
 type credentialRegistry struct {
 	mu      sync.Mutex
 	durable string
-	files   []credentialFile
 	values  []string
 }
+
+// A CLI can rewrite its credential in place, even while MAR reads it. Wait this
+// long for a complete file. CompletionReserve includes it.
+const credentialReadWait = 500 * time.Millisecond
 
 type credentialFile struct {
 	root, rel string
@@ -756,45 +762,38 @@ func (e *EvidenceConfig) trackCredentials(root, auth string) error {
 		if root != r.durable && writesThroughLink(e.Provider) {
 			file.link = filepath.Join(r.durable, rel)
 		}
-		r.files = append(r.files, file)
+		e.credentialFiles = append(slices.Clip(e.credentialFiles), file)
 	}
 	r.mu.Unlock()
 	return e.refreshCredentials()
 }
 
-// Keep earlier tokens even after a later turn replaces them.
+// Keep earlier tokens even after a later turn replaces them. A failure lasts
+// for the rest of the call: a later read can succeed on a newer version without
+// ever seeing the token that this read missed.
 func (e *EvidenceConfig) refreshCredentials() error {
 	r := e.credentials
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
-	files := r.files
+	files, err := e.credentialFiles, e.credentialErr
 	r.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
 	var found []string
 	var failures []error
+	deadline := time.Now().Add(credentialReadWait)
 	for _, file := range files {
-		body, err := readConfinedCredential(file.root, file.rel)
-		if errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) || os.IsNotExist(err) {
-			continue
+		values, err := file.read(e.Provider)
+		for err != nil && time.Now().Before(deadline) {
+			time.Sleep(credentialReadWait / 10)
+			values, err = file.read(e.Provider)
 		}
-		if file.link != "" && errors.Is(err, errCredentialSymlink) {
-			if target, err := os.Readlink(filepath.Join(file.root, file.rel)); err == nil && target == file.link {
-				continue // Already read from the durable store.
-			}
-		}
-		if err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		var value any
-		if json.Unmarshal(body, &value) == nil {
-			collectCredentialValues(value, &found)
-		} else if e.Provider == Antigravity {
-			found = append(found, strings.TrimSpace(string(body)))
-		}
-		zero(body)
+		found = append(found, values...)
+		failures = append(failures, err)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -804,9 +803,38 @@ func (e *EvidenceConfig) refreshCredentials() error {
 		}
 	}
 	if err := errors.Join(failures...); err != nil {
-		return &Error{Provider: e.Provider, Phase: "evidence", Classification: LaunchFailed, Message: "credential redaction registry could not be read", Cause: err}
+		e.credentialErr = &Error{Provider: e.Provider, Phase: "evidence", Classification: LaunchFailed, Message: "credential redaction registry could not be read", Cause: err}
 	}
-	return nil
+	return e.credentialErr
+}
+
+// read returns the file's tokens. Only an absent file is known to hold none; an
+// empty or incomplete one may be hiding a token the provider already printed.
+func (f credentialFile) read(provider string) ([]string, error) {
+	body, err := readConfinedCredential(f.root, f.rel)
+	if errors.Is(err, errCredentialMissing) || os.IsNotExist(err) {
+		return nil, nil
+	}
+	if f.link != "" && errors.Is(err, errCredentialSymlink) {
+		if target, err := os.Readlink(filepath.Join(f.root, f.rel)); err == nil && target == f.link {
+			return nil, nil // Already read from the durable store.
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer zero(body)
+	var value any
+	if json.Unmarshal(body, &value) == nil {
+		var values []string
+		collectCredentialValues(value, &values)
+		return values, nil
+	}
+	// Antigravity may also store a bare token.
+	if raw := strings.TrimSpace(string(body)); provider == Antigravity && raw != "" && !strings.ContainsAny(raw[:1], "{[") {
+		return []string{raw}, nil
+	}
+	return nil, errCredentialIncomplete
 }
 
 func collectCredentialValues(value any, out *[]string) {

@@ -19,8 +19,9 @@ import (
 // come 4 seconds plus a 20 ms poll for the container UID sweep, 30 for result
 // uploads, 15 for the callback and one for the exit margin
 // (termination_linux.go, stage/common.go, ecscompletion/root.go). Saving a
-// refreshed credential can wait 10 for the store lock (authstate.go). Round
-// 220.04 seconds up.
+// refreshed credential can wait 10 for the store lock (authstate.go), and
+// rereading an incomplete one half a second (evidence.go). Round 220.54
+// seconds up.
 //
 // The full worst-case sum of existing bounds rounds up to 421 seconds.
 // The reserve excludes launch recovery, the deferred second close, and
