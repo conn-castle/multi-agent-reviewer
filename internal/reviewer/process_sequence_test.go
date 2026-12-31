@@ -52,11 +52,12 @@ func TestSnapshotReaderRedactsAcrossArtifactReadBoundaries(t *testing.T) {
 }
 
 // Calls in one step share refreshed tokens, including one already replaced in
-// the store. A repeated record in an open stream is screened again.
+// the store. A repeated record in an open stream is screened again, and a token
+// used as a JSON key is withheld with the values around it.
 func TestRefreshedTokensStayWithheldInLaterStepCalls(t *testing.T) {
 	cfg := Config{AuthSource: t.TempDir()}
 	step := &StepCapture{Identity: testCaptureIdentity(), Path: "normalize/codex/normattempt00001/result.json.gz"}
-	requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: t.TempDir(), Provider: Codex, Operation: "extract"}))
+	requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: t.TempDir(), Provider: Codex, Operation: "extract", Secrets: []string{"caller-secret"}}))
 	body := []byte("useful")
 	for call, token := range []string{"opaque-first", "opaque-second"} {
 		evidence := *cfg.Evidence
@@ -69,6 +70,7 @@ func TestRefreshedTokensStayWithheldInLaterStepCalls(t *testing.T) {
 		writeLoginTestFile(t, filepath.Join(cfg.AuthSource, "auth.json"), `{"access_token":"`+token+`"}`)
 		sequence.Snapshot("artifact", record)
 		_, _ = live.Write(record)
+		sequence.Snapshot("keys", []byte(`{"caller-secret":"`+token+`","`+strings.Replace(token, "-", `\u002d`, 1)+`":"`+token+`"}`+"\n"))
 		requireAuthSuccess(t, sequence.Finish(nil))
 	}
 	final, _, err := agentoutput.DecodeSealedPart(step.Finish(nil).FinalPart)
@@ -77,28 +79,33 @@ func TestRefreshedTokensStayWithheldInLaterStepCalls(t *testing.T) {
 	for _, record := range final.Records {
 		text.Write(record.Data)
 	}
-	want := strings.Repeat("useful [REDACTED]\n", 3) + strings.Repeat("useful [REDACTED] [REDACTED]\n", 3)
+	const keys = `{"[REDACTED]":"[REDACTED]","[REDACTED]*":"[REDACTED]"}` + "\n"
+	want := strings.Repeat("useful [REDACTED]\n", 3) + keys + strings.Repeat("useful [REDACTED] [REDACTED]\n", 3) + keys
 	if text.String() != want {
 		t.Fatalf("retained %q, want %q", text.String(), want)
 	}
 }
 
-func TestUnreadableRefreshedCredentialWithholdsOutputAndArtifacts(t *testing.T) {
+func TestUnreadableRefreshedCredentialWithholdsOutputAndUncommittedEvidence(t *testing.T) {
 	cfg, dir := Config{AuthSource: t.TempDir(), Runtime: t.TempDir()}, t.TempDir()
 	seedTestCredentials(t, Claude, cfg.AuthSource)
 	requireAuthSuccess(t, cfg.ConfigureEvidence(EvidenceConfig{Directory: dir, Provider: Claude}))
 	inv, err := openInvocation(Claude, cfg)
 	requireAuthSuccess(t, err)
-	requireAuthSuccess(t, os.Remove(filepath.Join(inv.Auth, claudeCredentialsRel)))
-	requireAuthSuccess(t, os.Symlink("/etc/passwd", filepath.Join(inv.Auth, claudeCredentialsRel)))
+	sequence := cfg.NewProcessSequence(t.Context())
+	sequence.Snapshot("committed", append(bytes.Repeat([]byte("x"), evidenceChunkBytes), '\n'))
+	// The process prints its new token, then makes the stored copy unreadable.
+	script := `echo opaque-unreadable; echo opaque-unreadable > debug.log; ln -sf /etc/passwd "$0"`
+	_, err = sequence.Run(t.Context(), ProcessSpec{Path: "/bin/sh", Args: []string{"-c", script, filepath.Join(inv.Auth, claudeCredentialsRel)}, Dir: inv.Work,
+		DiagnosticSources: []DiagnosticSource{fixedDiagnostic(filepath.Join(inv.Work, "debug.log"))}})
+	requireAuthSuccess(t, err)
+	sequence.Snapshot("artifact", []byte("artifact\n"))
 	if err := cfg.CheckOutput([]byte("review")); Classify(err) != LaunchFailed {
 		t.Fatalf("output published without its refreshed token: %v", err)
 	}
-	sequence := cfg.NewProcessSequence(t.Context())
-	sequence.Snapshot("artifact", []byte("artifact\n"))
 	requireAuthSuccess(t, sequence.Finish(nil))
-	if index := readEvidenceIndex(t, dir); index.Complete || len(index.Chunks) != 0 {
-		t.Fatalf("artifact retained without its refreshed token: %+v", index)
+	if index := readEvidenceIndex(t, dir); index.Complete || len(index.Chunks) != 1 || index.Chunks[0].Stream != "committed" {
+		t.Fatalf("want only the committed chunk and a gap: %+v", index)
 	}
 }
 

@@ -156,8 +156,8 @@ Providers can refresh their tokens during a run. MAR reads the shared and privat
 credential files again when a call starts, after each native process exits, before
 it saves an artifact, and before each publication check. Refreshed values stay
 registered for later turns and calls in the step. If a credential file cannot be
-read safely, MAR withholds the output and artifact and records a capture gap.
-Records already committed while the process was running are not screened again, so
+read safely, MAR withholds the output and all evidence of that call not yet
+committed, and records a capture gap. Records already committed while the process was running are not screened again, so
 they can contain a refreshed token that has no known credential format.
 
 Review evidence (`runs/`, `ecs-stop-reports/`, `deployments/`) has no automatic

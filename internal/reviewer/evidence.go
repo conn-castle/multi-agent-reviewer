@@ -629,6 +629,16 @@ func redactJSONValue(value *any, secrets []string) bool {
 		}
 	case map[string]any:
 		for k, item := range v {
+			// Screen the decoded key: the raw text can hide it behind escapes.
+			if safe, keyChanged := redactEvidenceText([]byte(k), secrets); keyChanged {
+				delete(v, k)
+				k = string(safe)
+				for _, taken := v[k]; taken; _, taken = v[k] {
+					k += "*" // Keep every entry when redacted keys collide.
+				}
+				v[k] = item
+				changed = true
+			}
 			normalized := strings.ToLower(strings.ReplaceAll(k, "_", ""))
 			if normalized == "accesstoken" || normalized == "refreshtoken" || normalized == "idtoken" || normalized == "clientsecret" {
 				if value, ok := item.(string); ok && (value == "" || value == "[REDACTED]") {
@@ -733,7 +743,7 @@ func (c Config) trackCredentials(runtime projectedRuntime) error {
 }
 
 // refresh registers the tokens now in the durable store and in every private
-// copy. It reads files without the lock, so slow storage cannot block a stream.
+// copy. It reads files without its lock, so other captures can keep streaming.
 func (r *credentialRegistry) refresh() error {
 	if r == nil {
 		return nil
@@ -830,16 +840,20 @@ func collectCredentialValues(value any, out *[]string) {
 }
 
 // refreshCredentials registers tokens refreshed by a native process before more
-// evidence is written. Evidence already committed keeps its earlier screening.
+// evidence is written. If they cannot be read, nothing more can be screened for
+// them, so it closes the capture: buffered and later records are withheld.
+// Evidence already committed keeps its earlier screening. The lock prevents a
+// periodic commit while the files are read.
 func (c *evidenceCapture) refreshCredentials() error {
 	if c == nil {
 		return nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	err := c.cfg.credentials.refresh()
 	if err != nil {
-		c.mu.Lock()
-		defer c.mu.Unlock()
 		c.gap("refreshed credentials could not be read for redaction")
+		c.closed = true
 	}
 	return err
 }
