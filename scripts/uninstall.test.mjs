@@ -149,6 +149,12 @@ function baseHarness(
       clusterDeleted = true;
       return {};
     }
+    if (cmd === "lambda list-functions") {
+      return { Functions: ["Lifecycle-Retained", "Lifecycle-Other", "-Webhook"].map((n) => ({ FunctionName: `MultiAgentReviewer${n}`, FunctionArn: `arn:${n}` })) };
+    }
+    if (cmd === "lambda list-tags") {
+      return { Tags: { "aws:cloudformation:stack-name": args[3] === "arn:Lifecycle-Retained" ? "MultiAgentReviewerLifecycle" : "Other" } };
+    }
     if (cmd === "ec2 describe-network-interfaces") return { NetworkInterfaces: [] };
     if (cmd === "efs describe-mount-targets") return { MountTargets: [] };
     if (cmd === "backup describe-backup-vault") return { BackupVaultName: args[args.indexOf("--backup-vault-name") + 1] };
@@ -293,6 +299,8 @@ test("full --execute requires Aurora snapshot choice when DB cluster exists and 
   assert.ok(iAssets < idx("logs delete-log-group --log-group-name /aws/lambda/mar-notifications"));
   assert.ok(iAppExact < iLifecycle);
   assert.ok(iLifecycle < idx("lambda delete-function --function-name MultiAgentReviewerLifecycle-PhaseWorker"));
+  assert.ok(iLifecycle < idx("lambda delete-function --function-name MultiAgentReviewerLifecycle-Retained"));
+  assert.equal(idx("lambda delete-function --function-name MultiAgentReviewerLifecycle-Other"), -1);
   assert.ok(iLifecycle < iKms);
   assert.ok(iLifecycle < iAssets);
   assert.ok(iAssets < iEcr);
@@ -1619,4 +1627,22 @@ test("enforces strict ownership for untagged vaults/CMKs, allows user tags, igno
   );
   assert.equal(calls.some((a) => `${a[0]} ${a[1]}` === "cloudformation delete-stack"), false);
   assert.equal(calls.some((a) => `${a[0]} ${a[1]}` === "backup delete-backup-vault"), false);
+});
+
+test("full uninstall retry discovers and deletes retained lifecycle Lambdas after the lifecycle stack is already gone", async () => {
+  const { aws, calls } = baseHarness({}, (cmd, _args, stackName) => {
+    if (cmd === "cloudformation describe-stacks" && stackName === "MultiAgentReviewerLifecycle") {
+      throw makeError("Stack with id MultiAgentReviewerLifecycle does not exist", "ValidationError");
+    }
+  });
+  const plan = await execute(aws, { args: ["--plan"] });
+  assert.deepEqual(plan.lifecycle.lambdas, ["MultiAgentReviewerLifecycle-Retained"]);
+
+  calls.length = 0;
+  await execute(aws);
+  const deleted = calls
+    .filter((a) => a[0] === "lambda" && a[1] === "delete-function")
+    .map((a) => a[a.indexOf("--function-name") + 1]);
+  assert.ok(deleted.includes("MultiAgentReviewerLifecycle-Retained"));
+  assert.equal(deleted.includes("MultiAgentReviewerLifecycle-Other"), false);
 });
