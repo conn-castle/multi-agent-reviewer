@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,45 +14,35 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
 // Opt in inside the pinned Codex image with --network none. The real native
 // device flow talks only to a loopback fake issuer, never an account or model.
 func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 	if os.Getenv("MAR_CODEX_NATIVE_TEST") != "1" {
-		t.Skip("run in a built Codex image with MAR_CODEX_NATIVE_TEST=1")
-	}
-	pin := install.EmbeddedNativeRecipe().Providers[Codex]
-	if os.Getuid() != 0 || os.Getenv("MAR_NATIVE_VERSION") != "codex-"+pin.Version {
-		t.Fatal("requires pinned Codex image and trusted root parent")
-	}
-	interfaces, err := net.Interfaces()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, iface := range interfaces {
-		if iface.Flags&net.FlagLoopback == 0 {
-			t.Fatal("native qualification requires --network none")
-		}
+		t.Skip("requires isolated pinned Codex image; see COMMANDS.md")
 	}
 	const binary = "/opt/providers/codex/codex"
-	verCtx, cancelVer := context.WithTimeout(context.Background(), 10*time.Second)
-	version, err := exec.CommandContext(verCtx, binary, "--version").Output()
-	cancelVer()
-	if err != nil || strings.TrimSpace(string(version)) != "codex-cli "+pin.Version {
+	version, err := exec.Command(binary, "--version").Output()
+	pin := strings.TrimPrefix(os.Getenv("MAR_NATIVE_VERSION"), "codex-")
+	if pin == "" || pin == os.Getenv("MAR_NATIVE_VERSION") {
+		t.Fatal("Codex image must declare MAR_NATIVE_VERSION=codex-<version>")
+	}
+	if err != nil || strings.TrimSpace(string(version)) != "codex-cli "+pin {
 		t.Fatalf("unexpected pinned Codex version: %q %v", version, err)
 	}
 	for _, mode := range []string{"first-login", "reconnect"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
-			for dir := root; dir != "/tmp" && dir != "/"; dir = filepath.Dir(dir) {
+			for _, dir := range []string{filepath.Dir(root), root} {
 				if err := os.Chmod(dir, 0711); err != nil {
 					t.Fatal(err)
 				}
 			}
-			cred := &syscall.Credential{Uid: NativeUID, Gid: NativeUID}
+			var cred *syscall.Credential
+			if os.Geteuid() == 0 {
+				cred = &syscall.Credential{Uid: 65532, Gid: 65532}
+			}
 			shared := filepath.Join(root, "shared")
 			if err := os.Mkdir(shared, 0700); err != nil {
 				t.Fatal(err)

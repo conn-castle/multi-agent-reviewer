@@ -120,51 +120,42 @@ print(version + ': vendor setup, scratch writes and cleanup passed as UID 65532 
 	}
 }
 
-func runReviewerNativeQualification(t *testing.T, imageEnv, label, envVar, testName, testTimeout string) {
-	t.Helper()
-	image := os.Getenv(imageEnv)
+func TestGrokRuntimeRepositoryDiscovery(t *testing.T) {
+	image := os.Getenv("MAR_GROK_IMAGE")
 	if image == "" {
-		t.Skipf("%s must name a built candidate image", imageEnv)
+		t.Skip("MAR_GROK_IMAGE must name a built candidate Grok image")
 	}
 	buildCtx, cancelBuild := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancelBuild()
 	started := time.Now()
-	t.Logf("%s: build native qualification", label)
-	binary := filepath.Join(t.TempDir(), "reviewer-native.test")
+	t.Log("Grok init diagnostic: build native qualification")
+	binary := filepath.Join(t.TempDir(), "grok-native.test")
 	build := exec.CommandContext(buildCtx, "go", "test", "-c", "-o", binary, "./internal/reviewer")
 	build.Dir = filepath.Dir(filepath.Dir(dockerfilePath(t)))
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build %s native qualification after %s (context=%v): %v\n%s", label, time.Since(started), buildCtx.Err(), err, output)
+		t.Fatalf("build native qualification after %s (context=%v): %v\n%s", time.Since(started), buildCtx.Err(), err, output)
 	}
 	cancelBuild()
-	t.Logf("%s: build complete after %s; start offline container", label, time.Since(started))
+	t.Logf("Grok init diagnostic: build complete after %s; start offline container", time.Since(started))
 	// Compilation owns a separate budget so the fixture always gets its full
-	// inner timeout and 120-second runtime envelope.
+	// 90-second inner timeout and 120-second runtime envelope.
 	runCtx, cancelRun := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancelRun()
 	runStarted := time.Now()
-	// The root parent prepares trusted state and hands native execution to
+	// The root parent creates a trusted checkout and hands native startup to
 	// UID 65532, matching the production ownership split. No external network.
 	cmd := exec.CommandContext(runCtx, "docker", "run", "--rm", "--network", "none", "--read-only",
 		"--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
-		"--env", envVar+"=1",
-		"--mount", "type=bind,source="+binary+",target=/opt/mar/reviewer-native.test,readonly",
-		"--entrypoint", "/opt/mar/reviewer-native.test", image,
-		"-test.run", "^"+testName+"$", "-test.count=1", "-test.v", "-test.timeout", testTimeout)
+		"--env", "MAR_GROK_NATIVE_TEST=1",
+		"--mount", "type=bind,source="+binary+",target=/opt/mar/grok-native.test,readonly",
+		"--entrypoint", "/opt/mar/grok-native.test", image,
+		"-test.run", "^TestGrokNativeRepositoryDiscovery$", "-test.v", "-test.timeout", "90s")
 	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%s qualification failed after %s (context=%v): %v\n%s", label, time.Since(runStarted), runCtx.Err(), err, output)
+		t.Fatalf("Grok repository discovery qualification failed after %s (context=%v): %v\n%s", time.Since(runStarted), runCtx.Err(), err, output)
 	} else {
 		t.Log(strings.TrimSpace(string(output)))
 	}
-}
-
-func TestCodexRuntimeDeviceLoginStorage(t *testing.T) {
-	runReviewerNativeQualification(t, "MAR_NORMALIZATION_IMAGE", "Codex device login storage", "MAR_CODEX_NATIVE_TEST", "TestPinnedCodexDeviceLoginStorage", "60s")
-}
-
-func TestGrokRuntimeRepositoryDiscovery(t *testing.T) {
-	runReviewerNativeQualification(t, "MAR_GROK_IMAGE", "Grok repository discovery", "MAR_GROK_NATIVE_TEST", "TestGrokNativeRepositoryDiscovery", "90s")
 }
 
 const runtimeDepsHeader = "FROM --platform=linux/amd64 debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-deps"
@@ -337,7 +328,34 @@ func dockerignorePath(t *testing.T) string {
 }
 
 func TestAntigravityRuntimeOfflineDeadline(t *testing.T) {
-	runReviewerNativeQualification(t, "MAR_ANTIGRAVITY_IMAGE", "Antigravity offline native", "MAR_ANTIGRAVITY_NATIVE_TEST", "TestAntigravityNativeOfflineDeadline", "60s")
+	runNativeReviewerTest(t, "MAR_ANTIGRAVITY_IMAGE", "MAR_ANTIGRAVITY_NATIVE_TEST", "TestAntigravityNativeOfflineDeadline")
+}
+
+// Codex must keep refreshing credentials in place through MAR's shared-file link.
+func TestCodexRuntimeDeviceLoginStorage(t *testing.T) {
+	runNativeReviewerTest(t, "MAR_NORMALIZATION_IMAGE", "MAR_CODEX_NATIVE_TEST", "TestPinnedCodexDeviceLoginStorage")
+}
+
+func runNativeReviewerTest(t *testing.T, imageVariable, optIn, name string) {
+	image := os.Getenv(imageVariable)
+	if image == "" {
+		t.Skip(imageVariable + " must name a built candidate image")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	binary := filepath.Join(t.TempDir(), "native.test")
+	build := exec.CommandContext(ctx, "go", "test", "-c", "-o", binary, "./internal/reviewer")
+	build.Dir = filepath.Dir(filepath.Dir(dockerfilePath(t)))
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build native qualification: %v\n%s", err, output)
+	}
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--network", "none", "--read-only", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777", "--env", optIn+"=1", "--mount", "type=bind,source="+binary+",target=/opt/mar/native.test,readonly", "--entrypoint", "/opt/mar/native.test", image, "-test.run", "^"+name+"$", "-test.v", "-test.timeout", "60s")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s failed in the candidate image: %v\n%s", name, err, output)
+	} else {
+		t.Log(strings.TrimSpace(string(output)))
+	}
 }
 
 // Reuse the actual setup-token UI fixture in the assembled Claude runtime.

@@ -61,12 +61,11 @@ Grok has no vendor-published checksum in this flow; its inventory SHA-256 is
 computed from the official download. Check archive layout and measured sizes
 against the existing download, extraction and file-count limits.
 
-Hosted `native-cloudstage` also runs `TestCodexRuntimeDeviceLoginStorage`
-(`TestPinnedCodexDeviceLoginStorage` with `MAR_CODEX_NATIVE_TEST=1`) against the
-pinned Codex image with networking disabled to verify device-login storage and
-in-place token refresh write-through, and assembles Claude's pinned payload onto the
-shared runtime base to run the native setup-token long-paste fixture with
-networking disabled. Its offline Normalize and Consolidate gate and `native-reviewer`'s Muse
+Hosted `native-cloudstage` also assembles Claude's pinned payload onto the
+shared runtime base and runs the native setup-token long-paste fixture with
+networking disabled. `TestCodexRuntimeDeviceLoginStorage` checks in the pinned
+Codex image that device login and token refresh still write the shared
+credential file in place. Its offline Normalize and Consolidate gate and `native-reviewer`'s Muse
 gate check canonical executable hashes/versions and actual Agent Layer launches
 for normalization and consolidation as UID 65532, with synthetic credentials, bounded
 termination and bounded synthetic diagnostics. These checks establish observed
