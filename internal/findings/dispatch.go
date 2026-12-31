@@ -39,7 +39,6 @@ type dispatchConversation struct {
 	sequence        *reviewer.ProcessSequence
 	handle          string
 	invocation      string
-	launched        bool
 	stopped         bool
 	cancelRequested bool
 	// previous is the prior turn's invocation; empty for the starting turn.
@@ -127,7 +126,6 @@ func (d *dispatchConversation) turn(ctx context.Context, req Request, prompt []b
 	oldHandle, oldInvocation := d.handle, d.invocation
 	// A new turn must never inherit the previous turn's stop proof/evidence.
 	d.invocation, d.stopped, d.previous = "", false, oldInvocation
-	d.launched = true
 	d.retryFresh = startupRetry && d.providerSession == ""
 	d.cancelRequested = false
 	// Let publication finish to obtain the detached worker's ID so close() can
@@ -234,12 +232,6 @@ func (d *dispatchConversation) recoverLaunch(ctx context.Context, prior map[stri
 		err = classified(reviewer.NativeFailed, "dispatch-recovery", "MAR could not find the Agent Layer run it started; check the logs for this run")
 	}
 	return observation, err
-}
-
-// terminationConfirmed reports whether no dispatch process may still run:
-// either no launch was attempted, or Agent Layer confirmed the latest turn stopped.
-func (d *dispatchConversation) terminationConfirmed() bool {
-	return !d.launched || d.stopped
 }
 
 func (d *dispatchConversation) close(workCtx context.Context) error {

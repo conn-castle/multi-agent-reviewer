@@ -25,7 +25,7 @@ func (n DispatchAgent) DiscoverOptions(ctx context.Context, agent string) (choic
 	if err != nil {
 		return choices, err
 	}
-	defer func() { returnedErr = reviewer.CombineRunAuthCheck(returnedErr, checkAuth(ctx, true)) }()
+	defer func() { returnedErr = reviewer.CombineRunAuthCheck(returnedErr, checkAuth(true)) }()
 	work, err = filepath.EvalSymlinks(work)
 	if err != nil {
 		return choices, err

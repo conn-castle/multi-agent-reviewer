@@ -41,10 +41,9 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 	if err != nil {
 		return err
 	}
-	var dispatch *dispatchConversation
-	defer func() {
-		returnedErr = reviewer.CombineRunAuthCheck(returnedErr, checkAuth(ctx, dispatch == nil || dispatch.terminationConfirmed()))
-	}()
+	// Nothing runs before the first turn, so there is nothing left to stop.
+	dispatch := &dispatchConversation{agent: agent, stopped: true}
+	defer func() { returnedErr = reviewer.CombineRunAuthCheck(returnedErr, checkAuth(dispatch.stopped)) }()
 	work, err = filepath.EvalSymlinks(work)
 	if err != nil {
 		return err
@@ -87,7 +86,7 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 	}
 	sequence := n.Config.NewProcessSequence(ctx)
 	defer func() { returnedErr = sequence.Finish(returnedErr) }()
-	dispatch = &dispatchConversation{spec: spec, sequence: sequence, agent: agent}
+	dispatch.spec, dispatch.sequence = spec, sequence
 	defer func() { returnedErr = reviewer.WithSecondary(returnedErr, dispatch.close(ctx)) }()
 	var turns []TurnRecord
 	var validationErr, lastErr error
@@ -203,7 +202,7 @@ func (n DispatchAgent) Run(ctx context.Context, req Request) (returnedErr error)
 			prompt = correctionPrompt(req.Operation, err)
 			continue
 		}
-		if !retryable || reviewer.Classify(readErr) == reviewer.CredentialDetected || !fitsCallLogBudget(turns, prompt) || checkAuth(ctx, dispatch.terminationConfirmed()) != nil {
+		if !retryable || reviewer.Classify(readErr) == reviewer.CredentialDetected || !fitsCallLogBudget(turns, prompt) || checkAuth(dispatch.stopped) != nil {
 			return err
 		}
 		if !waitStartupRetry(ctx) {

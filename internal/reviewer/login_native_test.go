@@ -146,7 +146,7 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 			if ctx.Err() != nil {
 				t.Fatalf("native refresh did not reach the shared credential after %d requests", requests.Load())
 			}
-			if err := check(t.Context(), true); err != nil {
+			if err := check(true); err != nil {
 				t.Fatal(err)
 			}
 		})
