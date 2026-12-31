@@ -240,6 +240,7 @@
 .docs-pager {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
   gap: 16px;
   margin-top: 44px;
   padding-top: 24px;
