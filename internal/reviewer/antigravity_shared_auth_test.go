@@ -135,3 +135,78 @@ func TestConcurrentAntigravityReviewsShareCredentialsButNotSessionState(t *testi
 		})
 	}
 }
+
+func TestAntigravityDualLayoutAuthoritativeResolution(t *testing.T) {
+	nestedRel := filepath.Join(antigravityProfileDir, antigravityOAuthTokenName)
+	for _, breakNested := range []string{"deleted", "truncated"} {
+		t.Run("broken-nested/"+breakNested, func(t *testing.T) {
+			durable := t.TempDir()
+			seedAntigravityAuth(t, durable, antigravityLayouts["nested"])
+			_, _, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
+			requireAuthSuccess(t, err)
+			nested := filepath.Join(durable, nestedRel)
+			if breakNested == "deleted" {
+				requireAuthSuccess(t, os.Remove(nested))
+			} else {
+				writeLoginTestFile(t, nested, "")
+			}
+			if err := check(); Classify(err) != AuthenticationRequired {
+				t.Fatalf("check=%v, want %s", err, AuthenticationRequired)
+			}
+			if HasRequiredCredentials(Antigravity, durable) {
+				t.Fatal("HasRequiredCredentials accepted flat fallback for broken nested profile")
+			}
+			if digest, err := CredentialDigest(Antigravity, durable); err != nil || digest != "" {
+				t.Fatalf("digest=%q err=%v, want empty", digest, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, fromRel, toRel string
+		refresh              bool
+	}{
+		{"nested-to-flat-no-refresh", nestedRel, antigravityOAuthTokenName, false},
+		{"nested-to-flat-refresh", nestedRel, antigravityOAuthTokenName, true},
+		{"flat-to-nested-no-refresh", antigravityOAuthTokenName, nestedRel, false},
+		{"flat-to-nested-refresh", antigravityOAuthTokenName, nestedRel, true},
+	} {
+		t.Run("layout-switch/"+tc.name, func(t *testing.T) {
+			durable := t.TempDir()
+			seedAntigravityAuth(t, durable, []string{tc.fromRel})
+			_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
+			requireAuthSuccess(t, err)
+			_, login, complete, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
+			requireAuthSuccess(t, err)
+			requireAuthSuccess(t, os.MkdirAll(filepath.Dir(filepath.Join(login, tc.toRel)), 0o700))
+			writeLoginTestFile(t, filepath.Join(login, tc.toRel), "new-account")
+			requireAuthSuccess(t, complete(nil))
+			if tc.refresh {
+				requireAuthSuccess(t, atomicReplaceFile(filepath.Join(auth, tc.fromRel), []byte("refreshed-old"), 0o600, nil))
+			}
+			requireAuthSuccess(t, check())
+			assertLoginTestFile(t, filepath.Join(durable, tc.toRel), "new-account")
+			if _, err := os.Lstat(filepath.Join(durable, tc.fromRel)); !os.IsNotExist(err) {
+				t.Fatalf("old layout reappeared: %v", err)
+			}
+		})
+	}
+
+	for _, flatState := range []string{"missing", "empty"} {
+		t.Run("unused-flat/"+flatState, func(t *testing.T) {
+			durable := t.TempDir()
+			seedAntigravityAuth(t, durable, []string{nestedRel})
+			if flatState == "empty" {
+				writeLoginTestFile(t, filepath.Join(durable, antigravityOAuthTokenName), "")
+			}
+			_, auth, _, check, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).IsolatedInvocationRuntime(Antigravity)
+			requireAuthSuccess(t, err)
+			if flatState == "empty" {
+				writeLoginTestFile(t, filepath.Join(auth, antigravityOAuthTokenName), "")
+			}
+			requireAuthSuccess(t, atomicReplaceFile(filepath.Join(auth, nestedRel), []byte("refreshed-nested"), 0o600, nil))
+			requireAuthSuccess(t, check())
+			assertLoginTestFile(t, filepath.Join(durable, nestedRel), "refreshed-nested")
+		})
+	}
+}

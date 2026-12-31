@@ -54,13 +54,30 @@ func CredentialRelPaths(provider string) []string {
 	case Antigravity:
 		return []string{
 			antigravityOAuthTokenName,
-			filepath.Join("antigravity-cli", antigravityOAuthTokenName),
+			filepath.Join(antigravityProfileDir, antigravityOAuthTokenName),
 		}
 	case Claude:
 		return []string{claudeCredentialsRel}
 	default:
 		return nil
 	}
+}
+
+// CredentialRelPath resolves the single authoritative durable credential path
+// for provider in root. For Antigravity, any antigravity-cli entry selects the
+// nested layout; otherwise the flat token path is authoritative.
+func CredentialRelPath(provider, root string) string {
+	if provider == Antigravity {
+		if _, err := os.Lstat(filepath.Join(root, antigravityProfileDir)); err == nil || !os.IsNotExist(err) {
+			return filepath.Join(antigravityProfileDir, antigravityOAuthTokenName)
+		}
+		return antigravityOAuthTokenName
+	}
+	rels := CredentialRelPaths(provider)
+	if len(rels) == 0 {
+		return ""
+	}
+	return rels[0]
 }
 
 // The pinned Codex and Muse CLIs write through links, making rotated tokens
@@ -160,11 +177,16 @@ func (inv invocationRuntime) saveRefreshedCredential(given *projectedCredential)
 	ctx, cancel := context.WithTimeout(context.Background(), credentialSaveTimeout)
 	defer cancel()
 	err = credentialStoreLock(ctx, credentialStoreRoot(inv.durable), func() error {
-		shared, err := readConfinedCredential(inv.durable, given.rel)
+		rel := CredentialRelPath(inv.provider, inv.durable)
+		shared, err := readConfinedCredential(inv.durable, rel)
 		if err != nil {
 			return err
 		}
 		defer zero(shared)
+		if rel != given.rel {
+			slog.Info("credential_refresh_superseded", append([]any{"provider", inv.provider}, inv.correlation...)...)
+			return nil
+		}
 		switch credentialDigest(shared) {
 		case given.digest:
 			// Claude blanks its tokens when a refresh is rejected, for example
@@ -265,46 +287,42 @@ func projectCredentialRuntime(provider string, cfg Config, login bool) (projecte
 	return projectedRuntime{Root: root, Home: home, Auth: auth, Work: work, credentials: given}, durable, nil
 }
 
-// shareCredentials projects only credential files into the private native home.
+// shareCredentials projects only the authoritative credential file into the
+// private native home.
 func shareCredentials(provider, durable, auth string, cred *syscall.Credential) ([]projectedCredential, error) {
-	if !HasRequiredCredentials(provider, durable) {
+	rel := CredentialRelPath(provider, durable)
+	if rel == "" {
 		return nil, classified(provider, "auth-source", AuthenticationRequired, signInRequired)
 	}
-	var given []projectedCredential
-	for _, rel := range CredentialRelPaths(provider) {
-		shared, err := readConfinedCredential(durable, rel)
-		if err != nil && !errors.Is(err, errCredentialMissing) {
-			return nil, classified(provider, "auth-source", LaunchFailed, credentialMessage(err, signInReadFailure))
-		}
-		defer zero(shared)
-		if provider == Grok {
-			continue // GROK_AUTH_PATH points directly into the shared directory.
-		}
-		// Antigravity may use a nested home. Do not create a second native
-		// profile merely because the adapter understands both credential paths.
-		if strings.ContainsRune(rel, os.PathSeparator) && !isDir(filepath.Dir(filepath.Join(durable, rel))) {
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(auth, rel)), credentialDirMode); err != nil {
-			return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
-		}
-		if err := applyCredential(filepath.Dir(filepath.Join(auth, rel)), cred); err != nil {
-			return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
-		}
-		credential := projectedCredential{rel: rel}
-		if writesThroughLink(provider) {
-			if err := os.Symlink(filepath.Join(durable, rel), filepath.Join(auth, rel)); err != nil {
-				return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
-			}
-		} else if shared != nil {
-			if err := writeConfinedFile(auth, rel, shared, cred); err != nil {
-				return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
-			}
-			credential.digest = credentialDigest(shared)
-		}
-		given = append(given, credential)
+	shared, err := readConfinedCredential(durable, rel)
+	if errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) {
+		return nil, classified(provider, "auth-source", AuthenticationRequired, signInRequired)
 	}
-	return given, nil
+	if err != nil {
+		return nil, classified(provider, "auth-source", LaunchFailed, credentialMessage(err, signInReadFailure))
+	}
+	defer zero(shared)
+	if provider == Grok {
+		return nil, nil // GROK_AUTH_PATH points directly into the shared directory.
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(auth, rel)), credentialDirMode); err != nil {
+		return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
+	}
+	if err := applyCredential(filepath.Dir(filepath.Join(auth, rel)), cred); err != nil {
+		return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
+	}
+	credential := projectedCredential{rel: rel}
+	if writesThroughLink(provider) {
+		if err := os.Symlink(filepath.Join(durable, rel), filepath.Join(auth, rel)); err != nil {
+			return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
+		}
+	} else {
+		if err := writeConfinedFile(auth, rel, shared, cred); err != nil {
+			return nil, classified(provider, "runtime", LaunchFailed, signInSetupFailure)
+		}
+		credential.digest = credentialDigest(shared)
+	}
+	return []projectedCredential{credential}, nil
 }
 
 func resetPrivateDir(path string, cred *syscall.Credential) error {
@@ -334,8 +352,8 @@ func projectCredentials(provider, src, dst string, require bool, cred *syscall.C
 	if err := applyCredential(dst, cred); err != nil {
 		return classified(provider, "runtime", LaunchFailed, privateFolderFailure)
 	}
-	present := make(map[string]bool, len(CredentialRelPaths(provider)))
-	for _, rel := range CredentialRelPaths(provider) {
+	present := make(map[string]bool, 1)
+	if rel := CredentialRelPath(provider, src); rel != "" {
 		ok, err := projectCredentialFile(provider, src, dst, rel, cred)
 		if err != nil {
 			return err
@@ -370,30 +388,31 @@ func removeAbsentCredentials(dst string, rels []string, present map[string]bool)
 
 // HasRequiredCredentials reports whether durable contains a usable credential file.
 func HasRequiredCredentials(provider, durable string) bool {
-	for _, rel := range CredentialRelPaths(provider) {
-		if _, err := confinedCredentialPath(durable, rel); err == nil {
-			return true
-		}
+	rel := CredentialRelPath(provider, durable)
+	if rel == "" {
+		return false
 	}
-	return false
+	_, err := confinedCredentialPath(durable, rel)
+	return err == nil
 }
 
 // CredentialDigest observes a native login without exposing its credential.
 // Missing or empty files are normal while the native login is still writing.
 func CredentialDigest(provider, root string) (string, error) {
-	for _, rel := range CredentialRelPaths(provider) {
-		body, err := readConfinedCredential(root, rel)
-		if errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) {
-			continue
-		}
-		if err != nil {
-			return "", classified(provider, "auth", LaunchFailed, credentialMessage(err, signInReadFailure))
-		}
-		digest := credentialDigest(body)
-		zero(body)
-		return digest, nil
+	rel := CredentialRelPath(provider, root)
+	if rel == "" {
+		return "", nil
 	}
-	return "", nil
+	body, err := readConfinedCredential(root, rel)
+	if errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) {
+		return "", nil
+	}
+	if err != nil {
+		return "", classified(provider, "auth", LaunchFailed, credentialMessage(err, signInReadFailure))
+	}
+	digest := credentialDigest(body)
+	zero(body)
+	return digest, nil
 }
 
 func credentialDigest(body []byte) string {

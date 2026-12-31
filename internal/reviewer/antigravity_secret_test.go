@@ -135,24 +135,16 @@ func TestAntigravitySecretPreservesFlatTokenWithEmptyNestedProfile(t *testing.T)
 		t.Fatal(err)
 	}
 	t.Setenv("ANTIGRAVITY_SECRET_FILE", src)
-	binary := filepath.Join(root, "agy-fixture")
-	// Preserve directory-based selection and the existing-token guard. A
-	// native read of the empty selected profile must fail visibly, not be
-	// masked by overwriting or duplicating the unrelated flat credential.
-	if err := os.WriteFile(binary, []byte(`#!/bin/sh
-set -eu
-test "$JETSKI_APP_DATA_DIR" -ef "$HOME/.gemini/antigravity-cli"
-printf reached > "$HOME/selected-profile-reached"
-cat "$JETSKI_APP_DATA_DIR/antigravity-oauth-token" >/dev/null
-`), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	adapter := AntigravityReviewer{Config: Config{Binary: binary, AuthSource: dest, Runtime: filepath.Join(root, "runtime")}}
-	if err := adapter.Review(context.Background(), req); Classify(err) != NativeFailed {
+	runner := &captureRunner{}
+	// Preserve directory-based selection and the existing-token guard. An empty
+	// selected nested profile must fail pre-launch as authentication_required,
+	// not be masked by overwriting or falling back to the unrelated flat token.
+	adapter := AntigravityReviewer{Config: Config{Binary: "/bin/true", AuthSource: dest, Runtime: filepath.Join(root, "runtime"), Runner: runner}}
+	if err := adapter.Review(context.Background(), req); Classify(err) != AuthenticationRequired {
 		t.Fatalf("missing selected token failure=%v", err)
 	}
-	if body, err := os.ReadFile(filepath.Join(root, "runtime", "home", "selected-profile-reached")); err != nil || string(body) != "reached" {
-		t.Fatalf("native child did not reach the selected empty profile: %v", err)
+	if runner.spec.Path != "" {
+		t.Fatal("empty selected profile launched the native CLI")
 	}
 	body, err := os.ReadFile(filepath.Join(dest, antigravityOAuthTokenName))
 	if err != nil || string(body) != `{"token":"seed-synthetic"}` {

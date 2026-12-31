@@ -209,7 +209,13 @@ func TestAntigravityEmptyProfileAndRedirects(t *testing.T) {
 	cfg := Config{AuthSource: t.TempDir(), Runtime: t.TempDir()}
 	shared := filepath.Join(cfg.AuthSource, antigravityOAuthTokenName)
 	writeLoginTestFile(t, shared, "seed")
-	requireAuthSuccess(t, os.Mkdir(filepath.Join(cfg.AuthSource, "antigravity-cli"), 0700))
+	nestedDir := filepath.Join(cfg.AuthSource, antigravityProfileDir)
+	requireAuthSuccess(t, os.Mkdir(nestedDir, 0700))
+	if _, _, _, _, err := cfg.IsolatedInvocationRuntime(Antigravity); Classify(err) != AuthenticationRequired {
+		t.Fatalf("empty nested profile got %v, want %s", err, AuthenticationRequired)
+	}
+	assertLoginTestFile(t, shared, "seed")
+	requireAuthSuccess(t, os.Remove(nestedDir))
 	_, auth, _, check, err := cfg.IsolatedInvocationRuntime(Antigravity)
 	requireAuthSuccess(t, err)
 	verify := func(want Classification) {
@@ -220,10 +226,6 @@ func TestAntigravityEmptyProfileAndRedirects(t *testing.T) {
 		assertLoginTestFile(t, shared, "seed")
 	}
 	verify(Success)
-	nested := filepath.Join(auth, "antigravity-cli", antigravityOAuthTokenName)
-	writeLoginTestFile(t, nested, "mine")
-	verify(AuthenticationRequired)
-	requireAuthSuccess(t, os.Remove(nested))
 	token := filepath.Join(auth, antigravityOAuthTokenName)
 	requireAuthSuccess(t, os.Remove(token))
 	requireAuthSuccess(t, os.Symlink(shared, token))

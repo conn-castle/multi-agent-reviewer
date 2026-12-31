@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/conn-castle/multi-agent-reviewer/internal/authhandoff"
@@ -17,13 +16,13 @@ import (
 // claim means the identity is unknown; it must never be inferred from the
 // management user's GitHub account or from a local developer login.
 func savedAccount(provider, root string) (*authhandoff.Account, error) {
-	var name string
 	switch provider {
-	case reviewer.Codex, reviewer.Grok, reviewer.Muse:
-		name = "auth.json"
-	case reviewer.Antigravity:
-		name = filepath.Join("antigravity-cli", "antigravity-oauth-token")
+	case reviewer.Codex, reviewer.Grok, reviewer.Muse, reviewer.Antigravity:
 	default:
+		return nil, nil
+	}
+	name := reviewer.CredentialRelPath(provider, root)
+	if name == "" {
 		return nil, nil
 	}
 	credentialRoot, err := os.OpenRoot(root)
@@ -32,9 +31,6 @@ func savedAccount(provider, root string) (*authhandoff.Account, error) {
 	}
 	defer credentialRoot.Close()
 	f, err := credentialRoot.Open(name)
-	if err != nil && provider == reviewer.Antigravity && errors.Is(err, os.ErrNotExist) {
-		f, err = credentialRoot.Open("antigravity-oauth-token")
-	}
 	if err != nil {
 		return nil, err
 	}
