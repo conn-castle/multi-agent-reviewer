@@ -123,6 +123,7 @@ func (inv invocationRuntime) checkAuth() error {
 	if inv.durable == "" || inv.Auth == "" {
 		return classified(inv.provider, "auth-source", LaunchFailed, "MAR could not find the storage for this provider's sign-in; check the task's storage mount in AWS")
 	}
+	verified := false
 	for i := range inv.credentials {
 		given := &inv.credentials[i]
 		if writesThroughLink(inv.provider) {
@@ -134,9 +135,14 @@ func (inv invocationRuntime) checkAuth() error {
 			}
 			continue
 		}
-		if err := inv.saveRefreshedCredential(given); err != nil {
+		saved, err := inv.saveRefreshedCredential(given)
+		if err != nil {
 			return err
 		}
+		verified = verified || saved
+	}
+	if verified {
+		return nil
 	}
 	return inv.verifySharedCredentials()
 }
@@ -177,7 +183,9 @@ func sharedCredentialsMissing(provider string) error {
 
 // Save only over the version this invocation received. File times cannot
 // order refreshes across containers, so the first save or new sign-in wins.
-func (inv invocationRuntime) saveRefreshedCredential(given *projectedCredential) error {
+// Reports true when the shared store's authoritative credential was verified
+// under the lock, so checkAuth stays within CompletionReserve's single lock wait.
+func (inv invocationRuntime) saveRefreshedCredential(given *projectedCredential) (bool, error) {
 	// The native CLI controls every directory below the invocation root.
 	var refreshed []byte
 	private, err := filepath.Rel(inv.Root, filepath.Join(inv.Auth, given.rel))
@@ -185,16 +193,16 @@ func (inv invocationRuntime) saveRefreshedCredential(given *projectedCredential)
 		refreshed, err = readConfinedCredential(inv.Root, private)
 	}
 	if given.digest == "" && errors.Is(err, errCredentialMissing) {
-		return nil // None was given and none was written.
+		return false, nil // None was given and none was written.
 	}
 	if err != nil {
 		// credentialMessage describes the saved sign-in, which is unchanged here.
-		return &Error{Provider: inv.provider, Phase: "auth-source", Classification: LaunchFailed, Message: signInUpdateFailure, Cause: err}
+		return false, &Error{Provider: inv.provider, Phase: "auth-source", Classification: LaunchFailed, Message: signInUpdateFailure, Cause: err}
 	}
 	defer zero(refreshed)
 	digest := credentialDigest(refreshed)
 	if digest == given.digest {
-		return nil
+		return false, nil
 	}
 	// A cancelled review must still save its refresh, so this wait has its own bound.
 	ctx, cancel := context.WithTimeout(context.Background(), credentialSaveTimeout)
@@ -228,13 +236,13 @@ func (inv invocationRuntime) saveRefreshedCredential(given *projectedCredential)
 		given.digest = digest
 		return nil
 	})
-	if errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) {
-		return sharedCredentialsMissing(inv.provider)
+	if os.IsNotExist(err) || errors.Is(err, errCredentialMissing) || errors.Is(err, errCredentialEmpty) {
+		return false, sharedCredentialsMissing(inv.provider)
 	}
 	if err != nil {
-		return &Error{Provider: inv.provider, Phase: "auth-source", Classification: LaunchFailed, Message: credentialMessage(err, signInSaveFailure), Cause: err}
+		return false, &Error{Provider: inv.provider, Phase: "auth-source", Classification: LaunchFailed, Message: credentialMessage(err, signInSaveFailure), Cause: err}
 	}
-	return nil
+	return true, nil
 }
 
 // hasRefreshToken checks the field that provider's own CLI refreshes with.
