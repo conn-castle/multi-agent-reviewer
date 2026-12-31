@@ -153,6 +153,7 @@ test("a confirmed seat selection stays usable when unrelated follow-up reads wou
     });
   });
   await page.goto(origin + "/account#accounts");
+  await expect(page.getByLabel("Subscription summary")).toContainText("1 GitHub account × $5.");
   await page.getByRole("button", { name: "+ Add GitHub account" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("textbox", { name: "GitHub username" }).fill("added");
@@ -967,6 +968,7 @@ test("commercial seat counts remain account-wide and the license dialog opens sh
     page.getByRole("heading", { name: "Licensed accounts", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(page.getByLabel("Subscription summary")).toContainText("2 GitHub accounts × $5.");
   expect(writes).toEqual([]);
 });
 
@@ -1316,6 +1318,7 @@ test("Accounts footer tracks trial status and unlinked commercial setups hide de
   );
   await page.goto(origin + "/account#accounts");
   await expect(page.locator(".table-footer")).toContainText("Trial active (no card required).");
+  await expect(page.getByLabel("Subscription summary")).toContainText("0 GitHub accounts × $5.");
 
   Object.assign(currentTrial, {
     status: "trial_expired",
@@ -1474,6 +1477,7 @@ test("BillingSection mounts in #billing, manages seats and renewal, updates #acc
 
   // Remove seat -> reusable paid seat appears
   await page.getByRole("button", { name: "Remove seat bob", exact: true }).click();
+  await expect(dialog).toContainText("your next renewal reduces to 1 seat with no partial-period credit.");
   await dialog.getByRole("button", { name: "Remove seat", exact: true }).click();
   await expect(dialog).toBeHidden();
   await expect(page.getByText("Reusable paid seats ($0)")).toBeVisible();
@@ -1493,6 +1497,7 @@ test("BillingSection mounts in #billing, manages seats and renewal, updates #acc
   const panel = page.getByRole("complementary", { name: "Subscription summary" });
   await expect(panel).toContainText("Active");
   await expect(panel).toContainText("Manage billing");
+  await expect(panel).toContainText("2 paid seats × $5.");
   await page.getByRole("button", { name: "Remove alice", exact: true }).click();
   await dialog.getByRole("button", { name: "Remove account", exact: true }).click();
   await expect(dialog.getByRole("alert")).toContainText("Manage GitHub seats in Billing");
@@ -1537,6 +1542,7 @@ for (const [licenseStatus, expectedBanner, staleReason] of [
     if (licenseStatus === "paid") {
       await page.goto(origin + "/account#accounts");
       await expect(page.getByLabel("Subscription summary")).toContainText("Active");
+      await expect(page.getByLabel("Subscription summary")).toContainText("1 paid seat × $5.");
       await expect(page.getByText(/Continue to subscribe|original 14-day trial/)).toHaveCount(0);
       await page.route("**/api/account/billing", r => r.fulfill({ status: 503, json: { message: "Billing unavailable" } }));
       await page.goto(origin + "/account#billing");

@@ -10,11 +10,13 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambdacontext"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sfn/types"
 	"github.com/aws/smithy-go"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logbudget/logbudgettest"
@@ -202,7 +204,7 @@ func TestCatalogResponseWriteFailureUsesWorkspaceLog(t *testing.T) {
 		status        int
 		imagesErr     error
 	}{
-		{"readable catalog", "Model choices are refreshed automatically each day.", 200, nil},
+		{"readable catalog", "Connect this provider to refresh its models.", 200, nil},
 		{"unavailable images", "The current model list could not be read. Your previous choices are still available; retry shortly.", 503, errors.New("private image dependency failure")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -358,6 +360,9 @@ func TestDailyRefreshHandlesJitterAndExpiredLoginHistory(t *testing.T) {
 	if err := store.Complete(context.Background(), job, nil, "discovery_failed", f.now); err != nil {
 		t.Fatal(err)
 	}
+	if views, err := f.h.Catalog.Views(t.Context(), false, false); err != nil || !views[0].Failed || !strings.Contains(views[0].Message, "failed or expired") {
+		t.Fatal(views, err)
+	}
 	f.now = f.now.Add(24*time.Hour - time.Minute)
 	previous = len(cloud.starts)
 	if _, err := f.h.Catalog.Views(context.Background(), false, true); err != nil {
@@ -379,7 +384,7 @@ func TestDailyRefreshHandlesJitterAndExpiredLoginHistory(t *testing.T) {
 		t.Fatal("expired login history blocked a connected provider")
 	}
 }
-func TestCatalogStatusPollingUsesOnlyCacheAndDoesNotStartOrCleanUp(t *testing.T) {
+func TestCatalogPollingServesCachedChoicesWhenConnectionsAreUnavailable(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	store := addCatalog(f, cloud)
 	cookie := f.login(t)
@@ -390,9 +395,13 @@ func TestCatalogStatusPollingUsesOnlyCacheAndDoesNotStartOrCleanUp(t *testing.T)
 	cloud.failStatus = true
 	cloud.failCleanup = true
 	before := len(cloud.starts)
+	logs := captureLogs(t)
 	views, err := f.h.Catalog.Views(context.Background(), false, false)
 	if err != nil || len(views) != 5 || views[1].Models[0] != "haiku" || len(cloud.starts) != before {
 		t.Fatal(views, err)
+	}
+	if got := strings.Count(logs.buf.String(), `"level":"WARN","msg":"model_catalog_connection_unreadable"`); got != len(views) {
+		t.Fatalf("want one unreadable connection warning per provider, got %d", got)
 	}
 	f.store.fail = false
 	w := f.request("GET", "/settings/models", nil, cookie)
@@ -401,13 +410,63 @@ func TestCatalogStatusPollingUsesOnlyCacheAndDoesNotStartOrCleanUp(t *testing.T)
 	}
 }
 
-func TestOldImageClaimDoesNotLeaveFalseRefreshingMessage(t *testing.T) {
+func TestCatalogPollingServesCachedChoicesWhenConnectionLookupsHang(t *testing.T) {
 	f, cloud := connectionFixture(t)
 	store := addCatalog(f, cloud)
+	for _, p := range reviewsettings.Providers {
+		if err := f.h.Connections.forProvider(p).Start(t.Context(), "", f.now); err != nil {
+			t.Fatal(err)
+		}
+		store.rows[p] = modelcatalog.Catalog{Updated: 1, Choices: modelcatalog.Choices{Models: []string{p + "-cached"}}}
+	}
+	cloud.observeGet = func(ctx context.Context) { <-ctx.Done() }
+	cloud.getErr = context.DeadlineExceeded
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		views, err := f.h.Catalog.Views(t.Context(), false, false)
+		if elapsed := time.Since(started); err != nil || len(views) != len(reviewsettings.Providers) || elapsed > 5*time.Second {
+			t.Fatal(views, err, elapsed)
+		}
+		for _, view := range views {
+			if view.Failed || len(view.Models) != 1 || view.Models[0] != view.Provider+"-cached" {
+				t.Fatal(view)
+			}
+		}
+	})
+}
+
+func TestCatalogStatusBeforeAndAfterDisconnect(t *testing.T) {
+	f, cloud := connectionFixture(t)
+	store := addCatalog(f, cloud)
+	if err := f.h.Connections.Start(context.Background(), "", f.now); err != nil {
+		t.Fatal(err)
+	}
+	attempt := currentAttempt(t, f)
+	cloud.states[attempt.arn()] = types.ExecutionStatusSucceeded
+	publishConnectionResult(t, f.h.Connections, attempt)
 	store.rows["codex"] = modelcatalog.Catalog{Pending: &modelcatalog.Job{Image: "sha256:" + strings.Repeat("c", 64), Expires: f.now.Add(time.Minute).Unix()}}
 	views, err := f.h.Catalog.Views(context.Background(), false, false)
 	if err != nil || views[0].Refreshing || !views[0].Failed || strings.Contains(views[0].Message, "Refreshing") || !strings.Contains(views[0].Message, "Use Refresh models") {
 		t.Fatal(views, err)
+	}
+
+	if err := f.h.Connections.Disconnect(t.Context(), attempt.ID, f.now); err != nil {
+		t.Fatal(err)
+	}
+	cloud.failStatus, cloud.failCleanup = true, true
+	starts, deletes := len(cloud.starts), cloud.deletes
+	for _, cached := range []modelcatalog.Catalog{{}, {Error: "refresh_expired"}, store.rows["codex"]} {
+		cached.Updated, cached.Choices.Models = f.now.Unix(), []string{"cached-model"}
+		store.rows["codex"] = cached
+		for _, trigger := range []bool{false, true} {
+			views, err := f.h.Catalog.Views(t.Context(), trigger, trigger)
+			if err != nil || views[0].Message != "Connect this provider to refresh its models." || views[0].Failed || views[0].Refreshing || len(views[0].Models) != 1 {
+				t.Fatal(trigger, views, err)
+			}
+		}
+	}
+	if len(cloud.starts) != starts || cloud.deletes != deletes {
+		t.Fatal("reading a disconnected provider started or cleaned up work")
 	}
 }
 

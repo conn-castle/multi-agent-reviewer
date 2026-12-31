@@ -40,6 +40,10 @@ function formatCurrency(cents: number, currency = "usd"): string {
   }
 }
 
+export function formatCount(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
 function formatDate(iso: string | null | undefined): string {
   if (!iso) return "—";
   const parsed = Date.parse(iso);
@@ -215,6 +219,7 @@ export default function BillingSection({
   }, [hasValidTrialEnd, trialEndMs]);
   const unitCents = summary?.unitAmountCents ?? 500;
   const currency = summary?.currency ?? "usd";
+  const unitPrice = formatCurrency(unitCents, currency);
   const badge = statusBadge(
     effectiveStatus,
     summary?.cancelAtPeriodEnd ?? false,
@@ -579,8 +584,8 @@ export default function BillingSection({
             </p>
             <p className="plan-description">
               {hasSubscription && effectiveStatus !== "subscription_expired"
-                ? `${summary?.paidCapacity ?? 0} paid seats × ${formatCurrency(unitCents, currency)}.`
-                : `${effectiveAccounts.length} selected GitHub accounts × ${formatCurrency(unitCents, currency)}. Non-commercial installations are free.`}
+                ? `${formatCount(summary?.paidCapacity ?? 0, "paid seat")} × ${unitPrice}.`
+                : `${formatCount(effectiveAccounts.length, "selected GitHub account")} × ${unitPrice}. Non-commercial installations are free.`}
             </p>
 
             {effectiveStatus === "trial_active" && (
@@ -602,10 +607,11 @@ export default function BillingSection({
                 <div className="notice">
                   <div>
                     <strong>
-                      Next renewal reduced to {summary.scheduledQuantity} seats
+                      Next renewal reduced to{" "}
+                      {formatCount(summary.scheduledQuantity, "seat")}
                     </strong>
                     {summary.reusableSeats > 0
-                      ? `You can reassign ${summary.reusableSeats} freed paid seat(s) at $0 through ${formatDate(summary.currentPeriodEnd)}.`
+                      ? `You can reassign ${formatCount(summary.reusableSeats, "freed paid seat")} at $0 through ${formatDate(summary.currentPeriodEnd)}.`
                       : `Takes effect on ${formatDate(summary.currentPeriodEnd)} with no partial-period credit.`}
                   </div>
                 </div>
@@ -844,7 +850,8 @@ export default function BillingSection({
                 Removing @{dialog.profile.login} unassigns this seat
                 immediately. Your paid capacity stays reusable at $0 until{" "}
                 {formatDate(summary?.currentPeriodEnd)}, and your next renewal
-                reduces to {Math.max(0, effectiveAccounts.length - 1)} seats
+                reduces to{" "}
+                {formatCount(Math.max(0, effectiveAccounts.length - 1), "seat")}{" "}
                 with no partial-period credit.
               </p>
             )}
@@ -861,7 +868,7 @@ export default function BillingSection({
               <p className="muted">
                 Your subscription will renew on{" "}
                 {formatDate(summary?.currentPeriodEnd)} for your{" "}
-                {effectiveAccounts.length} currently selected seats.
+                {`${formatCount(effectiveAccounts.length, "currently selected seat")}.`}
               </p>
             )}
 
@@ -932,7 +939,7 @@ function QuoteSummaryCard({ quote }: { quote: ProrationQuote }) {
   return (
     <GitHubProfile login={quote.githubLogin} name={quote.githubName}>
       {" "}
-      · New total: {quote.quantity} seats
+      · New total: {formatCount(quote.quantity, "seat")}
       <br />
       Prorated charge today:{" "}
       <strong>

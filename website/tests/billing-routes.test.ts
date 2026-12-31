@@ -332,6 +332,7 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
     }),
   );
   assert.match(trialHtml, /Subscribe · \$5\.00 \/ month/);
+  assert.match(trialHtml, /1 selected GitHub account × \$5\.00\./);
   assert.match(trialHtml, /Trial active/);
   assert.match(trialHtml, /Trials never charge automatically\./);
   assert.doesNotMatch(trialHtml, /Trial ends/);
@@ -348,6 +349,8 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
     );
     assert.match(html, /notice danger" role="alert"/);
     assert.match(html, /pill danger">Trial expired/);
+    if (!selectedAccounts.length)
+      assert.match(html, /0 selected GitHub accounts × \$5\.00\./);
     assert.equal(
       html.match(/Subscribe ·/g)?.length ?? 0,
       selectedAccounts.length ? 1 : 0,
@@ -412,7 +415,8 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
       },
     }),
   );
-  assert.match(paidReducedPendingHtml, /Next renewal reduced to 1 seats/);
+  assert.match(paidReducedPendingHtml, /2 paid seats × \$5\.00\./);
+  assert.match(paidReducedPendingHtml, /Next renewal reduced to 1 seat</);
   assert.match(paidReducedPendingHtml, /Reusable paid seats \(\$0\)/);
   assert.match(paidReducedPendingHtml, /Complete payment authentication/);
   assert.match(
@@ -434,6 +438,7 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
       },
     }),
   );
+  assert.match(recoveryHtml, /1 paid seat × \$5\.00\./);
   assert.match(recoveryHtml, /Payment recovery active/);
   assert.match(recoveryHtml, /Update payment method/);
 
@@ -454,6 +459,7 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
     pausedHtml,
     /Commercial reviews paused after 14-day recovery window/,
   );
+  assert.match(pausedHtml, /0 paid seats × \$5\.00\./);
   assert.match(pausedHtml, /Resume/);
 
   const expiredHtml = renderToStaticMarkup(
@@ -465,10 +471,15 @@ test("BillingSection SSR renders cleanly across trial, paid, scheduled reduction
       initialBilling: {
         ...base,
         licenseStatus: "subscription_expired",
+        selectedAccounts: [
+          ...base.selectedAccounts,
+          { id: 202, login: "bob", name: "Bob", email: null },
+        ],
         currentPeriodEnd: "2026-11-01T00:00:00.000Z",
       },
     }),
   );
+  assert.match(expiredHtml, /2 selected GitHub accounts × \$5\.00\./);
   assert.match(expiredHtml, /Subscription expired/);
   assert.match(expiredHtml, /Resubscribe/);
 
