@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/install"
 )
 
 // Opt in inside the pinned Codex image with --network none. The real native
@@ -22,12 +24,12 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 	if os.Getenv("MAR_CODEX_NATIVE_TEST") != "1" {
 		t.Skip("requires isolated pinned Codex image; see COMMANDS.md")
 	}
+	pin := install.EmbeddedNativeRecipe().Providers[Codex].Version
+	if os.Getenv("MAR_NATIVE_VERSION") != "codex-"+pin {
+		t.Fatalf("Codex image version %q does not match pinned codex-%s", os.Getenv("MAR_NATIVE_VERSION"), pin)
+	}
 	const binary = "/opt/providers/codex/codex"
 	version, err := exec.Command(binary, "--version").Output()
-	pin := strings.TrimPrefix(os.Getenv("MAR_NATIVE_VERSION"), "codex-")
-	if pin == "" || pin == os.Getenv("MAR_NATIVE_VERSION") {
-		t.Fatal("Codex image must declare MAR_NATIVE_VERSION=codex-<version>")
-	}
 	if err != nil || strings.TrimSpace(string(version)) != "codex-cli "+pin {
 		t.Fatalf("unexpected pinned Codex version: %q %v", version, err)
 	}

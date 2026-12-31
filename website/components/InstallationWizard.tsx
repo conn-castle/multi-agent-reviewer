@@ -316,7 +316,16 @@ export default function InstallationWizard({
                 aria-busy={pending}
                 onClick={pending ? undefined : onOpenAWS}
               >
-                {pending ? "Preparing installation…" : "Open AWS ↗"}
+                {pending ? (
+                  "Preparing installation…"
+                ) : (
+                  <>
+                    <span>
+                      Open AWS <span aria-hidden="true">↗</span>
+                    </span>
+                    <span className="sr-only"> (opens in a new tab)</span>
+                  </>
+                )}
               </button>
               {!pending && (
                 <button
@@ -700,7 +709,10 @@ function LaunchedJourney({
       target="_blank"
       rel="noopener noreferrer"
     >
-      Open the setup stack in AWS ↗
+      <span>
+        Open the setup stack in AWS <span aria-hidden="true">↗</span>
+      </span>
+      <span className="sr-only"> (opens in a new tab)</span>
     </a>
   );
   // Old or unavailable status keeps only what was last confirmed.
@@ -879,7 +891,10 @@ function LaunchedJourney({
                     onReopen?.();
                   }}
                 >
-                  Open AWS ↗
+                  <span>
+                    Open AWS <span aria-hidden="true">↗</span>
+                  </span>
+                  <span className="sr-only"> (opens in a new tab)</span>
                 </button>
               </div>
             )}
@@ -914,7 +929,8 @@ function LaunchedJourney({
               <p className="quiet-note">
                 Not seeing progress after a few minutes?{" "}
                 <a href={setupStack} target="_blank" rel="noopener noreferrer">
-                  Check the setup stack in AWS ↗
+                  Check the setup stack in AWS <span aria-hidden="true">↗</span>
+                  <span className="sr-only"> (opens in a new tab)</span>
                 </a>{" "}
                 or{" "}
                 <a href="/docs/troubleshooting" target="_blank" rel="noopener">
@@ -975,7 +991,11 @@ function LaunchedJourney({
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                Open the MultiAgentReviewer stack in AWS ↗
+                <span>
+                  Open the MultiAgentReviewer stack in AWS{" "}
+                  <span aria-hidden="true">↗</span>
+                </span>
+                <span className="sr-only"> (opens in a new tab)</span>
               </a>
             ) : (
               stackLink

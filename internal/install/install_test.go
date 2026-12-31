@@ -71,8 +71,7 @@ func testBundle() Bundle {
 
 // An installed release decodes and re-marshals the incoming bundle before
 // checking its ID during an update. Keep the field order and JSON tags of the
-// first release with Lambda packages in this test; installations of earlier
-// releases need the operator migration instead.
+// first release with Lambda packages in this test.
 func TestBundleIDMatchesFirstZipRelease(t *testing.T) {
 	type firstZipBundle struct {
 		NativeWorkerSHA string            `json:"native_worker_sha256"`

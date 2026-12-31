@@ -942,10 +942,12 @@ func conclude(check *Check, s *checkSummary, execution *sfn.DescribeExecutionOut
 	}
 	if execution.Status == types.ExecutionStatusTimedOut || originalExecutionTimedOut(history, aws.ToString(execution.Error), execution.StartDate) {
 		check.Conclusion = "timed_out"
+		check.Output.Title = "Review incomplete — timed out"
 		s.WriteString("\nThe workflow timed out. Ask the operator to check the logs for this run.\n")
 	}
 	if execution.Status == types.ExecutionStatusAborted {
 		check.Conclusion = "cancelled"
+		check.Output.Title = "Review incomplete — stopped"
 		s.WriteString("\nThe workflow was stopped.\n")
 	}
 }
@@ -1221,6 +1223,7 @@ func (r Reporter) publishCheck(ctx context.Context, req cloudstage.PrepareReques
 	if req.Recovery != nil {
 		current, err := github.Head(ctx, req.Repository, req.PullNumber)
 		if err != nil {
+			checkPhase(err)
 			return err
 		}
 		if current != check.Head {
