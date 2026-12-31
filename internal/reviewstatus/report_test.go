@@ -140,6 +140,7 @@ type harness struct {
 	checks     []Check
 	eyes       int
 	eyesStatus int
+	headStatus int
 	requests   int
 	input      cloudstage.PrepareRequest
 }
@@ -209,6 +210,10 @@ func newHarness(t *testing.T) *harness {
 			}
 			h.eyes++
 		case r.Method == "GET" && r.URL.Path == "/repos/acme/widget/pulls/7":
+			if h.headStatus != 0 {
+				http.Error(w, "head lookup failed", h.headStatus)
+				return
+			}
 			json.NewEncoder(w).Encode(map[string]any{"head": map[string]string{"sha": strings.Repeat("b", 40)}})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL)
@@ -541,14 +546,18 @@ func TestOperationalOutcomes(t *testing.T) {
 		status               types.ExecutionStatus
 		final                types.HistoryEventType
 		want, detail         string
+		wantTitle            string
 	}{
-		{"success", "success", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "success", "Review completed"},
-		{"login", "authentication_required", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "action_required", "sign-in required"},
-		{"native timeout", "timed_out", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "failure", "ran out of time before finishing"},
-		{"normalization failure", "success", "invalid_output", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "failure", "no review published"},
-		{"publication failure", "success", "success", types.ExecutionStatusFailed, types.HistoryEventTypeTaskFailed, "failure", "**Publish:** failed"},
-		{"workflow timeout", "success", "success", types.ExecutionStatusTimedOut, types.HistoryEventTypeTaskTimedOut, "timed_out", "workflow timed out"},
-		{"workflow stopped", "success", "success", types.ExecutionStatusAborted, types.HistoryEventTypeTaskFailed, "cancelled", "workflow was stopped"},
+		{"success", "success", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "success", "Review completed", "Review completed"},
+		{"login", "authentication_required", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "action_required", "sign-in required", "Review incomplete — action required"},
+		{"native timeout", "timed_out", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "failure", "ran out of time before finishing", "Review incomplete — errors occurred"},
+		{"normalization failure", "success", "invalid_output", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "failure", "no review published", "Review incomplete — errors occurred"},
+		{"publication failure", "success", "success", types.ExecutionStatusFailed, types.HistoryEventTypeTaskFailed, "failure", "**Publish:** failed", "Review incomplete — errors occurred"},
+		{"workflow timeout", "success", "success", types.ExecutionStatusTimedOut, types.HistoryEventTypeTaskTimedOut, "timed_out", "workflow timed out", "Review incomplete — timed out"},
+		{"workflow stopped", "success", "success", types.ExecutionStatusAborted, types.HistoryEventTypeTaskFailed, "cancelled", "workflow was stopped", "Review incomplete — stopped"},
+		{"redrive deadline without counted failures", "success", "success", types.ExecutionStatusSucceeded, types.HistoryEventTypeTaskSucceeded, "timed_out", "workflow timed out", "Review incomplete — timed out"},
+		{"aborted with action required", "authentication_required", "success", types.ExecutionStatusAborted, types.HistoryEventTypeTaskFailed, "cancelled", "workflow was stopped", "Review incomplete — stopped"},
+		{"timed out with action required", "authentication_required", "success", types.ExecutionStatusTimedOut, types.HistoryEventTypeTaskTimedOut, "timed_out", "workflow timed out", "Review incomplete — timed out"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -561,6 +570,9 @@ func TestOperationalOutcomes(t *testing.T) {
 			}
 			h.normalized(tc.norm)
 			h.execution.description.Status = tc.status
+			if tc.name == "redrive deadline without counted failures" {
+				h.execution.description.Error = aws.String(cloudstage.ExecutionDeadlineFailure)
+			}
 			h.execution.history = []types.HistoryEvent{entered(1, "Finalize"), ended(2, 1, tc.final)}
 			logs := logbudgettest.Capture(t, "reviewstatus")
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: logbudget.RequestID})
@@ -571,7 +583,7 @@ func TestOperationalOutcomes(t *testing.T) {
 				t.Fatalf("expected one Check update, got %d", len(h.checks))
 			}
 			c := h.checks[0]
-			if c.Conclusion != tc.want || !strings.Contains(c.Output.Summary+c.Output.Title, tc.detail) {
+			if c.Conclusion != tc.want || (tc.wantTitle != "" && c.Output.Title != tc.wantTitle) || !strings.Contains(c.Output.Summary+c.Output.Title, tc.detail) {
 				t.Fatalf("check = %+v", c)
 			}
 			logbudgettest.Check(t, logbudget.Report, logs.Bytes())

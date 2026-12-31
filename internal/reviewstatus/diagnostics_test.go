@@ -9,13 +9,14 @@ import (
 	"testing"
 
 	"github.com/aws/aws-lambda-go/lambdacontext"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx"
 	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 	"github.com/conn-castle/multi-agent-reviewer/internal/telemetry"
 )
 
 func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
-	for _, kind := range []string{"review failure", "artifact failure", "reaction failure"} {
+	for _, kind := range []string{"review failure", "artifact failure", "reaction failure", "recovery head failure"} {
 		t.Run(kind, func(t *testing.T) {
 			h := newHarness(t)
 			h.prepared()
@@ -27,6 +28,12 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			}
 			if kind == "reaction failure" {
 				h.eyesStatus = 403
+			}
+			if kind == "recovery head failure" {
+				h.input.Recovery = &cloudstage.RecoveryReference{Generation: 1}
+				raw, _ := json.Marshal(h.input)
+				h.execution.description.Input = aws.String(string(raw))
+				h.headStatus = 502
 			}
 			logs := logctxtest.Capture(t, "report")
 			ctx := lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{AwsRequestID: "report-request"})
@@ -73,6 +80,12 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			found := map[string]bool{}
 			for _, e := range postOpen {
 				found[e.Name] = true
+				if e.Name == "github_check_update" && e.Phase == "completed" {
+					found["github_check_update_completed"] = true
+					if kind == "recovery head failure" && e.Outcome != "failed" {
+						t.Fatalf("github_check_update completed outcome = %q, want failed", e.Outcome)
+					}
+				}
 				if e.Name == "read_status_artifact" && e.Phase == "completed" && strings.HasSuffix(e.Resource, "/admission.json") {
 					found["admission.json"] = true
 					wantOutcome := "success"
@@ -88,7 +101,11 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 				t.Fatal("missing artifact diagnostic")
 			}
 			if kind != "artifact failure" {
-				for _, name := range []string{"execution_history_page", "github_check_update", "github_trigger_reaction"} {
+				wantPhases := []string{"execution_history_page", "github_check_update", "github_check_update_completed", "github_trigger_reaction"}
+				if kind == "recovery head failure" {
+					wantPhases = []string{"execution_history_page", "github_check_update", "github_check_update_completed"}
+				}
+				for _, name := range wantPhases {
 					if !found[name] {
 						t.Fatalf("missing post-open timing %s", name)
 					}
