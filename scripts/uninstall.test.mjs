@@ -149,12 +149,6 @@ function baseHarness(
       clusterDeleted = true;
       return {};
     }
-    if (cmd === "lambda list-functions") {
-      return { Functions: ["Lifecycle-Replaced", "Lifecycle-Other", "-Webhook"].map((n) => ({ FunctionName: `MultiAgentReviewer${n}`, FunctionArn: `arn:${n}` })) };
-    }
-    if (cmd === "lambda list-tags") {
-      return { Tags: { "aws:cloudformation:stack-name": args[3] === "arn:Lifecycle-Replaced" ? "MultiAgentReviewerLifecycle" : "Other" } };
-    }
     if (cmd === "ec2 describe-network-interfaces") return { NetworkInterfaces: [] };
     if (cmd === "efs describe-mount-targets") return { MountTargets: [] };
     if (cmd === "backup describe-backup-vault") return { BackupVaultName: args[args.indexOf("--backup-vault-name") + 1] };
@@ -298,8 +292,7 @@ test("full --execute requires Aurora snapshot choice when DB cluster exists and 
   assert.ok(iDelCluster < iSubnets && iSubnets < (iApp >= 0 ? iApp : iAppExact));
   assert.ok(iAssets < idx("logs delete-log-group --log-group-name /aws/lambda/mar-notifications"));
   assert.ok(iAppExact < iLifecycle);
-  assert.ok(iLifecycle < idx("lambda delete-function --function-name MultiAgentReviewerLifecycle-Replaced"));
-  assert.equal(idx("lambda delete-function --function-name MultiAgentReviewerLifecycle-Other"), -1);
+  assert.ok(iLifecycle < idx("lambda delete-function --function-name MultiAgentReviewerLifecycle-PhaseWorker"));
   assert.ok(iLifecycle < iKms);
   assert.ok(iLifecycle < iAssets);
   assert.ok(iAssets < iEcr);

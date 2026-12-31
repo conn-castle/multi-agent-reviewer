@@ -1109,19 +1109,6 @@ function discoverLifecycleOrphans(call, lifecycleSnapshot) {
   };
 }
 
-// An unfinished ZIP move (docs/zip-lambda-migration.md) leaves functions that the
-// lifecycle stack replaced and no longer lists.
-function lifecycleFunctions(call) {
-  return (call(["lambda", "list-functions"])?.Functions ?? [])
-    // CloudFormation shortens the stack name in long function names.
-    .filter((f) => f.FunctionName.startsWith("MultiAgentReviewerLifecyc"))
-    .filter((f) => {
-      const out = ignoreSyncNotFound(() => call(["lambda", "list-tags", "--resource", f.FunctionArn]));
-      return out?.Tags?.["aws:cloudformation:stack-name"] === STACKS.lifecycle;
-    })
-    .map((f) => f.FunctionName);
-}
-
 function buildPlan({
   account,
   region,
@@ -1132,7 +1119,6 @@ function buildPlan({
   skipFinalSnapshot,
   extraLifecycleBackupVaults = [],
   extraLifecycleKmsKeys = [],
-  extraLifecycleLambdas = [],
   blockedLifecycleOrphans = [],
   unverifiedLifecycleOrphans = [],
 }) {
@@ -1224,12 +1210,7 @@ function buildPlan({
       ),
       blockedOrphans: blockedLifecycleOrphans,
       unverifiedOrphans: unverifiedLifecycleOrphans,
-      lambdas: Array.from(
-        new Set([
-          ...byType(lifecycleResources, "AWS::Lambda::Function").map((r) => r.physicalId),
-          ...extraLifecycleLambdas,
-        ]),
-      ),
+      lambdas: byType(lifecycleResources, "AWS::Lambda::Function").map((r) => r.physicalId),
       alarms: byType(lifecycleResources, "AWS::CloudWatch::Alarm").map((r) => r.physicalId),
       logGroups: Array.from(
         new Set([
@@ -1291,7 +1272,6 @@ export async function uninstall(options, deps = {}) {
     skipFinalSnapshot: options.skipFinalSnapshot,
     extraLifecycleBackupVaults: lifecycleOrphans.backupVaults,
     extraLifecycleKmsKeys: lifecycleOrphans.kmsKeys,
-    extraLifecycleLambdas: options.cleanupSetupOnly ? [] : lifecycleFunctions(call),
     blockedLifecycleOrphans: lifecycleOrphans.blockedOrphans,
     unverifiedLifecycleOrphans: lifecycleOrphans.unverifiedOrphans,
   });

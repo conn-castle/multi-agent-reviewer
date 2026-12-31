@@ -4,10 +4,6 @@ A browser installation updates itself from its own update page. The page runs in
 the customer's AWS account in the `MultiAgentReviewerLifecycle` stack, next to
 the `MarAssets` and `MultiAgentReviewer` stacks it updates.
 
-Installations whose Lambda functions still run container images cannot update
-to the first ZIP release from this page; an operator
-[moves them once](zip-lambda-migration.md).
-
 Fresh deployments can set the application and lifecycle stacks' `CatalogURL`
 parameter; both default to `https://multiagentreviewer.com/api/releases`.
 
