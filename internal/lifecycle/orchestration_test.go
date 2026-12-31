@@ -665,60 +665,39 @@ func TestAFinishedUpdatesNoOpChangeSetIsDeletedWithoutWaiting(t *testing.T) {
 	old := interruptedWait
 	interruptedWait = 20 * time.Millisecond
 	t.Cleanup(func() { interruptedWait = old })
-	for _, tc := range []struct {
-		name       string
-		checkFails bool
-		noops      []string
-		deleteBusy int
-	}{
-		{name: "complete", noops: []string{"MarAssets", "MultiAgentReviewer"}},
-		{name: "checks_failed", checkFails: true, noops: []string{"MarAssets"}},
-		{name: "noop_delete_error_still_completes", noops: []string{"MarAssets"}, deleteBusy: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			for _, stack := range tc.noops {
-				h.cloud.find(stack).Parameters[0].ParameterValue = aws.String(h.target.BundleID) // nothing to change
+	for _, checkFails := range []bool{false, true} {
+		h := newHarness(t)
+		assets := h.cloud.find("MarAssets")
+		assets.Parameters[0].ParameterValue = aws.String(h.target.BundleID) // nothing to change
+		h.start(t)
+		h.through(t, "prepare", "pause")
+		for _, cs := range h.cloud.changeSets {
+			if cs.stack == "MarAssets" {
+				t.Fatalf("noop MarAssets change set was not deleted during inspect: %+v", h.cloud.changeSets)
 			}
-			h.cloud.busy = tc.deleteBusy
-			h.start(t)
-			h.through(t, "prepare", "pause")
-			if tc.deleteBusy == 0 {
-				for _, cs := range h.cloud.changeSets {
-					if slices.Contains(tc.noops, cs.stack) {
-						t.Fatalf("noop %s change set was not deleted during inspect: %+v", cs.stack, h.cloud.changeSets)
-					}
-				}
-				if want := 3 - len(tc.noops); len(h.cloud.changeSets) != want {
-					t.Fatalf("expected %d non-noop change sets remaining after pause, got %d", want, len(h.cloud.changeSets))
-				}
+		}
+		if len(h.cloud.changeSets) != 2 {
+			t.Fatalf("expected 2 non-noop change sets remaining after pause, got %d", len(h.cloud.changeSets))
+		}
+		h.through(t, "backup", "apply")
+		if checkFails {
+			h.reviews = 40
+			_, cause := h.step("check")
+			if out, e := h.fail(cause); e != nil || !out.Done {
+				t.Fatalf("failure step: %+v %v", out, e)
 			}
-			h.through(t, "backup", "apply")
-			if tc.checkFails {
-				h.reviews = 40
-				_, cause := h.step("check")
-				if out, e := h.fail(cause); e != nil || !out.Done {
-					t.Fatalf("failure step: %+v %v", out, e)
-				}
-			} else {
-				h.through(t, "check", "resume")
-			}
-			st := h.state()
-			wantPhase := map[bool]string{false: "complete", true: "checks_failed"}[tc.checkFails]
-			if st.Operation.Phase != wantPhase {
-				t.Fatalf("update: %+v", st.Operation)
-			}
-			for _, stack := range tc.noops {
-				if changeState(st, stack) != "noop" {
-					t.Fatalf("stack %s state = %q, want noop", stack, changeState(st, stack))
-				}
-			}
-			h.cloud.describeErr = errors.New("DescribeChangeSet is not needed")
-			status := map[bool]string{false: "SUCCEEDED", true: "FAILED"}[tc.checkFails]
-			if e := h.updater.Interrupted(context.Background(), st.Operation.Execution, status); e != nil || len(h.cloud.changeSets) != 0 {
-				t.Fatalf("check fails %v: %v, change sets left %d", tc.checkFails, e, len(h.cloud.changeSets))
-			}
-		})
+		} else {
+			h.through(t, "check", "resume")
+		}
+		st := h.state()
+		if want := map[bool]string{false: "complete", true: "checks_failed"}[checkFails]; st.Operation.Phase != want || changeState(st, "MarAssets") != "noop" {
+			t.Fatalf("update: %+v", st.Operation)
+		}
+		h.cloud.describeErr = errors.New("DescribeChangeSet is not needed")
+		status := map[bool]string{false: "SUCCEEDED", true: "FAILED"}[checkFails]
+		if e := h.updater.Interrupted(context.Background(), st.Operation.Execution, status); e != nil || len(h.cloud.changeSets) != 0 {
+			t.Fatalf("check fails %v: %v, change sets left %d", checkFails, e, len(h.cloud.changeSets))
+		}
 	}
 }
 

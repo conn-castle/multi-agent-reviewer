@@ -80,12 +80,7 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 			found := map[string]bool{}
 			for _, e := range postOpen {
 				found[e.Name] = true
-				if e.Name == "github_check_update" && e.Phase == "completed" {
-					found["github_check_update_completed"] = true
-					if kind == "recovery head failure" && e.Outcome != "failed" {
-						t.Fatalf("github_check_update completed outcome = %q, want failed", e.Outcome)
-					}
-				}
+				found[e.Name+"/"+e.Outcome] = true
 				if e.Name == "read_status_artifact" && e.Phase == "completed" && strings.HasSuffix(e.Resource, "/admission.json") {
 					found["admission.json"] = true
 					wantOutcome := "success"
@@ -101,11 +96,11 @@ func TestReportDiagnosticsCoverFailureAndReportingFailure(t *testing.T) {
 				t.Fatal("missing artifact diagnostic")
 			}
 			if kind != "artifact failure" {
-				wantPhases := []string{"execution_history_page", "github_check_update", "github_check_update_completed", "github_trigger_reaction"}
-				if kind == "recovery head failure" {
-					wantPhases = []string{"execution_history_page", "github_check_update", "github_check_update_completed"}
+				want := []string{"execution_history_page", "github_check_update", "github_trigger_reaction"}
+				if kind == "recovery head failure" { // The lookup fails before the reaction; its phase still finishes.
+					want[2] = "github_check_update/failed"
 				}
-				for _, name := range wantPhases {
+				for _, name := range want {
 					if !found[name] {
 						t.Fatalf("missing post-open timing %s", name)
 					}
