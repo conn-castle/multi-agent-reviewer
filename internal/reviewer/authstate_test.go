@@ -3,6 +3,7 @@ package reviewer
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -315,15 +316,23 @@ func TestSequentialInvocationsStartFresh(t *testing.T) {
 func TestAtomicReplaceDoesNotLeavePartialDurableFile(t *testing.T) {
 	root := t.TempDir()
 	dest := filepath.Join(root, "auth.json")
-	if err := os.WriteFile(dest, []byte("old"), 0o600); err != nil {
-		t.Fatal(err)
+	cred := &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid())}
+	if os.Geteuid() == 0 {
+		cred = &syscall.Credential{Uid: 65532, Gid: 65532}
 	}
-	if err := atomicReplaceFile(dest, []byte("new-credentials"), 0o600, nil); err != nil {
+	requireAuthSuccess(t, atomicReplaceFile(dest, []byte("old"), 0o600, nil))
+	assertLoginTestFile(t, dest, "old")
+	if err := writeConfinedFile(root, "auth.json", []byte("new-credentials"), cred); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(dest)
 	if err != nil || string(body) != "new-credentials" {
 		t.Fatalf("body=%q err=%v", body, err)
+	}
+	info, err := os.Stat(dest)
+	requireAuthSuccess(t, err)
+	if stat := info.Sys().(*syscall.Stat_t); info.Mode() != 0600 || stat.Uid != cred.Uid || stat.Gid != cred.Gid {
+		t.Fatalf("mode=%v uid=%d gid=%d", info.Mode(), stat.Uid, stat.Gid)
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -333,6 +342,58 @@ func TestAtomicReplaceDoesNotLeavePartialDurableFile(t *testing.T) {
 		if strings.Contains(entry.Name(), ".tmp") || strings.HasPrefix(entry.Name(), ".auth-") {
 			t.Fatalf("temporary file remained: %s", entry.Name())
 		}
+	}
+}
+
+func TestCredentialWritesDuringDirectorySwap(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	profile, moved := filepath.Join(root, "profile"), filepath.Join(root, "moved")
+	requireAuthSuccess(t, writeConfinedFile(root, "profile/auth.json", []byte("old"), nil))
+	assertLoginTestFile(t, filepath.Join(profile, "auth.json"), "old")
+
+	// A swap after opening must leave the write in the original directory.
+	dir, err := os.Open(profile)
+	requireAuthSuccess(t, err)
+	defer dir.Close()
+	requireAuthSuccess(t, os.Rename(profile, moved))
+	requireAuthSuccess(t, os.Symlink(outside, profile))
+	requireAuthSuccess(t, replaceFileAt(dir, "auth.json", []byte("new"), 0600, nil))
+	assertLoginTestFile(t, filepath.Join(moved, "auth.json"), "new")
+
+	reject := func(err, want error) {
+		t.Helper()
+		if !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+	}
+	reject(writeConfinedFile(profile, "auth.json", nil, nil), errCredentialSymlink)
+	reject(writeConfinedFile(root, "profile/auth.json", nil, nil), errCredentialSymlink)
+	reject(writeConfinedFile(root, "profile", nil, nil), errCredentialSymlink)
+	reject(atomicReplaceFile(filepath.Join(profile, "auth.json"), nil, 0600, nil), errCredentialSymlink)
+	reject(atomicReplaceFile(profile, nil, 0600, nil), errCredentialSymlink)
+	reject(writeConfinedFile(root, "../auth.json", nil, nil), errCredentialPath)
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("write escaped: %v %v", entries, err)
+	}
+}
+
+func TestCredentialWriteRejectsSwappedGenerations(t *testing.T) {
+	store, outside := t.TempDir(), t.TempDir()
+	requireAuthSuccess(t, DisconnectCredentials(t.Context(), Grok, store))
+	pinned, err := ResolveCredentials(store)
+	requireAuthSuccess(t, err)
+	requireAuthSuccess(t, writeConfinedFile(pinned, "auth.json", []byte("saved"), nil))
+	assertLoginTestFile(t, filepath.Join(pinned, "auth.json"), "saved")
+
+	generations, redirected := filepath.Dir(pinned), filepath.Join(outside, filepath.Base(pinned))
+	requireAuthSuccess(t, os.Mkdir(redirected, 0700))
+	requireAuthSuccess(t, os.Rename(generations, filepath.Join(store, "moved")))
+	requireAuthSuccess(t, os.Symlink(outside, generations))
+	if err := writeConfinedFile(pinned, "auth.json", []byte("refreshed"), nil); !errors.Is(err, errCredentialSymlink) {
+		t.Fatalf("write through swapped generations: %v", err)
+	}
+	if entries, err := os.ReadDir(redirected); err != nil || len(entries) != 0 {
+		t.Fatalf("write escaped: %v %v", entries, err)
 	}
 }
 

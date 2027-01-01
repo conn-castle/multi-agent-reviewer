@@ -2,23 +2,26 @@ package reviewer
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
 	credentialFileMode   = 0o600
 	credentialDirMode    = 0o700
-	atomicReplacePattern = ".auth-*.tmp"
 	maxCredentialBytes   = 1 << 20
 	claudeCredentialsRel = ".credentials.json"
 	// credentialSaveTimeout bounds the wait for the store lock, which is held
@@ -748,76 +751,138 @@ func removeConfinedCredential(root, rel string) error {
 	return nil
 }
 
+// The native UID can swap directories during a write. Pin the root and each
+// child with O_NOFOLLOW before creating files or changing ownership.
 func writeConfinedFile(root, rel string, body []byte, cred *syscall.Credential) error {
-	if err := requireRealDir(root); err != nil {
-		return err
+	if !fs.ValidPath(rel) || rel == "." {
+		return errCredentialPath
 	}
-	dir := root
-	parts := strings.Split(rel, "/")
-	for _, part := range parts[:len(parts)-1] {
-		if part == "" || part == "." || part == ".." {
-			return errCredentialPath
-		}
-		dir = filepath.Join(dir, part)
-		if info, err := os.Lstat(dir); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return errCredentialSymlink
-			}
-			if !info.IsDir() {
-				return errCredentialNotRegular
-			}
-		} else if !os.IsNotExist(err) {
-			return err
-		} else if err := os.MkdirAll(dir, credentialDirMode); err != nil {
-			return err
-		}
-		if err := applyCredential(dir, cred); err != nil {
-			return err
-		}
-	}
-	return atomicReplaceFile(filepath.Join(root, rel), body, credentialFileMode, cred)
-}
-
-func atomicReplaceFile(dest string, body []byte, mode os.FileMode, cred *syscall.Credential) error {
-	dir := filepath.Dir(dest)
-	if err := os.MkdirAll(dir, credentialDirMode); err != nil {
-		return err
-	}
-	if err := requireRealDir(dir); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, atomicReplacePattern)
+	dir, err := openCredentialRoot(root)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	ok := false
+	defer func() { dir.Close() }()
+	parts := strings.Split(rel, "/")
+	for _, part := range parts[:len(parts)-1] {
+		next, err := openCredentialDirAt(int(dir.Fd()), part, true)
+		if err != nil {
+			return err
+		}
+		dir.Close()
+		dir = next
+		if err := chownFile(dir, cred); err != nil {
+			return err
+		}
+	}
+	return replaceFileAt(dir, parts[len(parts)-1], body, credentialFileMode, cred)
+}
+
+// atomicReplaceFile trusts every directory above the one holding dest. Use
+// writeConfinedFile for a file inside a credential generation.
+func atomicReplaceFile(dest string, body []byte, mode os.FileMode, cred *syscall.Credential) error {
+	dir, err := openCredentialDirAt(unix.AT_FDCWD, filepath.Dir(dest), true)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return replaceFileAt(dir, filepath.Base(dest), body, mode, cred)
+}
+
+// openCredentialRoot opens a credential directory. The native UID owns the
+// store, so a generation is reached from the store one directory at a time.
+func openCredentialRoot(root string) (*os.File, error) {
+	root = filepath.Clean(root)
+	store := credentialStoreRoot(root)
+	dir, err := openCredentialDirAt(unix.AT_FDCWD, store, false)
+	if err != nil || store == root {
+		return dir, err
+	}
+	for _, name := range []string{credentialGenerationsDir, filepath.Base(root)} {
+		next, err := openCredentialDirAt(int(dir.Fd()), name, false)
+		dir.Close()
+		if err != nil {
+			return nil, err
+		}
+		dir = next
+	}
+	return dir, nil
+}
+
+func openCredentialDirAt(parent int, name string, create bool) (*os.File, error) {
+	if create {
+		if err := unix.Mkdirat(parent, name, credentialDirMode); err != nil && !errors.Is(err, unix.EEXIST) {
+			return nil, &os.PathError{Op: "mkdir", Path: name, Err: err}
+		}
+	}
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err == nil {
+		return os.NewFile(uintptr(fd), name), nil
+	}
+	// O_DIRECTORY can report ENOTDIR for both symlinks and regular files.
+	kind, statErr := fileTypeAt(parent, name)
+	switch {
+	case statErr != nil || kind == unix.S_IFDIR:
+		return nil, &os.PathError{Op: "open", Path: name, Err: err}
+	case kind == unix.S_IFLNK:
+		return nil, errCredentialSymlink
+	default:
+		return nil, errCredentialNotRegular
+	}
+}
+
+func fileTypeAt(dir int, name string) (uint32, error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return 0, err
+	}
+	return uint32(st.Mode) & unix.S_IFMT, nil
+}
+
+func replaceFileAt(dir *os.File, name string, body []byte, mode os.FileMode, cred *syscall.Credential) (err error) {
+	dirFD := int(dir.Fd())
+	// Rename never follows the target. Reject an existing link instead of replacing it.
+	if kind, err := fileTypeAt(dirFD, name); err == nil && kind == unix.S_IFLNK {
+		return errCredentialSymlink
+	} else if err != nil && !errors.Is(err, unix.ENOENT) {
+		return &os.PathError{Op: "stat", Path: filepath.Join(dir.Name(), name), Err: err}
+	}
+	tmpName := ".auth-" + rand.Text() + ".tmp"
+	tmpPath := filepath.Join(dir.Name(), tmpName)
+	fd, err := unix.Openat(dirFD, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, credentialFileMode)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: tmpPath, Err: err}
+	}
+	tmp := os.NewFile(uintptr(fd), tmpPath)
 	defer func() {
-		if !ok {
-			_ = os.Remove(tmpName)
+		if err != nil {
+			_ = tmp.Close()
+			_ = unix.Unlinkat(dirFD, tmpName, 0)
 		}
 	}()
 	if _, err := tmp.Write(body); err != nil {
-		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Chmod(mode.Perm()); err != nil {
-		_ = tmp.Close()
+		return err
+	}
+	if err := chownFile(tmp, cred); err != nil {
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := applyCredential(tmpName, cred); err != nil {
-		return err
+	if err := unix.Renameat(dirFD, tmpName, dirFD, name); err != nil {
+		return &os.LinkError{Op: "rename", Old: tmpPath, New: filepath.Join(dir.Name(), name), Err: err}
 	}
-	if err := os.Rename(tmpName, dest); err != nil {
-		return err
+	return nil
+}
+
+func chownFile(f *os.File, cred *syscall.Credential) error {
+	if cred == nil {
+		return nil
 	}
-	ok = true
-	return applyCredential(dest, cred)
+	return f.Chown(int(cred.Uid), int(cred.Gid))
 }
