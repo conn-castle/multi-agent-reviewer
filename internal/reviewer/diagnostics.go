@@ -140,7 +140,7 @@ func openDiagnosticAt(parent *os.File, name string, directory bool) (*os.File, e
 	if err != nil {
 		return nil, err
 	}
-	return os.NewFile(uintptr(fd), name), nil
+	return os.NewFile(uintptr(fd), filepath.Join(parent.Name(), name)), nil
 }
 func (s *diagnosticScope) directory() (*os.File, error) {
 	path := s.source.Path

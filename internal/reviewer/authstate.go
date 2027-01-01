@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -13,12 +14,13 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
 	credentialFileMode   = 0o600
 	credentialDirMode    = 0o700
-	atomicReplacePattern = ".auth-*.tmp"
 	maxCredentialBytes   = 1 << 20
 	claudeCredentialsRel = ".credentials.json"
 	// credentialSaveTimeout bounds the wait for the store lock, which is held
@@ -627,16 +629,11 @@ func readConfinedCredential(root, rel string) ([]byte, error) {
 	}
 	// Refuse a symlink at every component from root down, so a child swapping a
 	// directory after the check above cannot redirect the privileged reader.
-	root = filepath.Clean(root)
-	parts := strings.Split(rel, "/")
-	// A Docker file mount may live directly under /, which has no parent entry.
-	if root != string(os.PathSeparator) {
-		parts = append([]string{filepath.Base(root)}, parts...)
-	}
-	f, err := os.Open(filepath.Dir(root))
+	f, err := openConfinedRoot(root, false)
 	if err != nil {
 		return nil, err
 	}
+	parts := strings.Split(rel, "/")
 	for i, part := range parts {
 		next, err := openDiagnosticAt(f, part, i < len(parts)-1)
 		f.Close()
@@ -646,6 +643,53 @@ func readConfinedCredential(root, rel string) ([]byte, error) {
 		f = next
 	}
 	return readCredentialFile(f)
+}
+
+// openConfinedRoot opens a credential root, refusing a symlink at the root
+// itself. Components above the root are trusted.
+func openConfinedRoot(root string, create bool) (*os.File, error) {
+	root = filepath.Clean(root)
+	parent, err := os.Open(filepath.Dir(root))
+	// A Docker file mount may live directly under /, which has no parent entry.
+	if err != nil || root == string(os.PathSeparator) {
+		return parent, err
+	}
+	defer parent.Close()
+	return openConfinedDirAt(parent, filepath.Base(root), create)
+}
+
+// openConfinedDirAt opens a real directory in parent, first creating it if
+// create is set.
+func openConfinedDirAt(parent *os.File, name string, create bool) (*os.File, error) {
+	path := filepath.Join(parent.Name(), name)
+	if create {
+		if err := unix.Mkdirat(int(parent.Fd()), name, credentialDirMode); err != nil && !errors.Is(err, unix.EEXIST) {
+			return nil, &os.PathError{Op: "mkdir", Path: path, Err: err}
+		}
+	}
+	dir, err := openDiagnosticAt(parent, name, true)
+	if err == nil {
+		return dir, nil
+	}
+	// Platforms report a refused symlink differently, so name the cause here.
+	mode, statErr := fileTypeAt(parent, name)
+	switch {
+	case statErr != nil || mode == unix.S_IFDIR:
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	case mode == unix.S_IFLNK:
+		return nil, errCredentialSymlink
+	default:
+		return nil, errCredentialNotRegular
+	}
+}
+
+// fileTypeAt returns the S_IFMT bits of name in dir without following a symlink.
+func fileTypeAt(dir *os.File, name string) (uint32, error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return 0, err
+	}
+	return uint32(st.Mode) & unix.S_IFMT, nil
 }
 
 func readConfinedFile(path string) ([]byte, error) {
@@ -748,76 +792,93 @@ func removeConfinedCredential(root, rel string) error {
 	return nil
 }
 
+// writeConfinedFile replaces rel below root, creating missing directories. The
+// native UID owns these directories, so every step is relative to a descriptor
+// opened without following symlinks.
 func writeConfinedFile(root, rel string, body []byte, cred *syscall.Credential) error {
-	if err := requireRealDir(root); err != nil {
-		return err
-	}
-	dir := root
 	parts := strings.Split(rel, "/")
-	for _, part := range parts[:len(parts)-1] {
+	for _, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			return errCredentialPath
 		}
-		dir = filepath.Join(dir, part)
-		if info, err := os.Lstat(dir); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return errCredentialSymlink
-			}
-			if !info.IsDir() {
-				return errCredentialNotRegular
-			}
-		} else if !os.IsNotExist(err) {
-			return err
-		} else if err := os.MkdirAll(dir, credentialDirMode); err != nil {
-			return err
-		}
-		if err := applyCredential(dir, cred); err != nil {
-			return err
-		}
 	}
-	return atomicReplaceFile(filepath.Join(root, rel), body, credentialFileMode, cred)
-}
-
-func atomicReplaceFile(dest string, body []byte, mode os.FileMode, cred *syscall.Credential) error {
-	dir := filepath.Dir(dest)
-	if err := os.MkdirAll(dir, credentialDirMode); err != nil {
-		return err
-	}
-	if err := requireRealDir(dir); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, atomicReplacePattern)
+	dir, err := openConfinedRoot(root, false)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	ok := false
+	defer func() { dir.Close() }()
+	name := parts[len(parts)-1]
+	for _, part := range parts[:len(parts)-1] {
+		next, err := openConfinedDirAt(dir, part, true)
+		if err != nil {
+			return err
+		}
+		dir.Close()
+		dir = next
+		if err := chownFile(dir, cred); err != nil {
+			return err
+		}
+	}
+	// The rename below never follows a symlink; report one instead of hiding it.
+	if mode, err := fileTypeAt(dir, name); err == nil && mode == unix.S_IFLNK {
+		return errCredentialSymlink
+	} else if err != nil && !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	return replaceFileAt(dir, name, body, credentialFileMode, cred)
+}
+
+// atomicReplaceFile replaces dest, creating its directory if missing and
+// refusing a symlink there.
+func atomicReplaceFile(dest string, body []byte, mode os.FileMode, cred *syscall.Credential) error {
+	dir, err := openConfinedRoot(filepath.Dir(dest), true)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return replaceFileAt(dir, filepath.Base(dest), body, mode, cred)
+}
+
+// replaceFileAt writes a temporary file in dir and renames it over name.
+func replaceFileAt(dir *os.File, name string, body []byte, mode os.FileMode, cred *syscall.Credential) (err error) {
+	dirFD := int(dir.Fd())
+	tmpName := ".auth-" + rand.Text() + ".tmp"
+	tmpPath := filepath.Join(dir.Name(), tmpName)
+	fd, err := unix.Openat(dirFD, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, credentialFileMode)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: tmpPath, Err: err}
+	}
+	tmp := os.NewFile(uintptr(fd), tmpPath)
 	defer func() {
-		if !ok {
-			_ = os.Remove(tmpName)
+		if err != nil {
+			_ = tmp.Close()
+			_ = unix.Unlinkat(dirFD, tmpName, 0)
 		}
 	}()
 	if _, err := tmp.Write(body); err != nil {
-		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Chmod(mode.Perm()); err != nil {
-		_ = tmp.Close()
+		return err
+	}
+	if err := chownFile(tmp, cred); err != nil {
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := applyCredential(tmpName, cred); err != nil {
-		return err
+	if err := unix.Renameat(dirFD, tmpName, dirFD, name); err != nil {
+		return &os.LinkError{Op: "rename", Old: tmpPath, New: filepath.Join(dir.Name(), name), Err: err}
 	}
-	if err := os.Rename(tmpName, dest); err != nil {
-		return err
+	return nil
+}
+
+func chownFile(f *os.File, cred *syscall.Credential) error {
+	if cred == nil {
+		return nil
 	}
-	ok = true
-	return applyCredential(dest, cred)
+	return f.Chown(int(cred.Uid), int(cred.Gid))
 }

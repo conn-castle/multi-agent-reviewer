@@ -3,6 +3,7 @@ package reviewer
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -333,6 +334,81 @@ func TestAtomicReplaceDoesNotLeavePartialDurableFile(t *testing.T) {
 		if strings.Contains(entry.Name(), ".tmp") || strings.HasPrefix(entry.Name(), ".auth-") {
 			t.Fatalf("temporary file remained: %s", entry.Name())
 		}
+	}
+}
+
+func TestWriteConfinedFile(t *testing.T) {
+	cred := &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid())}
+	if os.Geteuid() == 0 {
+		cred = &syscall.Credential{Uid: 65532, Gid: 65532}
+	}
+	for _, tc := range []struct {
+		name, rel, link string
+		want            error
+	}{
+		{name: "flat", rel: "auth.json"},
+		{name: "nested", rel: "profile/auth.json"},
+		{name: "symlinked root", rel: "auth.json", link: ".", want: errCredentialSymlink},
+		{name: "symlinked directory", rel: "profile/auth.json", link: "profile", want: errCredentialSymlink},
+		{name: "symlinked target", rel: "profile/auth.json", link: "profile/auth.json", want: errCredentialSymlink},
+		{name: "parent traversal", rel: "../auth.json", want: errCredentialPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, outside := t.TempDir(), t.TempDir()
+			root := filepath.Join(base, "root")
+			if tc.link != "" {
+				link := filepath.Join(root, tc.link)
+				requireAuthSuccess(t, os.MkdirAll(filepath.Dir(link), 0o700))
+				requireAuthSuccess(t, os.Symlink(outside, link))
+			} else {
+				requireAuthSuccess(t, os.Mkdir(root, 0o700))
+			}
+			for _, body := range []string{"first", "second"} {
+				if err := writeConfinedFile(root, tc.rel, []byte(body), cred); !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+				if tc.want != nil {
+					continue
+				}
+				path := filepath.Join(root, tc.rel)
+				assertLoginTestFile(t, path, body)
+				info, err := os.Stat(path)
+				requireAuthSuccess(t, err)
+				if stat := info.Sys().(*syscall.Stat_t); info.Mode() != 0o600 || stat.Uid != cred.Uid || stat.Gid != cred.Gid {
+					t.Fatalf("mode=%v uid=%d gid=%d", info.Mode(), stat.Uid, stat.Gid)
+				}
+				if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 {
+					t.Fatalf("entries=%v err=%v", entries, err)
+				}
+			}
+			if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+				t.Fatalf("write escaped: %v %v", entries, err)
+			}
+		})
+	}
+}
+
+// The native CLI owns the profile directory, so it can swap it mid-write.
+func TestWriteConfinedFileDuringDirectorySwap(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	profile, done := filepath.Join(root, "profile"), make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20000 {
+			_ = os.RemoveAll(profile)
+			_ = os.Symlink(outside, profile)
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+			_ = writeConfinedFile(root, "profile/auth.json", []byte("token"), nil)
+		}
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("write escaped: %v %v", entries, err)
 	}
 }
 
