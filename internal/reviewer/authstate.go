@@ -819,17 +819,11 @@ func writeConfinedFile(root, rel string, body []byte, cred *syscall.Credential) 
 			return err
 		}
 	}
-	// The rename below never follows a symlink; report one instead of hiding it.
-	if mode, err := fileTypeAt(dir, name); err == nil && mode == unix.S_IFLNK {
-		return errCredentialSymlink
-	} else if err != nil && !errors.Is(err, unix.ENOENT) {
-		return err
-	}
 	return replaceFileAt(dir, name, body, credentialFileMode, cred)
 }
 
-// atomicReplaceFile replaces dest, creating its directory if missing and
-// refusing a symlink there.
+// atomicReplaceFile replaces dest, creating its directory if missing. It refuses
+// a symlink at either.
 func atomicReplaceFile(dest string, body []byte, mode os.FileMode, cred *syscall.Credential) error {
 	dir, err := openConfinedRoot(filepath.Dir(dest), true)
 	if err != nil {
@@ -841,6 +835,12 @@ func atomicReplaceFile(dest string, body []byte, mode os.FileMode, cred *syscall
 
 // replaceFileAt writes a temporary file in dir and renames it over name.
 func replaceFileAt(dir *os.File, name string, body []byte, mode os.FileMode, cred *syscall.Credential) (err error) {
+	// The rename below never follows a symlink; report one instead of hiding it.
+	if mode, err := fileTypeAt(dir, name); err == nil && mode == unix.S_IFLNK {
+		return errCredentialSymlink
+	} else if err != nil && !errors.Is(err, unix.ENOENT) {
+		return err
+	}
 	dirFD := int(dir.Fd())
 	tmpName := ".auth-" + rand.Text() + ".tmp"
 	tmpPath := filepath.Join(dir.Name(), tmpName)

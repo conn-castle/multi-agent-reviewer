@@ -381,6 +381,11 @@ func TestWriteConfinedFile(t *testing.T) {
 					t.Fatalf("entries=%v err=%v", entries, err)
 				}
 			}
+			if tc.link != "" {
+				if err := atomicReplaceFile(filepath.Join(root, tc.rel), []byte("third"), credentialFileMode, cred); !errors.Is(err, tc.want) {
+					t.Fatalf("atomicReplaceFile: got %v, want %v", err, tc.want)
+				}
+			}
 			if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
 				t.Fatalf("write escaped: %v %v", entries, err)
 			}

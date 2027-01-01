@@ -144,7 +144,9 @@ func TestNativeCredentialRefresh(t *testing.T) {
 			token := filepath.Join(auth, rel)
 			refresh := func(value string, want Classification, stored string) {
 				t.Helper()
-				requireAuthSuccess(t, atomicReplaceFile(token, []byte(value), 0600, nil))
+				// A native rename detaches a linked credential; MAR's writer refuses to.
+				writeLoginTestFile(t, token+".new", value)
+				requireAuthSuccess(t, os.Rename(token+".new", token))
 				if err := check(t.Context(), true); Classify(err) != want {
 					t.Fatalf("got %v, want %s", err, want)
 				}
