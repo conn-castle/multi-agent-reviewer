@@ -75,9 +75,9 @@ runs with a fresh home and leaves the PR checkout untrusted.
 
 Antigravity refreshes by atomic rename, so it and file-backed Claude receive
 private copies. MAR saves changes under the store lock only if the shared file
-still matches the original copy. If another refresh or sign-in already changed
+still matches the original copy. If another refresh already changed
 that file, MAR keeps it and logs `credential_refresh_superseded`. A copy that
-lost its refresh token fails the task and is not saved. A disconnect
+lost its refresh token fails the task and is not saved. A new sign-in or disconnect
 cannot be undone by a late save. Normalize and Consolidate save a refreshed copy
 only after confirmed native termination; when termination is unconfirmed, MAR
 skips saving the private copy and logs `credential_refresh_save_skipped`.

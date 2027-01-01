@@ -223,10 +223,9 @@ func StageReviewerConfig(provider string) (reviewer.Config, error) {
 	return cfg, nil
 }
 
-// releaseStageCredentials removes late native refreshes from this
-// invocation's generation once a disconnect has retired it. It first confirms
-// that no native process remains to write again. A failure does not change the
-// stage outcome: the next disconnect sweeps retired generations again.
+// releaseStageCredentials removes late refreshes from a retired generation
+// after native processes exit. The next sign-in or disconnect retries cleanup
+// if it fails, so the stage outcome is unchanged.
 func releaseStageCredentials(ctx context.Context, provider string, cfg reviewer.Config) {
 	if provider == reviewer.Claude || cfg.AuthSource == "" {
 		return
@@ -239,7 +238,7 @@ func releaseStageCredentials(ctx context.Context, provider string, cfg reviewer.
 	}
 	if err != nil {
 		slog.ErrorContext(ctx, "retired_credentials_release_failed", "provider", provider, "detail", reviewer.FailureMessage(err),
-			"action", "No action is needed now: the next time this provider is disconnected, MAR removes the old sign-in. If this repeats, check the provider sign-in storage in AWS.")
+			"action", "No action is needed now: the next time this provider is connected or disconnected, MAR removes the old sign-in. If this repeats, check the provider sign-in storage in AWS.")
 	}
 }
 

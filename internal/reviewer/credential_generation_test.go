@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
 
 func TestDisconnectedCredentialsCannotBeRestoredByOldRefreshOrLogin(t *testing.T) {
@@ -37,14 +39,30 @@ func TestDisconnectedCredentialsCannotBeRestoredByOldRefreshOrLogin(t *testing.T
 	if HasRequiredCredentials(Codex, current) {
 		t.Fatal("old refresh restored active credentials")
 	}
+	candidate := t.TempDir()
+	write(filepath.Join(candidate, "auth.json"), "new-account")
 	published := false
-	err = CurrentCredentials(context.Background(), root, old, func() error { published = true; return nil })
-	if err == nil || published {
+	_, err = CurrentCredentials(t.Context(), Codex, old, candidate, nil, func(string) error { published = true; return nil })
+	if Classify(err) != AuthenticationRequired || published {
 		t.Fatal("stale browser approval published credentials")
 	}
-	if err := CurrentCredentials(context.Background(), root, current, func() error { write(filepath.Join(current, "auth.json"), "new-account"); return nil }); err != nil {
-		t.Fatal(err)
+	// A blocked sweep must not undo sign-in. The next disconnect retries it.
+	logs := logctxtest.Capture(t, "cloudstage")
+	link := filepath.Join(root, credentialGenerationsDir, "0123456789abcdef0123456789abcdef")
+	requireAuthSuccess(t, os.Symlink(t.TempDir(), link))
+	for range 2 { // Rotate the empty generation, then replace an account.
+		previous := current
+		current, err = CurrentCredentials(t.Context(), Codex, previous, candidate, nil, func(dir string) error {
+			return projectCredentials(Codex, candidate, dir, true, nil)
+		})
+		if err != nil || current == previous || HasRequiredCredentials(Codex, previous) {
+			t.Fatalf("sign-in did not replace the previous generation: %v", err)
+		}
 	}
+	if records := logctxtest.Records(t, logs.Bytes(), "retired_credentials_sweep_failed"); len(records) != 2 || records[0]["level"] != "ERROR" || records[0]["provider"] != Codex {
+		t.Fatalf("cleanup failures: %v", records)
+	}
+	requireAuthSuccess(t, os.Remove(link))
 	write(filepath.Join(old, "auth.json"), "late-refresh-again")
 	body, err := os.ReadFile(filepath.Join(current, "auth.json"))
 	if err != nil || string(body) != "new-account" {
@@ -61,6 +79,40 @@ func TestDisconnectedCredentialsCannotBeRestoredByOldRefreshOrLogin(t *testing.T
 	}
 	if body, err := os.ReadFile(filepath.Join(root, "keep.txt")); err != nil || string(body) != "unrelated" {
 		t.Fatal("disconnect modified unrelated data")
+	}
+}
+
+// EFS can apply the marker rename and still report an error. A read-only store
+// makes activation fail; the applied case has already moved the marker.
+func TestActivationErrorRemovesOnlyAnInactiveGeneration(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only store")
+	}
+	for name, applied := range map[string]bool{"applied": true, "not applied": false} {
+		t.Run(name, func(t *testing.T) {
+			root, candidate := t.TempDir(), t.TempDir()
+			seedTestCredentials(t, Codex, root)
+			seedTestCredentials(t, Codex, candidate)
+			t.Cleanup(func() { _ = os.Chmod(root, 0700) })
+			want := root
+			published, err := CurrentCredentials(t.Context(), Codex, root, candidate, nil, func(dir string) error {
+				if applied {
+					want = dir
+					requireAuthSuccess(t, activateGeneration(root, dir))
+				}
+				requireAuthSuccess(t, projectCredentials(Codex, candidate, dir, true, nil))
+				return os.Chmod(root, 0500)
+			})
+			if applied != (err == nil && published == want) {
+				t.Fatalf("published=%q err=%v", published, err)
+			}
+			if active, err := ResolveCredentials(root); err != nil || active != want || !HasRequiredCredentials(Codex, active) {
+				t.Fatalf("active=%q want=%q err=%v", active, want, err)
+			}
+			if dirs, err := os.ReadDir(filepath.Join(root, credentialGenerationsDir)); err != nil || (len(dirs) == 1) != applied {
+				t.Fatalf("generations=%v err=%v", dirs, err)
+			}
+		})
 	}
 }
 
@@ -98,9 +150,7 @@ func TestDisconnectSweepsLateWritesInEveryRetiredGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := CurrentCredentials(ctx, root, genA, func() error { write(filepath.Join(genA, "auth.json"), "account-a"); return nil }); err != nil {
-		t.Fatal(err)
-	}
+	write(filepath.Join(genA, "auth.json"), "account-a")
 	write(filepath.Join(genA, "native-state.txt"), "unrelated")
 	unrelated := filepath.Join(root, ".mar-generations", "operator-notes")
 	if err := os.Mkdir(unrelated, 0700); err != nil {
@@ -113,9 +163,7 @@ func TestDisconnectSweepsLateWritesInEveryRetiredGeneration(t *testing.T) {
 	}
 	genB, _ := ResolveCredentials(root)
 	write(filepath.Join(genA, "auth.json"), "late-refresh-a")
-	if err := CurrentCredentials(ctx, root, genB, func() error { write(filepath.Join(genB, "auth.json"), "account-b"); return nil }); err != nil {
-		t.Fatal(err)
-	}
+	write(filepath.Join(genB, "auth.json"), "account-b")
 	// Disconnect B -> C must clean B and the older retired A.
 	if err := DisconnectCredentials(ctx, Codex, root); err != nil {
 		t.Fatal(err)

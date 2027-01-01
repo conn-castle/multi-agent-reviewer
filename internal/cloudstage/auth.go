@@ -97,10 +97,10 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	}
 	runErr := runNativeAuth(ctx, req.Provider, home, auth, handoff)
 	logctx.Phase(ctx, "commit_credentials")
-	authErr := reviewer.CurrentCredentials(ctx, durableAuthMount, source, func() error { return completeLogin(runErr) })
+	published, authErr := completeLogin(ctx, runErr)
 	if authErr == nil {
 		handoff.Progress(ctx, "credentials_saved")
-		account, identityErr := savedAccount(req.Provider, source)
+		account, identityErr := savedAccount(req.Provider, published)
 		if identityErr != nil {
 			// Identity is display metadata, not a prerequisite for using saved
 			// credentials. Keep the cause out of logs because it may contain
@@ -320,8 +320,8 @@ func authCommand(provider, home, auth string) (string, []string, []string, error
 	case reviewer.Codex:
 		return "/opt/providers/codex/codex", []string{"login", "--device-auth", "-c", `cli_auth_credentials_store="file"`}, append(base, "CODEX_HOME="+auth, "CODEX_DISABLE_AUTO_UPDATE=1"), nil
 	case reviewer.Grok:
-		// Login writes a private candidate; Authenticate publishes it to the
-		// pinned generation only after success. Reviews use the shared path.
+		// Login writes a private candidate; Authenticate publishes it to a new
+		// generation only after success. Reviews use the shared path.
 		return "/opt/providers/grok/grok", []string{"login", "--device-auth"}, append(base, "GROK_HOME="+auth, "GROK_AUTH_PATH="+filepath.Join(auth, "auth.json"), "GROK_DISABLE_API_KEY_AUTH=true", "GROK_DISABLE_AUTOUPDATER=true"), nil
 	case reviewer.Muse:
 		for _, assignment := range reviewer.MuseEnvironment(home, auth) {

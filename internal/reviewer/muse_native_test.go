@@ -363,7 +363,7 @@ func TestMuseNativeBrowserLoginAndSharedCredentialWrites(t *testing.T) {
 	if HasRequiredCredentials(Muse, candidate) {
 		t.Fatal("replacement login inherited the active credential")
 	}
-	if err := complete(context.Canceled); err == nil {
+	if _, err := complete(t.Context(), context.Canceled); err == nil {
 		t.Fatal("cancelled login was accepted")
 	}
 	if after, _ := CredentialDigest(Muse, durable); after != before {
@@ -383,7 +383,7 @@ func TestMuseNativeBrowserLoginAndSharedCredentialWrites(t *testing.T) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("native login failed: %v; synthetic output: %s", err, output)
 	}
-	if err := complete(nil); err != nil {
+	if durable, err = complete(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(durable, "auth.json"))

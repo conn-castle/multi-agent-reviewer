@@ -69,23 +69,17 @@ func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work str
 	return inv.Home, inv.Auth, inv.Work, inv.checkAuthWith, nil
 }
 
-// LoginRuntime prepares a private login candidate. Only successful login
-// publishes it. Callers fence publication with CurrentCredentials.
-func (c Config) LoginRuntime(provider string) (home, auth string, complete func(error) error, err error) {
-	runtime, durable, err := projectCredentialRuntime(provider, c, true)
+// LoginRuntime prepares a private candidate. Complete the login after native
+// approval to publish the candidate and get the new generation's directory.
+func (c Config) LoginRuntime(provider string) (home, auth string, complete func(context.Context, error) (string, error), err error) {
+	runtime, pinned, err := projectCredentialRuntime(provider, c, true)
 	if err != nil {
 		return "", "", nil, err
 	}
-	return runtime.Home, runtime.Auth, func(runErr error) error {
-		if runErr != nil {
-			return runErr
-		}
-		if provider == Muse {
-			if err := requireMuseSubscription(runtime.Auth); err != nil {
-				return err
-			}
-		}
-		return projectCredentials(provider, runtime.Auth, durable, true, c.Credential)
+	return runtime.Home, runtime.Auth, func(ctx context.Context, runErr error) (string, error) {
+		return CurrentCredentials(ctx, provider, pinned, runtime.Auth, runErr, func(dir string) error {
+			return projectCredentials(provider, runtime.Auth, dir, true, c.Credential)
+		})
 	}, nil
 }
 

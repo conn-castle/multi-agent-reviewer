@@ -183,8 +183,10 @@ func TestNativeCredentialRefresh(t *testing.T) {
 			_, login, complete, err := (Config{AuthSource: pinned, Runtime: t.TempDir()}).LoginRuntime(provider)
 			requireAuthSuccess(t, err)
 			writeLoginTestFile(t, filepath.Join(login, rel), "new account")
-			requireAuthSuccess(t, CurrentCredentials(t.Context(), root, pinned, func() error { return complete(nil) }))
-			refresh("previous account", Success, "new account")
+			current, err := complete(t.Context(), nil)
+			requireAuthSuccess(t, err)
+			shared = filepath.Join(current, rel)
+			refresh("previous account", AuthenticationRequired, "new account")
 			requireAuthSuccess(t, DisconnectCredentials(t.Context(), provider, root))
 			writeLoginTestFile(t, token, "disconnected")
 			if err := check(stageCtx, false); Classify(err) != AuthenticationRequired || HasRequiredCredentials(provider, pinned) {

@@ -46,11 +46,10 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 				cred = &syscall.Credential{Uid: 65532, Gid: 65532}
 			}
 			shared := filepath.Join(root, "shared")
-			if err := os.Mkdir(shared, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := applyCredential(shared, cred); err != nil {
-				t.Fatal(err)
+			// EFS creates both directories as the access point's native UID.
+			for _, dir := range []string{shared, filepath.Join(shared, credentialGenerationsDir)} {
+				requireAuthSuccess(t, os.Mkdir(dir, 0700))
+				requireAuthSuccess(t, applyCredential(dir, cred))
 			}
 			if mode == "reconnect" {
 				writeLoginTestFile(t, filepath.Join(shared, "auth.json"), "existing-synthetic")
@@ -106,7 +105,7 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 			if requests.Load() != 3 {
 				t.Fatalf("device protocol not exercised: %d requests", requests.Load())
 			}
-			if err := complete(runErr); err != nil {
+			if shared, err = complete(ctx, runErr); err != nil {
 				t.Fatal(err)
 			}
 			info, err := os.Stat(filepath.Join(shared, "auth.json"))
