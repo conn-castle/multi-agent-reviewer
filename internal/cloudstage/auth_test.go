@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,7 +79,7 @@ func TestAntigravityLoginKeepsGeminiHomePrivateAndObservesSharedToken(t *testing
 	if err := os.Mkdir(shared, 0700); err != nil {
 		t.Fatal(err)
 	}
-	home, auth, check, err := (reviewer.Config{AuthSource: shared, Runtime: filepath.Join(root, "private")}).LoginRuntime(reviewer.Antigravity)
+	home, auth, _, publish, err := (reviewer.Config{AuthSource: shared, Runtime: filepath.Join(root, "private")}).LoginRuntime(reviewer.Antigravity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +98,7 @@ func TestAntigravityLoginKeepsGeminiHomePrivateAndObservesSharedToken(t *testing
 	if err := os.WriteFile(filepath.Join(gemini, "antigravity-oauth-token"), []byte("synthetic-token"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := check(nil); err != nil {
+	if err := publish(shared); err != nil {
 		t.Fatal(err)
 	}
 	if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 || entries[0].Name() != "antigravity-oauth-token" {
@@ -293,21 +291,8 @@ func TestAuthenticateUnprivilegedCredentialHandoff(t *testing.T) {
 	if os.Geteuid() != 0 || os.Getenv("MAR_CONTAINER_AUTH_TEST") != "1" {
 		t.Skip("requires the isolated root container authentication test")
 	}
-	t.Setenv("AWS_REGION", "us-east-1")
-	t.Setenv("AWS_ACCESS_KEY_ID", "synthetic-test")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic-test")
-	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-	ssmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Amz-Target") != "AmazonSSM.DeleteParameter" {
-			t.Errorf("unexpected SSM operation: %s", r.Header.Get("X-Amz-Target"))
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-		_, _ = w.Write([]byte(`{}`))
-	}))
-	defer ssmServer.Close()
-	t.Setenv("AWS_ENDPOINT_URL_SSM", ssmServer.URL)
+	receipts := &disconnectSSM{}
+	receipts.serve(t)
 	parent := t.TempDir()
 	if err := os.Chmod(parent, 0711); err != nil {
 		t.Fatal(err)
@@ -320,36 +305,51 @@ func TestAuthenticateUnprivilegedCredentialHandoff(t *testing.T) {
 	durableAuthMount = source
 	t.Cleanup(func() { durableAuthMount, runAuthProcess = oldMount, oldRun })
 	runAuthProcess = func(ctx context.Context, provider, home, auth string, _ *authhandoff.Handoff) error {
-		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `test ! -e "$AUTH/auth.json" && test ! -L "$AUTH/auth.json" && test -w "$HOME" && printf synthetic-login > "$AUTH/auth.json"`)
-		cmd.Env = []string{"HOME=" + home, "AUTH=" + auth, "STORE=" + source}
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `test ! -e "$AUTH/auth.json" && test ! -L "$AUTH/auth.json" && test -w "$HOME" && printf %s "$LOGIN" > "$AUTH/auth.json"`)
+		cmd.Env = []string{"HOME=" + home, "AUTH=" + auth, "LOGIN=" + syntheticLogin("new@example.test")}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: NativeCredential()}
 		return cmd.Run()
 	}
 	for _, provider := range []string{reviewer.Codex, reviewer.Grok} {
 		t.Run(provider, func(t *testing.T) {
-			testCredentialHandoff(t, provider, source)
+			testCredentialHandoff(t, provider, source, receipts)
 		})
 	}
 }
 
-func testCredentialHandoff(t *testing.T, provider, source string) {
+// syntheticLogin is a credential that both Codex and Grok identity parsing accept.
+func syntheticLogin(email string) string {
+	return `{"tokens":{"email":"` + email + `","id_token":"` + testJWT(`{"email":"`+email+`","email_verified":true}`) + `"}}`
+}
+
+func testCredentialHandoff(t *testing.T, provider, source string, receipts *disconnectSSM) {
 	writeCandidate := runAuthProcess
 	t.Cleanup(func() { runAuthProcess = writeCandidate })
-	request := []byte(`{"provider":"` + provider + `","attempt_id":"aaaaaaaaaaaaaaaa","handoff_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/test/checkpoint"}`)
-	_ = os.Remove(filepath.Join(source, "auth.json"))
+	request := []byte(`{"provider":"` + provider + `","attempt_id":"aaaaaaaaaaaaaaaa","handoff_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkpoint_parameter":"/multi-agent-reviewer/auth-handoff/test/checkpoint","result_parameter":"/multi-agent-reviewer/auth-handoff/test/result"}`)
+	previous, err := reviewer.ResolveCredentials(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(previous, "auth.json"), []byte(syntheticLogin("old@example.test")), 0600); err != nil {
+		t.Fatal(err)
+	}
 	result, err := Authenticate(context.Background(), request, Host{})
 	if err != nil || result.Status != StatusRecorded {
 		t.Fatalf("authentication failed: outcome=%+v err=%v", result, err)
 	}
-	body, err := os.ReadFile(filepath.Join(source, "auth.json"))
-	if err != nil || string(body) != "synthetic-login" {
+	current, err := reviewer.ResolveCredentials(source)
+	if err != nil || current == previous || reviewer.HasRequiredCredentials(provider, previous) {
+		t.Fatalf("sign-in did not replace the previous generation: %v", err)
+	}
+	body, err := os.ReadFile(filepath.Join(current, "auth.json"))
+	if err != nil || string(body) != syntheticLogin("new@example.test") {
 		t.Fatalf("native credential was not persisted: %v", err)
+	}
+	if receipt := receipts.writtenValues[len(receipts.writtenValues)-1]; !strings.Contains(receipt, `"connected"`) || !strings.Contains(receipt, "new@example.test") {
+		t.Fatalf("connection metadata does not describe the new sign-in: %s", receipt)
 	}
 	for _, nativeErr := range []error{errors.New("native login failed"), context.Canceled, context.DeadlineExceeded} {
 		t.Run(nativeErr.Error(), func(t *testing.T) {
-			if err := os.WriteFile(filepath.Join(source, "auth.json"), []byte("existing-synthetic"), 0600); err != nil {
-				t.Fatal(err)
-			}
 			runAuthProcess = func(ctx context.Context, provider, home, auth string, h *authhandoff.Handoff) error {
 				if err := writeCandidate(ctx, provider, home, auth, h); err != nil {
 					t.Errorf("native candidate setup failed: %v", err)
@@ -361,9 +361,8 @@ func testCredentialHandoff(t *testing.T, provider, source string) {
 			if !errors.Is(err, nativeErr) || result.Status != "auth_failed" || result.Stage != "auth" {
 				t.Fatalf("native failure lost: outcome=%+v err=%v", result, err)
 			}
-			body, err := os.ReadFile(filepath.Join(source, "auth.json"))
-			if err != nil || string(body) != "existing-synthetic" {
-				t.Fatal("failed native login published its private candidate")
+			if after, err := reviewer.ResolveCredentials(source); err != nil || after != current || !reviewer.HasRequiredCredentials(provider, current) {
+				t.Fatalf("failed native login changed the saved sign-in: %v", err)
 			}
 		})
 	}
@@ -452,7 +451,7 @@ func TestAntigravityTokenDigestTreatsEmptyFileAsUnwritten(t *testing.T) {
 func TestAntigravityAuthRunsInteractivePTYAndPublishesAtomicToken(t *testing.T) {
 	root := t.TempDir()
 	shared := t.TempDir()
-	_, authRoot, complete, err := (reviewer.Config{AuthSource: shared, Runtime: filepath.Join(root, "login")}).LoginRuntime(reviewer.Antigravity)
+	_, authRoot, _, publish, err := (reviewer.Config{AuthSource: shared, Runtime: filepath.Join(root, "login")}).LoginRuntime(reviewer.Antigravity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,7 +494,7 @@ func TestAntigravityAuthRunsInteractivePTYAndPublishesAtomicToken(t *testing.T) 
 	if err := runAntigravityAuthProcess(ctx, script, env, handoff, nil, authRoot, root); err != nil {
 		t.Fatal(err)
 	}
-	if err := complete(nil); err != nil {
+	if err := publish(shared); err != nil {
 		t.Fatal(err)
 	}
 	if digest, err := antigravityTokenDigest(shared); err != nil || digest == "" {

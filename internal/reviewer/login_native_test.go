@@ -58,7 +58,7 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			home, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(root, "runtime"), Credential: cred}).LoginRuntime(Codex)
+			home, auth, validate, publish, err := (Config{AuthSource: shared, Runtime: filepath.Join(root, "runtime"), Credential: cred}).LoginRuntime(Codex)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -106,9 +106,8 @@ func TestPinnedCodexDeviceLoginStorage(t *testing.T) {
 			if requests.Load() != 3 {
 				t.Fatalf("device protocol not exercised: %d requests", requests.Load())
 			}
-			if err := complete(runErr); err != nil {
-				t.Fatal(err)
-			}
+			requireAuthSuccess(t, validate(runErr))
+			requireAuthSuccess(t, publish(shared))
 			info, err := os.Stat(filepath.Join(shared, "auth.json"))
 			if err != nil {
 				t.Fatal(err)

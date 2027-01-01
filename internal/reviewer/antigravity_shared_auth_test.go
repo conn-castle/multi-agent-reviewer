@@ -146,10 +146,10 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 		return durable, auth, check
 	}
 	signIn := func(t *testing.T, durable, rel string) {
-		_, login, complete, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
+		_, login, _, publish, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
 		requireAuthSuccess(t, err)
 		requireAuthSuccess(t, atomicReplaceFile(filepath.Join(login, rel), []byte("new-account"), 0o600, nil))
-		requireAuthSuccess(t, complete(nil))
+		requireAuthSuccess(t, publish(durable))
 		assertLoginTestFile(t, filepath.Join(durable, rel), "new-account")
 	}
 	for _, broken := range []string{"deleted", "truncated"} {
@@ -212,10 +212,10 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 		note := filepath.Join(durable, "antigravity-cli", "note.txt")
 		requireAuthSuccess(t, os.MkdirAll(filepath.Dir(note), 0o700))
 		writeLoginTestFile(t, note, "keep")
-		_, login, complete, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
+		_, login, _, publish, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
 		requireAuthSuccess(t, err)
 		writeLoginTestFile(t, filepath.Join(login, flat), "new-account")
-		requireAuthSuccess(t, CurrentCredentials(t.Context(), durable, durable, func() error { return complete(nil) }))
+		requireAuthSuccess(t, publish(durable))
 		assertLoginTestFile(t, note, "keep")
 		assertLoginTestFile(t, filepath.Join(durable, nested), "new-account")
 		if _, err := os.Lstat(filepath.Join(durable, flat)); !os.IsNotExist(err) {
@@ -237,7 +237,7 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				durable := t.TempDir()
-				_, login, complete, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
+				_, login, _, publish, err := (Config{AuthSource: durable, Runtime: t.TempDir()}).LoginRuntime(Antigravity)
 				requireAuthSuccess(t, err)
 				requireAuthSuccess(t, os.MkdirAll(filepath.Join(login, "antigravity-cli"), 0o700))
 				writeLoginTestFile(t, filepath.Join(login, flat), "flat-account")
@@ -247,7 +247,7 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 				if d, err := LoginCredentialDigest(Antigravity, login); err != nil || d == "" {
 					t.Fatalf("LoginCredentialDigest=%q err=%v", d, err)
 				}
-				requireAuthSuccess(t, complete(nil))
+				requireAuthSuccess(t, publish(durable))
 				if !HasRequiredCredentials(Antigravity, durable) || CredentialRelPath(Antigravity, durable) != tc.wantRel {
 					t.Fatalf("rel=%q has=%v want=%q", CredentialRelPath(Antigravity, durable), HasRequiredCredentials(Antigravity, durable), tc.wantRel)
 				}
@@ -268,12 +268,12 @@ func TestAntigravityUsesOneCredentialLayout(t *testing.T) {
 			defer close(done)
 			for i := 0; i < 40; i++ {
 				target := []string{nested, flat}[i%2]
-				_, login, complete, err := (Config{AuthSource: durable, Runtime: loginRuntime}).LoginRuntime(Antigravity)
+				_, login, _, publish, err := (Config{AuthSource: durable, Runtime: loginRuntime}).LoginRuntime(Antigravity)
 				if err == nil {
 					err = atomicReplaceFile(filepath.Join(login, target), []byte(fmt.Sprintf("account-%d", i)), 0o600, nil)
 				}
 				if err == nil {
-					err = CurrentCredentials(t.Context(), durable, durable, func() error { return complete(nil) })
+					err = credentialStoreLock(t.Context(), durable, func() error { return publish(durable) })
 				}
 				if err != nil {
 					errs <- err

@@ -160,8 +160,8 @@ func (inv invocationRuntime) checkAuthWith(ctx context.Context, stopped bool) er
 }
 
 // verifySharedCredentials confirms the store holds a usable authoritative
-// credential. Antigravity serializes layout resolution and read with sign-in
-// publication so a concurrent layout switch is never observed half-applied.
+// credential. Antigravity serializes layout resolution and read with the sweep
+// after a sign-in or disconnect, so a partly removed layout is never observed.
 func (inv invocationRuntime) verifySharedCredentials() error {
 	read := func() error {
 		digest, err := CredentialDigest(inv.provider, inv.durable)
@@ -194,7 +194,8 @@ func sharedCredentialsMissing(provider string) error {
 }
 
 // Save only over the version this invocation received. File times cannot
-// order refreshes across containers, so the first save or new sign-in wins.
+// order refreshes across containers, so the first save wins. A new sign-in or
+// disconnect removes that version, so a later save fails.
 // Reports true when the shared store's authoritative credential was verified
 // under the lock, so checkAuth stays within CompletionReserve's single lock wait.
 func (inv invocationRuntime) saveRefreshedCredential(given *projectedCredential) (bool, error) {

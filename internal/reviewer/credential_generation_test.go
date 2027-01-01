@@ -2,10 +2,102 @@ package reviewer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/conn-castle/multi-agent-reviewer/internal/logctx/logctxtest"
 )
+
+// signIn publishes body as Authenticate does and returns the new generation.
+func signIn(t *testing.T, provider, root, pinned, body string) (string, error) {
+	t.Helper()
+	_, login, validate, publish, err := (Config{AuthSource: pinned, Runtime: t.TempDir()}).LoginRuntime(provider)
+	requireAuthSuccess(t, err)
+	writeLoginTestFile(t, filepath.Join(login, CredentialRelPaths(provider)[0]), body)
+	return CurrentCredentials(t.Context(), provider, root, pinned, func() error { return validate(nil) }, publish)
+}
+
+func TestSignInRotatesGenerationForEveryStoredProvider(t *testing.T) {
+	for _, provider := range []string{Codex, Grok, Muse, Antigravity} {
+		t.Run(provider, func(t *testing.T) {
+			account := func(token string) string {
+				return `{"providers":{"meta":{"mechanism":"oauth","access_token":"` + token + `"}}}`
+			}
+			root, rel := t.TempDir(), CredentialRelPaths(provider)[0]
+			first, err := signIn(t, provider, root, root, account("first"))
+			requireAuthSuccess(t, err)
+			second, err := signIn(t, provider, root, first, account("second"))
+			requireAuthSuccess(t, err)
+			if HasRequiredCredentials(provider, first) {
+				t.Fatal("new sign-in left the previous credential")
+			}
+			// A review still pinned to the first account refreshes its token.
+			writeLoginTestFile(t, filepath.Join(first, rel), account("late-refresh"))
+			// Another sign-in started before the second one finished.
+			if _, err := signIn(t, provider, root, first, account("competing")); Classify(err) != AuthenticationRequired {
+				t.Fatalf("competing sign-in: %v", err)
+			}
+			current, err := ResolveCredentials(root)
+			if err != nil || current != second || first == root {
+				t.Fatalf("current=%q second=%q err=%v", current, second, err)
+			}
+			assertLoginTestFile(t, filepath.Join(current, rel), account("second"))
+		})
+	}
+}
+
+func TestFailedSignInKeepsPreviousConnection(t *testing.T) {
+	for _, step := range []string{"publish", "activate"} {
+		t.Run(step, func(t *testing.T) {
+			root := t.TempDir()
+			saved, marker := filepath.Join(root, "auth.json"), filepath.Join(root, credentialGenerationFile)
+			writeLoginTestFile(t, saved, "saved")
+			_, err := CurrentCredentials(t.Context(), Codex, root, root, func() error { return nil }, func(dir string) error {
+				writeLoginTestFile(t, filepath.Join(dir, "auth.json"), "new")
+				if step == "publish" {
+					return errors.New("synthetic failure")
+				}
+				return os.Mkdir(marker, 0700) // A file cannot replace a directory.
+			})
+			if err == nil {
+				t.Fatal("failed sign-in reported success")
+			}
+			if step == "activate" {
+				requireAuthSuccess(t, os.Remove(marker))
+			}
+			if current, err := ResolveCredentials(root); err != nil || current != root {
+				t.Fatalf("current=%q err=%v", current, err)
+			}
+			assertLoginTestFile(t, saved, "saved")
+			if unused, err := os.ReadDir(filepath.Join(root, credentialGenerationsDir)); err != nil || len(unused) != 0 {
+				t.Fatalf("unused generation remains: %v %v", unused, err)
+			}
+		})
+	}
+}
+
+func TestFailedSweepDoesNotFailSignIn(t *testing.T) {
+	logs := logctxtest.Capture(t, "cloudstage")
+	root := t.TempDir()
+	first, err := signIn(t, Codex, root, root, "first")
+	requireAuthSuccess(t, err)
+	link := filepath.Join(filepath.Dir(first), "0123456789abcdef0123456789abcdef")
+	requireAuthSuccess(t, os.Symlink(t.TempDir(), link))
+	second, err := signIn(t, Codex, root, first, "second")
+	requireAuthSuccess(t, err)
+	assertLoginTestFile(t, filepath.Join(second, "auth.json"), "second")
+	if record := logctxtest.OnlyRecord(t, logs.Bytes(), "retired_credentials_sweep_failed"); record["level"] != "ERROR" || record["provider"] != Codex {
+		t.Fatalf("record=%v", record)
+	}
+	requireAuthSuccess(t, os.Remove(link))
+	_, err = signIn(t, Codex, root, second, "third")
+	requireAuthSuccess(t, err)
+	if HasRequiredCredentials(Codex, first) {
+		t.Fatal("the next sign-in did not retry the sweep")
+	}
+}
 
 func TestDisconnectedCredentialsCannotBeRestoredByOldRefreshOrLogin(t *testing.T) {
 	root := t.TempDir()
@@ -37,14 +129,11 @@ func TestDisconnectedCredentialsCannotBeRestoredByOldRefreshOrLogin(t *testing.T
 	if HasRequiredCredentials(Codex, current) {
 		t.Fatal("old refresh restored active credentials")
 	}
-	published := false
-	err = CurrentCredentials(context.Background(), root, old, func() error { published = true; return nil })
-	if err == nil || published {
-		t.Fatal("stale browser approval published credentials")
+	if _, err := signIn(t, Codex, root, old, "stale-approval"); Classify(err) != AuthenticationRequired || HasRequiredCredentials(Codex, current) {
+		t.Fatalf("stale browser approval published credentials: %v", err)
 	}
-	if err := CurrentCredentials(context.Background(), root, current, func() error { write(filepath.Join(current, "auth.json"), "new-account"); return nil }); err != nil {
-		t.Fatal(err)
-	}
+	current, err = signIn(t, Codex, root, current, "new-account")
+	requireAuthSuccess(t, err)
 	write(filepath.Join(old, "auth.json"), "late-refresh-again")
 	body, err := os.ReadFile(filepath.Join(current, "auth.json"))
 	if err != nil || string(body) != "new-account" {
@@ -98,9 +187,8 @@ func TestDisconnectSweepsLateWritesInEveryRetiredGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := CurrentCredentials(ctx, root, genA, func() error { write(filepath.Join(genA, "auth.json"), "account-a"); return nil }); err != nil {
-		t.Fatal(err)
-	}
+	genA, err = signIn(t, Codex, root, genA, "account-a")
+	requireAuthSuccess(t, err)
 	write(filepath.Join(genA, "native-state.txt"), "unrelated")
 	unrelated := filepath.Join(root, ".mar-generations", "operator-notes")
 	if err := os.Mkdir(unrelated, 0700); err != nil {
@@ -113,9 +201,9 @@ func TestDisconnectSweepsLateWritesInEveryRetiredGeneration(t *testing.T) {
 	}
 	genB, _ := ResolveCredentials(root)
 	write(filepath.Join(genA, "auth.json"), "late-refresh-a")
-	if err := CurrentCredentials(ctx, root, genB, func() error { write(filepath.Join(genB, "auth.json"), "account-b"); return nil }); err != nil {
-		t.Fatal(err)
-	}
+	genB, err = signIn(t, Codex, root, genB, "account-b")
+	requireAuthSuccess(t, err)
+	write(filepath.Join(genA, "auth.json"), "later-refresh-a")
 	// Disconnect B -> C must clean B and the older retired A.
 	if err := DisconnectCredentials(ctx, Codex, root); err != nil {
 		t.Fatal(err)
