@@ -362,19 +362,17 @@ prove concurrent remote refresh is race-free.
 Dashboard disconnect removes the active credential set immediately; it does not
 wait for reviews to finish or revoke the provider's remote session. Hosted EFS
 invocations pin a real credential generation so older native refreshes cannot
-replace a reconnected account. Native logins write a private candidate. Each
-successful EFS sign-in, including one for the same account, publishes it into a
-new generation and then makes that generation current. A failed login, or one
-overtaken by a disconnect or another sign-in, changes nothing, so it cannot
-clear or replace the saved account. Disconnect therefore remains
-available after a failed or expired sign-in once its native task has stopped.
+replace a reconnected account. Each successful EFS sign-in, even for the same
+account, writes its private candidate into a fresh generation before atomically
+making it current. A failed sign-in or one overtaken by another sign-in or
+disconnect leaves the active account unchanged. Disconnect remains available
+after a failed or expired sign-in once its native task has stopped.
 Login publication, private refreshes, and removal share a short file lock.
-A durable connection-operation receipt confirms removal. Each sign-in and
-disconnect also removes supported credential files from every retired generation.
-Reviews still using a retired generation can fail because their sign-in is
-missing; rerun them. If removal fails after a sign-in, MAR logs
-`retired_credentials_sweep_failed`, keeps the new account connected, and retries
-at the next sign-in or disconnect. A hosted task
+A durable connection-operation receipt confirms removal. Sign-in and disconnect
+sweep supported credential files from the store root and all retired generations.
+If cleanup fails after publication, MAR logs `retired_credentials_sweep_failed`
+and keeps the new account active. The next sign-in or disconnect retries cleanup.
+Reviews pinned to a retired generation may need to be rerun. A hosted task
 releases its retired generation once its native processes have exited; until
 then a still-running native process may write a refreshed token there.
 Claude removal deletes its SSM setup token; running tasks may already hold it.

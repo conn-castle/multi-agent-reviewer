@@ -223,10 +223,9 @@ func StageReviewerConfig(provider string) (reviewer.Config, error) {
 	return cfg, nil
 }
 
-// releaseStageCredentials removes late native refreshes from this
-// invocation's generation once a sign-in or disconnect has retired it. It first
-// confirms that no native process remains to write again. A failure does not
-// change the stage outcome: the next one sweeps retired generations again.
+// releaseStageCredentials removes late refreshes from a retired generation
+// after native processes exit. The next sign-in or disconnect retries cleanup
+// if it fails, so the stage outcome is unchanged.
 func releaseStageCredentials(ctx context.Context, provider string, cfg reviewer.Config) {
 	if provider == reviewer.Claude || cfg.AuthSource == "" {
 		return

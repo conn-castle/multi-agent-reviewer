@@ -17,7 +17,7 @@ func TestCodexLoginPublishesOnlyNewCredentials(t *testing.T) {
 				writeLoginTestFile(t, filepath.Join(shared, "auth.json"), "old-synthetic")
 			}
 			cfg := Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}
-			_, auth, _, publish, err := cfg.LoginRuntime(Codex)
+			_, auth, complete, err := cfg.LoginRuntime(Codex)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -31,7 +31,7 @@ func TestCodexLoginPublishesOnlyNewCredentials(t *testing.T) {
 			}
 			writeLoginTestFile(t, filepath.Join(auth, "auth.json"), "new-synthetic")
 			writeLoginTestFile(t, filepath.Join(auth, "history.jsonl"), "private-login-history")
-			if err := publish(shared); err != nil {
+			if shared, err = complete(t.Context(), nil); err != nil {
 				t.Fatal(err)
 			}
 			assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "new-synthetic")
@@ -61,12 +61,12 @@ func TestCodexFailedLoginNeverPublishes(t *testing.T) {
 		t.Run(nativeErr.Error(), func(t *testing.T) {
 			shared := t.TempDir()
 			writeLoginTestFile(t, filepath.Join(shared, "auth.json"), "existing-synthetic")
-			_, auth, validate, _, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Codex)
+			_, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Codex)
 			if err != nil {
 				t.Fatal(err)
 			}
 			writeLoginTestFile(t, filepath.Join(auth, "auth.json"), "incomplete-synthetic")
-			if err := validate(nativeErr); !errors.Is(err, nativeErr) {
+			if _, err := complete(t.Context(), nativeErr); !errors.Is(err, nativeErr) {
 				t.Fatalf("native error lost: %v", err)
 			}
 			assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "existing-synthetic")
@@ -75,14 +75,12 @@ func TestCodexFailedLoginNeverPublishes(t *testing.T) {
 }
 
 func TestCodexLoginRejectsUnsafeOrAbsentCredentials(t *testing.T) {
-	for _, kind := range []string{"missing", "empty", "symlink", "directory", "oversized", "destination-directory"} {
+	for _, kind := range []string{"missing", "empty", "symlink", "directory", "oversized", "destination-directory", "marker-directory"} {
 		t.Run(kind, func(t *testing.T) {
 			shared := t.TempDir()
 			writeLoginTestFile(t, filepath.Join(shared, "auth.json"), "existing-synthetic")
-			_, auth, validate, publish, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Codex)
-			if err != nil {
-				t.Fatal(err)
-			}
+			auth := t.TempDir()
+			var err error
 			candidate := filepath.Join(auth, "auth.json")
 			outside := filepath.Join(t.TempDir(), "outside")
 			writeLoginTestFile(t, outside, "outside-synthetic")
@@ -95,29 +93,64 @@ func TestCodexLoginRejectsUnsafeOrAbsentCredentials(t *testing.T) {
 				err = os.Mkdir(candidate, 0700)
 			case "oversized":
 				err = os.WriteFile(candidate, make([]byte, maxCredentialBytes+1), 0600)
-			case "destination-directory":
+			case "destination-directory", "marker-directory":
 				writeLoginTestFile(t, candidate, "new-synthetic")
-				if err := os.Remove(filepath.Join(shared, "auth.json")); err != nil {
-					t.Fatal(err)
-				}
-				err = os.Mkdir(filepath.Join(shared, "auth.json"), 0700)
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = validate(nil); kind == "destination-directory" {
-				requireAuthSuccess(t, err)
-				err = publish(shared)
+			marker := filepath.Join(shared, credentialGenerationFile)
+			_, err = CurrentCredentials(t.Context(), Codex, shared, auth, nil, func(dir string) error {
+				switch kind {
+				case "destination-directory":
+					requireAuthSuccess(t, os.Mkdir(filepath.Join(dir, "auth.json"), 0700))
+				case "marker-directory":
+					requireAuthSuccess(t, os.Mkdir(marker, 0700))
+				default:
+					t.Fatal("invalid candidate reached publication")
+				}
+				return projectCredentials(Codex, auth, dir, true, nil)
+			})
+			if kind == "marker-directory" {
+				requireAuthSuccess(t, os.Remove(marker))
 			}
 			if err == nil {
 				t.Fatal("unsafe login reported success")
 			}
-			assertLoginTestFile(t, outside, "outside-synthetic")
-			if kind != "destination-directory" {
-				assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "existing-synthetic")
+			if unused, err := os.ReadDir(filepath.Join(shared, credentialGenerationsDir)); len(unused) != 0 || (err != nil && !os.IsNotExist(err)) {
+				t.Fatalf("unused generation remains: %v %v", unused, err)
 			}
+			if current, err := ResolveCredentials(shared); err != nil || current != shared {
+				t.Fatalf("failed login changed active generation: %q %v", current, err)
+			}
+			assertLoginTestFile(t, outside, "outside-synthetic")
+			assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "existing-synthetic")
 		})
 	}
+}
+
+func TestExistingCodexReaderDoesNotUndoNewLogin(t *testing.T) {
+	shared := t.TempDir()
+	writeLoginTestFile(t, filepath.Join(shared, "auth.json"), "existing-synthetic")
+	_, auth, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).IsolatedInvocationRuntime(Codex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, login, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Codex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLoginTestFile(t, filepath.Join(login, "auth.json"), "new-synthetic")
+	current, err := complete(t.Context(), nil)
+	requireAuthSuccess(t, err)
+	if HasRequiredCredentials(Codex, shared) {
+		t.Fatal("previous credential survived sign-in")
+	}
+	writeLoginTestFile(t, filepath.Join(auth, "auth.json"), "late-refresh")
+	if err := check(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	assertLoginTestFile(t, filepath.Join(current, "auth.json"), "new-synthetic")
 }
 
 func TestAntigravityAtomicLoginPublication(t *testing.T) {
@@ -129,7 +162,7 @@ func TestAntigravityAtomicLoginPublication(t *testing.T) {
 					t.Fatal(err)
 				}
 				writeLoginTestFile(t, filepath.Join(shared, rel), "old-synthetic")
-				_, auth, validate, publish, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Antigravity)
+				_, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Antigravity)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -148,13 +181,13 @@ func TestAntigravityAtomicLoginPublication(t *testing.T) {
 				assertLoginTestFile(t, filepath.Join(shared, rel), "old-synthetic")
 				if failed {
 					failure := errors.New("login failed")
-					if !errors.Is(validate(failure), failure) {
+					if _, err := complete(t.Context(), failure); !errors.Is(err, failure) {
 						t.Fatal("lost failure")
 					}
 					assertLoginTestFile(t, filepath.Join(shared, rel), "old-synthetic")
 					return
 				}
-				if err := publish(shared); err != nil {
+				if shared, err = complete(t.Context(), nil); err != nil {
 					t.Fatal(err)
 				}
 				_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).IsolatedInvocationRuntime(Antigravity)
@@ -189,7 +222,7 @@ func TestAntigravityLoginReplacesAlternateCredentialLayout(t *testing.T) {
 					t.Fatal(err)
 				}
 				writeLoginTestFile(t, filepath.Join(shared, oldRel), "old-synthetic")
-				_, auth, _, publish, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Antigravity)
+				_, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Antigravity)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -197,10 +230,9 @@ func TestAntigravityLoginReplacesAlternateCredentialLayout(t *testing.T) {
 					t.Fatal(err)
 				}
 				writeLoginTestFile(t, filepath.Join(auth, newRel), "new-synthetic")
-				if err := publish(shared); err != nil {
-					t.Fatal(err)
-				}
-				assertLoginTestFile(t, filepath.Join(shared, newRel), "new-synthetic")
+				current, err := complete(t.Context(), nil)
+				requireAuthSuccess(t, err)
+				assertLoginTestFile(t, filepath.Join(current, newRel), "new-synthetic")
 				if _, err := os.Lstat(filepath.Join(shared, oldRel)); !os.IsNotExist(err) {
 					t.Fatal("previous credential layout remained")
 				}
@@ -209,7 +241,7 @@ func TestAntigravityLoginReplacesAlternateCredentialLayout(t *testing.T) {
 						t.Fatal("empty previous credential directory remained")
 					}
 				}
-				_, next, _, check, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "review")}).IsolatedInvocationRuntime(Antigravity)
+				_, next, _, check, err := (Config{AuthSource: current, Runtime: filepath.Join(t.TempDir(), "review")}).IsolatedInvocationRuntime(Antigravity)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -250,7 +282,7 @@ func TestGrokLoginUsesPrivateCandidateAndPublishesOnlySuccess(t *testing.T) {
 	writeLoginTestFile(t, filepath.Join(shared, "auth.json"), "saved-account")
 	for _, nativeErr := range []error{errors.New("native login failed"), context.Canceled, context.DeadlineExceeded} {
 		t.Run(nativeErr.Error(), func(t *testing.T) {
-			_, auth, validate, _, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
+			_, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -259,30 +291,30 @@ func TestGrokLoginUsesPrivateCandidateAndPublishesOnlySuccess(t *testing.T) {
 			}
 			// A failed or cancelled login may truncate or partly write its file.
 			writeLoginTestFile(t, filepath.Join(auth, "auth.json"), "partial")
-			if err := validate(nativeErr); !errors.Is(err, nativeErr) {
+			if _, err := complete(t.Context(), nativeErr); !errors.Is(err, nativeErr) {
 				t.Fatalf("native login failure lost: %v", err)
 			}
 			assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "saved-account")
 		})
 	}
 	t.Run("success-without-candidate", func(t *testing.T) {
-		_, _, validate, _, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
+		_, _, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := validate(nil); Classify(err) != AuthenticationRequired {
+		if _, err := complete(t.Context(), nil); Classify(err) != AuthenticationRequired {
 			t.Fatalf("login without a credential was accepted: %v", err)
 		}
 		assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "saved-account")
 	})
 	t.Run("success", func(t *testing.T) {
-		_, auth, _, publish, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
+		_, auth, complete, err := (Config{AuthSource: shared, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
 		if err != nil {
 			t.Fatal(err)
 		}
 		writeLoginTestFile(t, filepath.Join(auth, "auth.json"), "new-account")
 		writeLoginTestFile(t, filepath.Join(auth, "session.log"), "private")
-		if err := publish(shared); err != nil {
+		if shared, err = complete(t.Context(), nil); err != nil {
 			t.Fatal(err)
 		}
 		assertLoginTestFile(t, filepath.Join(shared, "auth.json"), "new-account")
@@ -292,29 +324,26 @@ func TestGrokLoginUsesPrivateCandidateAndPublishesOnlySuccess(t *testing.T) {
 	})
 }
 
-func TestGrokLoginCannotPublishAfterDisconnectBetweenPinAndCompletion(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
-	writeLoginTestFile(t, filepath.Join(root, "auth.json"), "saved-account")
-	pinned, err := ResolveCredentials(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, auth, validate, publish, err := (Config{AuthSource: pinned, Runtime: filepath.Join(t.TempDir(), "login")}).LoginRuntime(Grok)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeLoginTestFile(t, filepath.Join(auth, "auth.json"), "stale-approval")
-	if err := DisconnectCredentials(ctx, Grok, root); err != nil {
-		t.Fatal(err)
-	}
-	current, _ := ResolveCredentials(root)
-	if _, err := CurrentCredentials(ctx, Grok, root, pinned, func() error { return validate(nil) }, publish); Classify(err) != AuthenticationRequired {
-		t.Fatalf("stale login published after disconnect: %v", err)
-	}
-	for _, dir := range []string{pinned, current} {
-		if HasRequiredCredentials(Grok, dir) {
-			t.Fatalf("stale login credential reached %s", dir)
-		}
+func TestCompetingSignInCannotReplaceNewGeneration(t *testing.T) {
+	for _, provider := range []string{Codex, Grok, Muse, Antigravity} {
+		t.Run(provider, func(t *testing.T) {
+			root := t.TempDir()
+			seedTestCredentials(t, provider, root)
+			start := func() func(context.Context, error) (string, error) {
+				_, candidate, complete, err := (Config{AuthSource: root, Runtime: t.TempDir()}).LoginRuntime(provider)
+				requireAuthSuccess(t, err)
+				seedTestCredentials(t, provider, candidate)
+				return complete
+			}
+			first, late := start(), start()
+			current, err := first(t.Context(), nil)
+			requireAuthSuccess(t, err)
+			if _, err := late(t.Context(), nil); Classify(err) != AuthenticationRequired {
+				t.Fatalf("competing approval pinned to the same generation: %v", err)
+			}
+			if active, err := ResolveCredentials(root); err != nil || active != current || HasRequiredCredentials(provider, root) || !HasRequiredCredentials(provider, active) {
+				t.Fatalf("same-account sign-in: active=%q want %q: %v", active, current, err)
+			}
+		})
 	}
 }

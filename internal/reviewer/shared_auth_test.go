@@ -180,13 +180,13 @@ func TestNativeCredentialRefresh(t *testing.T) {
 			refresh("again", Success, "peer") // unchanged rewrite
 			refresh("late", Success, "peer")
 
-			current, err := signIn(t, provider, root, pinned, "new account")
+			_, login, complete, err := (Config{AuthSource: pinned, Runtime: t.TempDir()}).LoginRuntime(provider)
 			requireAuthSuccess(t, err)
-			writeLoginTestFile(t, token, "previous account")
-			if err := check(t.Context(), true); Classify(err) != AuthenticationRequired {
-				t.Fatalf("refresh after a new sign-in: %v", err)
-			}
-			assertLoginTestFile(t, filepath.Join(current, rel), "new account")
+			writeLoginTestFile(t, filepath.Join(login, rel), "new account")
+			current, err := complete(t.Context(), nil)
+			requireAuthSuccess(t, err)
+			shared = filepath.Join(current, rel)
+			refresh("previous account", AuthenticationRequired, "new account")
 			requireAuthSuccess(t, DisconnectCredentials(t.Context(), provider, root))
 			writeLoginTestFile(t, token, "disconnected")
 			if err := check(stageCtx, false); Classify(err) != AuthenticationRequired || HasRequiredCredentials(provider, pinned) {

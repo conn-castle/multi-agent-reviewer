@@ -253,7 +253,7 @@ func (inv invocationRuntime) saveRefreshedCredential(given *projectedCredential)
 		return false, sharedCredentialsMissing(inv.provider)
 	}
 	if err != nil {
-		return false, &Error{Provider: inv.provider, Phase: "auth-source", Classification: LaunchFailed, Message: credentialMessage(err, signInSaveFailure), Cause: err}
+		return false, signInSaveError(inv.provider, err)
 	}
 	return true, nil
 }

@@ -74,7 +74,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	if err != nil {
 		return Outcome{Status: StatusStageFailed, Provider: req.Provider}, authClass(req.Provider, reviewer.AuthenticationRequired, "credential-store", "MAR could not read this provider's sign-in storage; check the provider sign-in storage mount in AWS", err)
 	}
-	home, auth, validateLogin, publishLogin, err := (reviewer.Config{
+	home, auth, completeLogin, err := (reviewer.Config{
 		AuthSource: source, Runtime: RuntimeRoot, Credential: NativeCredential(),
 	}).LoginRuntime(req.Provider)
 	if err != nil {
@@ -97,7 +97,7 @@ func Authenticate(ctx context.Context, raw []byte, host Host) (out Outcome, resu
 	}
 	runErr := runNativeAuth(ctx, req.Provider, home, auth, handoff)
 	logctx.Phase(ctx, "commit_credentials")
-	published, authErr := reviewer.CurrentCredentials(ctx, req.Provider, durableAuthMount, source, func() error { return validateLogin(runErr) }, publishLogin)
+	published, authErr := completeLogin(ctx, runErr)
 	if authErr == nil {
 		handoff.Progress(ctx, "credentials_saved")
 		account, identityErr := savedAccount(req.Provider, published)

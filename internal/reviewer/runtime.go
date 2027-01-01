@@ -69,31 +69,18 @@ func (c Config) IsolatedInvocationRuntime(provider string) (home, auth, work str
 	return inv.Home, inv.Auth, inv.Work, inv.checkAuthWith, nil
 }
 
-// LoginRuntime prepares a private login candidate. CurrentCredentials runs
-// validate, then publish with the new credential generation's directory, so only
-// a successful login with a usable credential reaches the store.
-func (c Config) LoginRuntime(provider string) (home, auth string, validate func(runErr error) error, publish func(dir string) error, err error) {
-	runtime, _, err := projectCredentialRuntime(provider, c, true)
+// LoginRuntime prepares a private candidate. Complete the login after native
+// approval to publish the candidate and get the new generation's directory.
+func (c Config) LoginRuntime(provider string) (home, auth string, complete func(context.Context, error) (string, error), err error) {
+	runtime, pinned, err := projectCredentialRuntime(provider, c, true)
 	if err != nil {
-		return "", "", nil, nil, err
+		return "", "", nil, err
 	}
-	validate = func(runErr error) error {
-		if runErr != nil {
-			return runErr
-		}
-		if provider == Muse {
-			return requireMuseSubscription(runtime.Auth)
-		}
-		digest, err := LoginCredentialDigest(provider, runtime.Auth)
-		if err == nil && digest == "" {
-			return classified(provider, "auth-source", AuthenticationRequired, signInRequired)
-		}
-		return err
-	}
-	publish = func(dir string) error {
-		return projectCredentials(provider, runtime.Auth, dir, true, c.Credential)
-	}
-	return runtime.Home, runtime.Auth, validate, publish, nil
+	return runtime.Home, runtime.Auth, func(ctx context.Context, runErr error) (string, error) {
+		return CurrentCredentials(ctx, provider, pinned, runtime.Auth, runErr, func(dir string) error {
+			return projectCredentials(provider, runtime.Auth, dir, true, c.Credential)
+		})
+	}, nil
 }
 
 func gitSafeEnv(checkout string) []EnvAssignment {

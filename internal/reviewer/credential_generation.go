@@ -22,8 +22,7 @@ const (
 )
 
 // ResolveCredentials pins an invocation to one credential generation. A store
-// without a generation marker uses its root directory until its first sign-in
-// or disconnect.
+// without a generation marker uses its root until sign-in or disconnect.
 // Native writers receive this real directory, never a mutable current symlink.
 func ResolveCredentials(root string) (string, error) {
 	if err := requireRealDir(root); err != nil {
@@ -62,23 +61,23 @@ func ResolveCredentials(root string) (string, error) {
 	return dir, nil
 }
 
-// CurrentCredentials publishes a sign-in into a new credential generation, makes
-// it current and returns its directory. Earlier invocations stay pinned to the
-// generation they started with, so their refreshes cannot replace the new
-// account. The lock covers only this publication, never a model invocation or
-// the browser approval wait, so a disconnect or another sign-in may have changed
-// the generation since this one pinned it; then nothing is published.
-func CurrentCredentials(ctx context.Context, provider, root, pinned string, validate func() error, publish func(dir string) error) (string, error) {
-	var created string
+// CurrentCredentials publishes a login only if no sign-in or disconnect has
+// superseded it. Earlier invocations can refresh only their own generation.
+func CurrentCredentials(ctx context.Context, provider, pinned, candidate string, runErr error, publish func(dir string) error) (string, error) {
+	root := credentialStoreRoot(pinned)
+	var published string
 	err := credentialStoreLock(ctx, root, func() error {
 		current, err := ResolveCredentials(root)
 		if err != nil {
 			return err
 		}
 		if current != pinned {
-			return classified(provider, "auth-source", AuthenticationRequired, "this provider was disconnected or connected again while sign-in was in progress, so this sign-in was not saved; check the provider in Connections and connect it again if needed")
+			return classified(provider, "auth-source", AuthenticationRequired, "the provider connection changed during sign-in, so this sign-in was not saved; check Connections and try again if needed")
 		}
-		if err := validate(); err != nil {
+		if runErr != nil {
+			return runErr
+		}
+		if err := validateLogin(provider, candidate); err != nil {
 			return err
 		}
 		dir, err := createGeneration(root)
@@ -91,17 +90,27 @@ func CurrentCredentials(ctx context.Context, provider, root, pinned string, vali
 		if err := activateGeneration(root, dir); err != nil {
 			return errors.Join(signInSaveError(provider, err), os.RemoveAll(dir))
 		}
-		created = dir
-		// The new account is already active, so a failed sweep cannot fail the
-		// sign-in. Retired copies stay inactive until the next sweep.
+		published = dir
+		// The new account is active. Report cleanup failures without losing its receipt.
 		if err := sweepCredentials(provider, root, pinned, dir); err != nil {
 			slog.ErrorContext(ctx, "retired_credentials_sweep_failed", "provider", provider,
-				"detail", credentialMessage(err, "MAR could not remove the previous sign-in from the provider sign-in storage"), logctx.CauseOf(err).Attr(),
-				"action", "No action is needed now: the new sign-in is active, and MAR removes the old one the next time this provider is connected or disconnected. If this repeats, check the provider sign-in storage in AWS.")
+				"detail", credentialMessage(err, "MAR could not remove a retired credential"), logctx.CauseOf(err).Attr(),
+				"action", "The new sign-in is active. MAR will retry cleanup on the next sign-in or disconnect. If this repeats, check the provider sign-in storage in AWS.")
 		}
 		return nil
 	})
-	return created, err
+	return published, err
+}
+
+func validateLogin(provider, candidate string) error {
+	if provider == Muse {
+		return requireMuseSubscription(candidate)
+	}
+	digest, err := LoginCredentialDigest(provider, candidate)
+	if err == nil && digest == "" {
+		return classified(provider, "auth-source", AuthenticationRequired, signInRequired)
+	}
+	return err
 }
 
 func signInSaveError(provider string, err error) error {
@@ -111,11 +120,7 @@ func signInSaveError(provider string, err error) error {
 // DisconnectCredentials removes exactly the supported credential files and
 // immediately changes the generation used by new work. Old native refreshes can
 // address only their retired generation and cannot restore the active account.
-// Each disconnect also sweeps every retired generation, so a refresh written
-// there after an earlier sweep is removed by the next one. A native
-// process still running may write again after the sweep; that copy lasts until
-// its task releases the generation or the next sweep. Disconnect does not
-// revoke the provider's remote session or wait for active reviews.
+// Late writes are removed on release or at the next sign-in or disconnect.
 func DisconnectCredentials(ctx context.Context, provider, root string) error {
 	if len(CredentialRelPaths(provider)) == 0 {
 		return errCredentialPath
@@ -138,7 +143,6 @@ func DisconnectCredentials(ctx context.Context, provider, root string) error {
 	})
 }
 
-// createGeneration adds an empty generation that is not current yet.
 func createGeneration(root string) (string, error) {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {

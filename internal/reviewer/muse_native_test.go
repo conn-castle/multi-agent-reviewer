@@ -356,20 +356,20 @@ func TestMuseNativeBrowserLoginAndSharedCredentialWrites(t *testing.T) {
 	seedTestCredentials(t, Muse, durable)
 	before, _ := CredentialDigest(Muse, durable)
 	// A failed replacement login cannot revoke or overwrite the active account.
-	_, candidate, validate, _, err := (Config{AuthSource: durable, Runtime: filepath.Join(root, "failed")}).LoginRuntime(Muse)
+	_, candidate, complete, err := (Config{AuthSource: durable, Runtime: filepath.Join(root, "failed")}).LoginRuntime(Muse)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if HasRequiredCredentials(Muse, candidate) {
 		t.Fatal("replacement login inherited the active credential")
 	}
-	if err := validate(context.Canceled); err == nil {
+	if _, err := complete(t.Context(), context.Canceled); err == nil {
 		t.Fatal("cancelled login was accepted")
 	}
 	if after, _ := CredentialDigest(Muse, durable); after != before {
 		t.Fatal("failed login changed active credentials")
 	}
-	home, auth, validate, publish, err := (Config{AuthSource: durable, Runtime: filepath.Join(root, "login")}).LoginRuntime(Muse)
+	home, auth, complete, err := (Config{AuthSource: durable, Runtime: filepath.Join(root, "login")}).LoginRuntime(Muse)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,8 +383,9 @@ func TestMuseNativeBrowserLoginAndSharedCredentialWrites(t *testing.T) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("native login failed: %v; synthetic output: %s", err, output)
 	}
-	requireAuthSuccess(t, validate(nil))
-	requireAuthSuccess(t, publish(durable))
+	if durable, err = complete(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
 	data, err := os.ReadFile(filepath.Join(durable, "auth.json"))
 	if err != nil || !strings.Contains(string(data), "muse@example.test") || !strings.Contains(string(data), "fixture-minted-key") {
 		t.Fatalf("native browser account was not saved: %v", err)
