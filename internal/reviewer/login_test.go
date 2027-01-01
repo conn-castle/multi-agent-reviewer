@@ -75,7 +75,7 @@ func TestCodexFailedLoginNeverPublishes(t *testing.T) {
 }
 
 func TestCodexLoginRejectsUnsafeOrAbsentCredentials(t *testing.T) {
-	for _, kind := range []string{"missing", "empty", "symlink", "directory", "oversized", "destination-directory", "marker-directory"} {
+	for _, kind := range []string{"missing", "empty", "symlink", "directory", "oversized", "destination-directory"} {
 		t.Run(kind, func(t *testing.T) {
 			shared := t.TempDir()
 			writeLoginTestFile(t, filepath.Join(shared, "auth.json"), "existing-synthetic")
@@ -93,27 +93,19 @@ func TestCodexLoginRejectsUnsafeOrAbsentCredentials(t *testing.T) {
 				err = os.Mkdir(candidate, 0700)
 			case "oversized":
 				err = os.WriteFile(candidate, make([]byte, maxCredentialBytes+1), 0600)
-			case "destination-directory", "marker-directory":
+			case "destination-directory":
 				writeLoginTestFile(t, candidate, "new-synthetic")
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			marker := filepath.Join(shared, credentialGenerationFile)
 			_, err = CurrentCredentials(t.Context(), Codex, shared, auth, nil, func(dir string) error {
-				switch kind {
-				case "destination-directory":
-					requireAuthSuccess(t, os.Mkdir(filepath.Join(dir, "auth.json"), 0700))
-				case "marker-directory":
-					requireAuthSuccess(t, os.Mkdir(marker, 0700))
-				default:
+				if kind != "destination-directory" {
 					t.Fatal("invalid candidate reached publication")
 				}
+				requireAuthSuccess(t, os.Mkdir(filepath.Join(dir, "auth.json"), 0700))
 				return projectCredentials(Codex, auth, dir, true, nil)
 			})
-			if kind == "marker-directory" {
-				requireAuthSuccess(t, os.Remove(marker))
-			}
 			if err == nil {
 				t.Fatal("unsafe login reported success")
 			}

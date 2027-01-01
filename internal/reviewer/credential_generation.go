@@ -88,11 +88,21 @@ func CurrentCredentials(ctx context.Context, provider, pinned, candidate string,
 			return errors.Join(err, os.RemoveAll(dir))
 		}
 		if err := activateGeneration(root, dir); err != nil {
-			return errors.Join(signInSaveError(provider, err), os.RemoveAll(dir))
+			// EFS can apply the rename and still report an error. Removing the
+			// generation the marker names would break every later use of the store.
+			active, cleanupErr := ResolveCredentials(root)
+			if cleanupErr == nil && active != dir {
+				cleanupErr = os.RemoveAll(dir)
+			}
+			if active != dir {
+				return errors.Join(signInSaveError(provider, err), cleanupErr)
+			}
+			slog.WarnContext(ctx, "credential_activation_error_recovered", "provider", provider, logctx.CauseOf(err).Attr())
 		}
 		published = dir
 		// The new account is active. Report cleanup failures without losing its receipt.
-		if err := sweepCredentials(provider, root, pinned, dir); err != nil {
+		// Remove the replaced account first, so a bad retired entry cannot keep it.
+		if err := errors.Join(removeCredentialFiles(provider, pinned), sweepCredentials(provider, root, pinned, dir)); err != nil {
 			slog.ErrorContext(ctx, "retired_credentials_sweep_failed", "provider", provider,
 				"detail", credentialMessage(err, "MAR could not remove a retired credential"), logctx.CauseOf(err).Attr(),
 				"action", "The new sign-in is active. MAR will retry cleanup on the next sign-in or disconnect. If this repeats, check the provider sign-in storage in AWS.")

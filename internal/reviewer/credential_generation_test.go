@@ -50,15 +50,17 @@ func TestDisconnectedCredentialsCannotBeRestoredByOldRefreshOrLogin(t *testing.T
 	logs := logctxtest.Capture(t, "cloudstage")
 	link := filepath.Join(root, credentialGenerationsDir, "0123456789abcdef0123456789abcdef")
 	requireAuthSuccess(t, os.Symlink(t.TempDir(), link))
-	empty := current
-	current, err = CurrentCredentials(t.Context(), Codex, empty, candidate, nil, func(dir string) error {
-		return projectCredentials(Codex, candidate, dir, true, nil)
-	})
-	if err != nil || current == empty {
-		t.Fatalf("sign-in did not rotate the empty generation: %v", err)
+	for range 2 { // Rotate the empty generation, then replace an account.
+		previous := current
+		current, err = CurrentCredentials(t.Context(), Codex, previous, candidate, nil, func(dir string) error {
+			return projectCredentials(Codex, candidate, dir, true, nil)
+		})
+		if err != nil || current == previous || HasRequiredCredentials(Codex, previous) {
+			t.Fatalf("sign-in did not replace the previous generation: %v", err)
+		}
 	}
-	if record := logctxtest.OnlyRecord(t, logs.Bytes(), "retired_credentials_sweep_failed"); record["level"] != "ERROR" || record["provider"] != Codex {
-		t.Fatalf("cleanup failure: %v", record)
+	if records := logctxtest.Records(t, logs.Bytes(), "retired_credentials_sweep_failed"); len(records) != 2 || records[0]["level"] != "ERROR" || records[0]["provider"] != Codex {
+		t.Fatalf("cleanup failures: %v", records)
 	}
 	requireAuthSuccess(t, os.Remove(link))
 	write(filepath.Join(old, "auth.json"), "late-refresh-again")
@@ -77,6 +79,40 @@ func TestDisconnectedCredentialsCannotBeRestoredByOldRefreshOrLogin(t *testing.T
 	}
 	if body, err := os.ReadFile(filepath.Join(root, "keep.txt")); err != nil || string(body) != "unrelated" {
 		t.Fatal("disconnect modified unrelated data")
+	}
+}
+
+// EFS can apply the marker rename and still report an error. A read-only store
+// makes activation fail; the applied case has already moved the marker.
+func TestActivationErrorRemovesOnlyAnInactiveGeneration(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only store")
+	}
+	for name, applied := range map[string]bool{"applied": true, "not applied": false} {
+		t.Run(name, func(t *testing.T) {
+			root, candidate := t.TempDir(), t.TempDir()
+			seedTestCredentials(t, Codex, root)
+			seedTestCredentials(t, Codex, candidate)
+			t.Cleanup(func() { _ = os.Chmod(root, 0700) })
+			want := root
+			published, err := CurrentCredentials(t.Context(), Codex, root, candidate, nil, func(dir string) error {
+				if applied {
+					want = dir
+					requireAuthSuccess(t, activateGeneration(root, dir))
+				}
+				requireAuthSuccess(t, projectCredentials(Codex, candidate, dir, true, nil))
+				return os.Chmod(root, 0500)
+			})
+			if applied != (err == nil && published == want) {
+				t.Fatalf("published=%q err=%v", published, err)
+			}
+			if active, err := ResolveCredentials(root); err != nil || active != want || !HasRequiredCredentials(Codex, active) {
+				t.Fatalf("active=%q want=%q err=%v", active, want, err)
+			}
+			if dirs, err := os.ReadDir(filepath.Join(root, credentialGenerationsDir)); err != nil || (len(dirs) == 1) != applied {
+				t.Fatalf("generations=%v err=%v", dirs, err)
+			}
+		})
 	}
 }
 
