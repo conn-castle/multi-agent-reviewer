@@ -316,15 +316,23 @@ func TestSequentialInvocationsStartFresh(t *testing.T) {
 func TestAtomicReplaceDoesNotLeavePartialDurableFile(t *testing.T) {
 	root := t.TempDir()
 	dest := filepath.Join(root, "auth.json")
-	if err := os.WriteFile(dest, []byte("old"), 0o600); err != nil {
-		t.Fatal(err)
+	cred := &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid())}
+	if os.Geteuid() == 0 {
+		cred = &syscall.Credential{Uid: 65532, Gid: 65532}
 	}
-	if err := atomicReplaceFile(dest, []byte("new-credentials"), 0o600, nil); err != nil {
+	requireAuthSuccess(t, atomicReplaceFile(dest, []byte("old"), 0o600, nil))
+	assertLoginTestFile(t, dest, "old")
+	if err := writeConfinedFile(root, "auth.json", []byte("new-credentials"), cred); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(dest)
 	if err != nil || string(body) != "new-credentials" {
 		t.Fatalf("body=%q err=%v", body, err)
+	}
+	info, err := os.Stat(dest)
+	requireAuthSuccess(t, err)
+	if stat := info.Sys().(*syscall.Stat_t); info.Mode() != 0600 || stat.Uid != cred.Uid || stat.Gid != cred.Gid {
+		t.Fatalf("mode=%v uid=%d gid=%d", info.Mode(), stat.Uid, stat.Gid)
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -337,81 +345,33 @@ func TestAtomicReplaceDoesNotLeavePartialDurableFile(t *testing.T) {
 	}
 }
 
-func TestWriteConfinedFile(t *testing.T) {
-	cred := &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid())}
-	if os.Geteuid() == 0 {
-		cred = &syscall.Credential{Uid: 65532, Gid: 65532}
-	}
-	for _, tc := range []struct {
-		name, rel, link string
-		want            error
-	}{
-		{name: "flat", rel: "auth.json"},
-		{name: "nested", rel: "profile/auth.json"},
-		{name: "symlinked root", rel: "auth.json", link: ".", want: errCredentialSymlink},
-		{name: "symlinked directory", rel: "profile/auth.json", link: "profile", want: errCredentialSymlink},
-		{name: "symlinked target", rel: "profile/auth.json", link: "profile/auth.json", want: errCredentialSymlink},
-		{name: "parent traversal", rel: "../auth.json", want: errCredentialPath},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			base, outside := t.TempDir(), t.TempDir()
-			root := filepath.Join(base, "root")
-			if tc.link != "" {
-				link := filepath.Join(root, tc.link)
-				requireAuthSuccess(t, os.MkdirAll(filepath.Dir(link), 0o700))
-				requireAuthSuccess(t, os.Symlink(outside, link))
-			} else {
-				requireAuthSuccess(t, os.Mkdir(root, 0o700))
-			}
-			for _, body := range []string{"first", "second"} {
-				if err := writeConfinedFile(root, tc.rel, []byte(body), cred); !errors.Is(err, tc.want) {
-					t.Fatalf("got %v, want %v", err, tc.want)
-				}
-				if tc.want != nil {
-					continue
-				}
-				path := filepath.Join(root, tc.rel)
-				assertLoginTestFile(t, path, body)
-				info, err := os.Stat(path)
-				requireAuthSuccess(t, err)
-				if stat := info.Sys().(*syscall.Stat_t); info.Mode() != 0o600 || stat.Uid != cred.Uid || stat.Gid != cred.Gid {
-					t.Fatalf("mode=%v uid=%d gid=%d", info.Mode(), stat.Uid, stat.Gid)
-				}
-				if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 {
-					t.Fatalf("entries=%v err=%v", entries, err)
-				}
-			}
-			if tc.link != "" {
-				if err := atomicReplaceFile(filepath.Join(root, tc.rel), []byte("third"), credentialFileMode, cred); !errors.Is(err, tc.want) {
-					t.Fatalf("atomicReplaceFile: got %v, want %v", err, tc.want)
-				}
-			}
-			if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
-				t.Fatalf("write escaped: %v %v", entries, err)
-			}
-		})
-	}
-}
-
-// The native CLI owns the profile directory, so it can swap it mid-write.
-func TestWriteConfinedFileDuringDirectorySwap(t *testing.T) {
+func TestCredentialWritesDuringDirectorySwap(t *testing.T) {
 	root, outside := t.TempDir(), t.TempDir()
-	profile, done := filepath.Join(root, "profile"), make(chan struct{})
-	go func() {
-		defer close(done)
-		for range 20000 {
-			_ = os.RemoveAll(profile)
-			_ = os.Symlink(outside, profile)
-		}
-	}()
-	for running := true; running; {
-		select {
-		case <-done:
-			running = false
-		default:
-			_ = writeConfinedFile(root, "profile/auth.json", []byte("token"), nil)
+	profile, moved := filepath.Join(root, "profile"), filepath.Join(root, "moved")
+	requireAuthSuccess(t, writeConfinedFile(root, "profile/auth.json", []byte("old"), nil))
+	assertLoginTestFile(t, filepath.Join(profile, "auth.json"), "old")
+
+	// A swap after opening must leave the write in the original directory.
+	dir, err := os.Open(profile)
+	requireAuthSuccess(t, err)
+	defer dir.Close()
+	requireAuthSuccess(t, os.Rename(profile, moved))
+	requireAuthSuccess(t, os.Symlink(outside, profile))
+	requireAuthSuccess(t, replaceFileAt(dir, "auth.json", []byte("new"), 0600, nil))
+	assertLoginTestFile(t, filepath.Join(moved, "auth.json"), "new")
+
+	reject := func(err, want error) {
+		t.Helper()
+		if !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
 		}
 	}
+	reject(writeConfinedFile(profile, "auth.json", nil, nil), errCredentialSymlink)
+	reject(writeConfinedFile(root, "profile/auth.json", nil, nil), errCredentialSymlink)
+	reject(writeConfinedFile(root, "profile", nil, nil), errCredentialSymlink)
+	reject(atomicReplaceFile(filepath.Join(profile, "auth.json"), nil, 0600, nil), errCredentialSymlink)
+	reject(atomicReplaceFile(profile, nil, 0600, nil), errCredentialSymlink)
+	reject(writeConfinedFile(root, "../auth.json", nil, nil), errCredentialPath)
 	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
 		t.Fatalf("write escaped: %v %v", entries, err)
 	}
