@@ -377,6 +377,26 @@ func TestCredentialWritesDuringDirectorySwap(t *testing.T) {
 	}
 }
 
+func TestCredentialWriteRejectsSwappedGenerations(t *testing.T) {
+	store, outside := t.TempDir(), t.TempDir()
+	requireAuthSuccess(t, DisconnectCredentials(t.Context(), Grok, store))
+	pinned, err := ResolveCredentials(store)
+	requireAuthSuccess(t, err)
+	requireAuthSuccess(t, writeConfinedFile(pinned, "auth.json", []byte("saved"), nil))
+	assertLoginTestFile(t, filepath.Join(pinned, "auth.json"), "saved")
+
+	generations, redirected := filepath.Dir(pinned), filepath.Join(outside, filepath.Base(pinned))
+	requireAuthSuccess(t, os.Mkdir(redirected, 0700))
+	requireAuthSuccess(t, os.Rename(generations, filepath.Join(store, "moved")))
+	requireAuthSuccess(t, os.Symlink(outside, generations))
+	if err := writeConfinedFile(pinned, "auth.json", []byte("refreshed"), nil); !errors.Is(err, errCredentialSymlink) {
+		t.Fatalf("write through swapped generations: %v", err)
+	}
+	if entries, err := os.ReadDir(redirected); err != nil || len(entries) != 0 {
+		t.Fatalf("write escaped: %v %v", entries, err)
+	}
+}
+
 func TestUnprivilegedChildCanReadAndReplaceProjectedCredentials(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("dropping to uid 65532 requires root")

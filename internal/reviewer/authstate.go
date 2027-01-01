@@ -757,7 +757,7 @@ func writeConfinedFile(root, rel string, body []byte, cred *syscall.Credential) 
 	if !fs.ValidPath(rel) || rel == "." {
 		return errCredentialPath
 	}
-	dir, err := openCredentialDirAt(unix.AT_FDCWD, filepath.Clean(root), false)
+	dir, err := openCredentialRoot(root)
 	if err != nil {
 		return err
 	}
@@ -777,6 +777,8 @@ func writeConfinedFile(root, rel string, body []byte, cred *syscall.Credential) 
 	return replaceFileAt(dir, parts[len(parts)-1], body, credentialFileMode, cred)
 }
 
+// atomicReplaceFile trusts every directory above the one holding dest. Use
+// writeConfinedFile for a file inside a credential generation.
 func atomicReplaceFile(dest string, body []byte, mode os.FileMode, cred *syscall.Credential) error {
 	dir, err := openCredentialDirAt(unix.AT_FDCWD, filepath.Dir(dest), true)
 	if err != nil {
@@ -784,6 +786,26 @@ func atomicReplaceFile(dest string, body []byte, mode os.FileMode, cred *syscall
 	}
 	defer dir.Close()
 	return replaceFileAt(dir, filepath.Base(dest), body, mode, cred)
+}
+
+// openCredentialRoot opens a credential directory. The native UID owns the
+// store, so a generation is reached from the store one directory at a time.
+func openCredentialRoot(root string) (*os.File, error) {
+	root = filepath.Clean(root)
+	store := credentialStoreRoot(root)
+	dir, err := openCredentialDirAt(unix.AT_FDCWD, store, false)
+	if err != nil || store == root {
+		return dir, err
+	}
+	for _, name := range []string{credentialGenerationsDir, filepath.Base(root)} {
+		next, err := openCredentialDirAt(int(dir.Fd()), name, false)
+		dir.Close()
+		if err != nil {
+			return nil, err
+		}
+		dir = next
+	}
+	return dir, nil
 }
 
 func openCredentialDirAt(parent int, name string, create bool) (*os.File, error) {
@@ -822,7 +844,7 @@ func replaceFileAt(dir *os.File, name string, body []byte, mode os.FileMode, cre
 	if kind, err := fileTypeAt(dirFD, name); err == nil && kind == unix.S_IFLNK {
 		return errCredentialSymlink
 	} else if err != nil && !errors.Is(err, unix.ENOENT) {
-		return err
+		return &os.PathError{Op: "stat", Path: filepath.Join(dir.Name(), name), Err: err}
 	}
 	tmpName := ".auth-" + rand.Text() + ".tmp"
 	tmpPath := filepath.Join(dir.Name(), tmpName)
