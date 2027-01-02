@@ -56,7 +56,7 @@
 | [website](website/)                                         | Public site, `/docs`, account workspace, licensing API, Stripe billing, and dashboard bundle     |
 | [schemas](schemas/)                                         | Versioned artifact and output contracts                                                          |
 | [docker/Dockerfile](docker/Dockerfile)                      | Pinned `runtime-base` and `trusted` image targets                                                |
-| [scripts](scripts/)                                         | Qualification, diagnostics, packaging, release catalog, upgrade, and uninstall (`uninstall.mjs`) tooling          |
+| [scripts](scripts/)                                         | Qualification, diagnostics, packaging, upgrade, and uninstall (`uninstall.mjs`) tooling          |
 
 ## Development-agent configuration
 

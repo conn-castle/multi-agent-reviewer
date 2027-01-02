@@ -12,7 +12,7 @@ export const bucketName = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 export const artifactHost = /^[a-z0-9]+\.cloudfront\.net$/;
 
 export type CatalogArtifact = { url: string; sha256: string; bytes: number };
-export type CatalogEntry = {
+type CatalogEntry = {
   version: string;
   bundle_id: string;
   release: CatalogArtifact;
@@ -22,9 +22,11 @@ export type CatalogEntry = {
   template_url: string;
 };
 // Entries are newest first. Updates step through them, so none is ever removed.
-export type ReleaseCatalog = { protocol: string; entries: CatalogEntry[] };
+type ReleaseCatalog = { protocol: string; entries: CatalogEntry[] };
 
 const protocol = "mar-lifecycle/2";
+const publicFields = ["version", "bundle_id", "release", "worker", "withdrawn"];
+const artifactFields = ["url", "sha256", "bytes"];
 const version = /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/;
 const hash = /^[a-f0-9]{64}$/;
 const starterBucket =
@@ -37,7 +39,8 @@ const exact = (value: unknown, keys: string[]) =>
   typeof value === "object" &&
   value !== null &&
   !Array.isArray(value) &&
-  Object.keys(value).sort().join() === keys.sort().join();
+  Object.keys(value).length === keys.length &&
+  keys.every((key) => Object.hasOwn(value, key));
 
 // approved is the publisher stack's own distribution and starter bucket, which
 // the caller knows independently: customers launch the starter in their account,
@@ -45,11 +48,12 @@ const exact = (value: unknown, keys: string[]) =>
 export function parseCatalog(
   raw: Uint8Array,
   approved: { host: string; starterBucket: string },
-): ReleaseCatalog {
+) {
   const need = (ok: unknown, problem: string) => {
     if (!ok) throw new Error(`Invalid release catalog: ${problem}`);
   };
   need(raw.length <= catalogLimit, "larger than 2 MiB");
+  need(artifactHost.test(approved.host), "invalid CloudFront host");
   let catalog: ReleaseCatalog;
   try {
     catalog = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
@@ -67,15 +71,9 @@ export function parseCatalog(
   for (const [index, entry] of catalog.entries.entries()) {
     const at = `entry ${index + 1}`;
     need(
-      exact(entry, [
-        "version",
-        "bundle_id",
-        "release",
-        "worker",
-        "withdrawn",
-        "template_url",
-      ]),
-      `${at} has missing or unknown fields`,
+      exact(entry, [...publicFields, "template_url"]) &&
+        typeof entry.withdrawn === "boolean",
+      `${at} has missing or invalid fields`,
     );
     need(
       match(version, entry.version) && !versions.has(entry.version),
@@ -87,17 +85,13 @@ export function parseCatalog(
     );
     versions.add(entry.version);
     bundles.add(entry.bundle_id);
-    need(
-      typeof entry.withdrawn === "boolean",
-      `${at} withdrawn is not boolean`,
-    );
     for (const [kind, file] of [
       ["release", "release.json"],
       ["worker", "worker"],
     ] as const) {
       const artifact = entry[kind];
       need(
-        exact(artifact, ["url", "sha256", "bytes"]) &&
+        exact(artifact, artifactFields) &&
           match(hash, artifact.sha256) &&
           Number.isSafeInteger(artifact.bytes) &&
           artifact.bytes > 0 &&
@@ -116,30 +110,17 @@ export function parseCatalog(
       `${at} template_url is not an approved starter.json`,
     );
   }
+  // Serialize only public fields. Serve the exact bytes checked against the updater limit.
+  const publicJSON = JSON.stringify(catalog, [
+    "protocol",
+    "entries",
+    ...publicFields,
+    ...artifactFields,
+  ]);
   need(
-    new TextEncoder().encode(JSON.stringify(publicCatalog(catalog))).length <=
-      catalogLimit,
+    new TextEncoder().encode(publicJSON).length <= catalogLimit,
     "public response larger than 2 MiB",
   );
-  return catalog;
-}
-
-// The /api/releases response. Lists its fields so that no private one is served.
-export function publicCatalog({ protocol, entries }: ReleaseCatalog) {
-  return {
-    protocol,
-    entries: entries.map(
-      ({ version, bundle_id, release, worker, withdrawn }) => ({
-        version,
-        bundle_id,
-        release,
-        worker,
-        withdrawn,
-      }),
-    ),
-  };
-}
-
-export function latestEntry({ entries }: ReleaseCatalog) {
-  return entries.find((entry) => !entry.withdrawn) ?? null;
+  const latest = catalog.entries.find((entry) => !entry.withdrawn) ?? null;
+  return { catalog, latest, publicJSON };
 }

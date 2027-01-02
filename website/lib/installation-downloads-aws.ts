@@ -27,7 +27,6 @@ import { accountStore } from "./account-store.ts";
 import { publisherS3, releaseCatalog } from "./release-catalog.ts";
 import {
   bucketName,
-  latestEntry,
   type CatalogArtifact,
 } from "./release-catalog-document.ts";
 import type {
@@ -145,7 +144,7 @@ export function installationDownloads(): DownloadDependencies {
           throw new Error("The saved release's bucket is not configured");
         if (!bucketName.test(artifactBucket ?? ""))
           throw new Error("MAR_ARTIFACT_BUCKET is missing or invalid");
-        const entry = latestEntry(await releaseCatalog());
+        const { latest: entry } = await releaseCatalog();
         if (!entry) throw new Error("The release catalog offers no release");
         const release: InstallationRelease = {
           installer_interface: 5,

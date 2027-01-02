@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { installationDownloads } from "../lib/installation-downloads-aws.ts";
 import { createHash } from "node:crypto";
-import { catalog, catalogEntry, catalogStore } from "./catalog-fixture.ts";
+import { catalog, catalogStore, v1, v2 } from "./catalog-fixture.ts";
 import { AccountError } from "../lib/account.ts";
 import {
   handleInstallationDownload,
@@ -538,8 +538,6 @@ test("selected administrator and AWS destination are validated display metadata,
 function catalogFixture(t: TestContext) {
   const f = fixture(),
     store = catalogStore(t);
-  const v1 = catalogEntry("v1.0.0", "d".repeat(64)),
-    v2 = catalogEntry("v2.0.0", "e".repeat(64));
   store.object = catalog({ ...v2, withdrawn: true }, v1);
   Object.assign(process.env, {
     MAR_AWS_REGION: "us-west-2",
@@ -551,11 +549,11 @@ function catalogFixture(t: TestContext) {
   });
   f.deps.release = (saved) => installationDownloads().release(saved);
   f.deps.sign = (artifact) => installationDownloads().sign(artifact);
-  return { ...f, v1, v2, store };
+  return { ...f, store };
 }
 
 test("promotion changes fresh installs with their starter and keeps issued downloads pinned", async (t) => {
-  const { start, download, v1, v2, store, grants } = catalogFixture(t);
+  const { start, download, store, grants } = catalogFixture(t);
   const first = await (await start()).json();
   assert.equal(first.version, v1.version);
   assert.equal(first.release_id, v1.bundle_id);
@@ -573,25 +571,20 @@ test("promotion changes fresh installs with their starter and keeps issued downl
     assert.deepEqual(pin, expected);
   }
 
-  const unavailable = async () => {
+  for (const [object, bucket] of [
+    [null],
+    ["{"],
+    [catalog()],
+    [catalog(v1).replace("https://starter.s3", "https://other.s3")],
+    [catalog({ ...v1, withdrawn: true })],
+    [catalog(v1), ""],
+  ] as const) {
+    store.object = object;
+    process.env.MAR_ARTIFACT_BUCKET = bucket ?? "artifacts";
     const result = await start();
     assert.equal(result.status, 503);
     assert.equal((await result.json()).error, "installer_not_ready");
-  };
-  for (const object of [
-    null,
-    "{",
-    catalog(),
-    // Another account's template must never reach a customer.
-    catalog(v1).replace("https://starter.s3", "https://other.s3"),
-    catalog({ ...v1, withdrawn: true }),
-  ]) {
-    store.object = object;
-    await unavailable();
   }
-  store.object = catalog(v1);
-  process.env.MAR_ARTIFACT_BUCKET = "";
-  await unavailable();
   assert.equal(grants.size, 2);
 });
 

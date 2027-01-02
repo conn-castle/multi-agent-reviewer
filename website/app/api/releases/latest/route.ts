@@ -2,14 +2,13 @@ import {
   catalogUnavailable,
   releaseCatalog,
 } from "../../../../lib/release-catalog.ts";
-import { latestEntry } from "../../../../lib/release-catalog-document.ts";
 
 export async function GET() {
   try {
-    const entry = latestEntry(await releaseCatalog());
+    const { catalog, latest: entry } = await releaseCatalog();
     return Response.json(
       {
-        protocol: "mar-lifecycle/2",
+        protocol: catalog.protocol,
         latest: entry && {
           version: entry.version,
           bundle_id: entry.bundle_id,

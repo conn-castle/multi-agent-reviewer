@@ -1,50 +1,35 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { GET as list } from "../app/api/releases/route.ts";
-import { GET as latest } from "../app/api/releases/latest/route.ts";
+import { GET as list, dynamic } from "../app/api/releases/route.ts";
+import * as latest from "../app/api/releases/latest/route.ts";
 import {
   catalog,
   catalogEntry,
+  catalogEnv,
   catalogStore,
-  starterURL,
+  v1,
+  v2,
 } from "./catalog-fixture.ts";
 
-const bundleA = "a".repeat(64);
-const bundleB = "b".repeat(64);
-
-test("GET /api/releases/latest omits force-dynamic so CDN caching is preserved", () => {
-  const source = readFileSync(
-    fileURLToPath(
-      new URL("../app/api/releases/latest/route.ts", import.meta.url),
-    ),
-    "utf8",
-  );
-  assert.doesNotMatch(source, /force-dynamic/);
+test("only the full catalog forces dynamic rendering", () => {
+  assert.equal(dynamic, "force-dynamic");
+  assert.equal("dynamic" in latest, false);
 });
 
 test("release routes read the stored catalog on every request and serve no private field", async (t) => {
   const store = catalogStore(t);
-  const a = catalogEntry("v2.0.0", bundleA),
-    b = catalogEntry("v1.0.0", bundleB);
-  const withdrawn = { withdrawn: true };
+  const withdrawn = { ...v2, withdrawn: true };
   for (const [entries, expected] of [
     [[], null],
-    [[a, b], a],
-    [[{ ...a, ...withdrawn }, b], b],
-    [
-      [
-        { ...a, ...withdrawn },
-        { ...b, ...withdrawn },
-      ],
-      null,
-    ],
+    [[v2, v1], v2],
+    [[withdrawn, v1], v1],
+    [[withdrawn, { ...v1, withdrawn: true }], null],
   ] as const) {
     store.object = catalog(...entries);
     store.reads = 0;
-    const newest = await latest();
+    const newest = await latest.GET();
     assert.equal(newest.status, 200);
+    assert.equal(newest.headers.get("content-type"), "application/json");
     assert.equal(
       newest.headers.get("cache-control"),
       "public, max-age=300, s-maxage=300",
@@ -58,6 +43,7 @@ test("release routes read the stored catalog on every request and serve no priva
     });
     const all = await list();
     assert.equal(all.status, 200);
+    assert.equal(all.headers.get("content-type"), "application/json");
     assert.equal(all.headers.get("cache-control"), "no-store");
     assert.deepEqual(await all.json(), {
       protocol: "mar-lifecycle/2",
@@ -69,13 +55,14 @@ test("release routes read the stored catalog on every request and serve no priva
 
 test("release routes return 503 no-store for an unreadable, invalid or unconfigured catalog", async (t) => {
   const store = catalogStore(t);
-  const entry = catalogEntry("v1.0.0", bundleA);
-  const { template_url: _missing, ...unpaired } = entry;
+  const { template_url, ...unpaired } = v1;
+  const starter = (name: string) =>
+    catalog({ ...v1, template_url: template_url.replace(v1.version, name) });
   const artifact = (kind: "release" | "worker", change: object) =>
-    catalog({ ...entry, [kind]: { ...entry[kind], ...change } });
+    catalog({ ...v1, [kind]: { ...v1[kind], ...change } });
   const unavailable = async (object: string | null) => {
     store.object = object;
-    for (const GET of [list, latest]) {
+    for (const GET of [list, latest.GET]) {
       const response = await GET();
       assert.equal(response.status, 503, object?.slice(0, 2000));
       assert.equal(response.headers.get("cache-control"), "no-store");
@@ -92,43 +79,34 @@ test("release routes return 503 no-store for an unreadable, invalid or unconfigu
     "[]",
     JSON.stringify({ protocol: "mar-lifecycle/1", entries: [] }),
     JSON.stringify({ protocol: "mar-lifecycle/2", entries: {} }),
-    catalog(entry) + " ".repeat(2 * 1024 ** 2),
+    catalog(v1) + " ".repeat(2 * 1024 ** 2),
     catalog("not-an-object"),
     catalog(unpaired),
-    catalog({ ...entry, note: "unknown field" }),
-    catalog({ ...entry, withdrawn: "yes" }),
-    catalog({ ...entry, version: "" }),
-    catalog({ ...entry, bundle_id: "not-hex" }),
-    catalog(entry, catalogEntry("v1.0.0", bundleB)),
-    catalog(entry, catalogEntry("v0.9.0", bundleA)),
-    // A withdrawn entry is validated too.
-    catalog(entry, { ...catalogEntry("v0.9.0", bundleB, true), worker: null }),
+    catalog({ ...v1, note: "unknown field" }),
+    catalog({ ...v1, withdrawn: "yes" }),
+    catalog({ ...v1, version: "" }),
+    catalog({ ...v1, bundle_id: "not-hex" }),
+    catalog(v1, catalogEntry(v1.version, v2.bundle_id)),
+    catalog(v1, catalogEntry(v2.version, v1.bundle_id)),
+    catalog(v1, { ...v2, withdrawn: true, worker: null }),
     // Well-formed, but not the publisher's own distribution or starter bucket.
-    catalog(entry).replaceAll("dfixture.", "dother."),
-    catalog(entry).replace("https://starter.s3", "https://other.s3"),
-    catalog(entry).replaceAll("https://d", "https://a:b@d"),
-    artifact("worker", { url: entry.release.url }),
-    artifact("worker", { url: `${entry.worker.url}?x` }),
-    artifact("worker", { sha256: [entry.worker.sha256] }),
+    catalog(v1).replaceAll("dfixture.", "dother."),
+    catalog(v1).replace("https://starter.s3", "https://other.s3"),
+    catalog(v1).replaceAll("https://d", "https://a:b@d"),
+    artifact("worker", { url: v1.release.url }),
+    artifact("worker", { url: `${v1.worker.url}?x` }),
+    artifact("worker", { sha256: [v1.worker.sha256] }),
     artifact("worker", { bytes: 128 * 1024 ** 2 + 1 }),
     artifact("release", { bytes: 2 * 1024 ** 2 + 1 }),
     artifact("release", { bytes: 0.5 }),
-    catalog({ ...entry, template_url: "https://s3.amazonaws.com/x" }),
-    catalog({
-      ...entry,
-      template_url: entry.template_url.replace("v1.0.0", ".."),
-    }),
-    catalog({ ...entry, template_url: starterURL("v".repeat(980)) }),
+    catalog({ ...v1, template_url: "https://s3.amazonaws.com/x" }),
+    starter(".."),
+    starter("v".repeat(980)),
   ])
     await unavailable(object);
-  for (const name of [
-    "MAR_RELEASE_CATALOG_BUCKET",
-    "MAR_ARTIFACT_HOST",
-    "MAR_STARTER_BUCKET",
-  ]) {
-    const value = process.env[name];
+  for (const [name, value] of Object.entries(catalogEnv)) {
     delete process.env[name];
-    await unavailable(catalog(entry));
+    await unavailable(catalog(v1));
     process.env[name] = value;
   }
 });

@@ -4,7 +4,7 @@ import "next/dist/server/node-environment-baseline.js";
 import { unstable_doesMiddlewareMatch as matches } from "next/experimental/testing/server.js";
 import { SSMClient } from "@aws-sdk/client-ssm";
 import { bundleModule } from "./bundle-fixture.ts";
-import { catalog, catalogEntry, catalogStore } from "./catalog-fixture.ts";
+import { catalog, catalogStore, v1 } from "./catalog-fixture.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -570,7 +570,7 @@ test("public release catalog passes coming-soon proxy without preview or Clerk w
       if (comingSoon === undefined) delete process.env.MAR_WEBSITE_COMING_SOON;
       else process.env.MAR_WEBSITE_COMING_SOON = comingSoon;
       for (const [object, status] of [
-        [catalog(catalogEntry("v1.2.3", "b".repeat(64))), 200],
+        [catalog(v1), 200],
         [null, 503],
       ] as const) {
         store.object = object;

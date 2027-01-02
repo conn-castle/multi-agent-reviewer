@@ -130,9 +130,8 @@ function fixture() {
     },
   };
 }
-function transport(mode = "create") {
-  const objects = new Map(),
-    calls = [],
+function transport(mode = "create", objects = new Map()) {
+  const calls = [],
     publicCalls = [];
   let conflicted = false;
   const aws = (args) => {
@@ -155,8 +154,22 @@ function transport(mode = "create") {
     }
     assert.equal(args[0], "s3api");
     const key = arg("--key");
-    assert.equal(arg("--bucket"), "fixture-artifact-bucket");
+    const catalog = key === "releases.json";
+    assert.equal(arg("--bucket"), catalog ? "fixture-catalog" : "fixture-artifact-bucket");
     assert.equal(arg("--expected-bucket-owner"), "555566667777");
+    if (catalog && args[1] === "put-object") {
+      if (args.includes("--if-none-match")) {
+        assert.equal(arg("--if-none-match"), "*");
+        if (objects.has(key))
+          throw Object.assign(new Error("exists"), { awsCode: "PreconditionFailed" });
+      } else assert.equal(arg("--if-match"), sha256(objects.get(key)));
+      if (mode === "409")
+        throw Object.assign(new Error("race"), { awsCode: "ConditionalRequestConflict" });
+      if (mode !== "dropped") objects.set(key, fs.readFileSync(arg("--body")));
+      if (mode === "lost" || mode === "dropped")
+        throw Object.assign(new Error("timeout"), { ambiguous: true });
+      return {};
+    }
     if (args[1] === "put-object") {
       assert.equal(arg("--if-none-match"), "*");
       assert.equal(arg("--server-side-encryption"), "AES256");
@@ -197,6 +210,7 @@ function transport(mode = "create") {
     }
     assert.equal(args[1], "get-object");
     const raw = objects.get(key);
+    if (catalog && !raw) throw new Error("NoSuchKey");
     assert.ok(raw);
     if (mode === "read-403")
       throw Object.assign(new Error("read denied"), {
@@ -207,7 +221,8 @@ function transport(mode = "create") {
     const expected = Number(arg("--range").split("-")[1]);
     fs.writeFileSync(args.at(-1), raw.subarray(0, expected + 1));
     return {
-      VersionId: "fixture-version",
+      ETag: sha256(raw),
+      VersionId: catalog ? `v-${sha256(raw)}` : "fixture-version",
       ContentLength: raw.length,
       ServerSideEncryption: "AES256",
       ContentRange: `bytes 0-${raw.length - 1}/${raw.length}`,
@@ -334,28 +349,17 @@ test("retained template preserves destination/outputs and enforces private creat
     Resource: { "Fn::Sub": "${ArtifactBucket.Arn}/*" },
     Condition: { Null: { "s3:if-none-match": "true" } },
   });
-  // The catalog bucket is as private, but not behind CloudFront, and its one
-  // object is replaced: every write must state which version it expects.
   assert.deepEqual(r.ReleaseCatalogBucket.Properties, bucket);
-  assert.deepEqual(t.Outputs.ReleaseCatalogBucketName.Value, {
-    Ref: "ReleaseCatalogBucket",
-  });
-  assert.deepEqual(r.ReleaseCatalogBucketPolicy.Properties, {
-    Bucket: { Ref: "ReleaseCatalogBucket" },
-    PolicyDocument: {
-      Version: "2012-10-17",
-      Statement: [
-        {
-          Effect: "Deny",
-          Principal: "*",
-          Action: "s3:PutObject",
-          Resource: { "Fn::Sub": "${ReleaseCatalogBucket.Arn}/*" },
-          Condition: {
-            Null: { "s3:if-match": "true", "s3:if-none-match": "true" },
-          },
-        },
-      ],
-    },
+  assert.deepEqual(t.Outputs.ReleaseCatalogBucketName.Value, { Ref: "ReleaseCatalogBucket" });
+  const policy = r.ReleaseCatalogBucketPolicy.Properties;
+  assert.deepEqual(policy.Bucket, { Ref: "ReleaseCatalogBucket" });
+  assert.deepEqual(policy.PolicyDocument, {
+    Version: "2012-10-17",
+    Statement: [{
+      ...deny,
+      Resource: { "Fn::Sub": "${ReleaseCatalogBucket.Arn}/*" },
+      Condition: { Null: { "s3:if-match": "true", "s3:if-none-match": "true" } },
+    }],
   });
   const statements =
     r.PublisherRole.Properties.Policies[1].PolicyDocument.Statement;
@@ -1160,102 +1164,59 @@ process.exit(254);
         );
   });
 });
-test("catalog changes keep every entry, state the version they replace and are read back", async () => {
-  const file = (name, value) => {
-    const target = path.join(scratch, name);
-    fs.writeFileSync(target, JSON.stringify(value));
-    return target;
-  };
-  const templateURL = (name) =>
-    `https://fixture-starters.s3.us-east-1.amazonaws.com/bootstrap/${name}/starter.json`;
-  const entry = (version, id, withdrawn = false) => {
-    const artifact = (name) => ({
-      url: `https://d123fixture.cloudfront.net/releases/${version}/${id}/${"c".repeat(64)}/${name}`,
-      sha256: "c".repeat(64),
-      bytes: 9,
-    });
-    return { version, bundle_id: id, release: artifact("release.json"), worker: artifact("worker"), withdrawn, template_url: templateURL("v1") };
-  };
-  const old = entry("v1.0.0", "1".repeat(64)),
-    bad = entry("v1.1.0", "2".repeat(64), true);
-  const document = (...entries) => ({ protocol: "mar-lifecycle/2", entries });
-  // One S3 object: its ETag is its write count. `fault` alters the next write.
-  const store = { raw: null, etag: 0, fault: null };
-  const failure = (awsCode, ambiguous = false) =>
-    Object.assign(new Error(awsCode), { awsCode, ambiguous });
-  const aws = (args) => {
-    const arg = (k) => args[args.indexOf(k) + 1];
-    if (args[0] === "sts") return { Account: store.account ?? env.MAR_VENDOR_ACCOUNT_ID };
-    if (args[0] === "cloudformation") return stack();
-    assert.deepEqual([arg("--bucket"), arg("--key"), arg("--expected-bucket-owner")], ["fixture-catalog", "releases.json", env.MAR_VENDOR_ACCOUNT_ID]);
-    if (args[1] === "get-object") {
-      if (!store.raw) throw failure("NoSuchKey");
-      fs.writeFileSync(args.at(-1), store.raw);
-      return { ETag: String(store.etag), VersionId: `v${store.etag}` };
-    }
-    const create = args.includes("--if-none-match");
-    assert.ok(create ? arg("--if-none-match") === "*" : args.includes("--if-match"));
-    const { fault } = store;
-    store.fault = null;
-    if (fault === "raced") store.etag++;
-    if (create ? store.raw : arg("--if-match") !== String(store.etag)) throw failure("PreconditionFailed");
-    if (fault !== "dropped") {
-      store.raw = fs.readFileSync(arg("--body"));
-      store.etag++;
-    }
-    if (fault) throw failure(undefined, true);
-    return {};
-  };
-  const starter = file("starter.json", { starter: 2 });
-  const readURL = async (url, ref) => {
-    assert.equal(url, templateURL("v2"));
-    assert.equal(ref.sha256, sha256(fs.readFileSync(starter)), "other starter deployed");
-  };
-  const run = (command, options) => changeCatalog(command, options, { aws, readURL, env });
-  let receipts = 0;
-  const published = (change = {}) => {
-    const { version, bundle_id, release, worker } = entry("v2.0.0", "3".repeat(64));
-    return file(`receipt-${receipts++}.json`, { schema: "mar-publication-receipt/1", mode: "release", status: "complete", identity: { Account: env.MAR_VENDOR_ACCOUNT_ID }, source: { version, bundle_id }, published: { release, worker }, ...change });
-  };
-  const promotion = (change) => ({ receipt: published(change), starter, "template-url": templateURL("v2") });
-  const stored = () => JSON.parse(store.raw);
 
-  await assert.rejects(run("promote", promotion()), /NoSuchKey/, "a missing catalog must be seeded with its history");
-  const seed = { catalog: file("seed.json", document(bad, old)) };
+test("catalog changes preserve history and verify conditional writes by reading back", async () => {
+  const io = transport();
+  const { directory, receipt } = await publishArtifacts(fixture().options, io);
+  const template_url = `https://fixture-starters.s3.us-east-1.amazonaws.com/bootstrap/${env.TAG}/starter.json`;
+  const starter = path.join(directory, "starter.json");
+  fs.writeFileSync(starter, "{}");
+  const promotion = { receipt: path.join(directory, "receipt.json"), starter, "template-url": template_url };
+  const next = { version: env.TAG, bundle_id: bundle, ...receipt.published, withdrawn: false, template_url };
+  const earlier = (version, id) =>
+    JSON.parse(JSON.stringify(next).replaceAll(env.TAG, version).replaceAll(bundle, id.repeat(64)));
+  const old = earlier("v1.0.0", "1");
+  const bad = { ...earlier("v1.1.0", "2"), withdrawn: true };
+  const seed = { catalog: path.join(directory, "seed.json") };
+  const document = (...entries) => ({ protocol: "mar-lifecycle/2", entries });
+  fs.writeFileSync(seed.catalog, encode(document(bad, old)));
+
+  const stored = () => JSON.parse(io.objects.get("releases.json"));
+  const readURL = async (url, ref) => {
+    assert.equal(url, template_url);
+    assert.deepEqual(ref, pin(Buffer.from("{}")));
+  };
+  const run = (command, options, mode) =>
+    changeCatalog(command, options, { aws: transport(mode, io.objects).aws, readURL, env });
+  await assert.rejects(run("inspect", {}, "wrong-account"), /vendor account/);
+  await assert.rejects(run("promote", promotion), /NoSuchKey/);
   await run("seed", seed);
   await assert.rejects(run("seed", seed), /nothing was written/);
-
-  // None of these reaches the stored catalog.
-  for (const [command, options, message] of [
-    ["promote", promotion({ status: "failed" }), /completed publication receipt/],
-    ["promote", promotion({ identity: { Account: "333344445555" } }), /completed publication receipt/],
-    ["promote", promotion({ source: { version: "v1.0.0", bundle_id: "3".repeat(64) } }), /published CloudFront path/],
-    ["promote", { ...promotion(), "template-url": templateURL("v2").replace("fixture-starters", "other-bucket") }, /approved starter/],
-    ["promote", { ...promotion(), starter: seed.catalog }, /does not serve the --starter/],
-    ["withdraw", { version: "v1.1.0" }, /not an active/],
-    ["withdraw", { version: "v1.0.0" }, /last active release/],
-    ["withdraw", { version: "v1.0.0", receipt: "x" }, /Usage/],
-  ])
-    await assert.rejects(run(command, options), message);
-  store.account = "333344445555";
-  await assert.rejects(run("inspect"), /vendor account/);
-  delete store.account;
-  for (const [fault, message] of [["raced", /nothing was written/], ["dropped", /differs/]]) {
-    store.fault = fault;
-    await assert.rejects(run("promote", promotion()), message);
+  for (const [change, message] of [
+    [{ status: "failed" }, /completed publication receipt/],
+    [{ identity: { Account: "333344445555" } }, /completed publication receipt/],
+    [{ source: { version: old.version, bundle_id: bundle } }, /published CloudFront path/],
+  ]) {
+    const file = path.join(directory, "invalid.json");
+    fs.writeFileSync(file, encode({ ...receipt, ...change }));
+    await assert.rejects(run("promote", { ...promotion, receipt: file }), message);
   }
+  await assert.rejects(run("promote", { ...promotion, "template-url": template_url.replace("fixture-starters", "other") }), /approved starter/);
+  await assert.rejects(run("promote", { ...promotion, starter: seed.catalog }), /does not serve the --starter/);
+  await assert.rejects(run("withdraw", { version: bad.version }), /not an active/);
+  await assert.rejects(run("withdraw", { version: old.version }), /last active release/);
+  await assert.rejects(run("withdraw", { version: old.version, receipt: "x" }), /Usage/);
+  await assert.rejects(run("promote", promotion, "409"), /nothing was written/);
+  await assert.rejects(run("promote", promotion, "dropped"), /differs/);
   assert.deepEqual(stored(), document(bad, old));
 
-  // A lost reply to a write that succeeded is settled by the readback.
-  store.fault = "lost";
-  const promoted = await run("promote", promotion());
-  const next = { ...entry("v2.0.0", "3".repeat(64)), template_url: templateURL("v2") };
+  const promoted = await run("promote", promotion, "lost");
   assert.deepEqual(stored(), document(next, bad, old));
-  assert.equal(promoted.latest, "v2.0.0");
-  assert.equal(promoted.version_id, `v${store.etag}`);
-  await assert.rejects(run("promote", promotion()), /version is malformed or repeated/);
-  assert.equal((await run("withdraw", { version: "v2.0.0" })).latest, "v1.0.0");
-  const none = await run("withdraw", { version: "v1.0.0", "allow-no-active-release": true });
+  assert.equal(promoted.latest, next.version);
+  assert.equal(promoted.version_id, `v-${sha256(io.objects.get("releases.json"))}`);
+  await assert.rejects(run("promote", promotion), /version is malformed or repeated/);
+  assert.equal((await run("withdraw", { version: next.version })).latest, old.version);
+  const none = await run("withdraw", { version: old.version, "allow-no-active-release": true });
   assert.equal(none.latest, null);
   assert.deepEqual(stored(), document({ ...next, withdrawn: true }, bad, { ...old, withdrawn: true }));
   assert.deepEqual((await run("inspect")).catalog, stored());

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, test } from "node:test";
+import { catalogEnv } from "./catalog-fixture.ts";
 
 const directories: string[] = [];
 after(() => {
@@ -21,15 +22,12 @@ const nextEnv = createRequire(
 ).resolve("@next/env");
 const config = {
   NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_public_example",
-  MAR_AWS_ACCOUNT_ID: "123456789012",
+  ...catalogEnv,
   MAR_AWS_REGION: "us-east-1",
   MAR_CLERK_SECRET_PARAMETER: "/mar/website/clerk-secret-key",
   MAR_CONTACT_RATE_LIMIT_TABLE: "website-contact",
   MAR_ACCOUNT_TABLE: "website-accounts",
   MAR_ARTIFACT_BUCKET: "artifacts",
-  MAR_RELEASE_CATALOG_BUCKET: "catalog",
-  MAR_ARTIFACT_HOST: "dfixture.cloudfront.net",
-  MAR_STARTER_BUCKET: "starter",
   MAR_LICENSE_DELIVERY_KEY: "arn:aws:kms:us-east-1:123456789012:key/example",
   MAR_CONTACT_FROM: "no-reply@example.com",
   MAR_CONTACT_TO: "contact@example.com",

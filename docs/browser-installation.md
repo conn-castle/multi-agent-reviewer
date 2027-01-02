@@ -402,36 +402,30 @@ or apply the human-only `bypass-cli-upgrade` label.
 
 ### Release selection for new installations
 
-New installations pin the newest non-withdrawn entry in the private release
-catalog, the same one returned by `/api/releases/latest`. The website reads
-`releases.json` from S3 on each request, signs S3 URLs for the published worker
-and `release.json` using their catalog paths, and launches the entry's own
-starter. If the catalog is missing, unreadable, empty, invalid or fully withdrawn,
-or required settings are missing, new installations, retries and renewals return
-HTTP 503 `installer_not_ready`.
+New installations pin the newest non-withdrawn entry in the private S3 catalog.
+The website signs S3 URLs for the published worker and `release.json` using their
+catalog paths. If the catalog is missing, unreadable, empty, invalid or fully
+withdrawn, or required settings are missing, new installations, retries and
+renewals return HTTP 503 `installer_not_ready`.
 
-Configure four parameters in `website/hosting.cfn.yml` from the publisher stack's
-outputs.
+Configure `website/hosting.cfn.yml` from the publisher stack's outputs.
+The last three settings are required at build time.
 
-- Set `ArtifactBucket` (`MAR_ARTIFACT_BUCKET`) to `ArtifactBucketName`. This grants
-  the compute role read access to `releases/*/worker` and
-  `releases/*/release.json`.
-- Set `ReleaseCatalogBucket` (`MAR_RELEASE_CATALOG_BUCKET`) to
-  `ReleaseCatalogBucketName`. This grants the compute role read access to
-  `releases.json` only.
-- Set `ArtifactHost` (`MAR_ARTIFACT_HOST`) to `ArtifactDistributionDomainName` and
-  `StarterBucket` (`MAR_STARTER_BUCKET`) to `StarterBucketName`. The website refuses
-  a catalog that names any other release host or starter bucket.
+| Hosting parameter | Publisher output | Runtime setting |
+| --- | --- | --- |
+| `ArtifactBucket` | `ArtifactBucketName` | `MAR_ARTIFACT_BUCKET` |
+| `ReleaseCatalogBucket` | `ReleaseCatalogBucketName` | `MAR_RELEASE_CATALOG_BUCKET` |
+| `ArtifactHost` | `ArtifactDistributionDomainName` | `MAR_ARTIFACT_HOST` |
+| `StarterBucket` | `StarterBucketName` | `MAR_STARTER_BUCKET` |
 
-The last three are required, and a website build stops without them.
-
-Each catalog entry's `template_url` is
+The compute role reads only `releases.json` in the catalog bucket and
+`releases/*/worker` and `releases/*/release.json` in the artifact bucket.
+Each entry's `template_url` names its starter at
 `https://<bucket>.s3.<region>.amazonaws.com/bootstrap/<name>/starter.json` in the
-`infrastructure/installation-distribution.yaml` bucket. It must be the starter
-generated from that release's tag, so a withdrawal returns to the previous
-release together with its starter. Keep every uploaded starter. See
-[publishing the update catalog](ecr-public-distribution.md#publishing-the-update-catalog)
-for promotion, withdrawal and the move from the earlier Amplify settings.
+`infrastructure/installation-distribution.yaml` bucket. Keep every uploaded
+starter so a withdrawal restores the previous release with its matching starter.
+See [publishing the update catalog](ecr-public-distribution.md#publishing-the-update-catalog)
+for promotion, withdrawal and the one-time migration.
 
 Keep `InstallationBucket` (`MAR_INSTALLATION_BUCKET`) and its object versions for
 saved installations with S3 VersionIds. Deploy the website and verify a fresh
