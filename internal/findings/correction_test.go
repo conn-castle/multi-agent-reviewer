@@ -667,27 +667,17 @@ func TestCodexCorrectionRetainsNativeEvidenceAcrossProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Offline native-process fixture: one persisted session, then an exact resume.
-	script := []byte(`#!/bin/sh
-if [ "${1:-}" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi
-resume=false
-for arg do
-  if [ "$arg" = resume ]; then resume=true; fi
-done
-prompt=$(cat)
-if [ "$resume" = true ]; then
-  test -f "$CODEX_HOME/session-marker" || exit 3
-  case "$prompt" in *'reviewer groups'*) ;; *) exit 4 ;; esac
-  printf '%s\n' '{"members":["codex-entry-1"],"representative":"codex-entry-1","rationale":"Only finding."}' | reviewer groups add >&2
-  reviewer groups finish >&2
-  body='` + validSelection + `'
-else
-  printf 'session retained\n' > "$CODEX_HOME/session-marker"
-  body='` + invalidSelection + `'
-fi
-printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}'
-escaped=$(printf '%s' "$body" | sed 's/\\/\\\\/g;s/"/\\"/g')
-printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$escaped"
-printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+	script := []byte(codexAppServer + `
+marker = os.path.join(os.environ["CODEX_HOME"], "session-marker")
+if resume:
+    assert os.path.exists(marker) and "reviewer groups" in prompt
+    group = json.loads('` + validSelection + `')["groups"][0]
+    submit("groups", "add", group)
+    submit("groups", "finish")
+    finish('` + validSelection + `')
+else:
+    open(marker, "w").close()
+    finish('` + invalidSelection + `')
 `)
 	providerBinary := filepath.Join(filepath.Dir(req.OutputPath), "codex")
 	t.Setenv("PATH", filepath.Dir(providerBinary)+string(os.PathListSeparator)+os.Getenv("PATH"))

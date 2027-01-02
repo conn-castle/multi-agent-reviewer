@@ -47,7 +47,12 @@ while [ "$#" -gt 0 ]; do
 done
 test "$model" = fixture-haiku
 test "$effort" = medium
-cat >/dev/null
+# Agent Layer waits for initialization before sending the user turn.
+IFS= read -r request
+case "$request" in *'"request_id":"initialize"'*) ;; *) exit 1;; esac
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"initialize","response":{}}}'
+IFS= read -r prompt
+case "$prompt" in *'"type":"user"'*) ;; *) exit 1;; esac
 if [ "$resume" = true ]; then
   test "$(cat "$CLAUDE_CONFIG_DIR/session-marker")" = "$session"
   if [ -n "${MAR_FINDINGS_SOURCE:-}" ]; then

@@ -1127,7 +1127,7 @@ qualification of that lifecycle and its synthetic-provider limitations.
 ### Normalize and Consolidate startup failure recovery
 
 Normalize and Consolidate each allow one startup retry per stage. MAR waits
-one second, then continues the same Agent Layer 1.14.3 handle with the same
+one second, then continues the same Agent Layer 1.15.0 handle with the same
 prompt when enough stage deadline remains for the 30-second launch publication
 bound and at least three seconds of work, and when the retry fits in the call
 log budget. Launch publication keeps its existing uncancellable 30-second bound

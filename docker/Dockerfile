@@ -23,9 +23,9 @@ RUN apt-get update \
  && install -d -m 0755 /opt/providers /runtime /checkout /input /output /work /opt/mar \
  && install -d -m 0711 /var/lib/mar \
  && install -d -m 1777 /tmp
-ADD --checksum=sha256:3c5e7b0df34e19b0ca36e0ffb3ff5bb195748eaa952516a84b04b5c28069b473 \
+ADD --checksum=sha256:342682fa932cdc4218d28c7a769095fbf529297df86ade900cb5a32e302872a2 \
     --chmod=0555 \
-    https://github.com/conn-castle/agent-layer/releases/download/v1.14.3/al-linux-amd64 \
+    https://github.com/conn-castle/agent-layer/releases/download/v1.15.0/al-linux-amd64 \
     /usr/local/bin/al
 RUN install -m 0444 /dev/null /opt/mar/native-container
 WORKDIR /checkout

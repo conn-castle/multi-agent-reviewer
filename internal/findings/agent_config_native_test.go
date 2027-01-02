@@ -90,7 +90,7 @@ func TestAllDispatchAgentsReachNativeWithIsolatedSharedCredentials(t *testing.T)
 				binary, version, check = "agy", strings.Split(install.EmbeddedNativeRecipe().Providers[reviewer.Antigravity].Version, "-")[0], `test -r "$JETSKI_APP_DATA_DIR/antigravity-oauth-token"`
 			case reviewer.Grok:
 				binary, version, check = "grok", install.EmbeddedNativeRecipe().Providers[reviewer.Grok].Version, `test -r "$GROK_AUTH_PATH"
-test "$GROK_HOME" = "$(dirname "$PWD")/auth"
+test "$GROK_HOME/sessions" -ef "$(dirname "$PWD")/auth/sessions"
 test "$GROK_FOLDER_TRUST" = 1
 grep -Fqx "[folders.\"$PWD\"]" "$GROK_HOME/trusted_folders.toml"`
 			case reviewer.Muse:
@@ -442,12 +442,24 @@ func TestPinnedNativeDispatchOffline(t *testing.T) {
 								continue
 							}
 						}
-						if agent == reviewer.Antigravity {
+						// Codex and Muse receive the model over RPC after launch.
+						switch agent {
+						case reviewer.Codex:
+							if !bytes.Contains(args, []byte("\x00app-server\x00")) {
+								continue
+							}
+						case reviewer.Muse:
+							if !bytes.Contains(args, []byte("\x00serve\x00")) {
+								continue
+							}
+						case reviewer.Antigravity:
 							if !strings.Contains(string(args), "acp\x00--stdio\x00") || !strings.Contains(string(args), "--gemini_dir=") {
 								continue
 							}
-						} else if !strings.Contains(string(args), req.Model) {
-							continue
+						default:
+							if !strings.Contains(string(args), req.Model) {
+								continue
+							}
 						}
 						observed = true
 						observedProcess = process

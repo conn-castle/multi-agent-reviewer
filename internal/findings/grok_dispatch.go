@@ -17,7 +17,7 @@ import (
 )
 
 func prepareGrokDispatch(ctx context.Context, spec reviewer.ProcessSpec, home, auth string) (map[string]string, error) {
-	// Agent Layer 1.14 checks the effective GROK_HOME even when it is
+	// Agent Layer checks the effective GROK_HOME even when it is
 	// outside the project. Grant trust to this generated workspace alone.
 	if !utf8.ValidString(spec.Dir) {
 		return nil, classified(reviewer.LaunchFailed, "dispatch-project", "Grok workspace path is not UTF-8")

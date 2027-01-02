@@ -305,7 +305,7 @@ func dispatchFailureForAgent(agent string, observation dispatchObservation) erro
 }
 
 // Match the setup method and JSON-RPC code, never a quoted error in the message.
-var acpSetupAuthRequired = regexp.MustCompile(`^(initialize|authenticate|session/new|session/resume|set (model|reasoning_effort) "[^"]*") failed: ACP error -32000:`)
+var acpSetupAuthRequired = regexp.MustCompile(`^(initialize|authenticate|session/new|session/resume|set (model|reasoning_effort) "[^"]*") failed: RPC error -32000:`)
 
 // Agent Layer's pre-launch sign-in checks have no provider error marker.
 func prelaunchAuthFailure(agent, text string) bool {
