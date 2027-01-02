@@ -30,6 +30,7 @@ import { prepareTailscaleServe, startTailscaleServe } from './tailscale_serve.mj
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
 const REVIEW_SAFETY_TIMEOUT_MS = 12 * 60 * 60 * 1000
 const FORCE_CLOSE_GRACE_MS = 250
+const TAILSCALE_SUBMIT_DRAIN_MS = 1500
 const MIME_TYPES = new Map([
   ['.css', 'text/css; charset=utf-8'],
   ['.gif', 'image/gif'],
@@ -134,17 +135,39 @@ export function loadRestoredComments(path, source) {
   return payload.comments
 }
 
-export function injectHtml(html, endpoint, comments, overlayScript) {
-  const serializedComments = JSON.stringify(comments)
+function serializeAsciiJson(value) {
+  return JSON.stringify(value)
     .replaceAll('<', '\\u003c')
     // File reviews append the overlay through a Latin-1 byte round trip, so
-    // keep restored comment data ASCII-only while preserving Unicode values.
+    // keep injected JSON ASCII-only while preserving Unicode values.
     .replace(/[^\x20-\x7e]/g, unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`)
-  // Replacement callbacks keep `$&` and friends inside comment text literal
-  // rather than letting them expand as replacement patterns.
-  const script = overlayScript
-    .replaceAll('__ENDPOINT__', () => JSON.stringify(endpoint))
-    .replace('__INITIAL_COMMENTS__', () => serializedComments)
+}
+
+function validateReturnUrl(value) {
+  if (!value) return null
+  let parsed
+  try { parsed = new URL(value) }
+  catch { throw new Error('--return-url must be an http:// or https:// URL') }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('--return-url must be an http:// or https:// URL')
+  }
+  return parsed.href
+}
+
+export function injectHtml(html, endpoint, comments, overlayScript, reviewOptions = {}) {
+  const serializedComments = serializeAsciiJson(comments)
+  const serializedOptions = serializeAsciiJson(reviewOptions)
+  // Single-pass replacement ensures injected values (such as a return URL or
+  // comment text) are never rescanned as template markers or replacement tokens.
+  const markers = {
+    __ENDPOINT__: JSON.stringify(endpoint),
+    __REVIEW_OPTIONS__: serializedOptions,
+    __INITIAL_COMMENTS__: serializedComments,
+  }
+  const script = overlayScript.replace(
+    /__(?:ENDPOINT|REVIEW_OPTIONS|INITIAL_COMMENTS)__/g,
+    key => markers[key],
+  )
   const overlay = `<script>${script}</script>`
   let rendered = html
   const needsFavicon = !/<link\b[^>]*\brel\s*=\s*["'][^"']*\bicon\b[^"']*["']/i.test(rendered)
@@ -383,6 +406,8 @@ export async function createReviewServer({
   // page gets a secure context on a LAN address (Secure cookies, crypto APIs).
   tls = null,
   publicOrigin = null,
+  verdict = false,
+  returnUrl = null,
   safetyTimeoutMs = REVIEW_SAFETY_TIMEOUT_MS,
   upstreamTimeoutMs = UPSTREAM_RESPONSE_TIMEOUT_MS,
 }) {
@@ -412,10 +437,11 @@ export async function createReviewServer({
   let allowedAuthority = null
   let expectedOrigin = publicOrigin
 
-  const finish = (action, comments = []) => {
+  const validatedReturnUrl = validateReturnUrl(returnUrl)
+  const finish = (action, comments = [], extra = {}) => {
     if (settled) return
     settled = true
-    settle({ action, comments })
+    settle({ action, comments, ...extra })
   }
 
   // Draft writes are idempotent operations on stable comment IDs. Every page
@@ -470,14 +496,31 @@ export async function createReviewServer({
         if (action === 'draft') {
           saveDraft(payload)
         } else if (action === 'submit') {
-          finish(action, draftComments)
+          if (verdict) {
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.approved !== 'boolean') {
+              throw new Error('Choose whether to approve or request changes')
+            }
+            if (payload.summary !== undefined && payload.summary !== null && typeof payload.summary !== 'string') {
+              throw new Error('Review summary must be text')
+            }
+            const summary = typeof payload.summary === 'string' ? payload.summary.trim() : ''
+            if (summary.length > 12_000) throw new Error('Enter a review summary of up to 12,000 characters')
+            const normalizedSummary = summary || null
+            if (!payload.approved && normalizedSummary === null && draftComments.length === 0) {
+              throw new Error('Requesting changes requires a summary or at least one comment')
+            }
+            finish(action, draftComments, { approved: payload.approved, summary: normalizedSummary })
+          } else {
+            finish(action, draftComments)
+          }
           log('info', 'Review submitted', { comments: draftComments.length })
         } else if (!settled) {
           finish(action)
           log('info', 'Review cancelled')
         }
-        response.writeHead(200, { 'content-type': 'application/json' })
-        response.end('{"ok":true}')
+        const okBody = '{"ok":true}'
+        response.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(okBody) })
+        response.end(okBody)
       } catch (error) {
         log('error', 'Rejected review request', { action, error: error.message })
         sendText(response, error.statusCode || 400, error.message)
@@ -485,7 +528,11 @@ export async function createReviewServer({
       return
     }
 
-    const inject = html => injectHtml(html, endpoint, draftComments, overlayScript)
+    const reviewOptions = {
+      ...(verdict ? { verdict: true } : {}),
+      ...(validatedReturnUrl ? { return_url: validatedReturnUrl } : {}),
+    }
+    const inject = html => injectHtml(html, endpoint, draftComments, overlayScript, reviewOptions)
     if (source.type === 'file') {
       if (['GET', 'HEAD'].includes(request.method) && requested.pathname === reviewPath) {
         try {
@@ -599,6 +646,7 @@ Collect element- or text-linked comments in the default browser.
 
 Options:
   --output PATH             Write submitted feedback JSON to PATH
+  --ready-json PATH         Write ready status JSON ({ url }) to PATH once listening
   --async                   Return after opening; requires --output
   --restore-comments PATH   Restore comments from submitted or draft JSON
   --no-open                 Start the server without opening a browser
@@ -608,6 +656,8 @@ Options:
   --tls-key PATH            PEM private key for --tls-cert (both or neither)
   --tailscale               Share privately over HTTPS using Tailscale Serve
   --tailscale-port PORT     Choose an unused public HTTPS port (otherwise allocated)
+  --verdict                 Prompt for Approve / Request Changes + summary on submit
+  --return-url URL          Optional http(s) URL linked from the completion screen
   --help                    Show this help
 
 The source may be an existing .html/.htm file or an http:// URL on localhost,
@@ -615,7 +665,7 @@ The source may be an existing .html/.htm file or an http:// URL on localhost,
 }
 
 function parseArgs(argv) {
-  const args = { asynchronous: false, worker: false, no_open: false, port: 0, host: null }
+  const args = { asynchronous: false, worker: false, no_open: false, verdict: false, return_url: null, port: 0, host: null }
   const positionals = []
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]
@@ -626,8 +676,13 @@ function parseArgs(argv) {
     if (argument === '--async') args.asynchronous = true
     else if (argument === '--tailscale') args.tailscale = true
     else if (argument === '--no-open') args.no_open = true
+    else if (argument === '--verdict') args.verdict = true
     else if (argument === '--worker') args.worker = true
-    else if (argument === '--port' || argument === '--tailscale-port') {
+    else if (argument === '--return-url') {
+      const value = argv[++index]
+      if (!value) throw new Error('--return-url requires a value')
+      args.return_url = validateReturnUrl(value)
+    } else if (argument === '--port' || argument === '--tailscale-port') {
       const value = argv[++index]
       if (!value) throw new Error(`${argument} requires a value`)
       if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535) {
@@ -638,7 +693,7 @@ function parseArgs(argv) {
       const value = argv[++index]
       if (!value) throw new Error('--host requires a value')
       args.host = validateReviewHost(value)
-    } else if (['--output', '--restore-comments', '--ready-file', '--tls-cert', '--tls-key'].includes(argument)) {
+    } else if (['--output', '--ready-json', '--restore-comments', '--ready-file', '--tls-cert', '--tls-key'].includes(argument)) {
       const value = argv[++index]
       if (!value) throw new Error(`${argument} requires a value`)
       args[argument.slice(2).replaceAll('-', '_')] = resolve(value)
@@ -649,6 +704,10 @@ function parseArgs(argv) {
   args.source = parseSource(positionals[0])
   if (args.asynchronous && !args.output) throw new Error('--async requires --output')
   if (args.output && existsSync(args.output)) throw new Error('--output must not already exist')
+  if (args.ready_json && existsSync(args.ready_json)) throw new Error('--ready-json must not already exist')
+  if (args.ready_json && args.output && [args.output, draftPath(args.output), logPath(args.output)].includes(args.ready_json)) {
+    throw new Error('--ready-json must differ from --output and its companion paths')
+  }
   if (args.restore_comments && !existsSync(args.restore_comments)) throw new Error('--restore-comments must be an existing review JSON file')
   if (Boolean(args.tls_cert) !== Boolean(args.tls_key)) throw new Error('--tls-cert and --tls-key must be given together')
   if (args.tailscale && (args.host || args.tls_cert)) throw new Error('--tailscale cannot be combined with --host or direct TLS options')
@@ -764,6 +823,7 @@ async function runReview(args) {
   let server
   let serve
   let outcome = 1
+  let drainServeBeforeClose = false
   try {
     const initialComments = loadRestoredComments(args.restore_comments, args.source)
     if (initialComments.length) log('info', 'Restored comments', { path: args.restore_comments, comments: initialComments.length })
@@ -778,6 +838,8 @@ async function runReview(args) {
       port: args.port,
       tls: args.tls_cert ? { cert: readFileSync(args.tls_cert), key: readFileSync(args.tls_key) } : null,
       publicOrigin: sharing?.origin || null,
+      verdict: args.verdict,
+      returnUrl: args.return_url,
     })
     if (sharing) {
       serve = await startTailscaleServe({
@@ -791,11 +853,16 @@ async function runReview(args) {
       if (!args.worker) process.stdout.write(`Review URL: ${server.reviewUrl}\n`)
     }
     else await openBrowser(server.reviewUrl, log)
+    if (args.ready_json) {
+      mkdirSync(dirname(args.ready_json), { recursive: true })
+      writeJsonAtomic(args.ready_json, { url: server.reviewUrl })
+    }
     if (args.ready_file) writeFileSync(args.ready_file, `${server.reviewUrl}\n`)
     const result = await Promise.race([
       server.completion,
       ...(serve ? [serve.failed.then(error => { throw error })] : []),
     ])
+    drainServeBeforeClose = Boolean(serve && (result.action === 'submit' || result.action === 'cancel'))
     if (result.action !== 'submit') {
       log('info', 'Review completed without submission', { action: result.action })
       process.stderr.write('Review cancelled.\n')
@@ -805,6 +872,7 @@ async function runReview(args) {
         version: 2,
         source: sourceIdentity(args.source),
         submitted_at: new Date().toISOString(),
+        ...(args.verdict ? { approved: result.approved, summary: result.summary } : {}),
         comments: result.comments,
       }
       if (output) writeJsonAtomic(output, payload)
@@ -817,6 +885,18 @@ async function runReview(args) {
     process.stderr.write(`${error.message}\n`)
     outcome = 1
   } finally {
+    if (drainServeBeforeClose) {
+      // Let Tailscale Serve finish delivering the 200 OK response across the tailnet before closing the proxy.
+      let drainTimer
+      try {
+        await Promise.race([
+          new Promise(resolveDrain => { drainTimer = setTimeout(resolveDrain, TAILSCALE_SUBMIT_DRAIN_MS) }),
+          serve.failed,
+        ])
+      } finally {
+        clearTimeout(drainTimer)
+      }
+    }
     // Stop forwarding before releasing its backend port; attempt both cleanups
     // even if one fails.
     const failures = []
@@ -864,6 +944,9 @@ async function launchAsync(args) {
   if (args.tls_cert) childArgs.push('--tls-cert', args.tls_cert, '--tls-key', args.tls_key)
   if (args.tailscale) childArgs.push('--tailscale')
   if (args.tailscale_port) childArgs.push('--tailscale-port', String(args.tailscale_port))
+  if (args.verdict) childArgs.push('--verdict')
+  if (args.return_url) childArgs.push('--return-url', args.return_url)
+  if (args.ready_json) childArgs.push('--ready-json', args.ready_json)
   const descriptor = openSync(logOutput, 'a')
   const child = spawn(process.execPath, childArgs, {
     detached: true,
