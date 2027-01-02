@@ -1190,12 +1190,20 @@ test("catalog changes preserve history and verify conditional writes by reading 
     changeCatalog(command, options, { aws: transport(mode, io.objects).aws, readURL, env });
   await assert.rejects(run("inspect", {}, "wrong-account"), /vendor account/);
   await assert.rejects(run("promote", promotion), /NoSuchKey/);
+  // An older release must not become the newest entry, even above a withdrawn one.
+  const newer = encode(document({ ...earlier("v2.0.0", "3"), withdrawn: true }, old));
+  io.objects.set("releases.json", newer);
+  await assert.rejects(run("promote", promotion), /not older than the entry before it/);
+  assert.equal(io.objects.get("releases.json"), newer);
+  io.objects.delete("releases.json");
   await run("seed", seed);
   await assert.rejects(run("seed", seed), /nothing was written/);
   for (const [change, message] of [
     [{ status: "failed" }, /completed publication receipt/],
     [{ identity: { Account: "333344445555" } }, /completed publication receipt/],
-    [{ source: { version: old.version, bundle_id: bundle } }, /published CloudFront path/],
+    [{ source: undefined }, /completed publication receipt/],
+    [{ published: undefined }, /completed publication receipt/],
+    [{ source: { ...receipt.source, bundle_id: "4".repeat(64) } }, /published CloudFront path/],
   ]) {
     const file = path.join(directory, "invalid.json");
     fs.writeFileSync(file, encode({ ...receipt, ...change }));
@@ -1214,7 +1222,7 @@ test("catalog changes preserve history and verify conditional writes by reading 
   assert.deepEqual(stored(), document(next, bad, old));
   assert.equal(promoted.latest, next.version);
   assert.equal(promoted.version_id, `v-${sha256(io.objects.get("releases.json"))}`);
-  await assert.rejects(run("promote", promotion), /version is malformed or repeated/);
+  await assert.rejects(run("promote", promotion), /not older than the entry before it/);
   assert.equal((await run("withdraw", { version: next.version })).latest, old.version);
   const none = await run("withdraw", { version: old.version, "allow-no-active-release": true });
   assert.equal(none.latest, null);

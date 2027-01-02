@@ -37,7 +37,8 @@ function catalogDestination(aws, account) {
 function promotion(options, account) {
   const receipt = JSON.parse(fs.readFileSync(options.receipt, "utf8"));
   if (receipt?.schema !== "mar-publication-receipt/1" || receipt.mode !== "release" ||
-      receipt.status !== "complete" || receipt.identity?.Account !== account)
+      receipt.status !== "complete" || receipt.identity?.Account !== account ||
+      !receipt.source || !receipt.published)
     throw new Error("Promotion requires the vendor account's completed publication receipt.json");
   const { version, bundle_id } = receipt.source;
   const { release, worker } = receipt.published;

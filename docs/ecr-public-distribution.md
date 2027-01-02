@@ -370,7 +370,8 @@ For promotion, use the completed `receipt.json` from the workflow artifact
 `release-artifact-receipts-<attempt>`. Generate `starter.json` at that tag with
 `node scripts/browser-starter.mjs starter.json`. Reuse an identical starter or
 upload under a new `bootstrap/<name>/` prefix. Set `STARTER_URL` to its public
-S3 URL. The script checks the served bytes before prepending the release.
+S3 URL. The script checks the served bytes before prepending the release. The
+release must be newer than every entry, including withdrawn ones.
 
 Withdrawals mark entries in place. Keep the entire list in order so updates
 can step through it. Withdrawing the last active release stops new installations,
@@ -389,7 +390,8 @@ publish an empty catalog.
    Check that only the catalog bucket and policy are added, only `PublisherRole`
    and `ReleaseWithdrawalRole` change, and no resources are replaced or removed.
 2. **Seed once.** Save the live catalog and copy it to `seed.json`. Add each
-   release's matching `template_url`, including withdrawn entries. Check the
+   release's matching `template_url`, including withdrawn entries, and
+   `"withdrawn": false` where that flag is missing. Check the
    newest active entry against the saved starter URL.
 
    ```bash

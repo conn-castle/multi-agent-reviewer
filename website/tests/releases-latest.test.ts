@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { GET as list, dynamic } from "../app/api/releases/route.ts";
 import * as latest from "../app/api/releases/latest/route.ts";
+import { parseCatalog } from "../lib/release-catalog-document.ts";
 import {
   catalog,
   catalogEntry,
@@ -19,9 +20,17 @@ test("only the full catalog forces dynamic rendering", () => {
 test("release routes read the stored catalog on every request and serve no private field", async (t) => {
   const store = catalogStore(t);
   const withdrawn = { ...v2, withdrawn: true };
+  const history = [
+    "v1.10.0",
+    "v1.9.0",
+    "v1.9.0-rc.1",
+    "v1.9.0-alpha.10",
+    "v1.9.0-alpha.9",
+  ].map((version, index) => catalogEntry(version, `${index}`.repeat(64)));
   for (const [entries, expected] of [
     [[], null],
     [[v2, v1], v2],
+    [history, history[0]],
     [[withdrawn, v1], v1],
     [[withdrawn, { ...v1, withdrawn: true }], null],
   ] as const) {
@@ -87,8 +96,11 @@ test("release routes return 503 no-store for an unreadable, invalid or unconfigu
     catalog({ ...v1, version: "" }),
     catalog({ ...v1, bundle_id: "not-hex" }),
     catalog(v1, catalogEntry(v1.version, v2.bundle_id)),
-    catalog(v1, catalogEntry(v2.version, v1.bundle_id)),
-    catalog(v1, { ...v2, withdrawn: true, worker: null }),
+    catalog(v2, catalogEntry(v1.version, v2.bundle_id)),
+    catalog(v2, { ...v1, withdrawn: true, worker: null }),
+    // Newest first, even when the newer release is withdrawn.
+    catalog(v1, { ...v2, withdrawn: true }),
+    catalog(catalogEntry(`${v1.version}-rc.1`, v2.bundle_id), v1),
     // Well-formed, but not the publisher's own distribution or starter bucket.
     catalog(v1).replaceAll("dfixture.", "dother."),
     catalog(v1).replace("https://starter.s3", "https://other.s3"),
@@ -109,4 +121,16 @@ test("release routes return 503 no-store for an unreadable, invalid or unconfigu
     await unavailable(catalog(v1));
     process.env[name] = value;
   }
+});
+
+test("the catalog validator requires a usable approved starter bucket", () => {
+  for (const starterBucket of [undefined, "s3://starter"])
+    assert.throws(
+      () =>
+        parseCatalog(Buffer.from(catalog()), {
+          host: catalogEnv.MAR_ARTIFACT_HOST,
+          starterBucket: starterBucket as string,
+        }),
+      /invalid starter bucket/,
+    );
 });
