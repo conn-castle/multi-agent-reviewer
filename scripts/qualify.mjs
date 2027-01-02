@@ -75,6 +75,8 @@ const parts={
 const scopes=[
   // Documentation and agent configuration that no qualification step reads.
   {paths:/^(docs\/(?!redistribution\/)|\.agent-layer\/|[^/]+\.md$)/,parts:[]},
+  // scripts/release-catalog.mjs imports this module.
+  {paths:/^website\/lib\/release-catalog-document\.ts$/,parts:['website','scripts','browser']},
   {paths:/^(website\/|amplify\.yml$)/,parts:['website','browser']},
   {paths:/^browser-tests\//,parts:['browser']},
   {paths:/^infrastructure\//,parts:['scripts']},

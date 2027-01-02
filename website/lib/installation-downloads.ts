@@ -15,6 +15,10 @@ import {
   type ErrorPolicy,
 } from "./http.ts";
 import { isGitHubUsername, isUUIDv4 } from "./identifiers.ts";
+import {
+  artifactLimits,
+  templateURLLimit,
+} from "./release-catalog-document.ts";
 
 export type ReleaseArtifact = {
   key: string;
@@ -119,7 +123,7 @@ export function validRelease(release: InstallationRelease): boolean {
     url.password ||
     url.search ||
     url.hash ||
-    url.href.length > 1024 ||
+    url.href.length > templateURLLimit ||
     !url.hostname.endsWith(".amazonaws.com")
   )
     return false;
@@ -145,7 +149,7 @@ export function validRelease(release: InstallationRelease): boolean {
       /^[a-f\d]{64}$/.test(a.sha256) &&
       Number.isSafeInteger(a.bytes) &&
       a.bytes > 0 &&
-      a.bytes <= (kind === "release" ? 2 : 128) * 1024 ** 2
+      a.bytes <= artifactLimits[kind]
     );
   });
 }

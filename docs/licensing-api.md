@@ -560,12 +560,13 @@ a newer release without downloading the full release catalog or `release.json`.
     }
   }
   ```
-  `latest` is `null` when `MAR_UPGRADE_CATALOG` is unset/empty or when all
+  `latest` is `null` when the catalog has no entries or when all
   entries have `withdrawn: true`; otherwise it is the newest non-withdrawn
   catalog entry (`version` and `bundle_id` only).
-- **Invalid catalog (`503 Service Unavailable`):** `Cache-Control: no-store`
-  when `MAR_UPGRADE_CATALOG` is malformed JSON, has a non-matching `protocol`,
-  or has a non-array `entries` field.
+- **Unavailable catalog (`503 Service Unavailable`):** `Cache-Control: no-store`
+  when the private `releases.json` is missing, unreadable, larger than 2 MiB or
+  fails [validation](ecr-public-distribution.md#publishing-the-update-catalog).
+  `GET /api/releases` fails the same way. Neither serves an earlier catalog.
 - **Routing and caching requirements:** Omit `export const dynamic = "force-dynamic"`
   on the route handler so CDN/edge caching honors the 300-second `Cache-Control`
   header once launched; allow only exact `pathname === "/api/releases/latest"`

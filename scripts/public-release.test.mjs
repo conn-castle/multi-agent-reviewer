@@ -79,11 +79,6 @@ test('canonical infrastructure has observed immutable repository subject and onl
       AllowedPattern: '[0-9]{12}',
       Description: 'AWS account authorized to publish MAR releases.',
     },
-    AccountsTableArn: {
-      Type: 'String',
-      AllowedPattern: 'arn:aws:dynamodb:us-east-1:[0-9]{12}:table/[A-Za-z0-9_.-]+',
-      Description: 'Existing website Accounts table, verified before deployment.',
-    },
     StarterBucketName: {
       Type: 'String',
       AllowedPattern: '[a-z0-9][a-z0-9-]{1,61}[a-z0-9]',
@@ -106,6 +101,8 @@ test('canonical infrastructure has observed immutable repository subject and onl
     ArtifactOAC: 'AWS::CloudFront::OriginAccessControl',
     ArtifactDistribution: 'AWS::CloudFront::Distribution',
     ArtifactBucketPolicy: 'AWS::S3::BucketPolicy',
+    ReleaseCatalogBucket: 'AWS::S3::Bucket',
+    ReleaseCatalogBucketPolicy: 'AWS::S3::BucketPolicy',
   });
   repositories.forEach((t, i) => assert.deepEqual(template.Resources[`Repository${i}`], {
     Type: 'AWS::ECR::PublicRepository', DeletionPolicy: 'Retain', UpdateReplacePolicy: 'Retain',
@@ -174,20 +171,22 @@ test('canonical infrastructure has observed immutable repository subject and onl
         }],
       },
       Policies: [{
-        PolicyName: 'WithdrawReservedReleaseCatalog',
+        PolicyName: 'WriteReleaseCatalog',
         PolicyDocument: {
           Version: '2012-10-17',
           Statement: [{
             Effect: 'Allow',
-            Action: ['dynamodb:GetItem', 'dynamodb:PutItem'],
-            Resource: { Ref: 'AccountsTableArn' },
-            Condition: { StringEquals: { 'aws:ResourceAccount': { Ref: 'VendorAccountId' } }, 'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['release-catalog'] } },
+            Action: 'cloudformation:DescribeStacks',
+            Resource: { 'Fn::Sub': 'arn:aws:cloudformation:us-east-1:${VendorAccountId}:stack/mar-ecr-public-publisher/*' },
+          }, {
+            Effect: 'Allow',
+            Action: ['s3:GetObject', 's3:PutObject'],
+            Resource: { 'Fn::Sub': '${ReleaseCatalogBucket.Arn}/releases.json' },
           }],
         },
       }],
     },
   });
-  assert.deepEqual(template.Outputs.AccountsTableArn.Value, { Ref: 'AccountsTableArn' });
   assert.deepEqual(template.Outputs.StarterBucketName.Value, { Ref: 'StarterBucketName' });
   assert.deepEqual(template.Outputs.ReleaseWithdrawalRoleArn.Value, { 'Fn::GetAtt': ['ReleaseWithdrawalRole', 'Arn'] });
 });
@@ -214,7 +213,7 @@ test('package reader trusts only the immutable environment subject and grants re
       ] } }],
     },
   });
-  assert.doesNotMatch(JSON.stringify(template.Resources.PackageReaderRole), /PutObject|Delete|PutImage|qualification|AccountsTableArn|StarterBucketName/);
+  assert.doesNotMatch(JSON.stringify(template.Resources.PackageReaderRole), /PutObject|Delete|PutImage|qualification|ReleaseCatalogBucket|StarterBucketName/);
   assert.deepEqual(template.Outputs.PackageReaderRoleArn.Value, { 'Fn::GetAtt': ['PackageReaderRole', 'Arn'] });
   const publisherSub = template.Resources.PublisherRole.Properties.AssumeRolePolicyDocument.Statement[0].Condition.StringLike['token.actions.githubusercontent.com:sub'];
   const publisherSubjects = Array.isArray(publisherSub) ? publisherSub : [publisherSub];

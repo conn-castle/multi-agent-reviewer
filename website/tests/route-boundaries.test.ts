@@ -4,6 +4,7 @@ import "next/dist/server/node-environment-baseline.js";
 import { unstable_doesMiddlewareMatch as matches } from "next/experimental/testing/server.js";
 import { SSMClient } from "@aws-sdk/client-ssm";
 import { bundleModule } from "./bundle-fixture.ts";
+import { catalog, catalogStore, v1 } from "./catalog-fixture.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -554,6 +555,7 @@ test("public release catalog passes coming-soon proxy without preview or Clerk w
   const ssm = t.mock.method(SSMClient.prototype, "send", async () => {
     throw new Error("Public catalog must not load authentication credentials");
   });
+  const store = catalogStore(t);
   try {
     for (const key of [
       "CLERK_SECRET_KEY",
@@ -562,32 +564,16 @@ test("public release catalog passes coming-soon proxy without preview or Clerk w
     ])
       delete process.env[key];
     const proxy = await boundary("proxy.ts");
-    const catalog = await boundary("app/api/releases/route.ts");
-    const pin = (file: string) => ({
-      key: "",
-      url: `https://dfixture.cloudfront.net/releases/v1.2.3/${"b".repeat(64)}/${"a".repeat(64)}/${file}`,
-      sha256: "a".repeat(64),
-      bytes: 1,
-    });
-    const configured = {
-      protocol: "mar-lifecycle/2",
-      entries: [
-        {
-          version: "v1.2.3",
-          bundle_id: "b".repeat(64),
-          release: pin("release.json"),
-          worker: pin("worker"),
-          withdrawn: false,
-        },
-      ],
-    };
+    const releases = await boundary("app/api/releases/route.ts");
     // Both explicit true and the production default keep the preview gate on.
     for (const comingSoon of ["true", undefined]) {
       if (comingSoon === undefined) delete process.env.MAR_WEBSITE_COMING_SOON;
       else process.env.MAR_WEBSITE_COMING_SOON = comingSoon;
-      for (const raw of [undefined, JSON.stringify(configured)]) {
-        if (raw === undefined) delete process.env.MAR_UPGRADE_CATALOG;
-        else process.env.MAR_UPGRADE_CATALOG = raw;
+      for (const [object, status] of [
+        [catalog(v1), 200],
+        [null, 503],
+      ] as const) {
+        store.object = object;
         const request = new NextRequest(
           "https://multiagentreviewer.com/api/releases",
         );
@@ -599,34 +585,9 @@ test("public release catalog passes coming-soon proxy without preview or Clerk w
           forwarded.headers.get("x-middleware-request-x-mar-authentication"),
           null,
         );
-        const response = await catalog.GET();
-        assert.equal(response.status, 200);
+        const response = await releases.GET();
+        assert.equal(response.status, status);
         assert.equal(response.headers.get("cache-control"), "no-store");
-        assert.equal(
-          await response.text(),
-          raw ?? JSON.stringify({ protocol: "mar-lifecycle/2", entries: [] }),
-        );
-      }
-      for (const raw of [
-        "invalid JSON",
-        JSON.stringify({ protocol: "wrong", entries: [] }),
-        JSON.stringify({ protocol: "mar-lifecycle/2", entries: {} }),
-      ]) {
-        process.env.MAR_UPGRADE_CATALOG = raw;
-        const forwarded = await proxy.default(
-          new NextRequest("https://multiagentreviewer.com/api/releases"),
-          {},
-        );
-        assert.equal(forwarded.headers.get("x-middleware-next"), "1");
-        const response = await catalog.GET();
-        assert.equal(
-          response.status,
-          503,
-          "invalid configuration fails in GET",
-        );
-        assert.deepEqual(await response.json(), {
-          error: "Release catalog configuration is invalid",
-        });
       }
       for (const pathname of [
         "/api/account",
@@ -909,8 +870,9 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
   for (const name of [
     "MAR_INSTALLATION_BUCKET",
     "MAR_ARTIFACT_BUCKET",
-    "MAR_INSTALLATION_TEMPLATE_URL",
-    "MAR_UPGRADE_CATALOG",
+    "MAR_RELEASE_CATALOG_BUCKET",
+    "MAR_ARTIFACT_HOST",
+    "MAR_STARTER_BUCKET",
     "MAR_CONTACT_FROM",
     "MAR_CONTACT_TO",
     "MAR_STRIPE_PRICE_ID",
@@ -952,6 +914,8 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
   assert.ok(computeRole);
   assert.match(computeRole, /Action: ses:SendEmail/);
   assert.deepEqual(computeRole.match(/s3:.*/g), [
+    "s3:GetObject",
+    's3:::${ReleaseCatalogBucket}/releases.json"',
     "s3:GetObject",
     's3:::${ArtifactBucket}/releases/*/worker"',
     's3:::${ArtifactBucket}/releases/*/release.json"',

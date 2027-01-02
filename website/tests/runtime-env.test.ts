@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, test } from "node:test";
+import { catalogEnv } from "./catalog-fixture.ts";
 
 const directories: string[] = [];
 after(() => {
@@ -19,16 +20,14 @@ const script = fileURLToPath(
 const nextEnv = createRequire(
   createRequire(import.meta.url).resolve("next/package.json"),
 ).resolve("@next/env");
-const releases = new URL("../app/api/releases/route.ts", import.meta.url).href;
 const config = {
   NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_public_example",
+  ...catalogEnv,
   MAR_AWS_REGION: "us-east-1",
   MAR_CLERK_SECRET_PARAMETER: "/mar/website/clerk-secret-key",
   MAR_CONTACT_RATE_LIMIT_TABLE: "website-contact",
   MAR_ACCOUNT_TABLE: "website-accounts",
   MAR_ARTIFACT_BUCKET: "artifacts",
-  MAR_INSTALLATION_TEMPLATE_URL:
-    "https://starter.s3.us-east-1.amazonaws.com/bootstrap/v1/starter.json",
   MAR_LICENSE_DELIVERY_KEY: "arn:aws:kms:us-east-1:123456789012:key/example",
   MAR_CONTACT_FROM: "no-reply@example.com",
   MAR_CONTACT_TO: "contact@example.com",
@@ -55,15 +54,11 @@ function load(directory: string) {
   const result = spawnSync(
     process.execPath,
     [
-      "--experimental-strip-types",
       "--input-type=module",
       "--eval",
       `import nextEnv from ${JSON.stringify(pathToFileURL(nextEnv).href)};
        const { parsedEnv } = nextEnv.loadEnvConfig(process.cwd());
-       const { GET } = await import(${JSON.stringify(releases)});
-       const response = await GET();
-       console.log(JSON.stringify({ config: parsedEnv, status: response.status,
-         cacheControl: response.headers.get("cache-control"), body: await response.json() }));`,
+       console.log(JSON.stringify({ config: parsedEnv }));`,
     ],
     {
       cwd: directory,
@@ -148,8 +143,6 @@ test("Amplify rejects missing required configuration before writing its env file
 });
 
 test("Amplify rejects missing or invalid Stripe and installation configuration before writing its env file", () => {
-  const template = "MAR_INSTALLATION_TEMPLATE_URL",
-    url = config[template];
   for (const [name, value, expected] of [
     [
       "MAR_STRIPE_PRICE_ID",
@@ -173,8 +166,11 @@ test("Amplify rejects missing or invalid Stripe and installation configuration b
       /Invalid.*MAR_STRIPE_PORTAL_CONFIGURATION_ID/,
     ],
     ["MAR_ARTIFACT_BUCKET", "s3://artifacts", /Invalid.*MAR_ARTIFACT_BUCKET/],
-    [template, url.replace("v1", ".."), /Invalid.*TEMPLATE_URL/],
-    [template, url.replace("east-1", "east1"), /Invalid.*TEMPLATE_URL/],
+    ["MAR_RELEASE_CATALOG_BUCKET", undefined, /Missing.*CATALOG_BUCKET/],
+    ["MAR_RELEASE_CATALOG_BUCKET", "s3://catalog", /Invalid.*CATALOG_BUCKET/],
+    ["MAR_ARTIFACT_HOST", undefined, /Missing.*ARTIFACT_HOST/],
+    ["MAR_ARTIFACT_HOST", "cdn.example", /Invalid.*ARTIFACT_HOST/],
+    ["MAR_STARTER_BUCKET", undefined, /Missing.*STARTER_BUCKET/],
   ] as const) {
     const { directory, result } = run({ [name]: value });
     assert.notEqual(result.status, 0);
@@ -194,36 +190,6 @@ test("configuration cannot inject additional environment entries", () => {
       assert.doesNotMatch(result.stderr, /INJECTED/);
     }
   }
-});
-
-test("published catalog survives the production Next loader and releases route", () => {
-  const bundle = "b".repeat(64);
-  const sha256 = "a".repeat(64);
-  const artifact = (file: string) => ({
-    url: `https://dfixture.cloudfront.net/releases/v1.2.3/${bundle}/${sha256}/${file}`,
-    sha256,
-    bytes: 1,
-  });
-  const catalog = {
-    protocol: "mar-lifecycle/2",
-    entries: [
-      {
-        version: "v1.2.3",
-        bundle_id: bundle,
-        release: artifact("release.json"),
-        worker: artifact("worker"),
-        withdrawn: false,
-      },
-    ],
-  };
-  const raw = JSON.stringify(catalog);
-  const { directory, result } = run({ MAR_UPGRADE_CATALOG: raw });
-  assert.equal(result.status, 0, result.stderr);
-  const loaded = load(directory);
-  assert.equal(loaded.status, 200);
-  assert.equal(loaded.cacheControl, "no-store");
-  assert.deepEqual(loaded.body, catalog);
-  assert.deepEqual(loaded.config, { ...config, MAR_UPGRADE_CATALOG: raw });
 });
 
 test("ordinary configuration preserves quotes, hashes, dollars and literal backslash escapes through Next", () => {

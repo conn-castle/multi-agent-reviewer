@@ -73,15 +73,18 @@ Parameters:
     Default: ""
     AllowedPattern: "(^$|[a-z0-9][a-z0-9-]{1,61}[a-z0-9])"
     Description: ArtifactBucketName output of the mar-ecr-public-publisher stack in this account
-  InstallationTemplateUrl:
+  ReleaseCatalogBucket:
     Type: String
-    Default: ""
-    AllowedPattern: '(^$|https://[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.s3(\.[a-z]{2}(-[a-z]+)+-[0-9]+)?\.amazonaws\.com/bootstrap/[A-Za-z0-9][A-Za-z0-9._-]*/starter\.json)'
-    Description: Public S3 URL for the current starter.json
-  UpgradeCatalog:
+    AllowedPattern: "[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
+    Description: ReleaseCatalogBucketName output of the mar-ecr-public-publisher stack in this account
+  ArtifactHost:
     Type: String
-    Default: ""
-    Description: Optional mar-lifecycle/2 JSON release catalog for /api/releases, /api/releases/latest and new installations; a stack update writes this value over the catalog set in Amplify
+    AllowedPattern: '[a-z0-9]+\.cloudfront\.net'
+    Description: ArtifactDistributionDomainName output of the publisher stack; the only host catalog entries may use for release files
+  StarterBucket:
+    Type: String
+    AllowedPattern: "[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
+    Description: StarterBucketName output of the publisher stack; the only bucket catalog entries may use for starter.json
   StripePriceId:
     Type: String
     AllowedPattern: "price_[A-Za-z0-9]+"
@@ -470,6 +473,9 @@ Resources:
                   ForAllValues:StringEquals:
                     ses:Recipients:
                       - !Ref ContactTo
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${ReleaseCatalogBucket}/releases.json"
               - !If
                 - HasArtifactBucket
                 - Effect: Allow
@@ -526,10 +532,12 @@ Resources:
           Value: !Ref InstallationBucket
         - Name: MAR_ARTIFACT_BUCKET
           Value: !Ref ArtifactBucket
-        - Name: MAR_INSTALLATION_TEMPLATE_URL
-          Value: !Ref InstallationTemplateUrl
-        - Name: MAR_UPGRADE_CATALOG
-          Value: !Ref UpgradeCatalog
+        - Name: MAR_RELEASE_CATALOG_BUCKET
+          Value: !Ref ReleaseCatalogBucket
+        - Name: MAR_ARTIFACT_HOST
+          Value: !Ref ArtifactHost
+        - Name: MAR_STARTER_BUCKET
+          Value: !Ref StarterBucket
         - Name: MAR_STRIPE_PRICE_ID
           Value: !Ref StripePriceId
         - Name: MAR_STRIPE_SECRET_PARAMETER

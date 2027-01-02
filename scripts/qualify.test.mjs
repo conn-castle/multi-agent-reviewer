@@ -367,7 +367,7 @@ function write(repo,file,body='') {
   writeFileSync(join(repo.repo,file),body);
 }
 // The base commit holds one file in each area a branch might change.
-const areas=['docs/guide.md','docs/redistribution/NOTICE','.agent-layer/config.toml','README.md','website/page.tsx','amplify.yml','browser-tests/a.spec.mjs','infrastructure/stack.ts','internal/a/a.go','scripts/tool.mjs','.github/workflows/test.yml','compose.qualification.yaml'];
+const areas=['docs/guide.md','docs/redistribution/NOTICE','.agent-layer/config.toml','README.md','website/page.tsx','website/lib/release-catalog-document.ts','amplify.yml','browser-tests/a.spec.mjs','infrastructure/stack.ts','internal/a/a.go','scripts/tool.mjs','.github/workflows/test.yml','compose.qualification.yaml'];
 function branch(stubs={}) {
   const repo=candidate(stubs);
   for(const file of areas) write(repo,file,'base\n');
@@ -412,6 +412,7 @@ test('a branch selects only the parts its changes can affect, and anything unsco
   const cases=[
     [['docs/guide.md','.agent-layer/config.toml','README.md'],[]],
     [['website/page.tsx'],['website','browser']],
+    [['website/lib/release-catalog-document.ts'],['website','scripts','browser']],
     [['amplify.yml'],['website','browser']],
     [['browser-tests/a.spec.mjs'],['browser']],
     [['infrastructure/stack.ts'],['scripts']],

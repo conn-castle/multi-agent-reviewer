@@ -27,14 +27,14 @@ using the `mar-ecr-public-publisher` stack with nine retained repositories (the
 six current targets and the retired `webhook`, `review-status` and `management`,
 which keep the images of earlier releases and receive no more),
 the GitHub OIDC provider, `MarECRPublicPublisher`, `MarECRPublicReader`,
-`MarReleaseWithdrawal`, and the retained versioned `ArtifactBucket` plus
-CloudFront OAC distribution. Store the active public alias in the repository
+`MarReleaseWithdrawal`, the retained versioned `ArtifactBucket` plus
+CloudFront OAC distribution, and the retained versioned `ReleaseCatalogBucket`.
+Store the active public alias in the repository
 Actions variable `MAR_ECR_PUBLIC_ALIAS`. Store the role ARNs as repository
 Actions secrets `MAR_ECR_PUBLIC_PUBLISHER_ROLE` and `MAR_ECR_PUBLIC_READER_ROLE`.
 Set the repository Actions secret
 `MAR_VENDOR_ACCOUNT_ID` to the 12-digit publisher account ID. Supply the same
-value for the stack's required `VendorAccountId` parameter and use an
-`AccountsTableArn` from that account in `us-east-1`. The release jobs validate
+value for the stack's required `VendorAccountId` parameter. The release jobs validate
 the ID before assuming roles. Local publisher commands also require
 `MAR_VENDOR_ACCOUNT_ID` in their environment.
 
@@ -344,18 +344,70 @@ failure too.
 
 ## Publishing the update catalog
 
-Never empty the catalog of a live site: that stops new installations, retries
-and download renewals. Start from its current `/api/releases` JSON. Only for a
-site that has never had a catalog, first deploy the current approved website
-source to the production branch through the history-preserving deployment flow
-with the catalog empty, and read back an empty `entries` array.
+The website reads `releases.json` from the publisher's private, versioned
+`ReleaseCatalogBucket` on each request. Changes take effect without a build.
+Only `/api/releases/latest` may lag by five minutes. A missing, unreadable or
+invalid object returns 503. Both the website and operator script validate the
+2 MiB limit, release pins, CloudFront host and starter bucket. Each entry adds
+its own private `template_url` to the public `mar-lifecycle/2` fields.
 
-Construct the `mar-lifecycle/2` CatalogDocument with the
-exact CDN release and worker refs and Bundle ID, newest first. Root sets compact
-`MAR_UPGRADE_CATALOG` through the existing Amplify environment mechanism, rebuilds
-the same commit (the value is copied at build time) and verifies the exact
-`/api/releases` readback. The same entry becomes the release for new browser
-installations, which read the worker and `release.json` from `ArtifactBucket`
-through signed S3 URLs. No other release setting or upload is needed unless
-`starter.json` differs; check it before promoting or withdrawing a release, as
-described in [release selection](browser-installation.md#release-selection-for-new-installations).
+The website can only read the object. `MarReleaseWithdrawal` can also write
+conditionally (`If-Match` or `If-None-Match`). It cannot delete versions.
+
+### Operator commands
+
+Use Node.js 22.18 or later, vendor AWS credentials and `MAR_VENDOR_ACCOUNT_ID`.
+Each write is read back and checked. If a write conflicts or verification fails,
+run `inspect` and check the stored catalog and S3 version ID before retrying.
+
+```bash
+node scripts/release-catalog.mjs inspect
+node scripts/release-catalog.mjs promote --receipt receipt.json --starter starter.json --template-url "$STARTER_URL"
+node scripts/release-catalog.mjs withdraw --version v1.2.3
+```
+
+For promotion, use the completed `receipt.json` from the workflow artifact
+`release-artifact-receipts-<attempt>`. Generate `starter.json` at that tag with
+`node scripts/browser-starter.mjs starter.json`. Reuse an identical starter or
+upload under a new `bootstrap/<name>/` prefix. Set `STARTER_URL` to its public
+S3 URL. The script checks the served bytes before prepending the release. The
+release must be newer than every entry, including withdrawn ones.
+
+Withdrawals mark entries in place. Keep the entire list in order so updates
+can step through it. Withdrawing the last active release stops new installations,
+retries and download renewals and requires `--allow-no-active-release`.
+
+### Moving a live site to the S3 catalog
+
+Pause promotions and withdrawals. Save the current Amplify values of
+`MAR_UPGRADE_CATALOG` and `MAR_INSTALLATION_TEMPLATE_URL` for rollback.
+Merge the new website source before step 3. Its build will fail safely until
+the new parameters are set. Building the old source after step 3 would
+publish an empty catalog.
+
+1. **Publisher stack.** Update `mar-ecr-public-publisher` from
+   `infrastructure/ecr-public-publisher.json` without `AccountsTableArn`.
+   Check that only the catalog bucket and policy are added, only `PublisherRole`
+   and `ReleaseWithdrawalRole` change, and no resources are replaced or removed.
+2. **Seed once.** Save the live catalog and copy it to `seed.json`. Add each
+   release's matching `template_url`, including withdrawn entries, and
+   `"withdrawn": false` where that flag is missing. Check the
+   newest active entry against the saved starter URL.
+
+   ```bash
+   curl -fsS https://multiagentreviewer.com/api/releases -o live.json
+   # Prepare seed.json as described above.
+   node scripts/release-catalog.mjs seed --catalog seed.json
+   ```
+
+   Seed refuses to overwrite an object. Only a site with no release history
+   should start with `{"protocol":"mar-lifecycle/2","entries":[]}`.
+3. **Hosting stack.** Update `website/hosting.cfn.yml` with the
+   [publisher outputs](browser-installation.md#release-selection-for-new-installations)
+   for `ReleaseCatalogBucket`, `ArtifactHost` and `StarterBucket`. Omit the retired
+   `UpgradeCatalog` and `InstallationTemplateUrl` parameters.
+4. **Website build.** Build the merged source in Amplify.
+5. **Verify.** Compare `/api/releases` with `live.json`. Check the newest active
+   version at `/api/releases/latest` and the version and `template_url` in a new
+   installation response. To roll back, restore both saved Amplify variables
+   and rebuild the previous commit.

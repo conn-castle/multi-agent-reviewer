@@ -402,44 +402,32 @@ or apply the human-only `bypass-cli-upgrade` label.
 
 ### Release selection for new installations
 
-New installations pin the newest non-withdrawn entry in `MAR_UPGRADE_CATALOG`,
-the same one returned by `/api/releases/latest`. The website signs S3 URLs for
-the published worker and `release.json` using their catalog paths. If the catalog
-is empty, invalid or fully withdrawn, or required settings are missing, new
-installations, retries and renewals return HTTP 503 `installer_not_ready`.
+New installations pin the newest non-withdrawn entry in the private S3 catalog.
+The website signs S3 URLs for the published worker and `release.json` using their
+catalog paths. If the catalog is missing, unreadable, empty, invalid or fully
+withdrawn, or required settings are missing, new installations, retries and
+renewals return HTTP 503 `installer_not_ready`.
 
-Configure two parameters in `website/hosting.cfn.yml`.
+Configure `website/hosting.cfn.yml` from the publisher stack's outputs.
+The last three settings are required at build time.
 
-- Set `ArtifactBucket` (`MAR_ARTIFACT_BUCKET`) to the publisher stack's
-  `ArtifactBucketName` output. This grants the compute role read access to
-  `releases/*/worker` and `releases/*/release.json`.
-- Set `InstallationTemplateUrl` (`MAR_INSTALLATION_TEMPLATE_URL`) to
-  `https://<bucket>.s3.<region>.amazonaws.com/bootstrap/<name>/starter.json`
-  in the `infrastructure/installation-distribution.yaml` bucket.
+| Hosting parameter | Publisher output | Runtime setting |
+| --- | --- | --- |
+| `ArtifactBucket` | `ArtifactBucketName` | `MAR_ARTIFACT_BUCKET` |
+| `ReleaseCatalogBucket` | `ReleaseCatalogBucketName` | `MAR_RELEASE_CATALOG_BUCKET` |
+| `ArtifactHost` | `ArtifactDistributionDomainName` | `MAR_ARTIFACT_HOST` |
+| `StarterBucket` | `StarterBucketName` | `MAR_STARTER_BUCKET` |
 
-The starter must match the release that new installations use. Before a promotion
-or withdrawal changes that release, run
-`node scripts/browser-starter.mjs starter.json` from its tag and compare the
-result with the deployed file. If they differ, change the URL in the same website
-build as the catalog. For a promotion,
-upload the new starter under a new `bootstrap/<name>/` prefix. For a withdrawal,
-switch back to the starter of the release that becomes newest. Keep every
-uploaded starter.
+The compute role reads only `releases.json` in the catalog bucket and
+`releases/*/worker` and `releases/*/release.json` in the artifact bucket.
+Each entry's `template_url` names its starter at
+`https://<bucket>.s3.<region>.amazonaws.com/bootstrap/<name>/starter.json` in the
+`infrastructure/installation-distribution.yaml` bucket. Keep every uploaded
+starter so a withdrawal restores the previous release with its matching starter.
+See [publishing the update catalog](ecr-public-distribution.md#publishing-the-update-catalog)
+for promotion, withdrawal and the one-time migration.
 
-A hosting stack update replaces `MAR_UPGRADE_CATALOG` in Amplify with the stack's
-`UpgradeCatalog` parameter. CloudFormation limits that parameter to 4,096 bytes,
-about five releases, so restore the catalog in Amplify after every update:
-
-1. Save the live catalog with
-   `curl -fsS https://multiagentreviewer.com/api/releases -o catalog.json`.
-2. Update the stack. The running website keeps its catalog until the next build,
-   so do not push to its branch or start a build yet.
-3. Set `MAR_UPGRADE_CATALOG` in Amplify to the saved JSON, including any promotion
-   or withdrawal.
-4. Build the website, then check `/api/releases` and a new installation response.
-
-When migrating, reuse the SSM manifest's template URL if unchanged. Keep
-`InstallationBucket` (`MAR_INSTALLATION_BUCKET`) and its object versions for
+Keep `InstallationBucket` (`MAR_INSTALLATION_BUCKET`) and its object versions for
 saved installations with S3 VersionIds. Deploy the website and verify a fresh
 installation before updating the distribution stack, which deletes the old
 SSM parameter.
