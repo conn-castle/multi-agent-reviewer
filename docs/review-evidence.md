@@ -147,7 +147,10 @@ result. An abrupt kill can leave only sealed parts and CloudWatch diagnostics.
 
 MAR redacts known invocation credentials, high-confidence credential fields/
 token forms, and private-key blocks before durable writes, including split
-records. It does not collect auth codes, whole credential stores, environment
+records. For Codex Normalize and Consolidate, MAR masks streamed message
+deltas in live diagnostics and snapshots because a credential can span several
+deltas. MAR screens the completed message as a whole.
+It does not collect auth codes, whole credential stores, environment
 dumps, or unrelated sessions. No detector guarantees discovery of every encoded
 or unknown secret; evidence remains private. Publication independently screens
 findings fail-closed rather than rewriting a secret-bearing finding.

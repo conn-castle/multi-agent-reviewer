@@ -668,6 +668,8 @@ func TestCodexCorrectionRetainsNativeEvidenceAcrossProcesses(t *testing.T) {
 	}
 	// Offline native-process fixture: one persisted session, then an exact resume.
 	script := []byte(codexAppServer + `
+for delta in ("Bearer ", "split-secret-part", "-another-part"):
+    send(method="item/agentMessage/delta", params=dict(threadId=thread, turnId=turn["id"], delta=delta))
 marker = os.path.join(os.environ["CODEX_HOME"], "session-marker")
 if resume:
     assert os.path.exists(marker) and "reviewer groups" in prompt
@@ -712,10 +714,18 @@ else:
 		if err != nil {
 			t.Fatal(err)
 		}
+		if bytes.Contains(body, []byte("split-secret-part")) || bytes.Contains(body, []byte("-another-part")) {
+			t.Fatalf("retained split credential in %s", chunk.Stream)
+		}
 		if streams[chunk.Invocation] == nil {
 			streams[chunk.Invocation] = map[string]string{}
 		}
 		streams[chunk.Invocation][chunk.Stream] += string(body)
+	}
+	for name, stream := range map[string]string{"live": streams[1]["diagnostic-1"], "snapshot": streams[2]["dispatch-provider.stdout"]} {
+		if !strings.Contains(stream, "item/agentMessage/delta") || !strings.Contains(stream, "item/completed") {
+			t.Fatalf("missing Codex stream evidence in %s", name)
+		}
 	}
 	if !strings.Contains(streams[2]["dispatch-result.md"], invalidSelection) || !strings.Contains(streams[4]["dispatch-result.md"], validSelection) || !strings.Contains(streams[3]["dispatch-prompt"], "reviewer groups") || !strings.Contains(streams[3]["invocation"], "continue") {
 		t.Fatalf("native transcripts incomplete: %+v", streams)

@@ -330,21 +330,21 @@ func (s *evidenceStream) flush() {
 		}
 		return
 	}
-	pemRedacted := false
+	streamRedacted := false
 	if json.Valid(raw) {
 		var parsed any
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber()
-		if decoder.Decode(&parsed) == nil && s.redactJSONPEM(&parsed, "") {
+		if decoder.Decode(&parsed) == nil && s.redactStreamJSON(&parsed, "") {
 			raw, _ = json.Marshal(parsed)
 			raw = append(raw, '\n')
-			pemRedacted = true
+			streamRedacted = true
 		}
 	}
 	// Complete JSON records delimit escaped strings. A PEM-looking source literal
 	// inside one event must not consume subsequent unrelated JSON events.
 	if at := privateKeyBegin.FindIndex(raw); !json.Valid(raw) && at != nil {
-		pemRedacted = true
+		streamRedacted = true
 		s.block = !bytes.Contains(raw[at[0]:], []byte("-----END "))
 		raw = append(append([]byte{}, raw[:at[0]]...), []byte("[REDACTED PRIVATE KEY]\n")...)
 	}
@@ -355,15 +355,15 @@ func (s *evidenceStream) flush() {
 	safe, changed := raw, false
 	if !bytes.Equal(raw, s.lastSafe) {
 		safe, changed = redactEvidence(raw, secrets)
-		if !changed && !pemRedacted && len(safe) <= evidenceChunkBytes {
+		if !changed && !streamRedacted && len(safe) <= evidenceChunkBytes {
 			s.lastSafe = append(s.lastSafe[:0], safe...)
 		}
 	}
 	if s.c.codex != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "diagnostic-")) {
-		s.c.codex.observe(s.name, safe, changed || pemRedacted)
+		s.c.codex.observe(s.name, safe, changed || streamRedacted)
 	}
 	if s.c.muse != nil && (s.name == "stdout" || strings.HasPrefix(s.name, "muse-session-")) {
-		s.c.muse.observe(s.name, safe, changed || pemRedacted)
+		s.c.muse.observe(s.name, safe, changed || streamRedacted)
 	}
 	if s.c.sealed != nil && s.c.sealed.discardAfterFailure(s.c.cfg.Sealed.Call, len(safe)) {
 		zero(safe)
@@ -373,7 +373,7 @@ func (s *evidenceStream) flush() {
 	if s.c.sealed != nil {
 		s.c.sealed.trackPending(len(safe))
 	}
-	s.redacted = s.redacted || changed || pemRedacted
+	s.redacted = s.redacted || changed || streamRedacted
 	if len(s.safe) >= evidenceChunkBytes {
 		s.commit()
 	}
@@ -413,10 +413,10 @@ func (s *evidenceStream) commit() {
 	s.redacted = false
 }
 
-// Track PEM continuation in the same JSON value across streamed records. A
+// Screen streamed values before single-record credential detection. A
 // literal marker must not swallow unrelated events; only base64/END continuation
 // is withheld. Paths keep transport metadata independent of text deltas.
-func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
+func (s *evidenceStream) redactStreamJSON(value *any, path string) bool {
 	changed := false
 	switch v := (*value).(type) {
 	case string:
@@ -461,16 +461,24 @@ func (s *evidenceStream) redactJSONPEM(value *any, path string) bool {
 			}
 		}
 	case map[string]any:
+		// Codex can split a credential across RPC deltas. Mask their text in
+		// both live diagnostics and snapshots. Screen completed items normally.
+		if path == "" && v["method"] == "item/agentMessage/delta" {
+			if params, ok := v["params"].(map[string]any); ok {
+				params["delta"] = "[REDACTED]"
+				changed = true
+			}
+		}
 		for k, item := range v {
 			key, _ := json.Marshal(k)
-			if s.redactJSONPEM(&item, path+"/"+string(key)) {
+			if s.redactStreamJSON(&item, path+"/"+string(key)) {
 				v[k] = item
 				changed = true
 			}
 		}
 	case []any:
 		for i := range v {
-			if s.redactJSONPEM(&v[i], fmt.Sprintf("%s/%d", path, i)) {
+			if s.redactStreamJSON(&v[i], fmt.Sprintf("%s/%d", path, i)) {
 				changed = true
 			}
 		}

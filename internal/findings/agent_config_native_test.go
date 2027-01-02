@@ -96,15 +96,29 @@ grep -Fqx "[folders.\"$PWD\"]" "$GROK_HOME/trusted_folders.toml"`
 			case reviewer.Muse:
 				binary, version, check = "muse", "1.4.7-R6101.1", `test -r "$XDG_CONFIG_HOME/muse/auth.json"`
 			}
+			cfg, req := correctionFixture(t, nil)
+			cfg.Binary = ""
+			req.Agent = agent
+			if agent == reviewer.Codex || agent == reviewer.Muse {
+				// Both transports send the selected model after initialization.
+				check += fmt.Sprintf(`
+python3 -c '
+import json
+init = json.loads(input())
+assert init["method"] == "initialize"
+print(json.dumps({"id": init["id"], "result": {"schema": {"version": 1}}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+msg = json.loads(input())
+method, key = ("thread/start", "model") if %q == "codex" else ("session/start", "modelId")
+assert msg["method"] == method and msg["params"][key] == %q
+'`, agent, req.Model)
+			}
 			marker := "offline-native-started-" + agent
 			script := fmt.Sprintf("#!/bin/sh\nset -eu\nif [ \"${1:-}\" = --version ]; then echo '%s'; exit; fi\n%s\nprintf '%%s\\n' '%s' >&2\nexit 77\n", version, check, marker)
 			if err := os.WriteFile(filepath.Join(dir, binary), []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			cfg, req := correctionFixture(t, nil)
-			cfg.Binary = ""
-			req.Agent = agent
 			switch agent {
 			case reviewer.Claude:
 				writeFile(t, cfg.AuthSource, ".credentials.json", `{"claudeAiOauth":{}}`)
@@ -138,7 +152,7 @@ grep -Fqx "[folders.\"$PWD\"]" "$GROK_HOME/trusted_folders.toml"`
 			}
 			if !launched {
 				logFixtureDispatchFailures(t, cfg.Runtime)
-				t.Fatal("dispatch failed before the native provider could read its credentials")
+				t.Fatal("native provider did not confirm its credentials and launch settings")
 			}
 			if agent == reviewer.Muse {
 				files, err := filepath.Glob(filepath.Join(cfg.Runtime, "invocation-*", "work", ".mcp.json"))

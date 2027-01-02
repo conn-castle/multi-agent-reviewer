@@ -522,10 +522,17 @@ time.sleep(60)
 			// Cancel only after the observer that drives output_saved sees them.
 			ticks := time.NewTicker(25 * time.Millisecond)
 			defer ticks.Stop()
-			for progress.AgentOutputBytes.Load() == 0 {
+			run := filepath.Join(work, dispatchRunsDir, spec.Args[2])
+			for {
+				stderr, _ := os.ReadFile(filepath.Join(run, "provider.stderr"))
+				stdout, err := os.Stat(filepath.Join(run, "provider.stdout"))
+				if err == nil && bytes.Contains(stderr, []byte("provider-started")) &&
+					progress.AgentOutputBytes.Load() >= uint64(stdout.Size())+uint64(len(stderr)) {
+					break
+				}
 				select {
 				case <-ctx.Done():
-					t.Fatal("MAR never observed the provider output")
+					t.Fatal("MAR never observed the active turn marker")
 				case <-ticks.C:
 				}
 			}
@@ -581,22 +588,29 @@ time.sleep(60)
 }
 
 // Replay the PR 31 quota notice through the host app-server protocol.
-func TestDispatchCodexUsageLimitIsUsageLimit(t *testing.T) {
+func TestDispatchCodexTerminalFailures(t *testing.T) {
 	fixture, err := os.ReadFile(filepath.Join("testdata", "pr31-dispatch-codex-usage-limit.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, failure := range map[string]string{
-		"error event then exit": `send(method="error", params=dict(threadId=thread, turnId=turn["id"], error=error, willRetry=False))
-sys.exit(1)`,
-		"failed turn": `send(method="turn/completed", params=dict(threadId=thread, turn=dict(turn, status="failed", error=error)))`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			script := codexAppServer + `
+	quota := `
 events = [json.loads(line) for line in ` + strconv.Quote(string(fixture)) + `.splitlines()]
 error = {"message": next(event["message"] for event in events if event["type"] == "error")}
-` + failure
+`
+	const failedTurn = `
+send(method="turn/completed", params=dict(threadId=thread, turn=dict(turn, status="failed", error=error)))`
+	for _, tc := range []struct {
+		name, failure string
+		want          reviewer.Classification
+	}{
+		{"error event then exit", quota + `send(method="error", params=dict(threadId=thread, turnId=turn["id"], error=error, willRetry=False))
+sys.exit(1)`, reviewer.UsageLimit},
+		{"failed turn", quota + failedTurn, reviewer.UsageLimit},
+		{"expired sign-in", `error = dict(message="request rejected", codexErrorInfo="unauthorized")` + failedTurn, reviewer.AuthenticationRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			script := codexAppServer + tc.failure
 			auth := filepath.Join(root, "auth")
 			if err := os.Mkdir(auth, 0o700); err != nil {
 				t.Fatal(err)
@@ -616,15 +630,15 @@ error = {"message": next(event["message"] for event in events if event["type"] =
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			err := NewDispatch(cfg).Run(ctx, req)
-			if reviewer.Classify(err) != reviewer.UsageLimit {
+			if reviewer.Classify(err) != tc.want {
 				logFixtureDispatchFailures(t, cfg.Runtime)
 				t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 			}
-			if message := reviewer.FailureMessage(err); !strings.Contains(message, "Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM") {
+			if message := reviewer.FailureMessage(err); tc.want == reviewer.UsageLimit && !strings.Contains(message, "Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM") {
 				t.Fatalf("manifest diagnostic does not name the Codex limit: %q", message)
 			}
-			// A provider quota is terminal: the model is not asked to correct it.
-			if turns := readTurns(t, req.OutputPath); len(turns) != 1 || turns[0].Classification != string(reviewer.UsageLimit) {
+			// Both failures are terminal: the model is not asked to correct it.
+			if turns := readTurns(t, req.OutputPath); len(turns) != 1 || turns[0].Classification != string(tc.want) {
 				t.Fatalf("turns=%+v", turns)
 			}
 			if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {

@@ -77,6 +77,7 @@ type dispatchObservation struct {
 	State                     string `json:"state"`
 	ResultPath                string `json:"result_path"`
 	Error                     string `json:"error"`
+	FailureKind               string `json:"failure_kind"`
 	Stopped                   bool   `json:"termination_confirmed"`
 	PromptDelivery            string `json:"prompt_delivery"`
 	ResumableSessionConfirmed bool   `json:"resumable_session_confirmed"`

@@ -291,7 +291,7 @@ func dispatchFailureForAgent(agent string, observation dispatchObservation) erro
 	if observation.State == "failed" {
 		reason := dispatchTerminalReason(agent, observation.Error)
 		acp, ok := strings.CutPrefix(reason, agent+" ACP ")
-		if prelaunchAuthFailure(agent, observation.Error) ||
+		if observation.FailureKind == "auth_required" || prelaunchAuthFailure(agent, observation.Error) ||
 			(ok && (agent == reviewer.Antigravity || agent == reviewer.Grok) && acpSetupAuthRequired.MatchString(acp)) {
 			return classified(reviewer.AuthenticationRequired, "dispatch", "sign-in is required; connect or reconnect "+ProviderHeading(agent)+" in Connections")
 		}
