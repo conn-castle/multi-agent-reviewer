@@ -28,6 +28,8 @@ const config = {
   MAR_ACCOUNT_TABLE: "website-accounts",
   MAR_ARTIFACT_BUCKET: "artifacts",
   MAR_RELEASE_CATALOG_BUCKET: "catalog",
+  MAR_ARTIFACT_HOST: "dfixture.cloudfront.net",
+  MAR_STARTER_BUCKET: "starter",
   MAR_LICENSE_DELIVERY_KEY: "arn:aws:kms:us-east-1:123456789012:key/example",
   MAR_CONTACT_FROM: "no-reply@example.com",
   MAR_CONTACT_TO: "contact@example.com",
@@ -168,6 +170,9 @@ test("Amplify rejects missing or invalid Stripe and installation configuration b
     ["MAR_ARTIFACT_BUCKET", "s3://artifacts", /Invalid.*MAR_ARTIFACT_BUCKET/],
     ["MAR_RELEASE_CATALOG_BUCKET", undefined, /Missing.*CATALOG_BUCKET/],
     ["MAR_RELEASE_CATALOG_BUCKET", "s3://catalog", /Invalid.*CATALOG_BUCKET/],
+    ["MAR_ARTIFACT_HOST", undefined, /Missing.*ARTIFACT_HOST/],
+    ["MAR_ARTIFACT_HOST", "cdn.example", /Invalid.*ARTIFACT_HOST/],
+    ["MAR_STARTER_BUCKET", undefined, /Missing.*STARTER_BUCKET/],
   ] as const) {
     const { directory, result } = run({ [name]: value });
     assert.notEqual(result.status, 0);

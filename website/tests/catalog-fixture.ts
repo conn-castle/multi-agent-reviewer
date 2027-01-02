@@ -41,6 +41,8 @@ export function catalogStore(t: TestContext) {
   Object.assign(process.env, {
     MAR_RELEASE_CATALOG_BUCKET: "catalog",
     MAR_AWS_ACCOUNT_ID: "123456789012",
+    MAR_ARTIFACT_HOST: "dfixture.cloudfront.net",
+    MAR_STARTER_BUCKET: "starter",
   });
   t.mock.method(console, "error", () => {});
   t.mock.method(

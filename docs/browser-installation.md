@@ -410,7 +410,7 @@ starter. If the catalog is missing, unreadable, empty, invalid or fully withdraw
 or required settings are missing, new installations, retries and renewals return
 HTTP 503 `installer_not_ready`.
 
-Configure two parameters in `website/hosting.cfn.yml` from the publisher stack's
+Configure four parameters in `website/hosting.cfn.yml` from the publisher stack's
 outputs.
 
 - Set `ArtifactBucket` (`MAR_ARTIFACT_BUCKET`) to `ArtifactBucketName`. This grants
@@ -418,7 +418,12 @@ outputs.
   `releases/*/release.json`.
 - Set `ReleaseCatalogBucket` (`MAR_RELEASE_CATALOG_BUCKET`) to
   `ReleaseCatalogBucketName`. This grants the compute role read access to
-  `releases.json` only. It is required, and a website build stops without it.
+  `releases.json` only.
+- Set `ArtifactHost` (`MAR_ARTIFACT_HOST`) to `ArtifactDistributionDomainName` and
+  `StarterBucket` (`MAR_STARTER_BUCKET`) to `StarterBucketName`. The website refuses
+  a catalog that names any other release host or starter bucket.
+
+The last three are required, and a website build stops without them.
 
 Each catalog entry's `template_url` is
 `https://<bucket>.s3.<region>.amazonaws.com/bootstrap/<name>/starter.json` in the

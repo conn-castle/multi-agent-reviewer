@@ -871,6 +871,8 @@ test("next.config.ts and hosting.cfn.yml preserve security headers, screenshot m
     "MAR_INSTALLATION_BUCKET",
     "MAR_ARTIFACT_BUCKET",
     "MAR_RELEASE_CATALOG_BUCKET",
+    "MAR_ARTIFACT_HOST",
+    "MAR_STARTER_BUCKET",
     "MAR_CONTACT_FROM",
     "MAR_CONTACT_TO",
     "MAR_STRIPE_PRICE_ID",

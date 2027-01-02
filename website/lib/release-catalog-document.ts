@@ -7,7 +7,9 @@ export const artifactLimits = {
   release: 2 * 1024 ** 2,
   worker: 128 * 1024 ** 2,
 };
+export const templateURLLimit = 1024;
 export const bucketName = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+export const artifactHost = /^[a-z0-9]+\.cloudfront\.net$/;
 
 export type CatalogArtifact = { url: string; sha256: string; bytes: number };
 export type CatalogEntry = {
@@ -25,7 +27,6 @@ export type ReleaseCatalog = { protocol: string; entries: CatalogEntry[] };
 const protocol = "mar-lifecycle/2";
 const version = /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/;
 const hash = /^[a-f0-9]{64}$/;
-const artifactHost = /^https:\/\/([a-z0-9]+\.cloudfront\.net)\//;
 const starterBucket =
   /^https:\/\/([a-z0-9][a-z0-9-]{1,61}[a-z0-9])\.s3(?:\.[a-z]{2}(?:-[a-z]+)+-[0-9]+)?\.amazonaws\.com\/bootstrap\/[A-Za-z0-9][A-Za-z0-9._-]*\/starter\.json$/;
 
@@ -38,10 +39,12 @@ const exact = (value: unknown, keys: string[]) =>
   !Array.isArray(value) &&
   Object.keys(value).sort().join() === keys.sort().join();
 
-// Publication also passes the publisher stack's own host and starter bucket.
+// approved is the publisher stack's own distribution and starter bucket, which
+// the caller knows independently: customers launch the starter in their account,
+// so write access to the catalog must not be enough to choose another source.
 export function parseCatalog(
   raw: Uint8Array,
-  approved: { host?: string; starterBucket?: string } = {},
+  approved: { host: string; starterBucket: string },
 ): ReleaseCatalog {
   const need = (ok: unknown, problem: string) => {
     if (!ok) throw new Error(`Invalid release catalog: ${problem}`);
@@ -101,18 +104,15 @@ export function parseCatalog(
           artifact.bytes <= artifactLimits[kind],
         `${at} ${kind} SHA-256 or size is invalid`,
       );
-      const host = match(artifactHost, artifact.url)?.[1];
       need(
-        host &&
-          host === (approved.host ?? host) &&
-          artifact.url ===
-            `https://${host}/releases/${entry.version}/${entry.bundle_id}/${artifact.sha256}/${file}`,
+        artifact.url ===
+          `https://${approved.host}/releases/${entry.version}/${entry.bundle_id}/${artifact.sha256}/${file}`,
         `${at} ${kind} URL is not its published CloudFront path`,
       );
     }
-    const bucket = match(starterBucket, entry.template_url)?.[1];
     need(
-      bucket && bucket === (approved.starterBucket ?? bucket),
+      match(starterBucket, entry.template_url)?.[1] ===
+        approved.starterBucket && entry.template_url.length <= templateURLLimit,
       `${at} template_url is not an approved starter.json`,
     );
   }

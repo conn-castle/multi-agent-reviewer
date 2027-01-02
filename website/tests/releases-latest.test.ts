@@ -4,7 +4,12 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { GET as list } from "../app/api/releases/route.ts";
 import { GET as latest } from "../app/api/releases/latest/route.ts";
-import { catalog, catalogEntry, catalogStore } from "./catalog-fixture.ts";
+import {
+  catalog,
+  catalogEntry,
+  catalogStore,
+  starterURL,
+} from "./catalog-fixture.ts";
 
 const bundleA = "a".repeat(64);
 const bundleB = "b".repeat(64);
@@ -98,7 +103,9 @@ test("release routes return 503 no-store for an unreadable, invalid or unconfigu
     catalog(entry, catalogEntry("v0.9.0", bundleA)),
     // A withdrawn entry is validated too.
     catalog(entry, { ...catalogEntry("v0.9.0", bundleB, true), worker: null }),
-    catalog(entry).replaceAll("dfixture.cloudfront.net", "cdn.example"),
+    // Well-formed, but not the publisher's own distribution or starter bucket.
+    catalog(entry).replaceAll("dfixture.", "dother."),
+    catalog(entry).replace("https://starter.s3", "https://other.s3"),
     catalog(entry).replaceAll("https://d", "https://a:b@d"),
     artifact("worker", { url: entry.release.url }),
     artifact("worker", { url: `${entry.worker.url}?x` }),
@@ -111,8 +118,17 @@ test("release routes return 503 no-store for an unreadable, invalid or unconfigu
       ...entry,
       template_url: entry.template_url.replace("v1.0.0", ".."),
     }),
+    catalog({ ...entry, template_url: starterURL("v".repeat(980)) }),
   ])
     await unavailable(object);
-  delete process.env.MAR_RELEASE_CATALOG_BUCKET;
-  await unavailable(catalog(entry));
+  for (const name of [
+    "MAR_RELEASE_CATALOG_BUCKET",
+    "MAR_ARTIFACT_HOST",
+    "MAR_STARTER_BUCKET",
+  ]) {
+    const value = process.env[name];
+    delete process.env[name];
+    await unavailable(catalog(entry));
+    process.env[name] = value;
+  }
 });

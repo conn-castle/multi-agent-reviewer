@@ -231,8 +231,9 @@ approve SES production access, or change DNS.
    describes the token-type behavior. See also
    [AWS's GitHub connection instructions](https://docs.aws.amazon.com/amplify/latest/userguide/setting-up-GitHub-access.html).
    Create the stack using the repository, source branch, publishable key, SSM
-   parameter name, that connection token, and the publisher stack's
-   `ReleaseCatalogBucketName` output as `ReleaseCatalogBucket`. `GitHubAccessToken` is a `NoEcho`
+   parameter name, that connection token, and the
+   [publisher stack outputs](../docs/browser-installation.md#release-selection-for-new-installations)
+   for `ReleaseCatalogBucket`, `ArtifactHost` and `StarterBucket`. `GitHubAccessToken` is a `NoEcho`
    parameter; Amplify does not retain the token. Supply credentials through
    protected files, never command arguments, chat, or tracked files. An
    IAM-capable CloudFormation deployment is required. Verify the resulting App's

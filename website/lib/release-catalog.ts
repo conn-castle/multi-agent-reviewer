@@ -23,8 +23,10 @@ export function publisherS3() {
 // without a deployment and a failed read cannot serve an old catalog.
 export async function releaseCatalog() {
   const bucket = process.env.MAR_RELEASE_CATALOG_BUCKET,
-    owner = process.env.MAR_AWS_ACCOUNT_ID;
-  if (!bucket || !owner)
+    owner = process.env.MAR_AWS_ACCOUNT_ID,
+    host = process.env.MAR_ARTIFACT_HOST,
+    starterBucket = process.env.MAR_STARTER_BUCKET;
+  if (!bucket || !owner || !host || !starterBucket)
     throw new Error("Release catalog storage is not configured");
   const { Body } = await publisherS3().send(
     new GetObjectCommand({
@@ -36,7 +38,10 @@ export async function releaseCatalog() {
     }),
   );
   if (!Body) throw new Error("Release catalog object has no body");
-  return parseCatalog(await Body.transformToByteArray());
+  return parseCatalog(await Body.transformToByteArray(), {
+    host,
+    starterBucket,
+  });
 }
 
 export function catalogUnavailable(error: unknown) {

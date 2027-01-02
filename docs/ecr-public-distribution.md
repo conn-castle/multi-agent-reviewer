@@ -357,8 +357,10 @@ private field on each entry. `template_url` names the
 that installs that release, so promoting or withdrawing a release also selects
 its starter. `/api/releases` omits the field. The website and the operator script
 validate the document with the same code,
-`website/lib/release-catalog-document.ts`; the script also requires the publisher
-stack's own CloudFront domain and starter bucket.
+`website/lib/release-catalog-document.ts`. Both accept only the publisher stack's
+own CloudFront domain and starter bucket. The website gets these from its hosting
+stack, not from the catalog, so write access to the catalog alone cannot point
+customers at another source.
 
 The bucket is private, encrypted, versioned and not behind CloudFront. Its policy
 refuses any write without `If-Match` or `If-None-Match`, so two operators cannot
@@ -425,8 +427,10 @@ then offer no release.
 
    `seed` only creates a missing object. For a site that has never had a release,
    seed `{"protocol":"mar-lifecycle/2","entries":[]}`.
-3. **Hosting stack.** Update it from `website/hosting.cfn.yml` with
-   `ReleaseCatalogBucket` set to the publisher's `ReleaseCatalogBucketName` output.
+3. **Hosting stack.** Update it from `website/hosting.cfn.yml`, setting three new
+   parameters from the publisher stack's outputs: `ReleaseCatalogBucket` from
+   `ReleaseCatalogBucketName`, `ArtifactHost` from
+   `ArtifactDistributionDomainName` and `StarterBucket` from `StarterBucketName`.
    Leave out `UpgradeCatalog` and `InstallationTemplateUrl`, which no longer exist.
    The running website keeps its built-in catalog until the next build.
 4. **Website build.** Start an Amplify build of the merged source.

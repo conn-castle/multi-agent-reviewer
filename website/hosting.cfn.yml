@@ -77,6 +77,14 @@ Parameters:
     Type: String
     AllowedPattern: "[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
     Description: ReleaseCatalogBucketName output of the mar-ecr-public-publisher stack in this account
+  ArtifactHost:
+    Type: String
+    AllowedPattern: '[a-z0-9]+\.cloudfront\.net'
+    Description: ArtifactDistributionDomainName output of the publisher stack; the only host catalog entries may use for release files
+  StarterBucket:
+    Type: String
+    AllowedPattern: "[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
+    Description: StarterBucketName output of the publisher stack; the only bucket catalog entries may use for starter.json
   StripePriceId:
     Type: String
     AllowedPattern: "price_[A-Za-z0-9]+"
@@ -526,6 +534,10 @@ Resources:
           Value: !Ref ArtifactBucket
         - Name: MAR_RELEASE_CATALOG_BUCKET
           Value: !Ref ReleaseCatalogBucket
+        - Name: MAR_ARTIFACT_HOST
+          Value: !Ref ArtifactHost
+        - Name: MAR_STARTER_BUCKET
+          Value: !Ref StarterBucket
         - Name: MAR_STRIPE_PRICE_ID
           Value: !Ref StripePriceId
         - Name: MAR_STRIPE_SECRET_PARAMETER

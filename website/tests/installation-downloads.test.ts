@@ -582,6 +582,8 @@ test("promotion changes fresh installs with their starter and keeps issued downl
     null,
     "{",
     catalog(),
+    // Another account's template must never reach a customer.
+    catalog(v1).replace("https://starter.s3", "https://other.s3"),
     catalog({ ...v1, withdrawn: true }),
   ]) {
     store.object = object;
