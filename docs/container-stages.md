@@ -68,10 +68,12 @@ MAR publishes credentials only after native login succeeds. The root-owned paren
 `CODEX_HOME`, `GROK_HOME`, and `JETSKI_APP_DATA_DIR` stay private to each invocation.
 Codex and Muse write through credential links. Grok uses a separate
 `GROK_AUTH_PATH`. For Grok Normalize and Consolidate, MAR keeps
-the Grok home beside the generated Git workspace and seeds its trust file for
-that workspace alone. MAR checks the generated project and Grok home
-configuration before each continuation and fails if it changed. Grok Review
-runs with a fresh home and leaves the PR checkout untrusted.
+the canonical Grok home beside the generated Git workspace and trusts only
+that workspace. Agent Layer copies trust settings into a per-run home and
+links session state back to the canonical home. MAR checks the generated
+project and canonical Grok home configuration before each continuation
+and fails if it changed. Grok Review runs with a fresh home and leaves the
+PR checkout untrusted.
 
 Antigravity refreshes by atomic rename, so it and file-backed Claude receive
 private copies. MAR saves changes under the store lock only if the shared file

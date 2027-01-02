@@ -22,7 +22,7 @@ import (
 // agentLayerVersion is the only release the offline findings agent may run.
 // AL_NO_NETWORK makes any other pin exit before dispatch, so the image,
 // CI installer, and generated dispatch project must carry this same release.
-const agentLayerVersion = "1.14.3"
+const agentLayerVersion = "1.15.0"
 
 const (
 	dispatchRunsDir           = ".agent-layer/state/runs"
@@ -77,6 +77,7 @@ type dispatchObservation struct {
 	State                     string `json:"state"`
 	ResultPath                string `json:"result_path"`
 	Error                     string `json:"error"`
+	FailureKind               string `json:"failure_kind"`
 	Stopped                   bool   `json:"termination_confirmed"`
 	PromptDelivery            string `json:"prompt_delivery"`
 	ResumableSessionConfirmed bool   `json:"resumable_session_confirmed"`

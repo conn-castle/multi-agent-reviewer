@@ -8,7 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -116,40 +116,23 @@ func testNativeNormalizationResume(t *testing.T, empty bool) {
 	cfg, req := correctionFixture(t, nil)
 	req.Operation = OpNormalize
 	req.InputPath = writeFile(t, dir, "source.md", "First issue.\nSecond issue.\n")
-	fixture := `#!/bin/sh
-set -eu
-if [ "${1:-}" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi
-test -z "${AWS_ACCESS_KEY_ID:-}"
-test -z "${MAR_DATABASE_URL:-}"
-resume=false
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    resume) resume=true;;
-    --output-schema) exit 8;;
-    --output-last-message) shift; dest=$1;;
-  esac
-  shift
-done
-prompt=$(cat)
-if [ "$resume" = true ]; then
-  case "$prompt" in *'reviewer findings'*) ;; *) exit 7;; esac
-  reviewer findings list >&2
-  if [ ! -f "$MAR_FINDINGS_STATE" ]; then printf '%s\n' @FIRST@ | reviewer findings add >&2; fi
-  printf '%s\n' '{"kind":"finding","start_index":13,"end_index":26,"body":"Second issue.","comment":"### Second issue\n\nSecond issue."}' | reviewer findings add >&2
-  sleep 2
-  reviewer findings finish >&2
-else
-  if printf '%s\n' '{"kind":"finding","start_index":0,"end_index":13,"body":"Invented text","comment":"### Invented\n\nInvented."}' | reviewer findings add >&2; then exit 6; fi
-  printf '%s\n' @FIRST@ | reviewer findings add >&2
-fi
-printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}'
-printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Chat prose is not the artifact."}}'
-printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+	fixture := codexAppServer + `
+assert not os.getenv("AWS_ACCESS_KEY_ID") and not os.getenv("MAR_DATABASE_URL")
+first = dict(kind="finding", start_index=0, end_index=12, body="First issue.", comment="### First issue\n\nFirst issue.")
+if resume:
+    assert "reviewer findings" in prompt
+    submit("findings", "list")
+    if not os.path.isfile(os.environ["MAR_FINDINGS_STATE"]):
+        submit("findings", "add", first)
+    submit("findings", "add", dict(kind="finding", start_index=13, end_index=26, body="Second issue.", comment="### Second issue\n\nSecond issue."))
+    time.sleep(2)
+    submit("findings", "finish")
+else:
+    assert submit("findings", "add", dict(first, end_index=13, body="Invented text", comment="### Invented\n\nInvented."), check=False)
+    if not json.loads('` + strconv.FormatBool(empty) + `'):
+        submit("findings", "add", first)
+finish("Chat prose is not the artifact.")
 `
-	if empty {
-		fixture = strings.Replace(fixture, "  printf '%s\\n' @FIRST@ | reviewer findings add >&2\nfi", "  :\nfi", 1)
-	}
-	fixture = strings.ReplaceAll(fixture, "@FIRST@", `'{"kind":"finding","start_index":0,"end_index":12,"body":"First issue.","comment":"### First issue\n\nFirst issue."}'`)
 	providerBinary := writeFile(t, dir, "codex", fixture)
 	cfg.Binary = ""
 	if err := os.Chmod(providerBinary, 0700); err != nil {

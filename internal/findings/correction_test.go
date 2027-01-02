@@ -667,27 +667,19 @@ func TestCodexCorrectionRetainsNativeEvidenceAcrossProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Offline native-process fixture: one persisted session, then an exact resume.
-	script := []byte(`#!/bin/sh
-if [ "${1:-}" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi
-resume=false
-for arg do
-  if [ "$arg" = resume ]; then resume=true; fi
-done
-prompt=$(cat)
-if [ "$resume" = true ]; then
-  test -f "$CODEX_HOME/session-marker" || exit 3
-  case "$prompt" in *'reviewer groups'*) ;; *) exit 4 ;; esac
-  printf '%s\n' '{"members":["codex-entry-1"],"representative":"codex-entry-1","rationale":"Only finding."}' | reviewer groups add >&2
-  reviewer groups finish >&2
-  body='` + validSelection + `'
-else
-  printf 'session retained\n' > "$CODEX_HOME/session-marker"
-  body='` + invalidSelection + `'
-fi
-printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}'
-escaped=$(printf '%s' "$body" | sed 's/\\/\\\\/g;s/"/\\"/g')
-printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$escaped"
-printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+	script := []byte(codexAppServer + `
+for delta in ("Bearer ", "split-secret-part", "-another-part"):
+    send(method="item/agentMessage/delta", params=dict(threadId=thread, turnId=turn["id"], delta=delta))
+marker = os.path.join(os.environ["CODEX_HOME"], "session-marker")
+if resume:
+    assert os.path.exists(marker) and "reviewer groups" in prompt
+    group = json.loads('` + validSelection + `')["groups"][0]
+    submit("groups", "add", group)
+    submit("groups", "finish")
+    finish('` + validSelection + `')
+else:
+    open(marker, "w").close()
+    finish('` + invalidSelection + `')
 `)
 	providerBinary := filepath.Join(filepath.Dir(req.OutputPath), "codex")
 	t.Setenv("PATH", filepath.Dir(providerBinary)+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -722,10 +714,18 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 		if err != nil {
 			t.Fatal(err)
 		}
+		if bytes.Contains(body, []byte("split-secret-part")) || bytes.Contains(body, []byte("-another-part")) {
+			t.Fatalf("retained split credential in %s", chunk.Stream)
+		}
 		if streams[chunk.Invocation] == nil {
 			streams[chunk.Invocation] = map[string]string{}
 		}
 		streams[chunk.Invocation][chunk.Stream] += string(body)
+	}
+	for name, stream := range map[string]string{"live": streams[1]["diagnostic-1"], "snapshot": streams[2]["dispatch-provider.stdout"]} {
+		if !strings.Contains(stream, "item/agentMessage/delta") || !strings.Contains(stream, "item/completed") {
+			t.Fatalf("missing Codex stream evidence in %s", name)
+		}
 	}
 	if !strings.Contains(streams[2]["dispatch-result.md"], invalidSelection) || !strings.Contains(streams[4]["dispatch-result.md"], validSelection) || !strings.Contains(streams[3]["dispatch-prompt"], "reviewer groups") || !strings.Contains(streams[3]["invocation"], "continue") {
 		t.Fatalf("native transcripts incomplete: %+v", streams)

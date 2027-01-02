@@ -438,6 +438,47 @@ func TestDispatchMissingStreamsDependOnLaunchEvidence(t *testing.T) {
 	}
 }
 
+// The host app-server exchanges one JSON-RPC message per line.
+const codexAppServer = `#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.180.0")
+    sys.exit()
+assert sys.argv[1] == "app-server"
+
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+
+thread = "11111111-1111-4111-8111-111111111111"
+turn = {"id": "turn"}
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    if method == "initialized":
+        continue
+    if method == "initialize":
+        result = {}
+    elif method in ("thread/start", "thread/resume"):
+        resume = method == "thread/resume"
+        if resume:
+            assert msg["params"]["threadId"] == thread
+        result = {"thread": {"id": thread}}
+    else:
+        assert method == "turn/start" and msg["params"]["threadId"] == thread
+        prompt = msg["params"]["input"][0]["text"]
+        send(id=msg["id"], result={"turn": turn})
+        break
+    send(id=msg["id"], result=result)
+
+def submit(tool, action, data=None, check=True):
+    return subprocess.run(["reviewer", tool, action], input=json.dumps(data) if data else "",
+                          text=True, stdout=sys.stderr, check=check).returncode
+
+def finish(text):
+    send(method="item/completed", params=dict(threadId=thread, turnId=turn["id"], item=dict(type="agentMessage", text=text)))
+    send(method="turn/completed", params=dict(threadId=thread, turn=dict(turn, status="completed")))
+`
+
 func TestDispatchCancellationStopsDetachedProvider(t *testing.T) {
 	var logs bytes.Buffer
 	old := slog.Default()
@@ -445,13 +486,9 @@ func TestDispatchCancellationStopsDetachedProvider(t *testing.T) {
 	defer slog.SetDefault(old)
 	cfg, req := correctionFixture(t, nil)
 	bin := filepath.Join(filepath.Dir(req.OutputPath), "codex")
-	script := `#!/bin/sh
-set -eu
-if [ "$1" = --version ]; then echo 'codex-cli 0.153.0'; exit; fi
-cat >/dev/null
-printf '%s\n' '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-111111111111"}'
-echo 'provider-started' >&2
-sleep 60
+	script := codexAppServer + `
+print("provider-started", file=sys.stderr, flush=True)
+time.sleep(60)
 `
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -485,10 +522,17 @@ sleep 60
 			// Cancel only after the observer that drives output_saved sees them.
 			ticks := time.NewTicker(25 * time.Millisecond)
 			defer ticks.Stop()
-			for progress.AgentOutputBytes.Load() == 0 {
+			run := filepath.Join(work, dispatchRunsDir, spec.Args[2])
+			for {
+				stderr, _ := os.ReadFile(filepath.Join(run, "provider.stderr"))
+				stdout, err := os.Stat(filepath.Join(run, "provider.stdout"))
+				if err == nil && bytes.Contains(stderr, []byte("provider-started")) &&
+					progress.AgentOutputBytes.Load() >= uint64(stdout.Size())+uint64(len(stderr)) {
+					break
+				}
 				select {
 				case <-ctx.Done():
-					t.Fatal("MAR never observed the provider output")
+					t.Fatal("MAR never observed the active turn marker")
 				case <-ticks.C:
 				}
 			}
@@ -543,22 +587,30 @@ sleep 60
 	}
 }
 
-// PR 31: every normalization ran through Agent Layer while the hosted Codex
-// subscription was exhausted. Codex's retained stream (testdata, evidence
-// sha256 d8084dd8…) ended at its usage-limit error event; Agent Layer's wait
-// reported state failed with that reason, and MAR recorded native_failed.
-// Codex can also end the turn with turn.failed carrying the same notice, which
-// Agent Layer reports as the dispatch's own failure reason.
-func TestDispatchCodexUsageLimitIsUsageLimit(t *testing.T) {
+// Replay the PR 31 quota notice through the host app-server protocol.
+func TestDispatchCodexTerminalFailures(t *testing.T) {
 	fixture, err := os.ReadFile(filepath.Join("testdata", "pr31-dispatch-codex-usage-limit.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	turnFailed := `{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Sep 30th, 2026 3:02 PM."}}` + "\n"
-	for name, stream := range map[string]string{"error event then exit": string(fixture), "turn.failed": string(fixture) + turnFailed} {
-		t.Run(name, func(t *testing.T) {
+	quota := `
+events = [json.loads(line) for line in ` + strconv.Quote(string(fixture)) + `.splitlines()]
+error = {"message": next(event["message"] for event in events if event["type"] == "error")}
+`
+	const failedTurn = `
+send(method="turn/completed", params=dict(threadId=thread, turn=dict(turn, status="failed", error=error)))`
+	for _, tc := range []struct {
+		name, failure string
+		want          reviewer.Classification
+	}{
+		{"error event then exit", quota + `send(method="error", params=dict(threadId=thread, turnId=turn["id"], error=error, willRetry=False))
+sys.exit(1)`, reviewer.UsageLimit},
+		{"failed turn", quota + failedTurn, reviewer.UsageLimit},
+		{"expired sign-in", `error = dict(message="request rejected", codexErrorInfo="unauthorized")` + failedTurn, reviewer.AuthenticationRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			streamPath := writeFile(t, root, "stream.jsonl", stream)
+			script := codexAppServer + tc.failure
 			auth := filepath.Join(root, "auth")
 			if err := os.Mkdir(auth, 0o700); err != nil {
 				t.Fatal(err)
@@ -568,7 +620,7 @@ func TestDispatchCodexUsageLimitIsUsageLimit(t *testing.T) {
 			if err := os.Mkdir(bin, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			writeFile(t, bin, "codex", "#!/bin/sh\nset -eu\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.156.1'; exit; fi\ncat >/dev/null\ncat '"+streamPath+"'\nexit 1\n")
+			writeFile(t, bin, "codex", script)
 			if err := os.Chmod(filepath.Join(bin, "codex"), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -578,15 +630,15 @@ func TestDispatchCodexUsageLimitIsUsageLimit(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			err := NewDispatch(cfg).Run(ctx, req)
-			if reviewer.Classify(err) != reviewer.UsageLimit {
+			if reviewer.Classify(err) != tc.want {
 				logFixtureDispatchFailures(t, cfg.Runtime)
 				t.Fatalf("class=%s err=%v", reviewer.Classify(err), err)
 			}
-			if message := reviewer.FailureMessage(err); !strings.Contains(message, "Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM") {
+			if message := reviewer.FailureMessage(err); tc.want == reviewer.UsageLimit && !strings.Contains(message, "Codex subscription usage limit was reached; vendor reports try again at Sep 30th, 2026 3:02 PM") {
 				t.Fatalf("manifest diagnostic does not name the Codex limit: %q", message)
 			}
-			// A provider quota is terminal: the model is not asked to correct it.
-			if turns := readTurns(t, req.OutputPath); len(turns) != 1 || turns[0].Classification != string(reviewer.UsageLimit) {
+			// Both failures are terminal: the model is not asked to correct it.
+			if turns := readTurns(t, req.OutputPath); len(turns) != 1 || turns[0].Classification != string(tc.want) {
 				t.Fatalf("turns=%+v", turns)
 			}
 			if _, err := os.Stat(req.OutputPath); !os.IsNotExist(err) {
@@ -1030,7 +1082,7 @@ func TestDispatchPreDeliveryStartupRetryRecovery(t *testing.T) {
 		{"correction resumes", reviewer.Grok, "grok dispatch did not complete: grok ACP session/resume failed: EOF", []int{2}, 3, reviewer.Success},
 		{"prelaunch retry exhausted", reviewer.Codex, "codex failed to start", []int{1, 2}, 2, reviewer.NativeFailed},
 		// A quoted auth code inside a different error must not block the fresh retry.
-		{"fresh retry cannot resume", reviewer.Antigravity, `antigravity dispatch did not complete: antigravity ACP set model "test" failed: ACP error -32001: quoted " failed: ACP error -32000: fake`, []int{1}, 2, reviewer.InvalidOutput},
+		{"fresh retry cannot resume", reviewer.Antigravity, `antigravity dispatch did not complete: antigravity ACP set model "test" failed: RPC error -32001: quoted " failed: RPC error -32000: fake`, []int{1}, 2, reviewer.InvalidOutput},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, req, r := startupFixture(t, tc.agent, startupFailure{notice: tc.notice}, tc.fails...)
@@ -1071,7 +1123,7 @@ func TestDispatchPreDeliveryStartupRetryFailClosed(t *testing.T) {
 		{"pre-launch login", reviewer.Codex, startupFailure{notice: "Codex login status check failed. Check your configuration and sign-in with `al codex login status`, then continue this handle.\n"}, reviewer.AuthenticationRequired},
 		{"pre-launch login wrapped", reviewer.Claude, startupFailure{notice: "claude dispatch did not complete: Claude reports no login. Sign in and continue this handle.\n"}, reviewer.AuthenticationRequired},
 		{"authenticate", reviewer.Antigravity, startupFailure{notice: acp + "authenticate failed: rpc error"}, reviewer.NativeFailed},
-		{"setup auth", reviewer.Antigravity, startupFailure{notice: acp + `set model "test" failed: ACP error -32000: Unauthorized`}, reviewer.AuthenticationRequired},
+		{"setup auth", reviewer.Antigravity, startupFailure{notice: acp + `set model "test" failed: RPC error -32000: Unauthorized`}, reviewer.AuthenticationRequired},
 		{"quota", reviewer.Grok, startupFailure{notice: "grok dispatch did not complete: You've hit the rate limit for your plan"}, reviewer.UsageLimit},
 		{"stderr auth", reviewer.Antigravity, startupFailure{stderr: "authentication required"}, reviewer.AuthenticationRequired},
 		{"stderr quota", reviewer.Antigravity, startupFailure{stderr: `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","short_error":"Model request failed: Individual quota reached. Resets in 2h3m4s"}`}, reviewer.UsageLimit},

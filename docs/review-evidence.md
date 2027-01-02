@@ -147,7 +147,10 @@ result. An abrupt kill can leave only sealed parts and CloudWatch diagnostics.
 
 MAR redacts known invocation credentials, high-confidence credential fields/
 token forms, and private-key blocks before durable writes, including split
-records. It does not collect auth codes, whole credential stores, environment
+records. For Codex Normalize and Consolidate, MAR masks streamed message
+deltas in live diagnostics and snapshots because a credential can span several
+deltas. MAR screens the completed message as a whole.
+It does not collect auth codes, whole credential stores, environment
 dumps, or unrelated sessions. No detector guarantees discovery of every encoded
 or unknown secret; evidence remains private. Publication independently screens
 findings fail-closed rather than rewriting a secret-bearing finding.
@@ -1127,7 +1130,7 @@ qualification of that lifecycle and its synthetic-provider limitations.
 ### Normalize and Consolidate startup failure recovery
 
 Normalize and Consolidate each allow one startup retry per stage. MAR waits
-one second, then continues the same Agent Layer 1.14.3 handle with the same
+one second, then continues the same Agent Layer 1.15.0 handle with the same
 prompt when enough stage deadline remains for the 30-second launch publication
 bound and at least three seconds of work, and when the retry fits in the call
 log budget. Launch publication keeps its existing uncancellable 30-second bound
