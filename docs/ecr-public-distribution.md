@@ -27,14 +27,14 @@ using the `mar-ecr-public-publisher` stack with nine retained repositories (the
 six current targets and the retired `webhook`, `review-status` and `management`,
 which keep the images of earlier releases and receive no more),
 the GitHub OIDC provider, `MarECRPublicPublisher`, `MarECRPublicReader`,
-`MarReleaseWithdrawal`, and the retained versioned `ArtifactBucket` plus
-CloudFront OAC distribution. Store the active public alias in the repository
+`MarReleaseWithdrawal`, the retained versioned `ArtifactBucket` plus
+CloudFront OAC distribution, and the retained versioned `ReleaseCatalogBucket`.
+Store the active public alias in the repository
 Actions variable `MAR_ECR_PUBLIC_ALIAS`. Store the role ARNs as repository
 Actions secrets `MAR_ECR_PUBLIC_PUBLISHER_ROLE` and `MAR_ECR_PUBLIC_READER_ROLE`.
 Set the repository Actions secret
 `MAR_VENDOR_ACCOUNT_ID` to the 12-digit publisher account ID. Supply the same
-value for the stack's required `VendorAccountId` parameter and use an
-`AccountsTableArn` from that account in `us-east-1`. The release jobs validate
+value for the stack's required `VendorAccountId` parameter. The release jobs validate
 the ID before assuming roles. Local publisher commands also require
 `MAR_VENDOR_ACCOUNT_ID` in their environment.
 
@@ -344,18 +344,95 @@ failure too.
 
 ## Publishing the update catalog
 
-Never empty the catalog of a live site: that stops new installations, retries
-and download renewals. Start from its current `/api/releases` JSON. Only for a
-site that has never had a catalog, first deploy the current approved website
-source to the production branch through the history-preserving deployment flow
-with the catalog empty, and read back an empty `entries` array.
+The release catalog is one private object, `releases.json`, in the publisher
+stack's `ReleaseCatalogBucket`. The website reads it on every request, so a
+promotion or withdrawal needs no stack update, Amplify setting or build.
+`/api/releases` and new installations change at once; `/api/releases/latest` can
+be cached for five minutes. A missing, unreadable or invalid catalog returns HTTP
+503 until it is fixed: the website never serves an earlier copy.
 
-Construct the `mar-lifecycle/2` CatalogDocument with the
-exact CDN release and worker refs and Bundle ID, newest first. Root sets compact
-`MAR_UPGRADE_CATALOG` through the existing Amplify environment mechanism, rebuilds
-the same commit (the value is copied at build time) and verifies the exact
-`/api/releases` readback. The same entry becomes the release for new browser
-installations, which read the worker and `release.json` from `ArtifactBucket`
-through signed S3 URLs. No other release setting or upload is needed unless
-`starter.json` differs; check it before promoting or withdrawing a release, as
-described in [release selection](browser-installation.md#release-selection-for-new-installations).
+The document is the public `mar-lifecycle/2` catalog, newest first, with one
+private field on each entry. `template_url` names the
+[`starter.json`](browser-installation.md#release-selection-for-new-installations)
+that installs that release, so promoting or withdrawing a release also selects
+its starter. `/api/releases` omits the field. The website and the operator script
+validate the document with the same code,
+`website/lib/release-catalog-document.ts`; the script also requires the publisher
+stack's own CloudFront domain and starter bucket.
+
+The bucket is private, encrypted, versioned and not behind CloudFront. Its policy
+refuses any write without `If-Match` or `If-None-Match`, so two operators cannot
+overwrite each other. The website can only read `releases.json`.
+`MarReleaseWithdrawal` can read and conditionally write it, and cannot delete it.
+Each change leaves the previous document as an earlier object version.
+
+### Operator commands
+
+`scripts/release-catalog.mjs` needs Node.js 22.18 or later, AWS credentials for the
+vendor account (`AWS_PROFILE` works) and `MAR_VENDOR_ACCOUNT_ID`. It finds the
+buckets in the stack outputs, writes conditionally, reads the result back and
+prints the stored catalog with its S3 version ID.
+
+```bash
+node scripts/release-catalog.mjs inspect
+node scripts/release-catalog.mjs promote --receipt receipt.json --starter starter.json --template-url <url>
+node scripts/release-catalog.mjs withdraw --version v1.2.3
+```
+
+To **promote** a release:
+
+1. Download the release workflow's `release-artifact-receipts-<attempt>` artifact.
+   Use the `receipt.json` whose `status` is `complete`.
+2. At the release's tag, run `node scripts/browser-starter.mjs starter.json`. If it
+   differs from every uploaded starter, upload it under a new `bootstrap/<name>/`
+   prefix in the starter bucket.
+3. Run `promote` with that receipt, file and URL. It refuses to continue unless
+   the URL serves exactly that file, then adds the release as the newest entry.
+
+**Withdraw** marks an entry and keeps its place. Updates step through the whole
+list, so never remove an entry. Withdrawing the last active release stops new
+installations, retries and download renewals; the script refuses unless you pass
+`--allow-no-active-release`.
+
+If a command reports that the stored catalog is not the expected one or differs
+from the one written, run `inspect` before trying again.
+
+### Moving a live site to the S3 catalog
+
+Do not promote or withdraw a release during this procedure. Save the Amplify
+app's current `MAR_UPGRADE_CATALOG` and `MAR_INSTALLATION_TEMPLATE_URL` first.
+
+Merge the website source before step 3. Its builds stop with
+`Missing or invalid Amplify configuration: MAR_RELEASE_CATALOG_BUCKET` until that
+step, and the running website keeps working. Updating the hosting stack first is
+unsafe: it removes `MAR_UPGRADE_CATALOG`, so a build of the older source would
+then offer no release.
+
+1. **Publisher stack.** Update `mar-ecr-public-publisher` from
+   `infrastructure/ecr-public-publisher.json`. The `AccountsTableArn` parameter no
+   longer exists, so leave it out. Check that the change set adds only
+   `ReleaseCatalogBucket` and `ReleaseCatalogBucketPolicy`, modifies only
+   `PublisherRole` and `ReleaseWithdrawalRole`, and replaces or removes nothing.
+2. **Seed `releases.json`.** Save the live list, then add to every entry,
+   including withdrawn ones, the `template_url` of its own starter (step 2 of a
+   promotion). The newest entry uses the saved `MAR_INSTALLATION_TEMPLATE_URL`.
+
+   ```bash
+   curl -fsS https://multiagentreviewer.com/api/releases -o live.json
+   # Write seed.json: live.json plus each entry's template_url.
+   node scripts/release-catalog.mjs seed --catalog seed.json
+   ```
+
+   `seed` only creates a missing object. For a site that has never had a release,
+   seed `{"protocol":"mar-lifecycle/2","entries":[]}`.
+3. **Hosting stack.** Update it from `website/hosting.cfn.yml` with
+   `ReleaseCatalogBucket` set to the publisher's `ReleaseCatalogBucketName` output.
+   Leave out `UpgradeCatalog` and `InstallationTemplateUrl`, which no longer exist.
+   The running website keeps its built-in catalog until the next build.
+4. **Website build.** Start an Amplify build of the merged source.
+5. **Verify.** `/api/releases` must equal `live.json`, `/api/releases/latest` must
+   name its newest active entry, and a new installation response must report that
+   version and its `template_url`.
+
+To go back before step 5 passes, restore the two saved Amplify variables and
+rebuild the previous commit.

@@ -5,13 +5,13 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { installationDownloads } from "../lib/installation-downloads-aws.ts";
 import { createHash } from "node:crypto";
+import { catalog, catalogEntry, catalogStore } from "./catalog-fixture.ts";
 import { AccountError } from "../lib/account.ts";
 import {
   handleInstallationDownload,
   validRelease,
   type DownloadAuthorization,
   type DownloadDependencies,
-  type ReleaseArtifact,
 } from "../lib/installation-downloads.ts";
 
 function fixture() {
@@ -537,46 +537,33 @@ test("selected administrator and AWS destination are validated display metadata,
 
 function catalogFixture(t: TestContext) {
   const f = fixture(),
-    original = process.env;
-  t.after(() => (process.env = original));
-  t.mock.method(console, "error", () => {});
-  const entry = (version: string, bundle_id: string) => {
-    const pin = (file: string, { sha256, bytes }: ReleaseArtifact) => ({
-      url: `https://cdn.example/releases/${version}/${bundle_id}/${sha256}/${file}`,
-      sha256,
-      bytes,
-    });
-    const worker = pin("worker", f.release.artifacts.worker);
-    const release = pin("release.json", f.release.artifacts.release);
-    return { version, bundle_id, worker, release };
-  };
-  const v1 = entry("v1.0.0", "d".repeat(64)),
-    v2 = entry("v2.0.0", "e".repeat(64));
-  const catalog = (...entries: unknown[]) =>
-    JSON.stringify({ protocol: "mar-lifecycle/2", entries });
-  process.env = {
-    ...original,
+    store = catalogStore(t);
+  const v1 = catalogEntry("v1.0.0", "d".repeat(64)),
+    v2 = catalogEntry("v2.0.0", "e".repeat(64));
+  store.object = catalog({ ...v2, withdrawn: true }, v1);
+  Object.assign(process.env, {
     MAR_AWS_REGION: "us-west-2",
     MAR_ACCOUNT_TABLE: "synthetic",
-    MAR_UPGRADE_CATALOG: catalog({ ...v2, withdrawn: true }, v1),
     MAR_ARTIFACT_BUCKET: "artifacts",
     MAR_INSTALLATION_BUCKET: "",
-    MAR_INSTALLATION_TEMPLATE_URL: f.release.template_url,
     AWS_ACCESS_KEY_ID: "synthetic",
     AWS_SECRET_ACCESS_KEY: "synthetic",
-  };
+  });
   f.deps.release = (saved) => installationDownloads().release(saved);
   f.deps.sign = (artifact) => installationDownloads().sign(artifact);
-  return { ...f, v1, v2, catalog };
+  return { ...f, v1, v2, store };
 }
 
-test("promotion changes fresh installs and keeps issued downloads pinned", async (t) => {
-  const { start, download, v1, v2, catalog, grants } = catalogFixture(t);
+test("promotion changes fresh installs with their starter and keeps issued downloads pinned", async (t) => {
+  const { start, download, v1, v2, store, grants } = catalogFixture(t);
   const first = await (await start()).json();
   assert.equal(first.version, v1.version);
   assert.equal(first.release_id, v1.bundle_id);
-  process.env.MAR_UPGRADE_CATALOG = catalog(v2, v1);
-  assert.equal((await (await start()).json()).version, v2.version);
+  assert.equal(first.template_url, v1.template_url);
+  store.object = catalog(v2, v1);
+  const second = await (await start()).json();
+  assert.equal(second.version, v2.version);
+  assert.equal(second.template_url, v2.template_url);
   const origin = "https://artifacts.s3.us-east-1.amazonaws.com";
   for (const kind of ["worker", "release"] as const) {
     const response = await download(first.token, kind);
@@ -586,27 +573,23 @@ test("promotion changes fresh installs and keeps issued downloads pinned", async
     assert.deepEqual(pin, expected);
   }
 
-  const { worker } = v1;
-  const valid = process.env;
-  const invalidCatalogs = [
-    "",
-    "{",
-    catalog({ ...v1, withdrawn: true }),
-    catalog({ ...v2, worker }, v1),
-    catalog({ ...v1, worker: { ...worker, sha256: [worker.sha256] } }),
-    catalog(v1).replace("https:", "http:"),
-    catalog(v1).replace("https://", "https://a:b@"),
-  ];
-  for (const override of [
-    { MAR_ARTIFACT_BUCKET: "" },
-    { MAR_INSTALLATION_TEMPLATE_URL: "https://s3.amazonaws.com/x" },
-    ...invalidCatalogs.map((MAR_UPGRADE_CATALOG) => ({ MAR_UPGRADE_CATALOG })),
-  ]) {
-    process.env = { ...valid, ...override };
+  const unavailable = async () => {
     const result = await start();
     assert.equal(result.status, 503);
     assert.equal((await result.json()).error, "installer_not_ready");
+  };
+  for (const object of [
+    null,
+    "{",
+    catalog(),
+    catalog({ ...v1, withdrawn: true }),
+  ]) {
+    store.object = object;
+    await unavailable();
   }
+  store.object = catalog(v1);
+  process.env.MAR_ARTIFACT_BUCKET = "";
+  await unavailable();
   assert.equal(grants.size, 2);
 });
 

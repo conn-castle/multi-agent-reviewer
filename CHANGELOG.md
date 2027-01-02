@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - All Lambda functions run from ZIP packages on `provided.al2023` instead of container images, so AWS no longer rejects their first request after weeks without use. A release now has six container images and four Lambda packages. **Existing installations need the one-time operator migration, which changes the dashboard, webhook and update page addresses.**
 - Pull request preparation always runs on Fargate.
 - New browser installations use the newest release in the update catalog, so they no longer stay on an older release after a promotion.
+- The website reads the release catalog from a private S3 object on each request, so promoting or withdrawing a release no longer needs a website build, and each release carries its own installation starter. **The website needs a one-time [move to the S3 catalog](docs/ecr-public-distribution.md#moving-a-live-site-to-the-s3-catalog).**
 - AWS Backup deletes the review history and settings backups taken before an update after 7 days instead of 30. Existing backups keep their 30-day lifetime, and so do the backups taken by an update from v0.1.0 or earlier, because the installed release takes them.
 - Bundled Antigravity is 1.6.7, Grok is 1.0.122 and Agent Layer is 1.15.0.
 - Browser updates refuse a plan that would replace a Lambda Function URL.

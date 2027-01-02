@@ -24,11 +24,12 @@ import {
   validRelease,
 } from "./installation-downloads.ts";
 import { accountStore } from "./account-store.ts";
+import { publisherS3, releaseCatalog } from "./release-catalog.ts";
 import {
-  installationSettings,
-  latestCatalogEntry,
+  bucketName,
+  latestEntry,
   type CatalogArtifact,
-} from "./release-catalog.ts";
+} from "./release-catalog-document.ts";
 import type {
   DownloadAuthorization,
   DownloadDependencies,
@@ -39,7 +40,6 @@ import type {
 const downloadClients = memoizeDynamo<{
   db: DynamoDBClient;
   s3: S3Client;
-  artifactS3: S3Client;
 }>();
 
 let cachedStore:
@@ -56,18 +56,13 @@ function clients(region: string) {
     (db) => ({
       db,
       s3: new S3Client(awsOptions(region)),
-      // The publisher stack, and so its artifacts bucket, is only in us-east-1.
-      artifactS3: new S3Client(awsOptions("us-east-1")),
     }),
   );
 }
 
+// A catalog URL's path is its key in the artifacts bucket.
 function catalogArtifact({ url, sha256, bytes }: CatalogArtifact) {
-  const parsed = URL.parse(url);
-  // Reject credentials, query strings, fragments and normalized paths.
-  if (!parsed || url !== `https://${parsed.host}${parsed.pathname}`)
-    throw new Error("Invalid catalog artifact URL");
-  return { key: parsed.pathname.slice(1), sha256, bytes };
+  return { key: new URL(url).pathname.slice(1), sha256, bytes };
 }
 
 export function installationLicenseStore(): LicenseStore {
@@ -91,7 +86,7 @@ export function installationDownloads(): DownloadDependencies {
     installationBucket = process.env.MAR_INSTALLATION_BUCKET;
   if (!region || !table)
     throw new Error("Installation download storage is not configured.");
-  const { db, s3, artifactS3 } = clients(region).value;
+  const { db, s3 } = clients(region).value;
   const store = installationLicenseStore();
   const bucketOf = (artifact: ReleaseArtifact) =>
     artifact.version ? installationBucket : artifactBucket;
@@ -148,16 +143,15 @@ export function installationDownloads(): DownloadDependencies {
       try {
         if (saved && !Object.values(saved.artifacts).every(bucketOf))
           throw new Error("The saved release's bucket is not configured");
-        for (const [name, pattern] of Object.entries(installationSettings))
-          if (!pattern.test(process.env[name] ?? ""))
-            throw new Error(`${name} is missing or invalid`);
-        const entry = latestCatalogEntry();
-        if (!entry) throw new Error("MAR_UPGRADE_CATALOG offers no release");
+        if (!bucketName.test(artifactBucket ?? ""))
+          throw new Error("MAR_ARTIFACT_BUCKET is missing or invalid");
+        const entry = latestEntry(await releaseCatalog());
+        if (!entry) throw new Error("The release catalog offers no release");
         const release: InstallationRelease = {
           installer_interface: 5,
           version: entry.version,
           release_id: entry.bundle_id,
-          template_url: process.env.MAR_INSTALLATION_TEMPLATE_URL!,
+          template_url: entry.template_url,
           qualified: true,
           artifacts: {
             worker: catalogArtifact(entry.worker),
@@ -172,10 +166,7 @@ export function installationDownloads(): DownloadDependencies {
           JSON.stringify({
             level: "error",
             event: "installation_release_unavailable",
-            reason:
-              error instanceof SyntaxError
-                ? "Invalid MAR_UPGRADE_CATALOG JSON"
-                : (error as Error).message,
+            reason: (error as Error).message,
           }),
         );
         return null;
@@ -329,7 +320,7 @@ export function installationDownloads(): DownloadDependencies {
       if (!bucket)
         throw new Error("Private artifact storage is not configured.");
       return getSignedUrl(
-        artifact.version ? s3 : artifactS3,
+        artifact.version ? s3 : publisherS3(),
         new GetObjectCommand({
           Bucket: bucket,
           Key: artifact.key,

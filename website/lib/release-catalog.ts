@@ -1,53 +1,54 @@
-// Also checked by scripts/runtime-env.mjs, so a bad value stops the deployment.
-export const installationSettings = {
-  MAR_ARTIFACT_BUCKET: /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/,
-  MAR_INSTALLATION_TEMPLATE_URL:
-    /^https:\/\/[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.s3(\.[a-z]{2}(-[a-z]+)+-[0-9]+)?\.amazonaws\.com\/bootstrap\/[A-Za-z0-9][A-Za-z0-9._-]*\/starter\.json$/,
-};
+import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import {
+  catalogKey,
+  catalogLimit,
+  parseCatalog,
+} from "./release-catalog-document.ts";
+import { awsOptions } from "./secure-string.ts";
 
-export type CatalogArtifact = { url: string; sha256: string; bytes: number };
-type CatalogEntry = {
-  version: string;
-  bundle_id: string;
-  release: CatalogArtifact;
-  worker: CatalogArtifact;
-};
+let cached: { key: string; client: S3Client } | undefined;
 
-// The configured catalog, or null when no release is offered. Entries are only
-// checked by latestCatalogEntry.
-export function releaseCatalog() {
-  const raw = process.env.MAR_UPGRADE_CATALOG;
-  if (!raw) return null;
-  const catalog = JSON.parse(raw);
-  if (
-    catalog?.protocol !== "mar-lifecycle/2" ||
-    !Array.isArray(catalog.entries)
-  )
-    throw new Error("Invalid MAR_UPGRADE_CATALOG");
-  return catalog;
+// The publisher stack, and so its artifact and catalog buckets, is only in us-east-1.
+export function publisherS3() {
+  const key = JSON.stringify([
+    process.env.AWS_ENDPOINT_URL ?? "",
+    process.env.AWS_ENDPOINT_URL_S3 ?? "",
+  ]);
+  if (cached?.key !== key)
+    cached = { key, client: new S3Client(awsOptions("us-east-1")) };
+  return cached.client;
 }
 
-// Entries are newest first. Validate the whole list even after finding a match.
-export function latestCatalogEntry(): CatalogEntry | null {
-  const catalog = releaseCatalog();
-  if (!catalog) return null;
-  let latest: CatalogEntry | null = null;
-  for (const entry of catalog.entries) {
-    if (
-      !entry ||
-      typeof entry !== "object" ||
-      (entry.withdrawn !== undefined && typeof entry.withdrawn !== "boolean")
-    )
-      throw new Error("Invalid catalog entry");
-    if (entry.withdrawn) continue;
-    if (
-      typeof entry.version !== "string" ||
-      entry.version.length === 0 ||
-      typeof entry.bundle_id !== "string" ||
-      !/^[a-f0-9]{64}$/.test(entry.bundle_id)
-    )
-      throw new Error("Invalid catalog release identity");
-    latest ??= entry;
-  }
-  return latest;
+// Read on every request and never kept, so a promotion or withdrawal applies
+// without a deployment and a failed read cannot serve an old catalog.
+export async function releaseCatalog() {
+  const bucket = process.env.MAR_RELEASE_CATALOG_BUCKET,
+    owner = process.env.MAR_AWS_ACCOUNT_ID;
+  if (!bucket || !owner)
+    throw new Error("Release catalog storage is not configured");
+  const { Body } = await publisherS3().send(
+    new GetObjectCommand({
+      Bucket: bucket,
+      Key: catalogKey,
+      ExpectedBucketOwner: owner,
+      // One byte over the limit, which parseCatalog then refuses.
+      Range: `bytes=0-${catalogLimit}`,
+    }),
+  );
+  if (!Body) throw new Error("Release catalog object has no body");
+  return parseCatalog(await Body.transformToByteArray());
+}
+
+export function catalogUnavailable(error: unknown) {
+  console.error(
+    JSON.stringify({
+      level: "error",
+      event: "release_catalog_unavailable",
+      reason: (error as Error).message,
+    }),
+  );
+  return Response.json(
+    { error: "Release catalog configuration is invalid" },
+    { status: 503, headers: { "Cache-Control": "no-store" } },
+  );
 }

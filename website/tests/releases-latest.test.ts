@@ -2,36 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { GET } from "../app/api/releases/latest/route.ts";
+import { GET as list } from "../app/api/releases/route.ts";
+import { GET as latest } from "../app/api/releases/latest/route.ts";
+import { catalog, catalogEntry, catalogStore } from "./catalog-fixture.ts";
 
 const bundleA = "a".repeat(64);
 const bundleB = "b".repeat(64);
-const sha = "c".repeat(64);
-
-function catalog(entries: unknown[]) {
-  return JSON.stringify({
-    protocol: "mar-lifecycle/2",
-    entries,
-  });
-}
-
-function entry(version: string, bundleId: string, withdrawn = false) {
-  return {
-    version,
-    bundle_id: bundleId,
-    release: {
-      url: `https://dfixture.cloudfront.net/releases/${version}/${bundleId}/${sha}/release.json`,
-      sha256: sha,
-      bytes: 100,
-    },
-    worker: {
-      url: `https://dfixture.cloudfront.net/releases/${version}/${bundleId}/${sha}/worker`,
-      sha256: sha,
-      bytes: 200,
-    },
-    withdrawn,
-  };
-}
 
 test("GET /api/releases/latest omits force-dynamic so CDN caching is preserved", () => {
   const source = readFileSync(
@@ -43,98 +19,100 @@ test("GET /api/releases/latest omits force-dynamic so CDN caching is preserved",
   assert.doesNotMatch(source, /force-dynamic/);
 });
 
-test("GET /api/releases/latest returns cached latest non-withdrawn release or null", async () => {
-  const original = process.env.MAR_UPGRADE_CATALOG;
-  try {
-    for (const raw of [undefined, "", catalog([])]) {
-      if (raw === undefined) delete process.env.MAR_UPGRADE_CATALOG;
-      else process.env.MAR_UPGRADE_CATALOG = raw;
-      const response = await GET();
-      assert.equal(response.status, 200);
-      assert.equal(
-        response.headers.get("cache-control"),
-        "public, max-age=300, s-maxage=300",
-      );
-      assert.match(
-        response.headers.get("content-type") ?? "",
-        /application\/json/i,
-      );
-      assert.deepEqual(await response.json(), {
-        protocol: "mar-lifecycle/2",
-        latest: null,
-      });
-    }
-
-    process.env.MAR_UPGRADE_CATALOG = catalog([
-      entry("v2.0.0", bundleA, false),
-      entry("v1.0.0", bundleB, false),
-    ]);
-    const active = await GET();
-    assert.equal(active.status, 200);
+test("release routes read the stored catalog on every request and serve no private field", async (t) => {
+  const store = catalogStore(t);
+  const a = catalogEntry("v2.0.0", bundleA),
+    b = catalogEntry("v1.0.0", bundleB);
+  const withdrawn = { withdrawn: true };
+  for (const [entries, expected] of [
+    [[], null],
+    [[a, b], a],
+    [[{ ...a, ...withdrawn }, b], b],
+    [
+      [
+        { ...a, ...withdrawn },
+        { ...b, ...withdrawn },
+      ],
+      null,
+    ],
+  ] as const) {
+    store.object = catalog(...entries);
+    store.reads = 0;
+    const newest = await latest();
+    assert.equal(newest.status, 200);
     assert.equal(
-      active.headers.get("cache-control"),
+      newest.headers.get("cache-control"),
       "public, max-age=300, s-maxage=300",
     );
-    assert.deepEqual(await active.json(), {
+    assert.deepEqual(await newest.json(), {
       protocol: "mar-lifecycle/2",
-      latest: { version: "v2.0.0", bundle_id: bundleA },
+      latest: expected && {
+        version: expected.version,
+        bundle_id: expected.bundle_id,
+      },
     });
-
-    process.env.MAR_UPGRADE_CATALOG = catalog([
-      entry("v2.0.0", bundleA, true),
-      entry("v1.0.0", bundleB, false),
-    ]);
-    const fallback = await GET();
-    assert.equal(fallback.status, 200);
-    assert.deepEqual(await fallback.json(), {
+    const all = await list();
+    assert.equal(all.status, 200);
+    assert.equal(all.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await all.json(), {
       protocol: "mar-lifecycle/2",
-      latest: { version: "v1.0.0", bundle_id: bundleB },
+      entries: entries.map(({ template_url: _private, ...entry }) => entry),
     });
-
-    process.env.MAR_UPGRADE_CATALOG = catalog([
-      entry("v2.0.0", bundleA, true),
-      entry("v1.0.0", bundleB, true),
-    ]);
-    const allWithdrawn = await GET();
-    assert.equal(allWithdrawn.status, 200);
-    assert.equal(
-      allWithdrawn.headers.get("cache-control"),
-      "public, max-age=300, s-maxage=300",
-    );
-    assert.deepEqual(await allWithdrawn.json(), {
-      protocol: "mar-lifecycle/2",
-      latest: null,
-    });
-  } finally {
-    if (original === undefined) delete process.env.MAR_UPGRADE_CATALOG;
-    else process.env.MAR_UPGRADE_CATALOG = original;
+    assert.equal(store.reads, 2);
   }
 });
 
-test("GET /api/releases/latest returns 503 no-store on invalid catalog configurations", async () => {
-  const original = process.env.MAR_UPGRADE_CATALOG;
-  try {
-    for (const raw of [
-      "{invalid-json",
-      "null",
-      "[]",
-      JSON.stringify({ protocol: "mar-lifecycle/1", entries: [] }),
-      JSON.stringify({ protocol: "mar-lifecycle/2", entries: {} }),
-      catalog(["not-an-object"]),
-      catalog([{ version: "v1.0.0", bundle_id: bundleA, withdrawn: "yes" }]),
-      catalog([{ version: "", bundle_id: bundleA, withdrawn: false }]),
-      catalog([{ version: "v1.0.0", bundle_id: "not-hex", withdrawn: false }]),
-    ]) {
-      process.env.MAR_UPGRADE_CATALOG = raw;
+test("release routes return 503 no-store for an unreadable, invalid or unconfigured catalog", async (t) => {
+  const store = catalogStore(t);
+  const entry = catalogEntry("v1.0.0", bundleA);
+  const { template_url: _missing, ...unpaired } = entry;
+  const artifact = (kind: "release" | "worker", change: object) =>
+    catalog({ ...entry, [kind]: { ...entry[kind], ...change } });
+  const unavailable = async (object: string | null) => {
+    store.object = object;
+    for (const GET of [list, latest]) {
       const response = await GET();
-      assert.equal(response.status, 503, raw);
+      assert.equal(response.status, 503, object?.slice(0, 2000));
       assert.equal(response.headers.get("cache-control"), "no-store");
       assert.deepEqual(await response.json(), {
         error: "Release catalog configuration is invalid",
       });
     }
-  } finally {
-    if (original === undefined) delete process.env.MAR_UPGRADE_CATALOG;
-    else process.env.MAR_UPGRADE_CATALOG = original;
-  }
+  };
+  for (const object of [
+    null,
+    "",
+    "{invalid-json",
+    "null",
+    "[]",
+    JSON.stringify({ protocol: "mar-lifecycle/1", entries: [] }),
+    JSON.stringify({ protocol: "mar-lifecycle/2", entries: {} }),
+    catalog(entry) + " ".repeat(2 * 1024 ** 2),
+    catalog("not-an-object"),
+    catalog(unpaired),
+    catalog({ ...entry, note: "unknown field" }),
+    catalog({ ...entry, withdrawn: "yes" }),
+    catalog({ ...entry, version: "" }),
+    catalog({ ...entry, bundle_id: "not-hex" }),
+    catalog(entry, catalogEntry("v1.0.0", bundleB)),
+    catalog(entry, catalogEntry("v0.9.0", bundleA)),
+    // A withdrawn entry is validated too.
+    catalog(entry, { ...catalogEntry("v0.9.0", bundleB, true), worker: null }),
+    catalog(entry).replaceAll("dfixture.cloudfront.net", "cdn.example"),
+    catalog(entry).replaceAll("https://d", "https://a:b@d"),
+    artifact("worker", { url: entry.release.url }),
+    artifact("worker", { url: `${entry.worker.url}?x` }),
+    artifact("worker", { sha256: [entry.worker.sha256] }),
+    artifact("worker", { bytes: 128 * 1024 ** 2 + 1 }),
+    artifact("release", { bytes: 2 * 1024 ** 2 + 1 }),
+    artifact("release", { bytes: 0.5 }),
+    catalog({ ...entry, template_url: "https://s3.amazonaws.com/x" }),
+    catalog({
+      ...entry,
+      template_url: entry.template_url.replace("v1.0.0", ".."),
+    }),
+  ])
+    await unavailable(object);
+  delete process.env.MAR_RELEASE_CATALOG_BUCKET;
+  await unavailable(catalog(entry));
 });

@@ -1,14 +1,17 @@
 import { writeFileSync } from "node:fs";
-import { installationSettings } from "../lib/release-catalog.ts";
+import { bucketName } from "../lib/release-catalog-document.ts";
 
 // Only non-secret configuration may enter the deployment bundle. Clerk's
 // secret is fetched from SSM by the server using its branch's compute role.
 const required = [
   "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY",
+  "MAR_AWS_ACCOUNT_ID",
   "MAR_AWS_REGION",
   "MAR_CLERK_SECRET_PARAMETER",
   "MAR_CONTACT_RATE_LIMIT_TABLE",
   "MAR_ACCOUNT_TABLE",
+  // Without it every release and installation request fails, so stop the build.
+  "MAR_RELEASE_CATALOG_BUCKET",
   "MAR_LICENSE_DELIVERY_KEY",
   "MAR_CONTACT_FROM",
   "MAR_CONTACT_TO",
@@ -22,10 +25,9 @@ const flags = [
   "MAR_ANALYTICS_ENABLED",
 ];
 const optional = [
-  "MAR_UPGRADE_CATALOG",
   "MAR_GITHUB_OAUTH_CLIENT_ID",
   "MAR_GITHUB_OAUTH_SECRET_PARAMETER",
-  ...Object.keys(installationSettings),
+  "MAR_ARTIFACT_BUCKET",
   "MAR_INSTALLATION_BUCKET",
   "MAR_STRIPE_PORTAL_CONFIGURATION_ID",
   ...flags,
@@ -67,8 +69,8 @@ if (
   throw new Error(
     "Invalid Amplify configuration: MAR_STRIPE_PORTAL_CONFIGURATION_ID",
   );
-for (const [name, pattern] of Object.entries(installationSettings))
-  if (process.env[name] && !pattern.test(process.env[name]))
+for (const name of ["MAR_ARTIFACT_BUCKET", "MAR_RELEASE_CATALOG_BUCKET"])
+  if (process.env[name] && !bucketName.test(process.env[name]))
     throw new Error(`Invalid Amplify configuration: ${name}`);
 const values = required.map((name) => {
   const value = process.env[name];

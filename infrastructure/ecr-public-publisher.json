@@ -7,11 +7,6 @@
       "AllowedPattern": "[0-9]{12}",
       "Description": "AWS account authorized to publish MAR releases."
     },
-    "AccountsTableArn": {
-      "Type": "String",
-      "AllowedPattern": "arn:aws:dynamodb:us-east-1:[0-9]{12}:table/[A-Za-z0-9_.-]+",
-      "Description": "Existing website Accounts table, verified before deployment."
-    },
     "StarterBucketName": {
       "Type": "String",
       "AllowedPattern": "[a-z0-9][a-z0-9-]{1,61}[a-z0-9]",
@@ -194,19 +189,6 @@
                 },
                 {
                   "Effect": "Allow",
-                  "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
-                  "Resource": { "Ref": "AccountsTableArn" },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": { "Ref": "VendorAccountId" }
-                    },
-                    "ForAllValues:StringEquals": {
-                      "dynamodb:LeadingKeys": ["release-catalog"]
-                    }
-                  }
-                },
-                {
-                  "Effect": "Allow",
                   "Action": ["s3:GetObject", "s3:PutObject"],
                   "Resource": {
                     "Fn::Sub": "arn:${AWS::Partition}:s3:::${StarterBucketName}/bootstrap/*/starter.json"
@@ -243,21 +225,22 @@
         },
         "Policies": [
           {
-            "PolicyName": "WithdrawReservedReleaseCatalog",
+            "PolicyName": "WriteReleaseCatalog",
             "PolicyDocument": {
               "Version": "2012-10-17",
               "Statement": [
                 {
                   "Effect": "Allow",
-                  "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
-                  "Resource": { "Ref": "AccountsTableArn" },
-                  "Condition": {
-                    "StringEquals": {
-                      "aws:ResourceAccount": { "Ref": "VendorAccountId" }
-                    },
-                    "ForAllValues:StringEquals": {
-                      "dynamodb:LeadingKeys": ["release-catalog"]
-                    }
+                  "Action": "cloudformation:DescribeStacks",
+                  "Resource": {
+                    "Fn::Sub": "arn:aws:cloudformation:us-east-1:${VendorAccountId}:stack/mar-ecr-public-publisher/*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": ["s3:GetObject", "s3:PutObject"],
+                  "Resource": {
+                    "Fn::Sub": "${ReleaseCatalogBucket.Arn}/releases.json"
                   }
                 }
               ]
@@ -434,12 +417,53 @@
           ]
         }
       }
+    },
+    "ReleaseCatalogBucket": {
+      "Type": "AWS::S3::Bucket",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "VersioningConfiguration": { "Status": "Enabled" },
+        "OwnershipControls": {
+          "Rules": [{ "ObjectOwnership": "BucketOwnerEnforced" }]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "IgnorePublicAcls": true,
+          "BlockPublicPolicy": true,
+          "RestrictPublicBuckets": true
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            { "ServerSideEncryptionByDefault": { "SSEAlgorithm": "AES256" } }
+          ]
+        }
+      }
+    },
+    "ReleaseCatalogBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "Bucket": { "Ref": "ReleaseCatalogBucket" },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:PutObject",
+              "Resource": { "Fn::Sub": "${ReleaseCatalogBucket.Arn}/*" },
+              "Condition": {
+                "Null": { "s3:if-match": "true", "s3:if-none-match": "true" }
+              }
+            }
+          ]
+        }
+      }
     }
   },
   "Outputs": {
-    "AccountsTableArn": {
-      "Value": { "Ref": "AccountsTableArn" }
-    },
     "StarterBucketName": {
       "Value": { "Ref": "StarterBucketName" }
     },
@@ -457,6 +481,7 @@
     "ArtifactDistributionDomainName": {
       "Value": { "Fn::GetAtt": ["ArtifactDistribution", "DomainName"] }
     },
-    "ArtifactDistributionId": { "Value": { "Ref": "ArtifactDistribution" } }
+    "ArtifactDistributionId": { "Value": { "Ref": "ArtifactDistribution" } },
+    "ReleaseCatalogBucketName": { "Value": { "Ref": "ReleaseCatalogBucket" } }
   }
 }

@@ -1,11 +1,12 @@
-import { latestCatalogEntry } from "../../../../lib/release-catalog.ts";
-
-const okHeaders = { "Cache-Control": "public, max-age=300, s-maxage=300" };
-const errorHeaders = { "Cache-Control": "no-store" };
+import {
+  catalogUnavailable,
+  releaseCatalog,
+} from "../../../../lib/release-catalog.ts";
+import { latestEntry } from "../../../../lib/release-catalog-document.ts";
 
 export async function GET() {
   try {
-    const entry = latestCatalogEntry();
+    const entry = latestEntry(await releaseCatalog());
     return Response.json(
       {
         protocol: "mar-lifecycle/2",
@@ -14,12 +15,9 @@ export async function GET() {
           bundle_id: entry.bundle_id,
         },
       },
-      { headers: okHeaders },
+      { headers: { "Cache-Control": "public, max-age=300, s-maxage=300" } },
     );
-  } catch {
-    return Response.json(
-      { error: "Release catalog configuration is invalid" },
-      { status: 503, headers: errorHeaders },
-    );
+  } catch (error) {
+    return catalogUnavailable(error);
   }
 }

@@ -181,7 +181,8 @@ outside the documented managed Hosting support. See
 - A service role for Hosting logs and read-only access to the exact GitHub OAuth
   SecureString for the build readiness check, plus a separate branch-specific
   compute role. The compute role can read the Clerk and GitHub OAuth parameters,
-  update the contact rate-limit table,
+  update the contact rate-limit table, read the private release catalog and
+  published installer files,
   read/query/mutate the private account table, and send email from the configured
   identity to the configured contact recipient.
 - The runtime log group, created before the branch, with 30-day retention.
@@ -230,7 +231,8 @@ approve SES production access, or change DNS.
    describes the token-type behavior. See also
    [AWS's GitHub connection instructions](https://docs.aws.amazon.com/amplify/latest/userguide/setting-up-GitHub-access.html).
    Create the stack using the repository, source branch, publishable key, SSM
-   parameter name, and that connection token. `GitHubAccessToken` is a `NoEcho`
+   parameter name, that connection token, and the publisher stack's
+   `ReleaseCatalogBucketName` output as `ReleaseCatalogBucket`. `GitHubAccessToken` is a `NoEcho`
    parameter; Amplify does not retain the token. Supply credentials through
    protected files, never command arguments, chat, or tracked files. An
    IAM-capable CloudFormation deployment is required. Verify the resulting App's
